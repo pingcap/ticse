@@ -1104,6 +1104,16 @@ Raft timing and elections.
 Worker pools and batching.
 - `apply_batch_system.pool_size` controls apply pool parallelism.
 - `aux_worker_count` enables extra raft workers under CPU load.
+- Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
+  counts before validation; direct `Config::validate` still rejects unsanitized
+  values above those limits.
+- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
+  core reserved for sidecar components before applying their original
+  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+  without promoting arbitrary fractional CPU quotas to the next tier.
+- The flattened `apply-*` and `store-*` sections merge explicit values into
+  rfstore's outer defaults. Omitting one of these keys must not fall back to the
+  independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
@@ -1154,6 +1164,11 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
+- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
+  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
+  keyspaces whose aggregate storage size reaches the threshold, and stale
+  series are removed when a keyspace falls below it or reports a zero safe
+  point, or disappears from PD GC state responses.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

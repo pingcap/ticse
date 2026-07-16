@@ -22,6 +22,7 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -399,6 +400,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
+    storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -411,6 +413,7 @@ impl SnapAccessCore {
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         let is_sync = data.is_sync();
+        let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -431,6 +434,7 @@ impl SnapAccessCore {
                 )
             }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
+            storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -1053,6 +1057,13 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
+        if self.storage_class_spec.is_specified() {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                &mut properties,
+                self.storage_class_spec.marshal(),
+            );
+        }
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
@@ -1154,15 +1165,19 @@ impl SnapAccessCore {
         }
         let vector_indexes_count = vector_indexes.iter().map(|v| v.files.len()).sum::<usize>();
 
-        let fts_tracked_indexes = snap.mut_fts_indexes();
-        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
-            for index_id in index_ids {
+        let mut fts_tracked_indexes = Vec::new();
+        let mut fts_index_metas = Vec::new();
+        for (table_id, index_metas) in self.data.fts_levels.iter_tracked_indexes() {
+            for (index_id, meta) in index_metas {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
                 tbl_idx_id.set_table_id(*table_id);
                 tbl_idx_id.set_index_id(*index_id);
                 fts_tracked_indexes.push(tbl_idx_id);
+                fts_index_metas.push(meta.clone());
             }
         }
+        snap.set_fts_indexes(fts_tracked_indexes.into());
+        snap.set_fts_index_metas(fts_index_metas.into());
 
         let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {
@@ -1931,6 +1946,60 @@ impl SnapAccessCore {
         Ok(vec![Box::new(row_reader)])
     }
 
+    fn new_fts_delta_index_schema(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+    ) -> Result<Option<Schema>> {
+        let Some(schema_file) = self.data.schema_file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(table_schema) = schema_file.get_table(table_id) else {
+            return Ok(None);
+        };
+        let Some(index_def) = table_schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+        else {
+            return Ok(None);
+        };
+
+        let physical_col_ids = if tracked_index_layout.col_ids.is_empty() {
+            crate::table::fts::tracked_index_col_ids_for_layout(
+                index_def,
+                tracked_index_layout.field_layout,
+            )
+        } else {
+            tracked_index_layout.col_ids.clone()
+        };
+        if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+            return Ok(None);
+        }
+
+        let mut columns = Vec::with_capacity(physical_col_ids.len());
+        for col_id in physical_col_ids {
+            let Some(col) = table_schema.find_column_by_id(col_id) else {
+                return Ok(None);
+            };
+            columns.push(col.clone());
+        }
+
+        Ok(Some(Schema::new(SchemaBuf::new(
+            table_id,
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
+            table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
+            table_schema.get_storage_class_spec().clone(),
+            table_schema.partitions.clone(),
+        ))))
+    }
+
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
     /// FTS query request but the performance is not optimal. This function
     /// is used when:
@@ -2001,7 +2070,43 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
+        let tracked_meta = self
+            .data
+            .fts_levels
+            .tracked_index_meta(table_id, query.info().get_index_id())
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing tracked FTS metadata for table_id {}, index_id {}",
+                        table_id,
+                        query.info().get_index_id()
+                    )
+                    .into(),
+                )
+            })?;
+        let tracked_index_layout =
+            crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
+                .map_err(|e| Error::Other(e.to_string().into()))?;
+        let selected_field_layout = match tracked_index_layout
+            .select_field_layout(query.info().get_columns()[0].get_column_id())
+        {
+            Ok(layout) => layout,
+            Err(_) => return Ok(None),
+        };
+        let query = clara_fts::Query::new_with_single_field_layout(
+            query.info().clone(),
+            &selected_field_layout,
+        )
+        .map_err(|e| Error::Other(e.to_string().into()))?;
+        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+            table_id,
+            query.info().get_index_id(),
+            &tracked_index_layout,
+        )?
+        else {
+            return Ok(None);
+        };
+        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.to_string().into()))?;
 
         // FTS reader chain overview (handles are int/common depending on schema):
         //
@@ -2031,6 +2136,8 @@ impl SnapAccessCore {
             &self.tag,
             table_id,
             &query,
+            tracked_index_layout,
+            delta_index_schema,
             read_row_schema.clone(),
             read_ts,
             Arc::clone(&self.data.fts_levels),
@@ -2175,7 +2282,7 @@ impl SnapAccessCore {
                 .map(|r| {
                     VectorDistanceProjector::new(r, schema.clone(), ann_query.clone())
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                        .map_err(|e| Error::Other(e.into()))
+                        .map_err(|e| Error::Other(e.to_string().into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -2233,6 +2340,12 @@ impl SnapAccessCore {
     #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    /// Returns whether this snapshot is from an IA/Auto-IA region.
+    #[inline]
+    pub fn from_ia_region(&self) -> bool {
+        self.storage_class_spec.can_be_ia()
     }
 
     #[inline]
@@ -2886,9 +2999,7 @@ impl CloudColumnarReaders {
         let fts_query = fts_query_info
             .map(crate::table::fts::wrap_fts_pb)
             .transpose()
-            .map_err(|e| {
-                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
-            })?;
+            .map_err(|e| crate::Error::Other(format!("wrap_fts_pb failed: {e}").into()))?;
 
         Ok(Self {
             runtime,
@@ -3458,9 +3569,8 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            validate_schema(&schema, &query).map_err(|e| {
-                crate::Error::Other(format!("validate_schema failed: {e}").to_string().into())
-            })?;
+            validate_schema(&schema, &query)
+                .map_err(|e| crate::Error::Other(format!("validate_schema failed: {e}").into()))?;
 
             // Optional bounds for pruning the FTS index search.
             //
@@ -3912,17 +4022,17 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
-        UserMeta, WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, STORAGE_CLASS_KEY, Shard, ShardRange,
+        SnapAccess, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
-        shard::ShardDataBuilder,
+        shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
             TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
@@ -3982,6 +4092,103 @@ mod tests {
             vec![tipb::Expr::default()],
         );
         assert!(super::scan_ctx_has_filter(Some(&non_empty_scan_ctx)));
+    }
+
+    #[test]
+    fn test_remote_snapshot_preserves_storage_class_spec() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+        let storage_class_specs = [
+            StorageClassSpec::default(),
+            StorageClass::Standard.into(),
+            StorageClass::Ia.into(),
+            StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: std::time::Duration::from_secs(10),
+                }],
+            },
+        ];
+
+        for (shard_id, storage_class_spec) in storage_class_specs.iter().cloned().enumerate() {
+            let shard_id = shard_id as u64 + 1;
+            let mut properties = kvenginepb::Properties {
+                shard_id,
+                ..Default::default()
+            };
+            if storage_class_spec.is_specified() {
+                set_shard_property(
+                    STORAGE_CLASS_KEY,
+                    &mut properties,
+                    storage_class_spec.marshal(),
+                );
+            }
+            let master_key = MasterKey::new(&[1u8; 32]);
+            let shard = Shard::new(
+                1,
+                &properties,
+                1,
+                ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+                0,
+                Arc::new(crate::options::Options::default()),
+                &master_key,
+                Arc::new(EncryptionKeyManager::new()),
+            );
+            let snap_access = shard.new_snap_access();
+            let (_, snapshot_bytes) = snap_access.marshal(
+                &[(Bytes::new(), Bytes::copy_from_slice(GLOBAL_SHARD_END_KEY))],
+                false,
+                false,
+            );
+
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+            let serialized_spec = get_shard_property(
+                STORAGE_CLASS_KEY,
+                change_set.get_snapshot().get_properties(),
+            );
+            assert_eq!(serialized_spec.is_some(), storage_class_spec.is_specified());
+            assert_eq!(
+                StorageClassSpec::unmarshal(serialized_spec.as_deref()),
+                storage_class_spec
+            );
+
+            let remote_snap = block_on(SnapAccess::from_change_set(
+                "test", &snap_ctx, change_set, false,
+            ))
+            .unwrap();
+            assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
+            assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
+        }
     }
 
     #[test]

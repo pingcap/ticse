@@ -3,8 +3,6 @@
 
 mod storage_impl;
 
-use std::sync::Arc;
-
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::{
@@ -24,9 +22,8 @@ use tipb::{DagRequest, SelectResponse, StreamResponse};
 
 pub use self::storage_impl::TikvStorage;
 use crate::{
-    coprocessor::{Deadline, RequestHandler, Result, metrics::*, scan_limiter::ScanLimiterRef},
+    coprocessor::{Deadline, RequestHandler, Result, metrics::*},
     storage::{Statistics, Store},
-    tikv_util::quota_limiter::QuotaLimiter,
 };
 
 pub struct DagHandlerBuilder<R, S>
@@ -45,8 +42,6 @@ where
     paging_size: Option<u64>,
     paging_size_bytes: Option<u64>,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
-    scan_limiter: Option<ScanLimiterRef>,
 }
 
 impl<R, S> DagHandlerBuilder<R, S>
@@ -65,7 +60,6 @@ where
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -79,8 +73,6 @@ where
             paging_size,
             paging_size_bytes,
             max_resp_size,
-            quota_limiter,
-            scan_limiter: None,
         }
     }
 
@@ -90,19 +82,11 @@ where
         self
     }
 
-    /// Sets the optional scan limiter for DAG scan batches.
-    #[must_use]
-    pub fn scan_limiter(mut self, scan_limiter: Option<ScanLimiterRef>) -> Self {
-        self.scan_limiter = scan_limiter;
-        self
-    }
-
     pub fn build<F: KvFormat>(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
         Ok(BatchDagHandler::new::<_, F>(
             self.req,
             self.ranges,
-            self.scan_limiter,
             self.store,
             self.extra_storage_accessor,
             self.data_version,
@@ -112,7 +96,6 @@ where
             self.paging_size,
             self.paging_size_bytes,
             self.max_resp_size,
-            self.quota_limiter,
         )?
         .into_boxed())
     }
@@ -172,7 +155,6 @@ impl BatchDagHandler {
     pub fn new<S: Store + 'static, F: KvFormat>(
         req: DagRequest,
         ranges: Vec<KeyRange>,
-        scan_limiter: Option<ScanLimiterRef>,
         store: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         data_version: Option<u64>,
@@ -182,7 +164,6 @@ impl BatchDagHandler {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
@@ -191,7 +172,6 @@ impl BatchDagHandler {
             runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(
                 req,
                 ranges,
-                scan_limiter,
                 TikvStorage::new(store, is_cache_enabled),
                 extra_storage_accessor,
                 deadline,
@@ -199,7 +179,6 @@ impl BatchDagHandler {
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                quota_limiter,
                 snap,
             )?,
             data_version,

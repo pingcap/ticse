@@ -35,6 +35,8 @@ const SCORE_COLUMN_IDX: usize = 1;
 pub struct FtsIndexColumnarReader {
     output_schema: Schema,
     query: clara_fts::Query,
+    tracked_index_layout: crate::table::fts::TrackedIndexLayout,
+    delta_index_schema: Schema,
     table_id: i64,
     read_ts: u64,
     fts_levels: Arc<FtsLevels>,
@@ -56,6 +58,45 @@ impl FtsIndexColumnarReader {
     pub fn new(
         output_schema: Schema,
         query: clara_fts::Query,
+        table_id: i64,
+        read_ts: u64,
+        fts_levels: Arc<FtsLevels>,
+        delta_sources: Vec<FtsDeltaSource>,
+        delta_build_specs: Vec<FtsDeltaBuildSpec>,
+        fts_delta_cache: FtsDeltaCache,
+        blob_tables: Arc<std::collections::HashMap<u64, BlobTable>>,
+        encryption_key: Option<EncryptionKey>,
+        start_handle: Option<Bytes>, // Inclusive
+        end_handle: Option<Bytes>,   // Exclusive
+    ) -> Result<Self> {
+        let delta_index_schema = output_schema.clone();
+        Self::new_with_layout(
+            output_schema,
+            query,
+            crate::table::fts::TrackedIndexLayout {
+                col_ids: Vec::new(),
+                field_layout: kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
+                index_layout: clara_fts::IndexLayout::legacy_body(),
+            },
+            delta_index_schema,
+            table_id,
+            read_ts,
+            fts_levels,
+            delta_sources,
+            delta_build_specs,
+            fts_delta_cache,
+            blob_tables,
+            encryption_key,
+            start_handle,
+            end_handle,
+        )
+    }
+
+    pub fn new_with_layout(
+        output_schema: Schema,
+        query: clara_fts::Query,
+        tracked_index_layout: crate::table::fts::TrackedIndexLayout,
+        delta_index_schema: Schema,
         table_id: i64,
         read_ts: u64,
         fts_levels: Arc<FtsLevels>,
@@ -88,6 +129,8 @@ impl FtsIndexColumnarReader {
             block: Block::new(&output_schema),
             output_schema,
             query,
+            tracked_index_layout,
+            delta_index_schema,
             table_id,
             read_ts,
             fts_levels,
@@ -120,9 +163,10 @@ impl FtsIndexColumnarReader {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.query.info().get_query_tokenizer())
                 .to_string();
-            let schema = self.output_schema.clone();
+            let schema = self.delta_index_schema.clone();
             let blob_tables = Arc::clone(&self.blob_tables);
             let encryption_key = self.encryption_key.clone();
+            let tracked_index_layout = self.tracked_index_layout.clone();
 
             let cache = self.fts_delta_cache.clone();
             let specs = std::mem::take(&mut self.delta_build_specs);
@@ -134,10 +178,18 @@ impl FtsIndexColumnarReader {
                     let blob_tables = Arc::clone(&blob_tables);
                     let encryption_key = encryption_key.clone();
                     let cache = cache.clone();
+                    let tracked_index_layout = tracked_index_layout.clone();
                     async move {
                         let seq = spec.input.snap_version().into_inner();
                         let entry = cache
-                            .get_or_build(spec, schema, &parser_type, blob_tables, encryption_key)
+                            .get_or_build(
+                                spec,
+                                schema,
+                                &parser_type,
+                                &tracked_index_layout,
+                                blob_tables,
+                                encryption_key,
+                            )
                             .await
                             .map_err(|e| Error::Other(e.to_string()))?;
                         Ok::<Option<FtsDeltaSource>, Error>(
@@ -153,25 +205,27 @@ impl FtsIndexColumnarReader {
         }
 
         let mut hits = if self.output_schema.is_common_handle() {
-            FtsIndexReader::<CommonPk>::new(
+            FtsIndexReader::<CommonPk>::new_with_layout(
                 self.fts_levels.clone(),
                 self.table_id,
                 self.read_ts,
                 self.start_handle.clone(),
                 self.end_handle.clone(),
                 self.query.clone(),
+                self.tracked_index_layout.index_layout.clone(),
             )
             .search(&self.delta_sources)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         } else {
-            FtsIndexReader::<IntPk>::new(
+            FtsIndexReader::<IntPk>::new_with_layout(
                 self.fts_levels.clone(),
                 self.table_id,
                 self.read_ts,
                 self.start_handle.clone(),
                 self.end_handle.clone(),
                 self.query.clone(),
+                self.tracked_index_layout.index_layout.clone(),
             )
             .search(&self.delta_sources)
             .await

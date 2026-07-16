@@ -1822,7 +1822,9 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bitflags 1.3.2",
+ "bytes",
  "causal_ts",
+ "cloud_encryption",
  "cloud_server",
  "collections",
  "concurrency_manager",
@@ -1836,6 +1838,7 @@ dependencies = [
  "grpcio",
  "keys",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -1859,6 +1862,7 @@ dependencies = [
  "test_rfstore",
  "test_util",
  "thiserror 1.0.69",
+ "tidb_query_datatype",
  "tikv",
  "tikv_kv",
  "tikv_util",
@@ -2256,7 +2260,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "papaya",
  "paste",
  "pd_client",
@@ -5611,7 +5614,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/hongyunyan/kvproto.git?branch=codex%2Fcdc-scan-priority-protocol-cloud-engine-a15c#92f817a64b811d877326a9bd1a0b8c233f82dcf1"
+source = "git+https://github.com/pingcap/kvproto.git?rev=22607720b19a880842c004c56c248fc76635d2d8#22607720b19a880842c004c56c248fc76635d2d8"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6956,20 +6959,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
-name = "overload_protector"
-version = "0.1.0"
-dependencies = [
- "online_config",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "tikv_util",
- "txn_types",
- "workspace-hack",
-]
-
-[[package]]
 name = "ownedbytes"
 version = "0.7.0"
 source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
@@ -7953,6 +7942,7 @@ dependencies = [
  "into_other",
  "itertools 0.10.5",
  "keys",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log",
@@ -8458,6 +8448,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "arc-swap 1.7.1",
+ "async-trait",
  "byteorder",
  "bytes",
  "chrono",
@@ -11151,6 +11142,7 @@ version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-channel",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -11225,7 +11217,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "panic_hook",
  "papaya",
  "parking_lot 0.12.5",
@@ -13017,6 +13008,26 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
 ]
 
 [[package]]

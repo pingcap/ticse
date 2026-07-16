@@ -29,6 +29,7 @@ use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
+use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
@@ -792,6 +793,7 @@ pub(crate) struct RemoteThenLocalFallbackDagHandler {
     local_builder: Option<Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>>,
     fallback_admission: Option<FallbackAdmission>,
     fallback_cpu_token_observer: Option<FallbackCpuTokenObserver>,
+    copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
     remote_tag: String,
 }
 
@@ -808,6 +810,7 @@ impl RemoteThenLocalFallbackDagHandler {
             local_builder: Some(local_builder),
             fallback_admission,
             fallback_cpu_token_observer: None,
+            copr_runtime_budget: None,
             remote_tag,
         }
     }
@@ -824,7 +827,11 @@ impl RemoteThenLocalFallbackDagHandler {
                 .local_builder
                 .take()
                 .ok_or_else(|| Error::Other("missing local builder".to_owned()))?;
-            self.local = Some(builder()?);
+            let mut local = builder()?;
+            if self.copr_runtime_budget.is_some() {
+                local.set_copr_runtime_budget(self.copr_runtime_budget.clone());
+            }
+            self.local = Some(local);
         }
         Ok(self.local.as_mut().unwrap())
     }
@@ -871,7 +878,6 @@ impl RemoteThenLocalFallbackDagHandler {
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
-            None,
             runtime_check_handle,
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
@@ -914,6 +920,14 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
 
     fn set_fallback_cpu_token_observer(&mut self, observer: FallbackCpuTokenObserver) {
         self.fallback_cpu_token_observer = Some(observer);
+    }
+
+    fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
+        if let Some(local) = self.local.as_mut() {
+            return local.set_copr_runtime_budget(budget);
+        }
+        self.copr_runtime_budget = budget;
+        true
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -1370,7 +1384,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::sleep,
     };
@@ -1381,6 +1395,7 @@ mod tests {
         Scope, Severity, TotalCpuSubscriber,
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+    use tidb_query_executors::interface::CoprRuntimeBudget;
     use tikv_util::config::ReadableDuration;
     use tipb::{Expr, ScalarFuncSig};
 
@@ -1403,6 +1418,25 @@ mod tests {
         }
     }
 
+    struct RuntimeBudgetAwareRequestHandler {
+        calls: Arc<AtomicUsize>,
+        budget_installed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for RuntimeBudgetAwareRequestHandler {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+        }
+
+        fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
+            self.budget_installed
+                .store(budget.is_some(), Ordering::SeqCst);
+            true
+        }
+    }
+
     struct ErrRequestHandler {
         calls: Arc<AtomicUsize>,
         err: Error,
@@ -1413,6 +1447,15 @@ mod tests {
         async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(self.err.clone())
+        }
+    }
+
+    struct NoopRuntimeBudget;
+
+    #[async_trait]
+    impl CoprRuntimeBudget for NoopRuntimeBudget {
+        async fn on_batch(&self, _cpu_delta_us: u64) -> tidb_query_common::Result<()> {
+            Ok(())
         }
     }
 
@@ -1477,6 +1520,42 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_forwards_runtime_budget_to_local() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_budget_installed = Arc::new(AtomicBool::new(false));
+
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::RemoteNetwork("mock network error".to_string()),
+        });
+        let local_builder = {
+            let local_calls = local_calls.clone();
+            let local_budget_installed = local_budget_installed.clone();
+            Box::new(move || {
+                Ok(Box::new(RuntimeBudgetAwareRequestHandler {
+                    calls: local_calls,
+                    budget_installed: local_budget_installed,
+                }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        assert!(handler.set_copr_runtime_budget(Some(Arc::new(NoopRuntimeBudget))));
+
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert!(local_budget_installed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

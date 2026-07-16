@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use pin_project::pin_project;
-use tikv_util::{info, quota_limiter::CpuObserveFuture, warn};
+use tikv_util::{cpu_observe::CpuObserveFuture, info, warn};
 
 use crate::{CpuTokenHandle, ThrottleError};
 
@@ -200,17 +200,18 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 if this.token_handle.config.as_ref().is_some_and(|c| c.debug) {
                                     true
                                 } else {
-                                    let mut last_log = this
-                                        .token_handle
+                                    this.token_handle
                                         .last_periodic_allocation_log
-                                        .write()
-                                        .unwrap();
-                                    if last_log.elapsed() >= Duration::from_secs(5) {
-                                        *last_log = Instant::now();
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                        .as_ref()
+                                        .is_some_and(|last_log| {
+                                            let mut last_log = last_log.write().unwrap();
+                                            if last_log.elapsed() >= Duration::from_secs(5) {
+                                                *last_log = Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
                                 };
 
                             if should_log {
@@ -276,11 +277,6 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
     }
 }
 
-// Safe because CpuObserveFuture uses ThreadTime only during each poll on the
-// same thread. The token_handle uses Arc and atomic operations which are
-// Send-safe. The state machine transitions happen within a single poll on a
-// single thread.
-
 #[cfg(test)]
 mod tests {
     use std::sync::{RwLock, atomic::AtomicU64};
@@ -328,8 +324,8 @@ mod tests {
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
         });
 
         let check_future = CpuTokenCheckFuture::new(
@@ -390,8 +386,8 @@ mod tests {
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
         });
 
         let check_future = CpuTokenCheckFuture::new(

@@ -154,6 +154,15 @@ Rules of thumb:
   internal ordering.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
+- `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
+  v2 that means the outer key, including the keyspace prefix when one exists.
+  Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
+  known to come from `InnerKey::from_inner_buf` into `Key::from_raw` unless the
+  caller has first reconstructed the correct outer key.
+- Crossing the kvengine boundary must be explicit: either stay in the
+  `InnerKey` domain for LSM/table operations, or convert back to the outer-key
+  domain before using APIs that compare with region/downstream ranges,
+  `ObservedRange`, CDC event keys, or other TiKV-facing `Key` values.
 
 Why:
 
@@ -411,6 +420,8 @@ Why:
 ### 8.6 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Remote ChangeSet snapshots carry storage-class properties so worker-side
+  preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
@@ -716,11 +727,17 @@ Fallback behavior:
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
+- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
+  task, regardless of whether that task executes remotely or falls back to local
+  compaction. `Clear` can make a task's result obsolete, but it must not release
+  that task's running slot until the spawned future finishes.
 
 Why:
 
 - Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
+- Fallback must preserve progress without bypassing the existing compaction
+  concurrency limit.
 
 ## 16. Row-Store Compaction Details
 
@@ -934,6 +951,22 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - New tracked indexes choose their field layout when tracked metadata is first
+    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
+    keeps the legacy single-field `"body"` layout for rolling-upgrade
+    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
+    `col_ids`. This switch is online configurable because it only affects
+    future tracked-index metadata.
+  - After tracked metadata is written, that recorded layout becomes the source
+    of truth for both read and write paths. Changing the config later only
+    affects future tracked indexes.
+  - Remote compaction requests from older binaries may omit tracked-layout
+    metadata entirely. In that compatibility path, the worker must reconstruct
+    legacy single-field `"body"` layout from schema definitions so old
+    requests continue to build the same physical index format.
+  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
+    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
+    and Tantivy field ids are the positions in that sorted `col_ids` list.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1155,6 +1188,15 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
+  uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
+  async; the uploader keeps a synchronous buffering API for callers that only
+  feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
+- S3 multipart upload uses the same AWS CRC32 checksum representation as
+  single-object uploads. Uploaded part metadata carries the optional checksum
+  through to the complete request.
 
 ### 24.2 File Naming And Directories
 
@@ -1265,6 +1307,11 @@ Why:
 - Clearing data on merge is required when keyspace boundaries differ.
 - Loading files without respecting DfsLoadLimiter can trigger OOM.
 - Skipping TXN_FILE_REF persistence can break lock visibility.
+- Mixing inner and outer key domains can make range filters and lock accounting
+  disagree. A common red flag is `Key::from_raw(&key)` where `key` is an
+  `InnerKey` from a kvengine iterator or txn-file path. It compiles because
+  `InnerKey` derefs to `[u8]`, but the result is an outer/raw `Key` built from
+  stripped inner bytes.
 
 ## 28. Maintainer Playbook For Changes
 
@@ -1302,6 +1349,33 @@ Why:
 - Keep StorageClassSpec and pending ops consistent.
 - Ensure transitions are idempotent and safe for concurrent reads.
 - Update stats and metrics to reflect new tiers.
+
+### 28.6 Changing Key Encoding, TxnFile, Or CDC Boundary Logic
+
+- Review every conversion between `InnerKey` and `txn_types::Key`. Treat
+  `Key::from_raw` near `InnerKey`, `OwnedInnerKey`, `Iterator::key()`, txn-file
+  iterators, or keyspace-prefix code as suspicious until proven safe.
+- For CDC and downstream-facing paths, event rows and lock accounting must use
+  TiKV raw outer keys; in API v2, those keys include the keyspace prefix. If an
+  input path starts from `InnerKey`, reconstruct the correct outer key before
+  updating `Delegate.lock_tracker`, building event rows, or comparing with
+  observed ranges.
+- Prefer explicit helper names that state the domain, for example
+  `*_outer_key`, `*_inner_key`, or `build_*_event_key`, over generic local names
+  like `key` when both domains are present in one function.
+- When changing key APIs, prefer semantic newtypes or explicit conversion
+  helpers over generic byte-slice constructors. Avoid adding implicit
+  conversions, such as `Deref<Target = [u8]>`, to invariant-bearing key wrappers
+  unless the wrapper is truly byte-transparent in every caller context.
+- Mechanical review recipe:
+  - `rg -n "Key::from_raw\\(" components src tests`
+  - `rg -n "Key::from_raw\\(&?key\\)|Key::from_raw\\(.*iter\\.key\\(\\)" components src tests`
+  - `rg -n "use .*InnerKey|InnerKey::from_inner_buf|OwnedInnerKey|Iterator::key" <files with Key::from_raw>`
+  - If `ast-grep` is available: `sg -l rust -p 'Key::from_raw(&$KEY)' components src tests`
+- When a suspicious site is intentional, leave a short comment explaining which
+  domain the bytes are in and why `Key::from_raw` is correct there. Otherwise,
+  reconstruct the outer key before calling `Key::from_raw`, or keep the code in
+  the `InnerKey` domain.
 
 ## 29. Glossary
 

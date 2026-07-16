@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
+    compaction::CURRENT_COMPACTOR_VERSION,
     ia::util::IaConfig,
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
@@ -187,6 +188,12 @@ pub struct Config {
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
+    /// Controls the field layout recorded for newly tracked FTS indexes.
+    /// When enabled, new tracked indexes keep the legacy single-field
+    /// `"body"` layout for rolling-upgrade compatibility. When disabled, new
+    /// tracked indexes use sorted `col_id.to_string()` Tantivy field names.
+    /// Existing tracked indexes keep the layout stored in metadata.
+    pub fts_new_index_use_legacy_field_layout: bool,
     /// Enable columnar table read. Default is false.
     #[online_config(skip)]
     pub read_columnar: bool,
@@ -331,6 +338,7 @@ impl Default for Config {
             ignore_columnar_table_load: false,
             build_columnar: false,
             build_fts_index: false,
+            fts_new_index_use_legacy_field_layout: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -473,6 +481,12 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    #[test]
+    fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
+        let cfg = Config::default();
+        assert!(cfg.fts_new_index_use_legacy_field_layout);
+    }
+
     // Lock the names of online-configurable fields. Renaming or removing
     // any listed field changes the diff key set and breaks the test.
     #[test]
@@ -485,6 +499,7 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.fts_new_index_use_legacy_field_layout = false;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -496,6 +511,7 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "fts_new_index_use_legacy_field_layout",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
