@@ -2,7 +2,7 @@
   "__inputs": [
     {
       "description": "",
-      "label": "test-cluster",
+      "label": "o11y-global-data",
       "name": "DS_TEST-CLUSTER",
       "pluginId": "prometheus",
       "pluginName": "Prometheus",
@@ -10,7 +10,7 @@
     },
     {
       "description": "",
-      "label": "test-cluster-variables",
+      "label": "o11y-global-variables",
       "name": "DS_TEST-CLUSTER-VARIABLES",
       "pluginId": "prometheus",
       "pluginName": "Prometheus",

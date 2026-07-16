@@ -8,6 +8,7 @@ sys.path.append(os.path.dirname(__file__))
 
 from common import (
     DATASOURCE,
+    DATASOURCE_INPUT,
     OPTIONAL_QUANTILE,
     SERVERLESS_PROMQL_POLICY,
     template,
@@ -17,7 +18,7 @@ from grafanalib.core import HIDE_VARIABLE, SHOW, DataSourceInput, Templating
 
 VARIABLES_DATASOURCE_INPUT = DataSourceInput(
     name="DS_TEST-CLUSTER-VARIABLES",
-    label="test-cluster-variables",
+    label="o11y-global-variables",
     pluginId="prometheus",
     pluginName="Prometheus",
 )
@@ -119,6 +120,9 @@ dashboard = attr.evolve(
     base_dashboard,
     title="Starter-Essential-TiKV-Details-for-Clinic",
     uid="_eCx0ZDvz",
-    inputs=[*base_dashboard.inputs, VARIABLES_DATASOURCE_INPUT],
+    inputs=[
+        attr.evolve(DATASOURCE_INPUT, label="o11y-global-data"),
+        VARIABLES_DATASOURCE_INPUT,
+    ],
     templating=ServerlessTemplates(),
 )
