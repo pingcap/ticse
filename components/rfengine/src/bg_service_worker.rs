@@ -1068,6 +1068,8 @@ pub struct BackupConfig {
     pub wal_epoch: u32,
     pub start_offset: u64,
     pub lightweight: bool,
+    /// Allows temporarily enabling lightweight backup when it is disabled.
+    pub accept_slowness: bool,
     pub backup_ts: Option<u64>,
     pub backup_ts_wait_secs: Option<u64>,
     pub backup_ts_ttl_secs: Option<u64>,

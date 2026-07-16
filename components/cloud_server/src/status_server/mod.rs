@@ -2437,10 +2437,13 @@ impl StatusServer {
         let backup_config = backup_config.unwrap();
 
         // Check if lightweight backup enabled.
-        if backup_config.lightweight && !ctx.rfengine.is_lightweight_backup_enabled() {
+        if backup_config.lightweight
+            && !backup_config.accept_slowness
+            && !ctx.rfengine.is_lightweight_backup_enabled()
+        {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
-                "lightweight backup not enabled",
+                "lightweight backup not enabled; set accept-slowness to true to allow slow backup",
             ));
         }
 
@@ -2562,46 +2565,6 @@ impl StatusServer {
                 json!("DFS worker isn't healthy, please check the log").to_string(),
             ))
         }
-    }
-
-    async fn get_rfengine_dfs_worker_status(engine: &RfEngine) -> hyper::Result<Response<Body>> {
-        let (callback, future) = paired_future_callback();
-        engine.get_dfs_worker_status(callback);
-
-        Ok(match future.await {
-            Ok(Ok(status)) => json_response(StatusCode::OK, &status),
-            Ok(Err(err)) => {
-                error!("rfengine dfs worker status error: {:?}", err);
-                make_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", err))
-            }
-            Err(err) => make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", err),
-            ),
-        })
-    }
-
-    async fn set_rfengine_dfs_worker(
-        req: Request<Body>,
-        engine: &RfEngine,
-    ) -> hyper::Result<Response<Body>> {
-        #[derive(serde::Deserialize)]
-        struct SetDfsWorkerRequest {
-            enabled: bool,
-        }
-
-        let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: SetDfsWorkerRequest = match serde_json::from_slice(&body) {
-            Ok(request) => request,
-            Err(err) => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("bad request {}", err),
-                ));
-            }
-        };
-        engine.set_lightweight_backup_enabled(request.enabled).await;
-        Self::get_rfengine_dfs_worker_status(engine).await
     }
 
     fn get_covered_shards_by_range(
@@ -3610,16 +3573,11 @@ impl StatusServer {
                                 }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/dfs_worker") {
-                                    Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
-                                } else if path.starts_with("/rfengine/wal_chunk") {
+                                if path.starts_with("/rfengine/wal_chunk") {
                                     Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await
                                 }
-                            }
-                            (Method::POST, path) if path.starts_with("/rfengine/dfs_worker") => {
-                                Self::set_rfengine_dfs_worker(req, &ctx.rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await

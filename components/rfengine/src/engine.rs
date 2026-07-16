@@ -47,7 +47,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
+    service_worker::{ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -600,15 +600,6 @@ impl RfEngineCore {
         rx.map(|_| ())
     }
 
-    pub fn set_lightweight_backup_enabled(&self, enabled: bool) -> impl Future<Output = ()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.try_send_task(ServiceTask::SetLightweightBackup {
-            enabled,
-            callback: tx,
-        });
-        rx.map(|_| ())
-    }
-
     pub fn dump_wal_chunk(
         &self,
         epoch_id: u32,
@@ -628,10 +619,11 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
-    pub fn get_dfs_worker_status(&self, callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>) {
-        self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
-    }
-
+    /// Creates backup metadata for the requested WAL position.
+    ///
+    /// When `BackupConfig::accept_slowness` is true, lightweight backup may be
+    /// temporarily enabled and is restored to its original state before the
+    /// callback completes.
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -666,9 +658,6 @@ impl RfEngineCore {
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
-                ServiceTask::GetDfsWorkerStatus { callback } => {
-                    callback(Err(Error::Other(err_msg)))
-                }
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }

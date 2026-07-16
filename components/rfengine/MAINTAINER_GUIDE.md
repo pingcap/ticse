@@ -572,7 +572,7 @@ Tasks handled:
 - `Rotate` (trigger compaction and DFS rotation)
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
-- `Backup` (lightweight backup metadata)
+- `Backup` (lightweight backup metadata, with optional slow handling)
 - `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
 - `Close` (shutdown workers)
@@ -582,7 +582,8 @@ Tasks handled:
 - `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
 - `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
   `CompactWorker`.
-- When lightweight backup is enabled, it also spawns the DFS worker thread.
+- When DFS is configured, it also spawns the DFS worker thread. The
+  `lightweight_backup` setting selects whether that worker starts enabled.
 - `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
   but it still aggregates their results synchronously before touching MANIFEST.
 
@@ -610,27 +611,29 @@ Lightweight backup is enabled when:
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
-Runtime toggling:
+Runtime state:
 
 - If DFS is configured, the DFS worker is created once and kept alive.
-- `lightweight_backup` config only selects the DFS worker's startup state; the
-  public enabled flag reflects the worker's current runtime enable state.
-- The runtime status surface reports whether the DFS worker is enabled, whether
-  it is healthy, and the uploaded WAL epoch and offset when enabled.
-- Repeating the current toggle state is idempotent and does not restart DFS
-  worker enable or disable handling.
+- `lightweight_backup` config only selects the DFS worker's startup state.
+- Backup requests with `accept_slowness = false` do not change the configured
+  runtime state. If lightweight backup is disabled, the error tells callers to
+  opt into `accept_slowness`.
+- Backup requests with `accept_slowness = true` temporarily enable the worker
+  when it started disabled, wait for initialization to become healthy, and
+  restore the disabled state after producing metadata.
 - Disabling lightweight backup makes the worker stop accepting WAL, rotate,
   flush, and snapshot work, and marks its health unhealthy.
 - Disabling lightweight backup also makes the rlog cache dormant. Cache reads
   miss, cache writes are skipped, and the compact worker is asked to clear
   existing cache entries.
-- Enabling lightweight backup records the required WAL upload from the current
-  async WAL position. The worker is marked healthy only after object storage
-  covers that required upload. If remote WAL history cannot be rebuilt, the
-  worker remains unhealthy and requests a snapshot to establish a new remote
-  baseline.
+- Enabling lightweight backup reuses normal DFS worker initialization. If
+  remote WAL history cannot be rebuilt, the worker remains unhealthy and
+  requests a snapshot to establish a new remote baseline.
 - Backup requests are accepted only while lightweight backup is enabled and
   the DFS worker is healthy.
+- A backup accepting slowness flushes WAL before completing its callback.
+  Temporarily enabled workers flush as part of disabling; workers that were
+  already enabled remain enabled and use a dedicated flush acknowledgement.
 
 ### WAL chunk format
 
@@ -666,9 +669,8 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 Runtime enable state:
 
 - `Disabled`: ignores WAL, rotate, flush, and snapshot work.
-- `Enabling`: accepts work but still carries the Enable-time WAL boundary that
-  must be uploaded before the worker can publish healthy.
-- `Enabled`: accepts work and has no pending Enable-time WAL boundary.
+- `Enabled`: accepts WAL, rotate, flush, and snapshot work. Health is tracked
+  separately and becomes true after initialization or snapshot recovery.
 
 Snapshot state:
 
@@ -766,6 +768,12 @@ outside rfengine.
 
 If the DFS worker is unhealthy, the backup request fails with a specific error.
 This surfaces the fact that WAL chunks or snapshots may be incomplete.
+
+`accept_slowness = true` uses the same metadata generation. It queues requests
+while a temporarily enabled DFS worker initializes, batches requests that
+become ready together, flushes WAL before callbacks, and restores the original
+disabled state. Concurrent slow backups share the store-side lifecycle instead
+of being serialized by a cluster coordinator.
 
 ### Lightweight restore (snapshot + WAL replay)
 

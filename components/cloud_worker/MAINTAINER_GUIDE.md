@@ -718,8 +718,9 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace`: list all tasks.
 - `PUT /api/v1/x/task/slow_backup/<id>`: run a task that temporarily enables
   lightweight backup when needed, takes a lightweight backup, then restores
-  the original per-store enable states. Slow backup tasks are serialized within
-  one worker so one task cannot disable DFS workers while another task runs.
+  the original per-store enable states. Tasks may run concurrently; each store's
+  rfengine worker coordinates shared slow-backup state and WAL flushing through
+  `/rfengine/backup` with `accept-slowness = true`.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

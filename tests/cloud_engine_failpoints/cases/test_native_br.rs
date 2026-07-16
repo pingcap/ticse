@@ -22,6 +22,8 @@ use cloud_worker::native_br::{
 };
 use collections::HashMap;
 use futures::executor::block_on;
+use http::StatusCode;
+use hyper::{Body, Client, Request};
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
     kvrpcpb::Op,
@@ -837,27 +839,34 @@ fn test_slow_backup() {
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
 
-    let originally_enabled_node = nodes[0];
-    block_on(
-        cluster
-            .get_rfengine(originally_enabled_node)
-            .set_lightweight_backup_enabled(true),
-    );
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            cluster
-                .get_rfengine(originally_enabled_node)
-                .is_dfs_worker_healthy()
-        },
-        || "originally enabled DFS worker did not become healthy".to_string(),
-    );
-
-    let err = br_cli.create_lightweight_backup().unwrap_err();
-    assert!(
-        err.to_string().contains("slow_backup"),
-        "unexpected error: {:?}",
-        err
-    );
+    let assert_regular_backup_rejected = || {
+        let store = pd_client
+            .get_all_stores(true)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let config = rfengine::BackupConfig {
+            cluster_id,
+            store_id: store.id,
+            lightweight: true,
+            ..Default::default()
+        };
+        let request = Request::post(format!(
+            "http://{}/rfengine/backup",
+            store.get_status_address()
+        ))
+        .body(Body::from(serde_json::to_vec(&config).unwrap()))
+        .unwrap();
+        let response = runtime.block_on(Client::new().request(request)).unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = runtime
+            .block_on(hyper::body::to_bytes(response.into_body()))
+            .unwrap();
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(message.contains("accept-slowness"), "{}", message);
+    };
+    assert_regular_backup_rejected();
 
     fail::cfg(BACKUP_STORE_FP, "pause").unwrap();
     defer!(fail::remove(BACKUP_STORE_FP));
@@ -880,16 +889,12 @@ fn test_slow_backup() {
     TryWaiter::timeout(10).interval(1).must_wait(
         || {
             let task = block_on(br_cli.get_task_status(2)).unwrap();
-            matches!(task.state(), TaskState::Init)
+            matches!(
+                task.state(),
+                TaskState::Running { step, .. } if step == "backup_lightweight"
+            )
         },
-        || "second slow backup did not start".to_string(),
-    );
-    thread::sleep(Duration::from_secs(1));
-    let second_task = block_on(br_cli.get_task_status(2)).unwrap();
-    assert!(
-        matches!(second_task.state(), TaskState::Init),
-        "second slow backup was not serialized: {:?}",
-        second_task
+        || "second slow backup did not run concurrently".to_string(),
     );
 
     fail::remove(BACKUP_STORE_FP);
@@ -936,39 +941,28 @@ fn test_slow_backup() {
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();
-    for expected in [
-        "Running::enable_lightweight_backup",
-        "Running::backup_lightweight",
-        "Running::disable_lightweight_backup",
-    ] {
-        assert!(
-            state_trans
-                .iter()
-                .any(|trans| trans["to"].as_str().is_some_and(|to| to == expected)),
-            "missing state transition {}: {:?}",
-            expected,
-            state_trans
-        );
-    }
+    assert!(
+        state_trans.iter().any(|trans| {
+            trans["to"]
+                .as_str()
+                .is_some_and(|to| to == "Running::backup_lightweight")
+        }),
+        "missing backup state transition: {:?}",
+        state_trans
+    );
 
     TryWaiter::timeout(10).interval(1).must_wait(
         || {
             nodes.iter().all(|node_id| {
-                cluster
+                !cluster
                     .get_rfengine(*node_id)
                     .is_lightweight_backup_enabled()
-                    == (*node_id == originally_enabled_node)
             })
         },
         || "slow backup did not restore the original DFS worker states".to_string(),
     );
 
-    let err = br_cli.create_lightweight_backup().unwrap_err();
-    assert!(
-        err.to_string().contains("slow_backup"),
-        "unexpected error after slow backup: {:?}",
-        err
-    );
+    assert_regular_backup_rejected();
 
     cluster.stop();
     oss.shutdown();

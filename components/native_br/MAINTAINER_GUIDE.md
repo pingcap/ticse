@@ -30,6 +30,7 @@ object storage via HTTP and gRPC entrypoints.
         +--------+--------+         +--------+---------+
                  |                           |
                  | lightweight backup RPC    | /rfengine/backup
+                 | accept-slowness flag       | regular or slow handling
                  | (meta, GC safepoint)      |
                  v                           v
             +----+-------------------------------+
@@ -102,8 +103,9 @@ The interfaces and failure modes shape many design choices.
   - Used for restoring PD state in a fresh cluster.
 
 - **Store status HTTP**
-  - `/rfengine/backup`: trigger store-side lightweight backup.
-  - `/rfengine/dfs_worker`: query or toggle store-side lightweight backup state.
+  - `/rfengine/backup`: trigger store-side lightweight backup. Setting
+    `accept-slowness = true` allows temporary enablement when needed, WAL flush,
+    and restoration of the store's original state.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
@@ -183,6 +185,12 @@ Why tolerate store errors at all?
 - A single store can be transiently unavailable.
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
+
+Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
+fan-out and metadata assembly. Store-side rfengine owns temporary enablement,
+health waiting, WAL flush completion, and state restoration. Cluster-side
+native_br does not serialize slow backups or issue separate DFS worker toggle
+requests.
 
 ### backup_pd_keyspace_meta and etcd behavior
 

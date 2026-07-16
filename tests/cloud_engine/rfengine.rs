@@ -1,7 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
-    convert::TryInto,
     fs,
     path::Path,
     sync::{Arc, mpsc},
@@ -118,8 +117,8 @@ fn test_rfengine_dfs_worker() {
 }
 
 #[test]
-fn test_rfengine_runtime_lightweight_backup_toggle() {
-    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_toggle_lightweight_backup");
+fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_slow_backup");
 
     let mut rf_cfg = rfengine::RfEngineConfig::default();
     rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
@@ -135,69 +134,34 @@ fn test_rfengine_runtime_lightweight_backup_toggle() {
     assert!(!raft.is_lightweight_backup_enabled());
     assert!(!raft.is_dfs_worker_healthy());
 
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true));
-    assert!(raft.is_lightweight_backup_enabled());
-    wait_health(&raft, true, "wait no-write enable healthy");
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(false));
-    assert!(!raft.is_lightweight_backup_enabled());
-    wait_health(&raft, false, "wait no-write disable unhealthy");
-
     let mut entry_index = 1;
     let entry_size = 64 * 1024;
-    let objects_before_enable = list_rfengine_objects(dfs.as_ref());
+    let objects_before_backup = list_rfengine_objects(dfs.as_ref());
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 7);
     futures::executor::block_on(raft.upload_wal_chunk());
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(objects_before_enable, list_rfengine_objects(dfs.as_ref()));
+    assert_eq!(objects_before_backup, list_rfengine_objects(dfs.as_ref()));
 
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true));
-    assert!(raft.is_lightweight_backup_enabled());
-    wait_health(&raft, true, "wait lightweight backup re-enabled");
-
-    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 12);
-    let backup = request_lightweight_backup(&raft).unwrap();
-
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(false));
-    assert!(!raft.is_lightweight_backup_enabled());
-    must_wait(
-        || has_complete_lightweight_backup(dfs.as_ref(), &backup),
-        15,
-        || "wait disable to flush backup data".to_string(),
-    );
-    let epoch_before_reenable = raft.get_epoch_offset().0;
-
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true));
-    assert_eq!(epoch_before_reenable, raft.get_epoch_offset().0);
-    assert!(raft.is_lightweight_backup_enabled());
-    wait_health(&raft, true, "wait same-epoch re-enabled");
-    let backup_after_reenable = request_lightweight_backup(&raft).unwrap();
-    futures::executor::block_on(raft.upload_wal_chunk());
-    must_wait(
-        || has_complete_lightweight_backup(dfs.as_ref(), &backup_after_reenable),
-        15,
-        || "wait same-epoch re-enable backup data uploaded".to_string(),
+    let err = request_backup(&raft, false).unwrap_err();
+    assert!(
+        err.to_string().contains("accept_slowness"),
+        "unexpected error: {:?}",
+        err
     );
 
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(false));
+    let backup = request_backup(&raft, true).unwrap();
+    assert_eq!(backup.store_id, raft.get_engine_id());
+    assert_eq!(backup.epoch, raft.get_epoch_offset().0);
     assert!(!raft.is_lightweight_backup_enabled());
+    assert!(!raft.is_dfs_worker_healthy());
     let objects_after_disable = list_rfengine_objects(dfs.as_ref());
     let epoch_before_disabled_writes = raft.get_epoch_offset().0;
 
-    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 15);
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 10);
     futures::executor::block_on(raft.upload_wal_chunk());
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(objects_after_disable, list_rfengine_objects(dfs.as_ref()));
     assert!(raft.get_epoch_offset().0 > epoch_before_disabled_writes);
-
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true));
-    assert!(raft.is_lightweight_backup_enabled());
-    wait_health(&raft, true, "wait next-epoch re-enabled");
-    let backup_after_next_epoch_reenable = request_lightweight_backup(&raft).unwrap();
-    must_wait(
-        || has_complete_lightweight_backup(dfs.as_ref(), &backup_after_next_epoch_reenable),
-        15,
-        || "wait next-epoch re-enable backup data uploaded".to_string(),
-    );
 
     raft.stop_worker(false);
     oss.shutdown();
@@ -251,8 +215,9 @@ fn wait_health(raft: &rfengine::RfEngine, healthy: bool, label: &str) {
     );
 }
 
-fn request_lightweight_backup(
+fn request_backup(
     raft: &rfengine::RfEngine,
+    accept_slowness: bool,
 ) -> rfengine::Result<rfenginepb::StoreBackupMeta> {
     let (tx, rx) = mpsc::channel();
     let task = rfengine::BackupTask::new(
@@ -261,6 +226,7 @@ fn request_lightweight_backup(
         }),
         rfengine::BackupConfig {
             lightweight: true,
+            accept_slowness,
             ..Default::default()
         },
     );
@@ -278,54 +244,6 @@ fn list_rfengine_objects(dfs: &dyn Dfs) -> Vec<String> {
         .collect::<Vec<_>>();
     keys.sort();
     keys
-}
-
-fn has_complete_lightweight_backup(dfs: &dyn Dfs, backup: &rfenginepb::StoreBackupMeta) -> bool {
-    let Some(snapshot_epoch) = latest_complete_snapshot_epoch(dfs, backup.store_id, backup.epoch)
-    else {
-        return false;
-    };
-    wal_chunks_cover(dfs, backup, snapshot_epoch)
-}
-
-fn latest_complete_snapshot_epoch(dfs: &dyn Dfs, store_id: u64, backup_epoch: u32) -> Option<u32> {
-    let keys = list_rfengine_objects(dfs);
-    keys.iter()
-        .filter_map(|key| rfengine::parse_delayed_to_epoch_from_snapshot_key(Some(key)))
-        .filter(|epoch| *epoch <= backup_epoch)
-        .filter(|epoch| {
-            let meta_key = rfengine::snapshot_store_meta_key(store_id, *epoch);
-            keys.iter().any(|key| key.ends_with(&meta_key))
-        })
-        .max()
-}
-
-fn wal_chunks_cover(
-    dfs: &dyn Dfs,
-    backup: &rfenginepb::StoreBackupMeta,
-    snapshot_epoch: u32,
-) -> bool {
-    if snapshot_epoch >= backup.epoch {
-        return true;
-    }
-    (snapshot_epoch + 1..=backup.epoch).all(|epoch| wal_epoch_complete(dfs, backup, epoch))
-}
-
-fn wal_epoch_complete(dfs: &dyn Dfs, backup: &rfenginepb::StoreBackupMeta, epoch: u32) -> bool {
-    let prefix = rfengine::wal_chunk_file_prefix(backup.store_id, epoch);
-    let (objects, has_more) = dfs.list_objects("", Some(&prefix), None).unwrap();
-    assert_eq!(has_more, None);
-    let mut chunks = objects
-        .into_iter()
-        .filter_map(|object| object.key.try_into().ok())
-        .collect::<Vec<rfengine::WalChunkMeta>>();
-    chunks.sort_by_key(|chunk| (chunk.start_off, chunk.end_off));
-    let (_, last_end_off, has_last) = rfengine::get_integral_wal_chunks(&chunks, epoch);
-    if epoch < backup.epoch {
-        has_last
-    } else {
-        last_end_off >= backup.offset
-    }
 }
 
 // Helper to append some raft logs to advance WAL progress.

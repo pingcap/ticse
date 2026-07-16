@@ -780,7 +780,6 @@ pub(crate) struct BrContext {
     global_limiter: Limiter,
     rfengine_cache: Option<RfEngineCache>,
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
-    slow_backup_lock: tokio::sync::Mutex<()>,
 }
 
 impl BrContext {
@@ -1431,7 +1430,6 @@ impl NativeBrManager {
             global_limiter,
             rfengine_cache,
             v1x_tasks: Default::default(),
-            slow_backup_lock: Default::default(),
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1648,25 +1646,23 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 
 pub mod v1x {
     use std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         fmt::{Debug, Display},
         marker::PhantomData,
         ops::Add,
         path::Path,
-        sync::{Arc, Mutex},
-        time::Duration,
+        sync::Arc,
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
-    use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
+    use futures::{TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
-    use kvproto::metapb::Store;
     use native_br::{
         archive::get_latest_archive_date,
-        backup::{self, BackupType, IncrementalBackupFile, backup_file_full_path},
+        backup::{IncrementalBackupFile, backup_file_full_path},
         common::{
             INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
         },
@@ -1680,9 +1676,7 @@ pub mod v1x {
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
-    use rfengine::service_worker::DfsWorkerStatus;
     use rfenginepb::ClusterBackupMeta;
-    use security::SecurityManager;
     use serde::{
         Deserialize, Deserializer, Serialize,
         de::{
@@ -1991,22 +1985,6 @@ pub mod v1x {
     pub enum SlowBackupType {
         Lightweight,
         Heavy,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct StoreDfsWorkerStatus {
-        pub store_id: u64,
-        pub status_address: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub status: Option<DfsWorkerStatus>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub error: Option<String>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct StoreProgress {
-        pub completed_stores: Vec<StoreDfsWorkerStatus>,
-        pub unfinished_stores: Vec<StoreDfsWorkerStatus>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2765,457 +2743,32 @@ pub mod v1x {
         }
     }
 
-    impl StoreDfsWorkerStatus {
-        fn pending(store: &Store) -> Self {
-            Self {
-                store_id: store.id,
-                status_address: store.status_address.clone(),
-                status: None,
-                error: None,
-            }
-        }
-
-        fn from_status(store: &Store, status: DfsWorkerStatus) -> Self {
-            Self {
-                store_id: store.id,
-                status_address: store.status_address.clone(),
-                status: Some(status),
-                error: None,
-            }
-        }
-
-        fn from_error(store: &Store, error: impl ToString) -> Self {
-            Self {
-                store_id: store.id,
-                status_address: store.status_address.clone(),
-                status: None,
-                error: Some(error.to_string()),
-            }
-        }
-    }
-
-    fn get_tikv_stores(pdc: &Arc<dyn PdClient>) -> Result<Vec<Store>> {
-        let mut stores = pdc.get_all_stores(true)?;
-        stores.retain(|store| {
-            !store
-                .get_labels()
-                .iter()
-                .any(|label| label.get_key() == "engine" && label.get_value().contains("tiflash"))
-        });
-        stores.sort_by_key(|store| store.id);
-        Ok(stores)
-    }
-
-    fn dfs_worker_ready(status: &StoreDfsWorkerStatus) -> bool {
-        status
-            .status
-            .as_ref()
-            .is_some_and(|status| status.enabled && status.healthy == Some(true))
-    }
-
-    fn dfs_worker_enabled(status: &StoreDfsWorkerStatus) -> bool {
-        status.status.as_ref().is_some_and(|status| status.enabled)
-    }
-
-    fn dfs_worker_disabled(status: &StoreDfsWorkerStatus) -> bool {
-        status.status.as_ref().is_some_and(|status| !status.enabled)
-    }
-
-    fn stores_with_disabled_dfs_worker(
-        stores: &[Store],
-        statuses: &[StoreDfsWorkerStatus],
-    ) -> Result<Vec<Store>> {
-        if stores.len() != statuses.len() {
-            return Err(Error::CheckError(format!(
-                "queried {} DFS worker statuses for {} stores",
-                statuses.len(),
-                stores.len()
-            )));
-        }
-
-        let mut disabled_stores = Vec::new();
-        for (store, status) in stores.iter().zip(statuses) {
-            if store.id != status.store_id {
-                return Err(Error::CheckError(format!(
-                    "DFS worker status belongs to store {}, expected store {}",
-                    status.store_id, store.id
-                )));
-            }
-            let Some(worker_status) = status.status.as_ref() else {
-                return Err(Error::CheckError(format!(
-                    "failed to query DFS worker status for store {}: {}",
-                    store.id,
-                    status.error.as_deref().unwrap_or("unknown error")
-                )));
-            };
-            if !worker_status.enabled {
-                disabled_stores.push(store.clone());
-            }
-        }
-        Ok(disabled_stores)
-    }
-
-    fn split_store_progress(
-        statuses: &[StoreDfsWorkerStatus],
-        completed: impl Fn(&StoreDfsWorkerStatus) -> bool,
-    ) -> StoreProgress {
-        let mut completed_stores = Vec::new();
-        let mut unfinished_stores = Vec::new();
-        for status in statuses {
-            if completed(status) {
-                completed_stores.push(status.clone());
-            } else {
-                unfinished_stores.push(status.clone());
-            }
-        }
-        StoreProgress {
-            completed_stores,
-            unfinished_stores,
-        }
-    }
-
-    fn report_store_progress(
-        cx: &BrContext,
-        task_id: u64,
-        step: &str,
-        statuses: &[StoreDfsWorkerStatus],
-        completed: impl Fn(&StoreDfsWorkerStatus) -> bool,
-    ) {
-        let progress = split_store_progress(statuses, completed);
-        cx.with_task(task_id, |task| {
-            task.with_mut_state(|state| state.running_info(step.to_owned(), progress))
-        });
-    }
-
-    async fn request_dfs_worker_status(
-        store: Store,
-        security_mgr: Arc<SecurityManager>,
-        client: security::HttpClient,
-        timeout: Duration,
-    ) -> StoreDfsWorkerStatus {
-        let uri =
-            match security_mgr.build_uri(format!("{}/rfengine/dfs_worker", store.status_address)) {
-                Ok(uri) => uri,
-                Err(err) => return StoreDfsWorkerStatus::from_error(&store, err),
-            };
-        let req = Request::get(uri).body(Body::empty()).unwrap();
-        match send_request_to_store(req, &store, &client, timeout).await {
-            Ok((_, body)) => match serde_json::from_slice::<DfsWorkerStatus>(&body) {
-                Ok(status) => StoreDfsWorkerStatus::from_status(&store, status),
-                Err(err) => StoreDfsWorkerStatus::from_error(&store, err),
-            },
-            Err(err) => StoreDfsWorkerStatus::from_error(&store, err),
-        }
-    }
-
-    async fn request_set_dfs_worker(
-        store: Store,
-        enabled: bool,
-        security_mgr: Arc<SecurityManager>,
-        client: security::HttpClient,
-        timeout: Duration,
-    ) -> StoreDfsWorkerStatus {
-        let uri =
-            match security_mgr.build_uri(format!("{}/rfengine/dfs_worker", store.status_address)) {
-                Ok(uri) => uri,
-                Err(err) => return StoreDfsWorkerStatus::from_error(&store, err),
-            };
-        let body = serde_json::to_vec(&json!({ "enabled": enabled })).unwrap();
-        let req = Request::post(uri).body(Body::from(body)).unwrap();
-        match send_request_to_store(req, &store, &client, timeout).await {
-            Ok((_, body)) => match serde_json::from_slice::<DfsWorkerStatus>(&body) {
-                Ok(status) => StoreDfsWorkerStatus::from_status(&store, status),
-                Err(err) => StoreDfsWorkerStatus::from_error(&store, err),
-            },
-            Err(err) => StoreDfsWorkerStatus::from_error(&store, err),
-        }
-    }
-
-    fn status_http_client(
-        pdc: &Arc<dyn PdClient>,
-    ) -> Result<(Arc<SecurityManager>, security::HttpClient)> {
-        let security_mgr = pdc.get_security_mgr();
-        let client = security_mgr
-            .http_client(hyper::Client::builder())
-            .map_err(|err| Error::Other(box_err!("failed to create http client: {}", err)))?;
-        Ok((security_mgr, client))
-    }
-
-    async fn query_dfs_worker_statuses(
-        pdc: &Arc<dyn PdClient>,
-        stores: &[Store],
-        timeout: Duration,
-    ) -> Result<Vec<StoreDfsWorkerStatus>> {
-        let (security_mgr, client) = status_http_client(pdc)?;
-        let mut pending = FuturesUnordered::new();
-        for store in stores {
-            pending.push(request_dfs_worker_status(
-                store.clone(),
-                security_mgr.clone(),
-                client.clone(),
-                timeout,
-            ));
-        }
-
-        let mut statuses = Vec::with_capacity(stores.len());
-        while let Some(status) = pending.next().await {
-            statuses.push(status);
-        }
-        statuses.sort_by_key(|status| status.store_id);
-        Ok(statuses)
-    }
-
-    async fn set_dfs_workers(
-        cx: &BrContext,
-        task_id: u64,
-        stores: &[Store],
-        enabled: bool,
-        step: &str,
-        timeout: Duration,
-    ) -> Result<Vec<StoreDfsWorkerStatus>> {
-        let (security_mgr, client) = status_http_client(&cx.pd_client)?;
-        let mut statuses = stores
-            .iter()
-            .map(StoreDfsWorkerStatus::pending)
-            .collect::<Vec<_>>();
-        report_store_progress(cx, task_id, step, &statuses, |status| {
-            if enabled {
-                dfs_worker_ready(status)
-            } else {
-                dfs_worker_disabled(status)
-            }
-        });
-
-        let mut pending = FuturesUnordered::new();
-        for store in stores {
-            pending.push(request_set_dfs_worker(
-                store.clone(),
-                enabled,
-                security_mgr.clone(),
-                client.clone(),
-                timeout,
-            ));
-        }
-        while let Some(status) = pending.next().await {
-            if let Some(slot) = statuses
-                .iter_mut()
-                .find(|current| current.store_id == status.store_id)
-            {
-                *slot = status;
-            }
-            statuses.sort_by_key(|status| status.store_id);
-            report_store_progress(cx, task_id, step, &statuses, |status| {
-                if enabled {
-                    dfs_worker_ready(status)
-                } else {
-                    dfs_worker_disabled(status)
-                }
-            });
-        }
-        Ok(statuses)
-    }
-
-    async fn wait_for_dfs_worker_status(
-        cx: &BrContext,
-        task_id: u64,
-        stores: &[Store],
-        step: &str,
-        timeout: Duration,
-        completed: impl Fn(&StoreDfsWorkerStatus) -> bool + Copy,
-    ) -> Result<Vec<StoreDfsWorkerStatus>> {
-        let start = std::time::Instant::now();
-        loop {
-            let statuses = query_dfs_worker_statuses(&cx.pd_client, stores, timeout).await?;
-            report_store_progress(cx, task_id, step, &statuses, completed);
-            if statuses.iter().all(completed) {
-                return Ok(statuses);
-            }
-            if start.elapsed() >= timeout {
-                let progress = split_store_progress(&statuses, completed);
-                return Err(Error::CheckError(format!(
-                    "timed out waiting for {step}: {:?}",
-                    progress
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-
-    async fn create_slow_backup_file(
-        cx: &Arc<BrContext>,
-        cfg: &crate::Config,
-        task_id: u64,
-        stores: &[Store],
-        backup_type: SlowBackupType,
-        timeout: Duration,
-    ) -> Result<SlowBackupResponse> {
-        let statuses = query_dfs_worker_statuses(&cx.pd_client, stores, timeout).await?;
-        report_store_progress(cx, task_id, "backup_lightweight", &statuses, |_| false);
-
-        let completed_store_ids = Arc::new(Mutex::new(HashSet::<u64>::new()));
-        let reporter_cx = Arc::clone(cx);
-        let reporter_statuses = statuses.clone();
-        let reporter_completed_store_ids = Arc::clone(&completed_store_ids);
-        let reporter: backup::StoreBackupProgressReporter = Arc::new(move |store_id, succeed| {
-            let completed_store_ids = {
-                let mut guard = reporter_completed_store_ids.lock().unwrap();
-                if succeed {
-                    guard.insert(store_id);
-                }
-                guard.clone()
-            };
-            report_store_progress(
-                &reporter_cx,
-                task_id,
-                "backup_lightweight",
-                &reporter_statuses,
-                |status| completed_store_ids.contains(&status.store_id),
-            );
-        });
-
-        let backup_config = cfg.to_backup_config();
-        let pd_client = cx.pd_client.clone();
-        let (backup_path, backup_meta) = tokio::task::spawn_blocking(move || {
-            let backup_ts = backup::get_backup_ts(pd_client.as_ref())?;
-            backup::backup_cluster_with_ts_and_store_progress(
-                backup_config,
-                BackupType::Lightweight,
-                String::new(),
-                pd_client.as_ref(),
-                backup_ts,
-                None,
-                Some(reporter),
-            )
-        })
-        .await
-        .unwrap()?;
-        flush_all_wal(&cx.pd_client).await?;
-        let completed_store_ids = backup_meta
-            .get_stores()
-            .iter()
-            .map(|store| store.store_id)
-            .collect::<HashSet<_>>();
-        let statuses = query_dfs_worker_statuses(&cx.pd_client, stores, timeout).await?;
-        report_store_progress(cx, task_id, "backup_lightweight", &statuses, |status| {
-            completed_store_ids.contains(&status.store_id)
-        });
-
-        Ok(SlowBackupResponse {
-            path: backup_path,
-            backup_type,
-        })
-    }
-
     async fn run_slow_backup_inner(
         cx: &Arc<BrContext>,
         cfg: &crate::Config,
         task_id: u64,
     ) -> Result<SlowBackupResponse> {
-        let _session_guard = cx.slow_backup_lock.lock().await;
-        let stores = get_tikv_stores(&cx.pd_client)?;
-        let timeout = cfg.native_br.instant_backup_timeout.0;
-        let statuses = query_dfs_worker_statuses(&cx.pd_client, &stores, timeout).await?;
-        report_store_progress(
-            cx,
-            task_id,
-            "check_lightweight_backup",
-            &statuses,
-            dfs_worker_enabled,
-        );
-
-        let stores_to_enable = stores_with_disabled_dfs_worker(&stores, &statuses)?;
-        let backup_type = if stores_to_enable.is_empty() {
-            SlowBackupType::Lightweight
-        } else {
-            let enable_result = async {
-                set_dfs_workers(
-                    cx,
-                    task_id,
-                    &stores_to_enable,
-                    true,
-                    "enable_lightweight_backup",
-                    timeout,
-                )
-                .await?;
-                wait_for_dfs_worker_status(
-                    cx,
-                    task_id,
-                    &stores,
-                    "enable_lightweight_backup",
-                    timeout,
-                    dfs_worker_ready,
-                )
-                .await?;
-                Result::Ok(())
-            }
-            .await;
-            if let Err(err) = enable_result {
-                let disable_result =
-                    disable_dfs_workers_after_slow_backup(cx, task_id, &stores_to_enable, timeout)
-                        .await;
-                if let Err(disable_err) = disable_result {
-                    warn!("slow backup failed to disable lightweight backup after enable error";
-                        "err" => ?disable_err);
-                }
-                return Err(err);
-            }
-            SlowBackupType::Heavy
-        };
-
-        let backup_result =
-            create_slow_backup_file(cx, cfg, task_id, &stores, backup_type, timeout).await;
-        if !stores_to_enable.is_empty() {
-            let disable_result =
-                disable_dfs_workers_after_slow_backup(cx, task_id, &stores_to_enable, timeout)
-                    .await;
-            if backup_result.is_ok() {
-                disable_result?;
-            } else if let Err(err) = disable_result {
-                warn!("slow backup failed to disable lightweight backup after backup error"; "err" => ?err);
-            }
-        }
-        backup_result
-    }
-
-    async fn disable_dfs_workers_after_slow_backup(
-        cx: &Arc<BrContext>,
-        task_id: u64,
-        stores: &[Store],
-        timeout: Duration,
-    ) -> Result<()> {
-        set_dfs_workers(
-            cx,
-            task_id,
-            stores,
-            false,
-            "disable_lightweight_backup",
-            timeout,
-        )
-        .await?;
-        wait_for_dfs_worker_status(
-            cx,
-            task_id,
-            stores,
-            "disable_lightweight_backup",
-            timeout,
-            dfs_worker_disabled,
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn ensure_lightweight_backup_ready(
-        cx: &BrContext,
-        timeout: Duration,
-    ) -> Result<Vec<StoreDfsWorkerStatus>> {
-        let stores = get_tikv_stores(&cx.pd_client)?;
-        let statuses = query_dfs_worker_statuses(&cx.pd_client, &stores, timeout).await?;
-        if statuses.iter().all(dfs_worker_enabled) {
-            return Ok(statuses);
-        }
-        Err(Error::CheckError(
-            "lightweight backup is not enabled on all stores; use slow_backup".to_string(),
-        ))
+        cx.with_task(task_id, |task| {
+            task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
+        });
+        let backup_config = cfg.to_backup_config();
+        let pd_client = cx.pd_client.clone();
+        let (backup_path, _) = tokio::task::spawn_blocking(move || {
+            let backup_ts = native_br::backup::get_backup_ts(pd_client.as_ref())?;
+            native_br::backup::slow_backup_cluster_with_ts(
+                backup_config,
+                String::new(),
+                pd_client.as_ref(),
+                backup_ts,
+                None,
+            )
+        })
+        .await
+        .unwrap()?;
+        Ok(SlowBackupResponse {
+            path: backup_path,
+            backup_type: SlowBackupType::Heavy,
+        })
     }
 
     fn estimate_packed_backup_size(packed: &PackedBackup) -> u64 {
@@ -3797,7 +3350,6 @@ pub mod v1x {
     ) -> HttpResult<CreateLightweightBackupResponse> {
         // "Instant backup" in native-br is a lightweight backup.
         let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
-        ensure_lightweight_backup_ready(&cx.br.context, timeout).await?;
         let bk = cx
             .br
             .context

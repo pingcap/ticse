@@ -745,6 +745,11 @@ Why it is designed this way:
 - Safe point update after success avoids blocking GC on failed backups.
 - Raw KV backup avoids tight coupling to PD metadata formats.
 
+Slow backup uses `/rfengine/backup` with `accept-slowness = true`. Each store
+temporarily enables its DFS worker when needed, flushes WAL before responding,
+and restores its original state. Concurrent slow-backup tasks share that
+store-side lifecycle.
+
 ### 13.2 WAL and snapshot artifacts
 
 Artifacts stored in object storage:

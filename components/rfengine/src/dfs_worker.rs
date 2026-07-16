@@ -38,9 +38,8 @@ use crate::{
     last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
-    parse_delayed_to_epoch_from_snapshot_key,
-    service_worker::DfsWorkerStatus,
-    snapshot_store_meta_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
+    parse_delayed_to_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_key,
+    wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
@@ -235,25 +234,6 @@ struct BackgroundWal {
     join_handle: JoinHandle<Result<()>>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RequiredWalUpload {
-    pub(crate) epoch_id: u32,
-    pub(crate) file_off: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ObjectStorageRuntimeState {
-    Disabled,
-    Enabling { required_upload: RequiredWalUpload },
-    Enabled,
-}
-
-impl ObjectStorageRuntimeState {
-    pub(crate) fn accepts_work(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-}
-
 struct BackgroundSnapshot {
     delayed_to_epoch_id: u32,
     join_handle: JoinHandle<Result<()>>,
@@ -350,7 +330,7 @@ pub(crate) struct ObjectStorageWorker {
     // snapshot.
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
-    runtime_state: ObjectStorageRuntimeState,
+    runtime_enabled: bool,
 }
 
 impl ObjectStorageWorker {
@@ -365,7 +345,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
-        initial_state: ObjectStorageRuntimeState,
+        initially_enabled: bool,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -400,7 +380,7 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
-            runtime_state: initial_state,
+            runtime_enabled: initially_enabled,
         }
     }
 
@@ -502,19 +482,14 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        match self.runtime_state {
-            ObjectStorageRuntimeState::Enabling { required_upload } => self.enable(required_upload),
-            ObjectStorageRuntimeState::Disabled => {
-                // Runtime toggling keeps the DFS worker alive even when lightweight backup
-                // starts disabled. Keep its public health unhealthy until a later Enable
-                // initializes object-storage state and uploads its required WAL position.
-                self.healthy.set_unhealthy();
-            }
-            ObjectStorageRuntimeState::Enabled => unreachable!(),
+        if self.runtime_enabled {
+            self.enable(self.epoch_id);
+        } else {
+            self.healthy.set_unhealthy();
         }
         loop {
             let recv_res = self.task_rx.recv_timeout(Duration::from_millis(100));
-            if self.runtime_state.accepts_work() {
+            if self.runtime_enabled {
                 self.try_wait_uploads();
                 self.try_wait_snap_and_recover_healthy();
             }
@@ -533,29 +508,18 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
-                ObjectStorageTask::Enable {
-                    required_upload,
-                    callback,
-                } => {
-                    if self.runtime_state.accepts_work() {
-                        // A duplicate Enable must not restart object-storage recovery.
-                        // Restarting would drop the current upload/snapshot bookkeeping
-                        // while detached upload tasks may still be writing objects.
-                        drop(callback);
+                ObjectStorageTask::Enable { epoch_id } => {
+                    if self.runtime_enabled {
                         continue;
                     }
-                    self.enable(required_upload);
-                    drop(callback);
+                    self.enable(epoch_id);
                 }
                 ObjectStorageTask::Disable { callback } => {
-                    self.disable();
-                    drop(callback);
-                }
-                ObjectStorageTask::GetStatus { callback } => {
-                    callback(Ok(self.status()));
+                    let healthy = self.disable();
+                    let _ = callback.send(healthy);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
-                    if !self.runtime_state.accepts_work() {
+                    if !self.runtime_enabled {
                         continue;
                     }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
@@ -564,7 +528,7 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
-                    if !self.runtime_state.accepts_work() {
+                    if !self.runtime_enabled {
                         continue;
                     }
                     if self.need_sync_on_rotate(epoch_id, file_off) {
@@ -584,28 +548,23 @@ impl ObjectStorageWorker {
                     self.handle_rotate(epoch_id);
                 }
                 ObjectStorageTask::Flush(notify) => {
-                    if !self.runtime_state.accepts_work() {
-                        drop(notify);
-                        continue;
-                    }
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
-                    if !self.buf.is_empty() {
-                        self.next_chunk(false);
-                    }
-                    self.wait_uploads();
-                    self.wait_snap_and_recover_healthy();
+                    self.flush();
                     drop(notify);
+                }
+                ObjectStorageTask::FlushSlowBackup { callback } => {
+                    let _ = callback.send(self.flush());
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
-                        if !self.runtime_state.accepts_work() {
+                        if !self.runtime_enabled {
                             continue;
                         }
                         self.handle_snapshot(prepared_snap);
                     }
                     Err(err) => {
-                        if !self.runtime_state.accepts_work() {
+                        if !self.runtime_enabled {
                             continue;
                         }
                         error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
@@ -618,21 +577,16 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn enable(&mut self, required_upload: RequiredWalUpload) {
-        self.runtime_state = ObjectStorageRuntimeState::Enabling { required_upload };
+    fn enable(&mut self, epoch_id: u32) {
+        self.runtime_enabled = true;
         self.healthy.set_unhealthy();
-        self.reset(required_upload.epoch_id);
+        self.reset(epoch_id);
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        // If init fails, the worker stays Enabling while snapshot recovery runs
-        // asynchronously. The Enable-time WAL boundary is checked again after
-        // that snapshot succeeds, before the worker may report healthy.
-        let init_res = self
-            .init()
-            .and_then(|_| self.finish_enable_required_upload());
+        let init_res = self.init();
         match &init_res {
             Ok(()) => {
                 if self.need_snapshot_after_init() {
@@ -655,40 +609,9 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn finish_enable_required_upload(&mut self) -> Result<()> {
-        let ObjectStorageRuntimeState::Enabling { required_upload } = self.runtime_state else {
-            return Ok(());
-        };
-        self.upload_wal_until(required_upload)?;
-        self.runtime_state = ObjectStorageRuntimeState::Enabled;
-        Ok(())
-    }
-
-    fn upload_wal_until(&mut self, required_upload: RequiredWalUpload) -> Result<()> {
-        if (self.epoch_id, self.sync_off) < (required_upload.epoch_id, required_upload.file_off) {
-            self.handle_sync(required_upload.epoch_id, required_upload.file_off)?;
-        }
-        // The current epoch may not rotate or reach the chunk target before backup.
-        if !self.buf.is_empty() {
-            self.next_chunk(false);
-        }
-        // A failed rebuilt epoch leaves a gap before the required WAL upload.
-        self.wait_uploads();
-        if self.upload_results.iter().any(|(_, success)| !success) {
-            return Err(Error::Dfs("required WAL upload failed".to_string()));
-        }
-        Ok(())
-    }
-
-    fn disable(&mut self) {
-        if self.runtime_state.accepts_work() {
-            if !self.buf.is_empty() {
-                self.next_chunk(false);
-            }
-            self.wait_uploads();
-            self.wait_snap_and_recover_healthy();
-        }
-        self.runtime_state = ObjectStorageRuntimeState::Disabled;
+    fn disable(&mut self) -> bool {
+        let healthy = self.flush();
+        self.runtime_enabled = false;
         self.healthy.set_unhealthy();
         self.buf.clear();
         self.async_wal_file = None;
@@ -699,16 +622,19 @@ impl ObjectStorageWorker {
         self.skip_sync_before_epoch = 0;
         self.start_off = 0;
         self.sync_off = 0;
+        healthy
     }
 
-    fn status(&self) -> DfsWorkerStatus {
-        let enabled = self.runtime_state.accepts_work();
-        DfsWorkerStatus {
-            epoch: enabled.then_some(self.epoch_id),
-            synced_off: enabled.then_some(self.sync_off),
-            healthy: Some(self.healthy.is_healthy()),
-            enabled,
+    fn flush(&mut self) -> bool {
+        if !self.runtime_enabled {
+            return false;
         }
+        if !self.buf.is_empty() {
+            self.next_chunk(false);
+        }
+        self.wait_uploads();
+        self.wait_snap_and_recover_healthy();
+        self.healthy.is_healthy()
     }
 
     fn try_wait_uploads(&mut self) {
@@ -793,24 +719,6 @@ impl ObjectStorageWorker {
                 );
                 self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
                 if !self.healthy.is_healthy() {
-                    // Snapshot recovery covers closed delayed epochs. It does not
-                    // prove that object storage contains the open WAL boundary
-                    // captured by Enable, so Enabling must finish that upload
-                    // before publishing healthy.
-                    // A failed Enable attempt may already have left a failed
-                    // required WAL chunk in upload_results. Retry those chunks
-                    // before finish_enable_required_upload(), because that
-                    // validation rejects any remaining failed upload result.
-                    if let Err(err) = self.retry_failed_wal_uploads() {
-                        error!("dfs worker retry failed WAL before healthy failed"; "err" => ?err);
-                        self.set_unhealthy(snap.delayed_to_epoch_id);
-                        return;
-                    }
-                    if let Err(err) = self.finish_enable_required_upload() {
-                        error!("dfs worker upload required WAL before healthy failed"; "err" => ?err);
-                        self.set_unhealthy(snap.delayed_to_epoch_id);
-                        return;
-                    }
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
                             warn!(
@@ -1155,104 +1063,27 @@ impl ObjectStorageWorker {
 
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
         debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
-        let res = self.encode_wal_chunk_data(&self.buf);
+        let chunk_header = ChunkHeader::new(self.compression_type());
+        let buf_len = self.buf.len();
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
+        chunk_header.encode_to(&mut chunk);
+        let res = if self.need_compression() {
+            compress_lz4(&self.buf, &mut chunk)
+                .map(|_| chunk)
+                .map_err(|err| {
+                    error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
+                    Error::Io(IoError::new(err, "compress_chunk".to_string()))
+                })
+        } else {
+            chunk.extend_from_slice(&self.buf);
+            Ok(chunk)
+        };
 
         // Always clear the buf. Otherwise, when error occurs, chunks of different epoch
         // will be combined.
         self.buf.clear();
         self.start_off = self.sync_off;
         res
-    }
-
-    fn encode_wal_chunk_data(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let chunk_header = ChunkHeader::new(self.compression_type());
-        let mut chunk = Vec::with_capacity(ChunkHeader::len() + data.len());
-        chunk_header.encode_to(&mut chunk);
-        if self.need_compression() {
-            compress_lz4(data, &mut chunk).map(|_| chunk).map_err(|err| {
-                error!("{} encode wal chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
-                Error::Io(IoError::new(err, "compress_chunk".to_string()))
-            })
-        } else {
-            chunk.extend_from_slice(data);
-            Ok(chunk)
-        }
-    }
-
-    fn retry_failed_wal_uploads(&mut self) -> Result<()> {
-        let failed_chunks = self
-            .upload_results
-            .iter()
-            .filter_map(|(chunk, success)| (!*success).then_some(chunk.clone()))
-            .collect::<Vec<_>>();
-        for chunk in failed_chunks {
-            self.retry_failed_wal_upload(&chunk)?;
-            for (uploaded_chunk, success) in &mut self.upload_results {
-                if *uploaded_chunk == chunk {
-                    *success = true;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn retry_failed_wal_upload(&mut self, wal_chunk: &WalChunkMeta) -> Result<()> {
-        let store_id = self.get_engine_id();
-        let file_key = wal_chunk.key.clone();
-        let chunk = self.read_wal_chunk_data(wal_chunk)?;
-        let length = chunk.len();
-        let fs = self.dfs.clone();
-        let mut mem_limiter = self.memory_limiter.clone();
-        let stat = Arc::clone(&self.statistic);
-        info!(
-            "{}: retry failed WAL chunk {} len {}",
-            store_id, file_key, length
-        );
-        let handle = self.dfs.get_runtime().spawn_blocking(move || {
-            let _acquired = mem_limiter.acquire(length)?;
-            metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
-            let res = fs
-                .put_objects(vec![(file_key, Bytes::from(chunk))])
-                .map_err(Error::Dfs);
-            stat.observe_request(length as u64);
-            metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
-            res
-        });
-        self.dfs
-            .get_runtime()
-            .block_on(handle)
-            .map_err(|err| Error::Other(format!("retry failed WAL upload join failed: {err:?}")))?
-    }
-
-    fn read_wal_chunk_data(&self, wal_chunk: &WalChunkMeta) -> Result<Vec<u8>> {
-        if wal_chunk.epoch <= self.overwritten_epoch() {
-            error!("{}: retry failed WAL chunk: epoch is overwritten", self.get_engine_id();
-                "chunk" => ?wal_chunk, "overwritten_epoch" => self.overwritten_epoch());
-            return Err(Error::WalEpochOverwritten {
-                epoch_id: wal_chunk.epoch,
-            });
-        }
-        let file = fs::File::open(wal_file_name(
-            self.config.dir.as_path(),
-            wal_chunk.epoch,
-            self.epoch_rotate_len,
-        ))?;
-        let file_len = file.metadata()?.len();
-        if wal_chunk.end_off > file_len {
-            error!("{}: retry failed WAL chunk: chunk exceeds WAL file", self.get_engine_id();
-                "chunk" => ?wal_chunk, "file_len" => file_len);
-            return Err(Error::Eof);
-        }
-        let chunk_len = wal_chunk.size().try_into().map_err(|_| {
-            Error::Other(format!(
-                "WAL chunk {} size {} exceeds usize",
-                wal_chunk.key,
-                wal_chunk.size()
-            ))
-        })?;
-        let mut buf = vec![0; chunk_len];
-        file.read_exact_at(&mut buf, wal_chunk.start_off)?;
-        self.encode_wal_chunk_data(&buf)
     }
 
     /// Wait all background uploads to finish.
@@ -1472,14 +1303,10 @@ impl ChunkHeader {
 
 pub(crate) enum ObjectStorageTask {
     Enable {
-        required_upload: RequiredWalUpload,
-        callback: NotifyOnDrop,
+        epoch_id: u32,
     },
     Disable {
-        callback: NotifyOnDrop,
-    },
-    GetStatus {
-        callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>,
+        callback: tokio::sync::oneshot::Sender<bool>,
     },
     Sync {
         epoch_id: u32,
@@ -1491,6 +1318,9 @@ pub(crate) enum ObjectStorageTask {
     }, // Rotate to next epoch.
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
+    FlushSlowBackup {
+        callback: tokio::sync::oneshot::Sender<bool>,
+    },
     Close,
 }
 
@@ -1499,7 +1329,6 @@ impl Debug for ObjectStorageTask {
         match self {
             ObjectStorageTask::Enable { .. } => f.write_str("ObjectStorageTask::Enable"),
             ObjectStorageTask::Disable { .. } => f.write_str("ObjectStorageTask::Disable"),
-            ObjectStorageTask::GetStatus { .. } => f.write_str("ObjectStorageTask::GetStatus"),
             ObjectStorageTask::Sync { epoch_id, file_off } => f
                 .debug_struct("ObjectStorageTask::Sync")
                 .field("epoch_id", epoch_id)
@@ -1512,6 +1341,9 @@ impl Debug for ObjectStorageTask {
                 .finish(),
             ObjectStorageTask::Snapshot(_) => f.write_str("ObjectStorageTask::Snapshot"),
             ObjectStorageTask::Flush(_) => f.write_str("ObjectStorageTask::Flush"),
+            ObjectStorageTask::FlushSlowBackup { .. } => {
+                f.write_str("ObjectStorageTask::FlushSlowBackup")
+            }
             ObjectStorageTask::Close => f.write_str("ObjectStorageTask::Close"),
         }
     }
@@ -1893,7 +1725,7 @@ mod tests {
                 None,
             ),
             dfs,
-            ObjectStorageRuntimeState::Disabled,
+            false,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1949,7 +1781,7 @@ mod tests {
                 None,
             ),
             dfs,
-            ObjectStorageRuntimeState::Disabled,
+            false,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -2051,7 +1883,7 @@ mod tests {
                 flush_interval.map(ReadableDuration),
             ),
             dfs,
-            ObjectStorageRuntimeState::Disabled,
+            false,
             1,
             4,
             Arc::new(AtomicU64::new(1)),

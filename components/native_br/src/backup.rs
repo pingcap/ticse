@@ -2,7 +2,6 @@
 
 use std::{
     path::Path,
-    sync::Arc,
     time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
@@ -43,9 +42,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
-pub type StoreBackupProgressReporter =
-    Arc<dyn Fn(u64 /* store_id */, bool /* succeed */) + Send + Sync>;
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
     Full,
@@ -261,28 +257,30 @@ pub fn backup_cluster_with_ts(
         backup_ts,
         last_backup_meta,
         None,
-        None,
+        false,
     )
 }
 
-pub fn backup_cluster_with_ts_and_store_progress(
+/// Creates a cluster backup that allows stores to use the slow backup path.
+///
+/// Stores temporarily start lightweight backup when necessary and restore
+/// their original state after producing the store backup metadata.
+pub fn slow_backup_cluster_with_ts(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
-    store_progress_reporter: Option<StoreBackupProgressReporter>,
 ) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
-        backup_type,
+        BackupType::Lightweight,
         name,
         pd_client,
         backup_ts,
         last_backup_meta,
         None,
-        store_progress_reporter,
+        true,
     )
 }
 
@@ -303,7 +301,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         backup_ts,
         last_backup_meta,
         pd_meta_provider,
-        None,
+        false,
     )
 }
 
@@ -315,7 +313,7 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    store_progress_reporter: Option<StoreBackupProgressReporter>,
+    accept_slowness: bool,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -376,7 +374,7 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
             stores.clone(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
-            store_progress_reporter.as_ref(),
+            accept_slowness,
         )) {
             Ok(tolerated_err_stores) => {
                 break tolerated_err_stores;
@@ -446,13 +444,14 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
-    store_progress_reporter: Option<&StoreBackupProgressReporter>,
+    accept_slowness: bool,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config = get_rf_backup_config(cluster_id, store.id, backup_ts, config);
+        let rf_config =
+            get_rf_backup_config(cluster_id, store.id, backup_ts, config, accept_slowness);
         let security_mgr = pd_client.get_security_mgr();
         let task = async move {
             let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
@@ -466,9 +465,6 @@ async fn backup_stores(
     while let Some(res) = tasks.join_next().await {
         let (store, res) =
             res.map_err(|e| Error::BackupError(format!("backup stores: join task failed: {e:?}")))?;
-        if let Some(reporter) = store_progress_reporter {
-            reporter(store.id, res.is_ok());
-        }
         match res {
             Ok(store_backup_meta) => {
                 merge_store_backup_meta(cluster_backup_meta, store_backup_meta);
@@ -560,6 +556,7 @@ fn get_rf_backup_config(
     store_id: u64,
     backup_ts: u64,
     cfg: &BackupConfig,
+    accept_slowness: bool,
 ) -> rfengine::BackupConfig {
     let backup_ts_opt = (!cfg.backup_delay.is_zero()).then_some(backup_ts);
     rfengine::BackupConfig {
@@ -568,6 +565,7 @@ fn get_rf_backup_config(
         wal_epoch: 0,
         start_offset: 0,
         lightweight: true,
+        accept_slowness,
         backup_ts: backup_ts_opt,
         backup_ts_wait_secs: Some(cfg.backup_ts_wait_timeout.0.as_secs()),
         backup_ts_ttl_secs: Some(cfg.backup_ts_ttl.0.as_secs()),
