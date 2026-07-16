@@ -1299,7 +1299,8 @@ impl CpuTokenHandle {
                     } else {
                         include(bucket.next_refill_deadline());
                     }
-                } else if self
+                }
+                if self
                     .config
                     .as_ref()
                     .is_some_and(|config| config.enforce_global_limit)
@@ -3789,6 +3790,46 @@ mod tests {
         // After drop, unused tokens (2000) should be returned
         assert_eq!(global_bucket.available(), 9000);
         assert_eq!(keyspace_bucket.available(), 4000);
+    }
+
+    #[test]
+    fn test_runtime_retry_waits_for_both_keyspace_and_global_refill() {
+        let global_bucket = Arc::new(CpuTokenBucket::new(1, 1, Duration::from_millis(100), 0));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(1, 1, Duration::from_millis(10), 0));
+        assert!(global_bucket.try_allocate(1));
+        assert!(keyspace_bucket.try_allocate(1));
+
+        let mut config = test_cpu_throttle_config();
+        config.enforce_global_limit = true;
+        let handle = CpuTokenHandle {
+            keyspace_id: 1,
+            allocated_us: AtomicU64::new(0),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(0),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket: global_bucket.clone(),
+            keyspace_bucket: Some(keyspace_bucket.clone()),
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(false),
+            request_deadline: Instant::now() + Duration::from_secs(5),
+            skip_throttle: false,
+            keyspace_burst_allowed: true,
+            cpu_usage_monitor: None,
+            config: Some(Arc::new(config)),
+            adaptive_estimator: None,
+            burst_usage_token: None,
+            burst_usage_tracker: None,
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
+        };
+
+        let global_deadline = global_bucket.next_refill_deadline();
+        let keyspace_deadline = keyspace_bucket.next_refill_deadline();
+        assert!(global_deadline > keyspace_deadline);
+        assert_eq!(handle.runtime_allocation_retry_at(1), global_deadline);
     }
 
     #[test]
