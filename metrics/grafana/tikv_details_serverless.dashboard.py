@@ -13,7 +13,15 @@ from common import (
     template,
     use_promql_policy,
 )
-from grafanalib.core import HIDE_VARIABLE, SHOW, Templating
+from grafanalib.core import HIDE_VARIABLE, SHOW, DataSourceInput, Templating
+
+VARIABLES_DATASOURCE_INPUT = DataSourceInput(
+    name="DS_TEST-CLUSTER-VARIABLES",
+    label="test-cluster-variables",
+    pluginId="prometheus",
+    pluginName="Prometheus",
+)
+VARIABLES_DATASOURCE = f"${{{VARIABLES_DATASOURCE_INPUT.name}}}"
 
 
 def ServerlessTemplates() -> Templating:
@@ -25,7 +33,7 @@ def ServerlessTemplates() -> Templating:
                 type="query",
                 query='label_values({application_id="devtier-infra"}, control_plane_info)',
                 refresh=1,
-                data_source=DATASOURCE,
+                data_source=VARIABLES_DATASOURCE,
                 hide=SHOW,
             ),
             template(
@@ -111,5 +119,6 @@ dashboard = attr.evolve(
     base_dashboard,
     title="Starter-Essential-TiKV-Details-for-Clinic",
     uid="_eCx0ZDvz",
+    inputs=[*base_dashboard.inputs, VARIABLES_DATASOURCE_INPUT],
     templating=ServerlessTemplates(),
 )

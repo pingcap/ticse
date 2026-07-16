@@ -7,6 +7,14 @@
       "pluginId": "prometheus",
       "pluginName": "Prometheus",
       "type": "datasource"
+    },
+    {
+      "description": "",
+      "label": "test-cluster-variables",
+      "name": "DS_TEST-CLUSTER-VARIABLES",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus",
+      "type": "datasource"
     }
   ],
   "annotations": {
@@ -84595,7 +84603,7 @@
           "text": null,
           "value": null
         },
-        "datasource": "${DS_TEST-CLUSTER}",
+        "datasource": "${DS_TEST-CLUSTER-VARIABLES}",
         "hide": 0,
         "includeAll": false,
         "label": "Region",
