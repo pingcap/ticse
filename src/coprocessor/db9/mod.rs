@@ -2661,161 +2661,6 @@ fn expected_scan_prefix(request: &Db9DagRequest) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub(crate) fn test_encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
-    encode_table_data_key(db_id, table_id, row_key)
-}
-
-#[cfg(test)]
-pub(crate) fn test_encode_snapshot_scoped_txn_raw_key(
-    snapshot_start_key: &[u8],
-    raw_key: &[u8],
-) -> Vec<u8> {
-    encode_snapshot_scoped_txn_raw_key(snapshot_start_key, raw_key)
-}
-
-#[cfg(test)]
-pub(crate) fn test_encode_index_key(
-    db_id: u64,
-    table_id: u64,
-    index_id: u64,
-    values: Vec<TestStoredValue>,
-    pk_bytes: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut key = encode_index_key_prefix(db_id, table_id, index_id);
-    for value in values {
-        test_encode_index_value(value, &mut key);
-    }
-    if let Some(pk_bytes) = pk_bytes {
-        key.push(INDEX_ENTRY_PK_SENTINEL[0]);
-        key.extend_from_slice(pk_bytes);
-    }
-    key
-}
-
-#[cfg(test)]
-pub(crate) fn test_encode_pk_bytes(values: Vec<TestStoredValue>) -> Vec<u8> {
-    let mut out = Vec::new();
-    for value in values {
-        test_encode_index_value(value, &mut out);
-    }
-    out
-}
-
-#[cfg(test)]
-pub(crate) fn test_prefix_end(prefix: &[u8]) -> Vec<u8> {
-    encode_prefix_end(prefix)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub(crate) enum TestStoredValue {
-    Null,
-    Boolean(bool),
-    Int32(i32),
-    Int64(i64),
-    Float64(f64),
-    Text(String),
-    Bytes(Vec<u8>),
-}
-
-#[cfg(test)]
-impl From<TestStoredValue> for StoredValue {
-    fn from(value: TestStoredValue) -> Self {
-        match value {
-            TestStoredValue::Null => StoredValue::Null,
-            TestStoredValue::Boolean(value) => StoredValue::Boolean(value),
-            TestStoredValue::Int32(value) => StoredValue::Int32(value),
-            TestStoredValue::Int64(value) => StoredValue::Int64(value),
-            TestStoredValue::Float64(value) => StoredValue::Float64(value),
-            TestStoredValue::Text(value) => StoredValue::Text(value),
-            TestStoredValue::Bytes(value) => StoredValue::Bytes(value),
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn test_encode_row(values: Vec<TestStoredValue>) -> Vec<u8> {
-    let row = StoredRow {
-        values: values.into_iter().map(StoredValue::from).collect(),
-    };
-    bincode::serialize(&row).expect("DB9 test row encoding should succeed")
-}
-
-#[cfg(test)]
-fn test_encode_index_value(value: TestStoredValue, out: &mut Vec<u8>) {
-    use tikv_util::codec::number::NumberEncoder;
-
-    match value {
-        TestStoredValue::Null => out.push(0x00),
-        TestStoredValue::Boolean(value) => {
-            out.push(0x01);
-            out.push(u8::from(value));
-        }
-        TestStoredValue::Int32(value) => {
-            out.push(0x01);
-            out.extend_from_slice(&(((value as u32) ^ 0x8000_0000).to_be_bytes()));
-        }
-        TestStoredValue::Int64(value) => {
-            out.push(0x01);
-            out.encode_i64(value)
-                .expect("DB9 test int64 encoding should succeed");
-        }
-        TestStoredValue::Float64(value) => {
-            out.push(0x01);
-            out.encode_f64(value)
-                .expect("DB9 test float64 encoding should succeed");
-        }
-        TestStoredValue::Text(value) => {
-            out.push(0x01);
-            test_encode_db9_var_bytes_payload(value.as_bytes(), out);
-        }
-        TestStoredValue::Bytes(value) => {
-            out.push(0x01);
-            test_encode_db9_var_bytes_payload(&value, out);
-        }
-    }
-}
-
-#[cfg(test)]
-fn test_encode_db9_var_bytes_payload(value: &[u8], out: &mut Vec<u8>) {
-    out.push(u8::from(!value.is_empty()));
-    if value.is_empty() {
-        return;
-    }
-
-    let mut encoded = 0;
-    for chunk in value.chunks(8) {
-        out.extend_from_slice(chunk);
-        if chunk.len() != 8 {
-            out.resize(out.len() + (8 - chunk.len()), 0);
-        }
-        encoded += chunk.len();
-        out.push(if encoded == value.len() {
-            chunk.len() as u8
-        } else {
-            9
-        });
-    }
-}
-
-#[cfg(test)]
-fn encode_prefix_end(prefix: &[u8]) -> Vec<u8> {
-    let mut end = prefix.to_vec();
-    for idx in (0..end.len()).rev() {
-        if end[idx] != 0xFF {
-            end[idx] = end[idx].wrapping_add(1);
-            end.truncate(idx + 1);
-            return end;
-        }
-    }
-
-    let mut end = prefix.to_vec();
-    end.push(0xFF);
-    end
-}
-
-#[cfg(test)]
 #[test]
 fn snapshot_scoped_txn_raw_key_adds_keyspace_prefix_from_snapshot_bounds() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
@@ -2931,9 +2776,9 @@ fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 1")
+            .contains("unsupported DB9 codec_version 0, expected 2")
     );
-    validate_codec_version(1).unwrap();
+    validate_codec_version(DB9_CODEC_VERSION).unwrap();
 }
 
 #[cfg(test)]
@@ -2953,7 +2798,8 @@ fn row_fetch_uses_region_storage_accessor() {
     };
 
     let (snapshot_row_key, row_bytes) =
-        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
 
     assert_eq!(snapshot_row_key, raw_key);
     assert_eq!(row_bytes, Some(b"row".to_vec()));
@@ -3018,7 +2864,8 @@ fn row_fetch_allows_cross_region_storage_accessor() {
     };
 
     let (snapshot_row_key, row_bytes) =
-        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
 
     assert_eq!(snapshot_row_key, raw_key);
     assert_eq!(row_bytes, Some(b"row".to_vec()));

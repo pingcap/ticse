@@ -166,7 +166,10 @@ fn encode_prefix_end(prefix: &[u8]) -> Vec<u8> {
 #[test]
 fn snapshot_scoped_txn_raw_key_adds_keyspace_prefix_from_snapshot_bounds() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
-    let snapshot_start_key = ApiV2::get_txn_keyspace_prefix(42);
+    let snapshot_start_key = ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(42)
+            .expect("keyspace id must fit in 24 bits"),
+    );
 
     let scoped = encode_snapshot_scoped_txn_raw_key(&snapshot_start_key, &raw_key);
 
@@ -261,7 +264,10 @@ fn row_fetch_uses_region_storage_accessor() {
 #[test]
 fn row_fetch_uses_scoped_key_for_region_lookup() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
-    let mut lookup_raw_key = ApiV2::get_txn_keyspace_prefix(42);
+    let mut lookup_raw_key = ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(42)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     lookup_raw_key.extend_from_slice(&raw_key);
     let mut data = std::collections::BTreeMap::new();
     data.insert(Key::from_raw(&raw_key), b"row".to_vec());
