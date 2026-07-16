@@ -37,10 +37,17 @@ pub enum ThrottleError {
     LowPriorityDagGlobalCpuExhausted,
     /// Keyspace CPU token bucket exhausted
     KeyspaceCpuExhausted,
-    /// Keyspace exceeded fair share allocation
-    KeyspaceFairShareExceeded,
-    /// Keyspace CPU exhausted and burst not allowed
-    KeyspaceCpuExhaustedNoBurst,
+    /// Keyspace exceeded fair share allocation.
+    KeyspaceFairShareExceeded {
+        /// Earliest time either the keyspace or fair-share path can recover.
+        retry_at: Instant,
+    },
+    /// Keyspace CPU exhausted and burst was not currently available.
+    KeyspaceCpuExhaustedNoBurst {
+        /// Earliest time either the keyspace or relevant burst path can
+        /// recover.
+        retry_at: Instant,
+    },
     /// Request timeout while waiting for token refill
     RequestTimeout,
 }
@@ -133,8 +140,8 @@ fn throttle_error_label(err: &ThrottleError) -> &'static str {
         ThrottleError::GlobalCpuExhausted => "global_exhausted",
         ThrottleError::LowPriorityDagGlobalCpuExhausted => "low_priority_global_exhausted",
         ThrottleError::KeyspaceCpuExhausted => "keyspace_exhausted",
-        ThrottleError::KeyspaceFairShareExceeded => "fair_share_exceeded",
-        ThrottleError::KeyspaceCpuExhaustedNoBurst => "keyspace_exhausted_no_burst",
+        ThrottleError::KeyspaceFairShareExceeded { .. } => "fair_share_exceeded",
+        ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => "keyspace_exhausted_no_burst",
         ThrottleError::RequestTimeout => "request_timeout",
     }
 }
@@ -397,6 +404,15 @@ impl BurstUsageTracker {
     fn current_window_id(&self) -> u64 {
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
         elapsed_ms / self.interval_ms
+    }
+
+    fn next_window_deadline(&self) -> Instant {
+        let next_window = self.current_window_id().saturating_add(1);
+        self.start_instant
+            .checked_add(Duration::from_millis(
+                next_window.saturating_mul(self.interval_ms),
+            ))
+            .unwrap_or_else(Instant::now)
     }
 
     fn usage_in_window(&self, keyspace_id: u32, window_id: u64) -> u64 {
@@ -2212,17 +2228,47 @@ impl CpuThrottleManager {
             ThrottleError::LowPriorityDagGlobalCpuExhausted => {
                 self.low_priority_dag_bucket.next_refill_deadline()
             }
-            ThrottleError::KeyspaceCpuExhausted
-            | ThrottleError::KeyspaceFairShareExceeded
-            | ThrottleError::KeyspaceCpuExhaustedNoBurst => self
+            ThrottleError::KeyspaceCpuExhausted => self
                 .keyspace_buckets
                 .get(&keyspace_id)
                 .map(|bucket| bucket.next_refill_deadline())
                 .unwrap_or_else(|| self.global_bucket.next_refill_deadline()),
+            ThrottleError::KeyspaceFairShareExceeded { retry_at }
+            | ThrottleError::KeyspaceCpuExhaustedNoBurst { retry_at } => *retry_at,
             ThrottleError::GlobalCpuExhausted | ThrottleError::RequestTimeout => {
                 self.global_bucket.next_refill_deadline()
             }
         }
+    }
+
+    fn keyspace_or_earlier_retry_at(&self, keyspace_id: u32, alternative: Instant) -> Instant {
+        self.keyspace_buckets
+            .get(&keyspace_id)
+            .map(|bucket| bucket.next_refill_deadline().min(alternative))
+            .unwrap_or(alternative)
+    }
+
+    fn burst_denied_retry_at(&self, keyspace_id: u32, reason: BurstDenyReason) -> Instant {
+        let alternative = match reason {
+            BurstDenyReason::GlobalBucketEmpty | BurstDenyReason::IntervalLimitExceeded => {
+                Some(self.global_bucket.next_refill_deadline())
+            }
+            BurstDenyReason::BurstBudgetExhausted => {
+                Some(self.burst_usage_tracker.next_window_deadline())
+            }
+            BurstDenyReason::BurstDisabled
+            | BurstDenyReason::KeyspaceBurstDisabled
+            | BurstDenyReason::GlobalRatioExceeded => None,
+        };
+        alternative.map_or_else(
+            || {
+                self.keyspace_buckets
+                    .get(&keyspace_id)
+                    .map(|bucket| bucket.next_refill_deadline())
+                    .unwrap_or_else(|| self.global_bucket.next_refill_deadline())
+            },
+            |deadline| self.keyspace_or_earlier_retry_at(keyspace_id, deadline),
+        )
     }
 
     /// Mark this manager as owned by a keyspace-fair global CPU gate.
@@ -2583,7 +2629,11 @@ impl CpuThrottleManager {
                                         "available_cpu_us" => available_cpu_us,
                                     );
                                 }
-                                return Err(ThrottleError::KeyspaceFairShareExceeded);
+                                let retry_at = self.keyspace_or_earlier_retry_at(
+                                    keyspace_id,
+                                    self.burst_usage_tracker.next_window_deadline(),
+                                );
+                                return Err(ThrottleError::KeyspaceFairShareExceeded { retry_at });
                             }
                         }
                     }
@@ -2694,13 +2744,19 @@ impl CpuThrottleManager {
                         "burst_denied_reason" => burst_denied_reason.map_or("unknown", BurstDenyReason::as_str),
                     );
                 }
-                Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+                let retry_at = self.burst_denied_retry_at(
+                    keyspace_id,
+                    burst_denied_reason.expect("denied burst must have a reason"),
+                );
+                Err(ThrottleError::KeyspaceCpuExhaustedNoBurst { retry_at })
             }
         } else if tenant_cap_active && self.tenant_cap_quota_us().is_some() {
             CPU_THROTTLE_ALLOCATIONS
                 .with_label_values(&["tenant_cap_exhausted"])
                 .inc();
-            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst {
+                retry_at: self.global_bucket.next_refill_deadline(),
+            })
         } else {
             self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
         }
@@ -3563,6 +3619,48 @@ mod tests {
     }
 
     #[test]
+    fn test_allocation_retry_uses_earliest_viable_path() {
+        for (burst_enabled, expect_global_deadline) in [(true, true), (false, false)] {
+            let mut config = test_cpu_throttle_config();
+            config.refill_interval_ms = 60_000;
+            config.burst_window_ms = 60_000;
+            config.enable_burst = burst_enabled;
+            let manager = CpuThrottleManager::new(config, 1_000, [(1, 1_000)].into());
+            let keyspace_bucket = manager.keyspace_buckets.get(&1).unwrap();
+
+            // Put the keyspace bucket one interval behind the global bucket so
+            // its next boundary is later. If burst is enabled, an empty global
+            // bucket can recover first; otherwise only keyspace refill helps.
+            keyspace_bucket
+                .last_refill_elapsed_ms
+                .store(60_000, Ordering::Release);
+            assert!(
+                manager
+                    .global_bucket
+                    .try_allocate(manager.global_bucket.capacity())
+            );
+            assert!(keyspace_bucket.try_allocate(keyspace_bucket.capacity()));
+            let global_deadline = manager.global_bucket.next_refill_deadline();
+            let keyspace_deadline = keyspace_bucket.next_refill_deadline();
+            assert!(global_deadline < keyspace_deadline);
+
+            let error = manager
+                .try_allocate(1, 1, Instant::now() + Duration::from_secs(5))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ThrottleError::KeyspaceCpuExhaustedNoBurst { .. }
+            ));
+            let expected = if expect_global_deadline {
+                global_deadline
+            } else {
+                keyspace_deadline
+            };
+            assert_eq!(manager.allocation_retry_at(1, &error), expected);
+        }
+    }
+
+    #[test]
     fn test_token_bucket_allocation() {
         let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100), 0);
 
@@ -4154,7 +4252,7 @@ mod tests {
         let result = manager.try_allocate_low_priority_dag(1, 200, deadline);
         assert!(matches!(
             result,
-            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst { .. })
         ));
         assert_eq!(manager.low_priority_dag_available(), low_priority_available);
     }
@@ -4810,7 +4908,7 @@ mod tests {
         // Burst allocation exceeding fair share should fail
         assert!(matches!(
             manager.try_allocate_with_burst(1, 40000, deadline),
-            Err(ThrottleError::KeyspaceFairShareExceeded)
+            Err(ThrottleError::KeyspaceFairShareExceeded { .. })
         ));
     }
 
@@ -4864,7 +4962,7 @@ mod tests {
         let result = manager.try_allocate_with_burst(1, 2000, deadline);
         assert!(matches!(
             result,
-            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst { .. })
         ));
     }
 
@@ -4894,7 +4992,7 @@ mod tests {
         let result = manager.try_allocate_with_burst(1, 200, deadline);
         assert!(matches!(
             result,
-            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst { .. })
         ));
     }
 
@@ -5193,7 +5291,7 @@ mod tests {
         let result = manager.try_allocate_with_burst(1, 2000, deadline);
         assert!(matches!(
             result,
-            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst { .. })
         ));
     }
 
@@ -5255,11 +5353,11 @@ mod tests {
         // Fair share for keyspace 2: 20ms * (300/800) = 7.5ms
         assert!(matches!(
             manager.try_allocate_with_burst(1, 15000, deadline),
-            Err(ThrottleError::KeyspaceFairShareExceeded)
+            Err(ThrottleError::KeyspaceFairShareExceeded { .. })
         ));
         assert!(matches!(
             manager.try_allocate_with_burst(2, 8000, deadline),
-            Err(ThrottleError::KeyspaceFairShareExceeded)
+            Err(ThrottleError::KeyspaceFairShareExceeded { .. })
         ));
     }
 

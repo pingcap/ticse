@@ -681,13 +681,13 @@ impl<E: Engine> Endpoint<E> {
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceFairShareExceeded => {
+                            ThrottleError::KeyspaceFairShareExceeded { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)",
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceCpuExhaustedNoBurst => {
+                            ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)",
                                     keyspace_id
