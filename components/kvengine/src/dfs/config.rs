@@ -19,6 +19,10 @@ pub struct Config {
 
     pub s3_secret_key: String,
 
+    pub gcs_project_id: String,
+
+    pub gcs_service_account_email: String,
+
     pub s3_bucket: String,
 
     pub s3_region: String,
@@ -52,6 +56,8 @@ impl Default for Config {
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),
+            gcs_project_id: "".to_string(),
+            gcs_service_account_email: "".to_string(),
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
             remote_compactor_addr: "".to_string(),
@@ -91,6 +97,11 @@ impl Config {
         Self::env_or_default("DFS_PREFIX", &mut self.prefix);
         Self::env_or_default("DFS_S3_KEY_ID", &mut self.s3_key_id);
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
+        Self::env_or_default("DFS_GCS_PROJECT_ID", &mut self.gcs_project_id);
+        Self::env_or_default(
+            "DFS_GCS_SERVICE_ACCOUNT_EMAIL",
+            &mut self.gcs_service_account_email,
+        );
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         self.azure.override_from_env();
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);

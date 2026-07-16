@@ -7,7 +7,7 @@
 extern crate slog_global;
 
 mod gcs;
-pub use gcs::{Config, GcsStorage};
+pub use gcs::{Config, GcsS3CredentialsProvider, GcsStorage};
 
 pub mod utils {
     use std::future::Future;

@@ -56,6 +56,7 @@ filetime = { workspace = true }
 fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
+gcp = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }

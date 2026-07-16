@@ -1189,6 +1189,12 @@ Why:
 - S3-backed DFS also supports the GCS XML API through the
   `storage.googleapis.com` endpoint and GCS HMAC credentials. It uses path-style
   requests and defaults an empty signing region to `auto`.
+- With no static S3 key, setting `gcs-project-id` and
+  `gcs-service-account-email` uses the existing GCP token provider (service
+  account JSON, gcloud authorized-user credentials, or GCP metadata) to
+  impersonate the service account, create one GCS HMAC key, and cache its
+  credential for the process lifetime. AWS and OSS credential selection is
+  unchanged when these fields are empty.
 - GCS logical deletion uses custom object metadata instead of object tags.
   Unconditional permanent deletion remains disabled for GCS.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part

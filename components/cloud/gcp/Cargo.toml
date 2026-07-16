@@ -13,6 +13,9 @@ http1 = { workspace = true }
 hyper = { workspace = true }
 hyper-tls = { workspace = true }
 kvproto = { workspace = true }
+rusoto_credential = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 # better to not use slog-global, but pass in the logger
 slog-global = { workspace = true }
