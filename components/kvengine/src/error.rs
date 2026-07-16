@@ -91,6 +91,12 @@ impl From<http::Error> for Error {
     }
 }
 
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
 impl From<Error> for tidb_query_common::Error {
     fn from(val: Error) -> Self {
         use tidb_query_common::error::{Error, StorageError};

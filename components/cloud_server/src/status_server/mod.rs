@@ -34,7 +34,6 @@ use hyper::{
     },
     service::{make_service_fn, service_fn},
 };
-use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
@@ -70,7 +69,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use security::{self, SecurityConfig};
+use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{

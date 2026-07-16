@@ -24,12 +24,11 @@ use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
-use hyper::Client;
 use itertools::{Either, Itertools};
 use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
     columnar::{ColumnarFile, ColumnarTableReader},
@@ -171,7 +170,7 @@ impl CompactionClient {
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
-            .http_client(Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         Self {
             dfs,
