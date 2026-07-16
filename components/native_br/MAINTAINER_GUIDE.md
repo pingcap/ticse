@@ -133,9 +133,28 @@ This is the only "map" section; details are elsewhere.
   Throughput limiter and store file existence cache.
 - `rfengine_cache.rs`:
   Cache of pre-built raft engines for fast keyspace restore.
+- `packed_reader.rs`:
+  Read-only raw KV range access to one packed backup through kvengine
+  snapshots.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+## Packed backup range reader
+
+`PackedBackupReader` is the narrow storage boundary used by offline tools.
+It accepts one half-open TiDB inner-key range, adds the API V2 keyspace prefix
+recorded in the packed manifest, and streams visible raw key-value pairs at
+`backup_ts`. Emitted keys have the prefix removed again. The reader does not
+parse TiDB schema, table IDs, or row values.
+
+The scan must preserve three invariants. Packed shards must cover the entire
+requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
+through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
+visibility stay in kvengine. Finally, each shard snapshot stays in a local
+scope and is dropped before the next shard is loaded; this bounds live packed
+file memory for scans spanning many shards.
+
 ## Lightweight backup: correctness and operational behavior
 
 Lightweight backup is the "source of truth" for restore flows in this crate.

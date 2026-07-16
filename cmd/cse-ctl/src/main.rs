@@ -233,7 +233,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Stream one packed backup to Dumpling.
+    /// Stream one raw KV range from a packed backup, then exit.
     Dumper(DumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),

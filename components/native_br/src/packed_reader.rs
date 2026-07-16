@@ -2,15 +2,13 @@
 
 //! Read-only access to one CSE packed backup.
 //!
-//! The reader deliberately exposes schema metadata and visible encoded TiDB
-//! rows. Format parsing, file lookup, decompression, checksums, and MVCC
-//! visibility remain owned by `kvengine`; consumers can decode the TiDB row
-//! representation with the codec from their own TiDB revision.
+//! The reader exposes visible raw key-value pairs for one inner key range.
+//! Format parsing, file lookup, decompression, checksums, and MVCC visibility
+//! remain owned by `kvengine`.
 
 use std::{
     collections::HashMap,
     io,
-    ops::Range,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -32,13 +30,6 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::PackedBackup;
-use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
-use serde_json::Value;
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
-use tikv_util::codec::{
-    bytes::{decode_bytes, encode_bytes},
-    number::NumberEncoder,
-};
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
@@ -51,17 +42,6 @@ pub struct PackedBackupReader {
     keyspace_prefix: Vec<u8>,
     io: Arc<PackedContentDfs>,
     shard_metas: Vec<ShardMeta>,
-}
-
-/// Original TiDB schema JSON grouped by database.
-///
-/// Keeping the metadata as JSON values preserves fields that CSE does not
-/// interpret but that Dumpling needs when reconstructing `SHOW CREATE` output.
-pub struct PackedDatabaseSchema {
-    /// The database metadata value stored by TiDB.
-    pub database: Value,
-    /// Public table metadata values stored under this database.
-    pub tables: Vec<Value>,
 }
 
 impl PackedBackupReader {
@@ -138,86 +118,30 @@ impl PackedBackupReader {
         self.read_ts.into_inner()
     }
 
-    /// Load every public database and table visible at the backup timestamp.
-    pub async fn load_schema(&self) -> Result<Vec<PackedDatabaseSchema>> {
-        const M_DBS: &[u8] = b"mDBs";
-
-        let mut start = self.keyspace_prefix.clone();
-        start.extend_from_slice(M_DBS);
-        let end = prefix_next(&start)
-            .ok_or_else(|| invalid_data("TiDB database metadata range has no finite end"))?;
-        let database_pairs = self.collect_visible_kvs(&start, &end).await?;
-        let mut databases = Vec::with_capacity(database_pairs.len());
-        for (key, value) in database_pairs {
-            let database_info: DbInfo = serde_json::from_slice(&value).map_err(|err| {
-                invalid_data(format!("decode database schema at key {key:x?}: {err}"))
-            })?;
-            if database_info.state != STATE_PUBLIC {
-                continue;
-            }
-
-            let database = serde_json::from_slice(&value).map_err(|err| {
-                invalid_data(format!("preserve database schema at key {key:x?}: {err}"))
-            })?;
-            let table_start = database_tables_start_key(&self.keyspace_prefix, database_info.id)?;
-            let table_end = prefix_next(&table_start).ok_or_else(|| {
-                invalid_data(format!(
-                    "TiDB table metadata range for database {} has no finite end",
-                    database_info.id
-                ))
-            })?;
-            let prefix_len = table_start.len();
-            let table_pairs = self.collect_visible_kvs(&table_start, &table_end).await?;
-            let mut tables = Vec::new();
-            for (table_key, table_value) in table_pairs {
-                let Some(encoded_field) = table_key.get(prefix_len..) else {
-                    return Err(invalid_data(format!(
-                        "table metadata key {table_key:x?} is shorter than its prefix"
-                    )));
-                };
-                let mut encoded_field = encoded_field;
-                let field = decode_bytes(&mut encoded_field, false).map_err(|err| {
-                    invalid_data(format!("decode table metadata key {table_key:x?}: {err}"))
-                })?;
-                if !field.starts_with(b"Table") {
-                    continue;
-                }
-                let table_info: TableInfo =
-                    serde_json::from_slice(&table_value).map_err(|err| {
-                        invalid_data(format!("decode table schema at key {table_key:x?}: {err}"))
-                    })?;
-                if table_info.state != STATE_PUBLIC {
-                    continue;
-                }
-                tables.push(serde_json::from_slice(&table_value).map_err(|err| {
-                    invalid_data(format!(
-                        "preserve table schema at key {table_key:x?}: {err}"
-                    ))
-                })?);
-            }
-            databases.push(PackedDatabaseSchema { database, tables });
-        }
-        Ok(databases)
-    }
-
-    /// Stream the visible encoded TiDB records of the requested physical
-    /// table IDs. Keys passed to `emit` omit the API V2 keyspace prefix.
-    pub async fn scan_tables<F>(&self, table_ids: &[i64], mut emit: F) -> Result<()>
+    /// Stream visible raw key-value pairs in `[start_inner, end_inner)`. Range
+    /// keys and keys passed to `emit` omit the API V2 keyspace prefix.
+    pub async fn scan_range<F>(
+        &self,
+        start_inner: &[u8],
+        end_inner: &[u8],
+        mut emit: F,
+    ) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
     {
-        let mut ranges = Vec::with_capacity(table_ids.len());
-        for &table_id in table_ids {
-            let mut start = self.keyspace_prefix.clone();
-            start.extend_from_slice(&encode_row_key_prefix(table_id));
-            let end = prefix_next(&start).ok_or_else(|| {
-                invalid_data(format!("table {table_id} has no finite record-key end"))
-            })?;
-            ranges.push(start..end);
+        if start_inner.is_empty() || end_inner.is_empty() {
+            return Err(invalid_data("packed scan range keys must not be empty"));
         }
-        ranges.sort_unstable_by(|left, right| left.start.cmp(&right.start));
-        ranges.dedup();
-        self.for_each_visible_kv(&ranges, |key, value| {
+        if start_inner >= end_inner {
+            return Err(invalid_data(
+                "packed scan start key must be less than end key",
+            ));
+        }
+        let mut start = self.keyspace_prefix.clone();
+        start.extend_from_slice(start_inner);
+        let mut end = self.keyspace_prefix.clone();
+        end.extend_from_slice(end_inner);
+        self.for_each_visible_kv(&start, &end, |key, value| {
             let inner_key = key
                 .strip_prefix(self.keyspace_prefix.as_slice())
                 .ok_or_else(|| {
@@ -234,43 +158,15 @@ impl PackedBackupReader {
         .await
     }
 
-    async fn collect_visible_kvs(
-        &self,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut pairs = Vec::new();
-        let range = start.to_vec()..end.to_vec();
-        self.for_each_visible_kv(std::slice::from_ref(&range), |key, value| {
-            pairs.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })
-        .await?;
-        Ok(pairs)
-    }
-
-    async fn for_each_visible_kv<F>(&self, ranges: &[Range<Vec<u8>>], mut emit: F) -> Result<()>
+    async fn for_each_visible_kv<F>(&self, start: &[u8], end: &[u8], mut emit: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
     {
-        let Some(first_range) = ranges.first() else {
-            return Ok(());
-        };
-        for pair in ranges.windows(2) {
-            if pair[0].end > pair[1].start {
-                return Err(invalid_data(format!(
-                    "packed scan ranges overlap or are not sorted: [{:x?},{:x?}) and [{:x?},{:x?})",
-                    pair[0].start, pair[0].end, pair[1].start, pair[1].end
-                )));
-            }
-        }
-
-        let mut range_index = 0;
-        let mut covered_until = first_range.start.clone();
-        // Keep this loop shard-major so every intersecting range shares one
-        // snapshot and the snapshot is dropped before the next shard is loaded.
+        let mut covered_until = start.to_vec();
+        // Keep each snapshot in this scope so one shard's files are dropped
+        // before the next shard is loaded.
         for meta in &self.shard_metas {
-            if range_index == ranges.len() {
+            if covered_until.as_slice() == end {
                 return Ok(());
             }
             let shard_start = meta.range.outer_start.chunk();
@@ -305,40 +201,24 @@ impl PackedBackupReader {
                     )
                     .await;
                 let mut key_buffer = Vec::new();
-                while range_index < ranges.len() {
-                    let range = &ranges[range_index];
-                    if range.start.as_slice() >= shard_end {
-                        break;
+                let range_end = end.min(shard_end);
+                iter.seek_async(&covered_until).await;
+                while iter.valid() && iter.key() < range_end {
+                    key_buffer.clear();
+                    key_buffer.extend_from_slice(iter.key());
+                    let value = iter.val();
+                    if !value.is_empty() {
+                        emit(&key_buffer, value).map_err(|err| Error::Other(Box::new(err)))?;
                     }
-                    let range_end = range.end.as_slice().min(shard_end);
-                    iter.seek_async(&covered_until).await;
-                    while iter.valid() && iter.key() < range_end {
-                        key_buffer.clear();
-                        key_buffer.extend_from_slice(iter.key());
-                        let value = iter.val();
-                        if !value.is_empty() {
-                            emit(&key_buffer, value).map_err(|err| Error::Other(Box::new(err)))?;
-                        }
-                        iter.next_async().await;
-                    }
-
-                    covered_until.clear();
-                    covered_until.extend_from_slice(range_end);
-                    if covered_until.as_slice() < range.end.as_slice() {
-                        break;
-                    }
-                    range_index += 1;
-                    if let Some(next_range) = ranges.get(range_index) {
-                        covered_until.clear();
-                        covered_until.extend_from_slice(&next_range.start);
-                    }
+                    iter.next_async().await;
                 }
+                covered_until.clear();
+                covered_until.extend_from_slice(range_end);
             }
         }
-        if range_index == ranges.len() {
+        if covered_until.as_slice() == end {
             return Ok(());
         }
-        let end = &ranges[range_index].end;
         Err(invalid_data(format!(
             "packed backup does not cover key range [{:x?},{end:x?})",
             covered_until
@@ -454,23 +334,6 @@ impl Dfs for PackedContentDfs {
     }
 }
 
-fn prefix_next(key: &[u8]) -> Option<Vec<u8>> {
-    let last_non_ff = key.iter().rposition(|byte| *byte != u8::MAX)?;
-    let mut next = key[..last_non_ff].to_vec();
-    next.push(key[last_non_ff] + 1);
-    Some(next)
-}
-
-fn database_tables_start_key(keyspace_prefix: &[u8], database_id: i64) -> Result<Vec<u8>> {
-    let mut key = Vec::with_capacity(keyspace_prefix.len() + 32);
-    key.extend_from_slice(keyspace_prefix);
-    key.push(b'm');
-    key.extend_from_slice(&encode_bytes(format!("DB:{database_id}").as_bytes()));
-    key.encode_u64(b'h' as u64)
-        .map_err(|err| invalid_data(format!("encode database metadata key: {err}")))?;
-    Ok(key)
-}
-
 fn invalid_data(message: impl Into<String>) -> Error {
     Error::Other(Box::new(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -480,14 +343,16 @@ fn invalid_data(message: impl Into<String>) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        ops::Range,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use kvengine::{
         dfs::InMemFs,
         table::{ChecksumType, InnerKey, SnapVersion, Value, sstable::L0Builder},
     };
     use kvenginepb::{ChangeSet, FileRef, L0Create};
-    use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
 
@@ -582,14 +447,16 @@ mod tests {
         packed
     }
 
-    fn manifest_covering_table(table_id: i64) -> PackedBackup {
+    fn manifest_covering_range(start_inner: &[u8], end_inner: &[u8]) -> PackedBackup {
         let mut packed = manifest_with_snapshot();
         packed.keyspace_id = 2;
-        let mut start = ApiV2::get_keyspace_prefix_by_id(packed.keyspace_id);
-        start.extend_from_slice(&encode_row_key_prefix(table_id));
-        let end = prefix_next(&start).unwrap();
+        let prefix = ApiV2::get_keyspace_prefix_by_id(packed.keyspace_id);
+        let mut start = prefix.clone();
+        start.extend_from_slice(start_inner);
+        let mut end = prefix.clone();
+        end.extend_from_slice(end_inner);
         let snapshot = packed.shards[0].mut_snapshot();
-        snapshot.inner_key_off = ApiV2::get_keyspace_prefix_by_id(packed.keyspace_id).len() as u32;
+        snapshot.inner_key_off = prefix.len() as u32;
         snapshot.outer_start = start;
         snapshot.outer_end = end;
         packed
@@ -602,10 +469,11 @@ mod tests {
         }
     }
 
-    fn table_range(keyspace_prefix: &[u8], table_id: i64) -> Range<Vec<u8>> {
+    fn outer_range(keyspace_prefix: &[u8], start_inner: &[u8], end_inner: &[u8]) -> Range<Vec<u8>> {
         let mut start = keyspace_prefix.to_vec();
-        start.extend_from_slice(&encode_row_key_prefix(table_id));
-        let end = prefix_next(&start).unwrap();
+        start.extend_from_slice(start_inner);
+        let mut end = keyspace_prefix.to_vec();
+        end.extend_from_slice(end_inner);
         start..end
     }
 
@@ -614,7 +482,7 @@ mod tests {
         file_id: u64,
         inner_key_off: usize,
         outer_range: Range<Vec<u8>>,
-        rows: &[(i64, i64, &[u8])],
+        rows: &[(&[u8], &[u8])],
     ) -> (ChangeSet, FileRef, String, Vec<u8>) {
         let mut builder = L0Builder::new(
             file_id,
@@ -623,13 +491,12 @@ mod tests {
             ChecksumType::Crc32,
             None,
         );
-        for &(table_id, handle, value) in rows {
-            let key = encode_row_key(table_id, handle);
+        for &(key, value) in rows {
             let encoded = Value::encode_buf(0, &[], 10, value);
             builder
                 .add(
                     WRITE_CF,
-                    InnerKey::from_inner_buf(&key),
+                    InnerKey::from_inner_buf(key),
                     &Value::decode(&encoded),
                     None,
                 )
@@ -659,24 +526,22 @@ mod tests {
     }
 
     #[test]
-    fn scan_tables_releases_each_shard_before_loading_next() {
+    fn scan_range_releases_each_shard_before_loading_next() {
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        let table_10 = table_range(&keyspace_prefix, 10);
-        let table_30 = table_range(&keyspace_prefix, 30);
         let (shard_1, file_1, key_1, data_1) = packed_shard(
             1,
             101,
             keyspace_prefix.len(),
-            table_10.start..table_30.start.clone(),
-            &[(10, 1, b"ten"), (20, 2, b"twenty")],
+            outer_range(&keyspace_prefix, b"a", b"c"),
+            &[(b"a1", b"one"), (b"b2", b"two")],
         );
         let (shard_2, file_2, key_2, data_2) = packed_shard(
             2,
             102,
             keyspace_prefix.len(),
-            table_30.clone(),
-            &[(30, 3, b"thirty")],
+            outer_range(&keyspace_prefix, b"c", b"d"),
+            &[(b"c3", b"three")],
         );
         let mut packed = PackedBackup::default();
         packed.keyspace_id = keyspace_id;
@@ -694,7 +559,7 @@ mod tests {
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
-            .block_on(reader.scan_tables(&[30, 20, 10, 20], |key, value| {
+            .block_on(reader.scan_range(b"a", b"d", |key, value| {
                 rows.push((key.to_vec(), value.to_vec()));
                 Ok(())
             }))
@@ -703,9 +568,9 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (encode_row_key(10, 1), b"ten".to_vec()),
-                (encode_row_key(20, 2), b"twenty".to_vec()),
-                (encode_row_key(30, 3), b"thirty".to_vec()),
+                (b"a1".to_vec(), b"one".to_vec()),
+                (b"b2".to_vec(), b"two".to_vec()),
+                (b"c3".to_vec(), b"three".to_vec()),
             ]
         );
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
@@ -743,14 +608,29 @@ mod tests {
         assert!(reader_error(&packed).contains("empty object key for file 43"));
 
         let dfs = Arc::new(InMemFs::new());
-        let reader = PackedBackupReader::new(&manifest_covering_table(41), dfs.clone()).unwrap();
+        let reader =
+            PackedBackupReader::new(&manifest_covering_range(b"a", b"b"), dfs.clone()).unwrap();
+        for (start, end) in [
+            (&[][..], &[1][..]),
+            (&[1][..], &[][..]),
+            (&[2][..], &[1][..]),
+            (&[1][..], &[1][..]),
+        ] {
+            let err = dfs
+                .get_runtime()
+                .block_on(reader.scan_range(start, end, |_, _| Ok(())))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("range keys") || err.to_string().contains("less than")
+            );
+        }
         let err = dfs
             .get_runtime()
-            .block_on(reader.scan_tables(&[42], |_, _| Ok(())))
+            .block_on(reader.scan_range(b"b", b"c", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
 
-        let mut packed = manifest_covering_table(42);
+        let mut packed = manifest_covering_range(b"a", b"b");
         packed.shards[0].mut_snapshot().l0_creates.push(L0Create {
             id: 99,
             size: 1,
@@ -759,7 +639,7 @@ mod tests {
         let reader = PackedBackupReader::new(&packed, dfs.clone()).unwrap();
         let err = dfs
             .get_runtime()
-            .block_on(reader.scan_tables(&[42], |_, _| Ok(())))
+            .block_on(reader.scan_range(b"a", b"b", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("no object key for file 99"));
     }

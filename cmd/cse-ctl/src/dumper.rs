@@ -2,47 +2,36 @@
 
 use std::{
     error::Error,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Write},
 };
 
 use clap::Args;
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
-use native_br::packed_reader::{PackedBackupReader, PackedDatabaseSchema};
+use native_br::packed_reader::PackedBackupReader;
 use protobuf::Message;
-use serde_json::Value;
 use url::Url;
-
-const PROTOCOL_MAGIC: &[u8] = b"CSEDUMP\0\x01";
-const REQUEST_CLOSE: u8 = 0;
-const REQUEST_SCHEMA: u8 = 1;
-const REQUEST_SCAN: u8 = 2;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Args)]
-/// Stream packed-backup schema and visible TiDB rows to Dumpling.
+/// Stream one raw KV range from a packed backup, then exit.
 pub struct DumperArgs {
     /// Exact packed backup metadata URL. S3 URLs accept endpoint, access-key,
     /// secret-access-key, and region query parameters.
     #[clap(long)]
     pub metadata_url: String,
-}
 
-#[derive(Serialize)]
-struct SchemaManifest {
-    version: u32,
-    cluster_id: u64,
-    keyspace_id: u32,
-    read_ts: u64,
-    databases: Vec<DatabaseManifest>,
-}
+    /// Inclusive TiDB inner key, encoded as hexadecimal without an API V2
+    /// keyspace prefix.
+    #[clap(long)]
+    pub start_key_hex: String,
 
-#[derive(Serialize)]
-struct DatabaseManifest {
-    database: Value,
-    tables: Vec<Value>,
+    /// Exclusive TiDB inner key, encoded as hexadecimal without an API V2
+    /// keyspace prefix.
+    #[clap(long)]
+    pub end_key_hex: String,
 }
 
 struct PackedSource {
@@ -50,15 +39,11 @@ struct PackedSource {
     metadata_key: String,
 }
 
-/// Run the long-lived binary protocol used by Dumpling workers.
-///
-/// The server writes `PROTOCOL_MAGIC` once. Requests arrive on stdin as one
-/// opcode. A schema response is one length-prefixed JSON document. A scan
-/// request additionally carries `u32 count` and `count` little-endian `i64`
-/// physical table IDs; its response is a sequence of
-/// `(u32 key_len, u32 value_len, key, value)` records terminated by two zero
-/// lengths. No table rows are text encoded or buffered as a whole table.
+/// Stream one packed-backup range as repeated
+/// `(u32_le key_len, u32_le value_len, key, value)` frames. Clean process EOF
+/// terminates the stream.
 pub fn execute_dumper(args: DumperArgs) -> Result<()> {
+    let (start_key, end_key) = decode_range(&args.start_key_hex, &args.end_key_hex)?;
     let source = parse_source(&args.metadata_url)?;
     let metadata_dfs = new_dfs_from_config(source.config.clone());
     let packed = load_manifest(metadata_dfs.as_ref(), &source.metadata_key)?;
@@ -70,45 +55,15 @@ pub fn execute_dumper(args: DumperArgs) -> Result<()> {
     let content_dfs = new_dfs_from_config(content_config);
     let reader = PackedBackupReader::new(&packed, content_dfs)?;
 
-    let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut input = BufReader::new(stdin.lock());
     let mut output = BufWriter::with_capacity(256 * 1024, stdout.lock());
-    output.write_all(PROTOCOL_MAGIC)?;
+    metadata_dfs.get_runtime().block_on(reader.scan_range(
+        &start_key,
+        &end_key,
+        |key, value| write_row(&mut output, key, value),
+    ))?;
     output.flush()?;
-
-    loop {
-        let mut request = [0_u8; 1];
-        match input.read_exact(&mut request) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(err) => return Err(err.into()),
-        }
-        match request[0] {
-            REQUEST_CLOSE => return Ok(()),
-            REQUEST_SCHEMA => {
-                let databases = metadata_dfs.get_runtime().block_on(reader.load_schema())?;
-                write_schema_manifest(&mut output, &packed, databases)?;
-                output.flush()?;
-            }
-            REQUEST_SCAN => {
-                let table_ids = read_table_ids(&mut input)?;
-                metadata_dfs.get_runtime().block_on(
-                    reader.scan_tables(&table_ids, |key, value| write_row(&mut output, key, value)),
-                )?;
-                write_u32(&mut output, 0)?;
-                write_u32(&mut output, 0)?;
-                output.flush()?;
-            }
-            opcode => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported CSE dumper request opcode {opcode}"),
-                )
-                .into());
-            }
-        }
-    }
+    Ok(())
 }
 
 fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<PackedBackup> {
@@ -127,47 +82,34 @@ fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<PackedBackup> {
     Ok(packed)
 }
 
-fn write_schema_manifest(
-    output: &mut impl Write,
-    packed: &PackedBackup,
-    databases: Vec<PackedDatabaseSchema>,
-) -> Result<()> {
-    let databases = databases
-        .into_iter()
-        .map(|database| DatabaseManifest {
-            database: database.database,
-            tables: database.tables,
-        })
-        .collect();
-    let manifest = SchemaManifest {
-        version: 1,
-        cluster_id: packed.cluster_id,
-        keyspace_id: packed.keyspace_id,
-        read_ts: packed.backup_ts,
-        databases,
-    };
-    let data = serde_json::to_vec(&manifest)?;
-    write_u32(output, u32::try_from(data.len())?)?;
-    output.write_all(&data)?;
-    Ok(())
-}
-
-fn read_table_ids(input: &mut impl Read) -> Result<Vec<i64>> {
-    let count = read_u32(input)? as usize;
-    if count == 0 {
+fn decode_range(start_key_hex: &str, end_key_hex: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let start_key = hex::decode(start_key_hex).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --start-key-hex: {err}"),
+        )
+    })?;
+    let end_key = hex::decode(end_key_hex).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --end-key-hex: {err}"),
+        )
+    })?;
+    if start_key.is_empty() || end_key.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "CSE dumper scan requires at least one physical table ID",
+            "CSE dumper range keys must not be empty",
         )
         .into());
     }
-    let mut table_ids = Vec::with_capacity(count);
-    for _ in 0..count {
-        let mut bytes = [0_u8; 8];
-        input.read_exact(&mut bytes)?;
-        table_ids.push(i64::from_le_bytes(bytes));
+    if start_key >= end_key {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CSE dumper start key must be less than end key",
+        )
+        .into());
     }
-    Ok(table_ids)
+    Ok((start_key, end_key))
 }
 
 fn write_row(output: &mut impl Write, key: &[u8], value: &[u8]) -> io::Result<()> {
@@ -180,12 +122,6 @@ fn write_row(output: &mut impl Write, key: &[u8], value: &[u8]) -> io::Result<()
     write_u32(output, value_len)?;
     output.write_all(key)?;
     output.write_all(value)
-}
-
-fn read_u32(input: &mut impl Read) -> io::Result<u32> {
-    let mut bytes = [0_u8; 4];
-    input.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
 }
 
 fn write_u32(output: &mut impl Write, value: u32) -> io::Result<()> {
@@ -325,5 +261,22 @@ mod tests {
         }
         assert!(parse_source("file:///tmp/packed.meta").is_err());
         assert!(parse_source("http://localhost:9000/bucket").is_err());
+    }
+
+    #[test]
+    fn dumper_ranges_are_hex_encoded_non_empty_and_ordered() {
+        assert_eq!(decode_range("6d", "6e").unwrap(), (vec![b'm'], vec![b'n']));
+        for (start, end) in [
+            ("", "01"),
+            ("01", ""),
+            ("zz", "02"),
+            ("02", "01"),
+            ("01", "01"),
+        ] {
+            assert!(
+                decode_range(start, end).is_err(),
+                "accepted [{start},{end})"
+            );
+        }
     }
 }
