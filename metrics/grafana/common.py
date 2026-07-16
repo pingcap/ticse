@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import re
 from contextlib import contextmanager
 from typing import Optional, Union
@@ -72,20 +73,20 @@ SERVERLESS_PROMQL_POLICY = PromQLPolicy(
         r'instance=~"${worker_instance:regex}"',
     ),
 )
-_active_promql_policy = STANDARD_PROMQL_POLICY
+_active_promql_policy = contextvars.ContextVar(
+    "active_promql_policy", default=STANDARD_PROMQL_POLICY
+)
 
 
 @contextmanager
 def use_promql_policy(policy: PromQLPolicy):
     """Use a PromQL policy for expressions created within this context."""
 
-    global _active_promql_policy
-    previous_policy = _active_promql_policy
-    _active_promql_policy = policy
+    token = _active_promql_policy.set(policy)
     try:
         yield
     finally:
-        _active_promql_policy = previous_policy
+        _active_promql_policy.reset(token)
 
 
 @attr.s
@@ -136,12 +137,11 @@ class Expr(object):
     label_selectors: list[str] = attr.ib(default=[], validator=instance_of(list))
     by_labels: list[str] = attr.ib(default=[], validator=instance_of(list))
     default_label_selectors: list[str] = attr.ib(
-        factory=lambda: list(_active_promql_policy.default_label_selectors),
+        factory=lambda: list(_active_promql_policy.get().default_label_selectors),
         validator=instance_of(list),
     )
     shared_pool_selector: Optional[str] = attr.ib(
-        factory=lambda: _active_promql_policy.shared_pool_selector,
-        init=False,
+        factory=lambda: _active_promql_policy.get().shared_pool_selector,
     )
     skip_default_instance: bool = attr.ib(default=False, validator=instance_of(bool))
     use_shared_pool: bool = attr.ib(default=False, validator=instance_of(bool))

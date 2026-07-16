@@ -58877,7 +58877,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total number of commands on each stage",
+          "description": "total number of prewrite commands rejected by the lock limit",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -59025,7 +59025,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total number of commands on each stage",
+          "description": "total number of denied splits due to locks or regions",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -59173,7 +59173,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total number of commands on each stage",
+          "description": "total number of active resolve locks by result",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -59306,7 +59306,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total number of commands on each stage",
+          "description": "duration of active resolve lock tasks",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -59454,7 +59454,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total number of commands on each stage",
+          "description": "active resolve lock running tasks, schedule results, and concurrency limit",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -59539,15 +59539,15 @@
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_rfstore_txn_file_active_resolve_schedule_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (result, source) ",
+              "expr": "sum(rate(\n    tikv_rfstore_txn_file_active_resolve_schedule_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (result) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "schedule - {{result}} - {{source}}",
+              "legendFormat": "schedule - {{result}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_rfstore_txn_file_active_resolve_schedule_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (result, source) ",
+              "query": "sum(rate(\n    tikv_rfstore_txn_file_active_resolve_schedule_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (result) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -82880,7 +82880,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "total bytes of read and write in each active keyspace",
+          "description": "total bytes of read in each active keyspace",
           "editable": true,
           "error": false,
           "fieldConfig": {

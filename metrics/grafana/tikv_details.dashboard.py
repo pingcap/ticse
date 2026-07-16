@@ -7740,7 +7740,7 @@ def TxnFile() -> RowPanel:
         [
             graph_panel(
                 title="Scheduler reject prewrite",
-                description="total number of commands on each stage",
+                description="total number of prewrite commands rejected by the lock limit",
                 yaxes=yaxes(left_format="ops"),
                 fill=1,
                 targets=[
@@ -7763,7 +7763,7 @@ def TxnFile() -> RowPanel:
             ),
             graph_panel(
                 title="Denied split",
-                description="total number of commands on each stage",
+                description="total number of denied splits due to locks or regions",
                 yaxes=yaxes(left_format="ops"),
                 fill=1,
                 targets=[
@@ -7789,7 +7789,7 @@ def TxnFile() -> RowPanel:
         [
             graph_panel(
                 title="Resolve locks",
-                description="total number of commands on each stage",
+                description="total number of active resolve locks by result",
                 yaxes=yaxes(left_format="ops"),
                 fill=1,
                 targets=[
@@ -7804,7 +7804,7 @@ def TxnFile() -> RowPanel:
             ),
             graph_panel(
                 title="Resolve locks duration",
-                description="total number of commands on each stage",
+                description="duration of active resolve lock tasks",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 fill=1,
                 line_width=2,
@@ -7834,7 +7834,7 @@ def TxnFile() -> RowPanel:
         [
             graph_panel(
                 title="Resolve locks tasks",
-                description="total number of commands on each stage",
+                description="active resolve lock running tasks, schedule results, and concurrency limit",
                 yaxes=yaxes(left_format="ops"),
                 fill=1,
                 targets=[
@@ -7848,9 +7848,9 @@ def TxnFile() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_rfstore_txn_file_active_resolve_schedule_total",
-                            by_labels=["result", "source"],
+                            by_labels=["result"],
                         ),
-                        legend_format="schedule - {{result}} - {{source}}",
+                        legend_format="schedule - {{result}}",
                     ),
                     target(
                         expr=expr_avg(
@@ -10233,7 +10233,7 @@ def ResourceControlServerless() -> RowPanel:
             ),
             graph_panel(
                 title="Keyspace read MBps",
-                description="total bytes of read and write in each active keyspace",
+                description="total bytes of read in each active keyspace",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 fill=0,
                 targets=[
