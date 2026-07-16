@@ -790,6 +790,12 @@ Main steps (simplified):
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
 
+Pack backup follows the same master-key ownership rule:
+- The pack task injects `BrContext`'s startup-resolved master key into
+  `PackContext`.
+- Encrypted shard properties are therefore decoded with the same key as the
+  running worker, without another per-task KMS decrypt.
+
 Progress reporting:
 - Each restore step maps to a progress percentage.
 - Progress is monotonic by design.

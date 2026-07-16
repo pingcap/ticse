@@ -10,7 +10,6 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::Bytes;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use collections::HashSet;
 use fail::FailScenario;
@@ -99,20 +98,6 @@ const PRE_PITR_DATA_LEN: usize = 88;
 const FINAL_DATA_LEN: usize = 90;
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
-
-fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
-    pd_client
-        .set_keyspace_encryption(
-            keyspace_id,
-            KeyspaceEncryptionConfig {
-                enabled: true,
-                cmek_id: Some(TEST_CMEK_ID.to_owned()),
-                vendor: Some(TEST_CMEK_VENDOR.to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-}
 
 fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
     let cfg = pd_client.get_keyspace_encryption(keyspace_id).unwrap();
@@ -2496,28 +2481,57 @@ fn test_restore_packed_backup(
     runtime: Runtime,
     dfs: TestDfs,
 ) {
-    run_test_restore_packed_backup(
+    test_restore_packed_backup_with_encryption(
         backup_type,
         target_keyspace,
         offline_pack,
         copy_to_elsewhere,
-        false,
+        TestEncryptionMode::Disabled,
         runtime,
         dfs,
     );
 }
 
 #[rstest]
+#[serial_test::serial]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
+    test_restore_packed_backup_with_encryption(
+        BackupType::Lightweight,
+        2,
+        true,
+        false,
+        TestEncryptionMode::Metadata,
+        runtime,
+        dfs,
+    );
 }
 
-fn run_test_restore_packed_backup(
+#[rstest]
+#[case(TestEncryptionMode::Legacy)]
+#[case(TestEncryptionMode::Metadata)]
+#[serial_test::serial]
+fn test_pack_backup_with_encrypted_keyspace(
+    #[case] encryption_mode: TestEncryptionMode,
+    runtime: Runtime,
+    dfs: TestDfs,
+) {
+    test_restore_packed_backup_with_encryption(
+        BackupType::Lightweight,
+        1,
+        true,
+        false,
+        encryption_mode,
+        runtime,
+        dfs,
+    );
+}
+
+fn test_restore_packed_backup_with_encryption(
     backup_type: BackupType,
     target_keyspace: u32,
     offline_pack: bool,
     copy_to_elsewhere: bool,
-    enable_cmek: bool,
+    encryption_mode: TestEncryptionMode,
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
@@ -2528,7 +2542,7 @@ fn run_test_restore_packed_backup(
         "target_keyspace" => target_keyspace,
         "offline_pack" => offline_pack,
         "copied_to_elsewhere" => copy_to_elsewhere,
-        "enable_cmek" => enable_cmek,
+        "encryption_mode" => ?encryption_mode,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -2538,11 +2552,7 @@ fn run_test_restore_packed_backup(
     let mut s3fs = Arc::new(dfs.s3fs());
     let tmpfs =
         Arc::new(dfs.prefixed_s3fs(&format!("/packed-backup/flush_temp/{}", Uuid::new_v4())));
-    let security_conf = if enable_cmek {
-        new_security_config()
-    } else {
-        SecurityConfig::default()
-    };
+    let security_conf = new_security_config();
 
     let pd = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
@@ -2556,7 +2566,7 @@ fn run_test_restore_packed_backup(
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
                 keyspace: KEYSPACE_ID,
-                enable_blob: !enable_cmek,
+                enable_blob: !encryption_mode.is_enabled(),
                 ..Default::default()
             })
     })
@@ -2571,8 +2581,11 @@ fn run_test_restore_packed_backup(
     if target_keyspace != KEYSPACE_ID {
         create_keyspace_meta(&cluster, target_keyspace, &runtime);
     }
-    if enable_cmek {
-        enable_test_cmek(cluster.get_pd_client(), KEYSPACE_ID);
+    if encryption_mode.is_enabled() {
+        cluster
+            .get_pd_client()
+            .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
+            .unwrap();
     }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
@@ -2615,7 +2628,8 @@ fn run_test_restore_packed_backup(
     let mut keyspace_meta = KeyspaceMeta::default();
     keyspace_meta.id = KEYSPACE_ID;
     keyspace_meta.name = format!("ks{}", KEYSPACE_ID);
-    let mut ctx = PackContext::create_from_env(
+    let master_key = runtime.block_on(security_conf.new_master_key());
+    let mut ctx = PackContext::create_from_env_with_master_key(
         PackEnv {
             pd_client,
             offline: offline_pack,
@@ -2629,6 +2643,7 @@ fn run_test_restore_packed_backup(
         backup_meta,
         None,
         keyspace_meta,
+        master_key.clone(),
     )
     .unwrap();
     let (mut packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
@@ -2667,11 +2682,11 @@ fn run_test_restore_packed_backup(
         |_, conf: &mut TikvConfig| {
             conf.dfs = dfs.cfg.clone();
             conf.dfs.prefix = format!("{}/mkii", conf.dfs.prefix);
+            conf.security = security_conf.clone();
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
             conf.raft_store.enable_inner_key_offset = true;
-            conf.security = security_conf.clone();
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -2703,6 +2718,7 @@ fn run_test_restore_packed_backup(
             tolerate_err: 0,
             timeout_restore_snapshot: ReadableDuration::secs(20),
             restore_packed_backup: true,
+            security: security_conf,
             ..Default::default()
         },
         cluster.get_pd_client(),
@@ -2722,7 +2738,7 @@ fn run_test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
-    if enable_cmek {
+    if matches!(encryption_mode, TestEncryptionMode::Metadata) {
         assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace);
     }
     cluster.stop();

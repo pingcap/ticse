@@ -748,9 +748,7 @@ pub(crate) struct BrContext {
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
     pub runtime: Arc<AsyncSafeRuntime>,
-    // Keep the worker-owned master key tied to the BR context lifetime even
-    // though the current restore flow does not read it directly yet.
-    _master_key: MasterKey,
+    pub master_key: MasterKey,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -1295,7 +1293,7 @@ impl NativeBrManager {
             dfs,
             data_dir,
             runtime,
-            _master_key: master_key,
+            master_key,
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
@@ -2115,14 +2113,16 @@ pub mod v1x {
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
             let pcfg2 = pcfg.clone();
+            let master_key = br_cx.master_key.clone();
             let res = async {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = tokio::task::spawn_blocking(move || {
+                    PackContext::create_from_config_with_master_key(&pcfg2, master_key)
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
@@ -3525,7 +3525,7 @@ pub mod v1x {
 #[cfg(test)]
 impl BrContext {
     fn master_key(&self) -> &MasterKey {
-        &self._master_key
+        &self.master_key
     }
 }
 

@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use cloud_encryption::MasterKey;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -153,6 +154,24 @@ impl PackContext {
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+        Self::create_from_config_inner(config, None)
+    }
+
+    /// Creates a pack context with a master key already resolved by the caller.
+    ///
+    /// Long-lived services should use this entry point to avoid resolving the
+    /// same KMS-backed master key again for each pack task.
+    pub fn create_from_config_with_master_key(
+        config: &PackConfig,
+        master_key: MasterKey,
+    ) -> Result<Self> {
+        Self::create_from_config_inner(config, Some(master_key))
+    }
+
+    fn create_from_config_inner(
+        config: &PackConfig,
+        master_key: Option<MasterKey>,
+    ) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -215,7 +234,7 @@ impl PackContext {
             restore_conf,
             reporter: Arc::new(NoopReporter),
         };
-        Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
+        Self::create_from_env_inner(env, backup_meta, archive_reader, keyspace_meta, master_key)
     }
 
     pub fn create_from_env(
@@ -223,6 +242,34 @@ impl PackContext {
         backup_meta: ClusterBackupMeta,
         archive_reader: Option<ArchiveReader>,
         keyspace_meta: KeyspaceMeta,
+    ) -> Result<Self> {
+        Self::create_from_env_inner(env, backup_meta, archive_reader, keyspace_meta, None)
+    }
+
+    /// Creates a pack context from an explicit environment and a resolved
+    /// master key.
+    pub fn create_from_env_with_master_key(
+        env: PackEnv,
+        backup_meta: ClusterBackupMeta,
+        archive_reader: Option<ArchiveReader>,
+        keyspace_meta: KeyspaceMeta,
+        master_key: MasterKey,
+    ) -> Result<Self> {
+        Self::create_from_env_inner(
+            env,
+            backup_meta,
+            archive_reader,
+            keyspace_meta,
+            Some(master_key),
+        )
+    }
+
+    fn create_from_env_inner(
+        env: PackEnv,
+        backup_meta: ClusterBackupMeta,
+        archive_reader: Option<ArchiveReader>,
+        keyspace_meta: KeyspaceMeta,
+        master_key: Option<MasterKey>,
     ) -> Result<Self> {
         env.reporter
             .report_step(PackBackupStep::CreateAdHocKvEngine);
@@ -257,6 +304,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
+            master_key,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 

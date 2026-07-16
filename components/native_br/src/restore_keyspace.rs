@@ -438,6 +438,7 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        master_key: None,
         object_cache,
         rfengine_cache,
     };
@@ -769,6 +770,11 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    /// A master key already resolved by the caller.
+    ///
+    /// When set, cluster setup reuses this key instead of resolving it again
+    /// from `restore_conf.security`.
+    pub master_key: Option<MasterKey>,
 }
 
 pub struct BackupCluster {
@@ -906,6 +912,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
+            master_key: None,
         })
     }
 
@@ -927,6 +934,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
+            master_key: injected_master_key,
         } = options;
 
         let (keyspace_start, keyspace_end) = if archiving {
@@ -935,7 +943,8 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let master_key = injected_master_key
+            .unwrap_or_else(|| dfs.get_runtime().block_on(security_conf.new_master_key()));
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -2906,10 +2915,7 @@ impl BackupCluster {
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
         let mut total_chunk_ids = Vec::new();
 
-        let master_key = self
-            .dfs
-            .get_runtime()
-            .block_on(self.security_conf.new_master_key());
+        let master_key = self.master_key.clone();
         let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 

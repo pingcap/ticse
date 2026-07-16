@@ -621,6 +621,14 @@ The archive process:
 - Writes deleted files and WAL/rlog into compact packages.
 - Emits an index describing object addresses.
 
+Pack context master-key handling:
+- Standalone callers may resolve the master key from their security config.
+- Long-lived services should inject their already-resolved master key into
+  `PackContext`; it is forwarded to `BackupCluster` for encrypted shard and
+  WAL decoding.
+- This avoids a second KMS decrypt for every pack task and keeps pack aligned
+  with the restore path's key ownership.
+
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
 - Archiving only deleted files minimizes storage and avoids duplication.
