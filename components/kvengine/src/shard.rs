@@ -18,7 +18,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    ToEncryptionState, encryption_state_from_meta_bytes,
+    encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -452,6 +452,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -480,15 +483,6 @@ impl Shard {
         } else {
             EncryptionState::Disabled
         };
-        let ready_encryption_state = encryption_state
-            .resolve_ready_key()
-            .map_err(|_| {
-                Error::EncryptionKeyUnavailable(format!(
-                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data",
-                    tag
-                ))
-            })?
-            .to_encryption_state();
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
@@ -516,7 +510,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        ready_encryption_state.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -584,7 +578,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        ready_encryption_state.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -629,7 +623,7 @@ impl Shard {
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
             let txn_chunk_manager = ctx.txn_chunk_manager.clone();
-            let encryption_state = ready_encryption_state.clone();
+            let encryption_state = encryption_state.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
