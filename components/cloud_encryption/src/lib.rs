@@ -968,10 +968,7 @@ impl MasterKeyConfig {
                     master_key.resize(32, 11);
                     Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
                 }
-                None => {
-                    // Use an empty key so downstream encryption-key operations fail closed.
-                    Ok(MasterKey::new(&[]))
-                }
+                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
         }
         .await;
@@ -2361,6 +2358,31 @@ mod tests {
     }
 
     #[test]
+    fn test_master_key_config_decrypt_rejects_unsupported_vendor() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let critical_error = CRITICAL_ERROR.with_label_values(&["cmek_master_key_decrypt"]);
+        let before = critical_error.get();
+
+        let config = MasterKeyConfig {
+            vendor: "unknown-vendor".to_owned(),
+            key_id: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let err = match new_test_runtime().block_on(config.decrypt()) {
+            Ok(_) => panic!("unsupported vendor should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            EncryptionKeyError::UnsupportedVendor(v) if v == "unknown-vendor"
+        ));
+        assert_eq!(critical_error.get(), before + 1);
+    }
+
+    #[test]
     fn test_failed_master_key_decrypt_observes_critical_error_on_early_return() {
         let _guard = METRICS_TEST_LOCK
             .lock()
@@ -2792,7 +2814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cmek_health_check_rejects_invalid_master_key() {
+    fn test_cmek_health_check_rejects_unsupported_vendor() {
         let _guard = METRICS_TEST_LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner());
