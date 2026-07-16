@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from typing import Optional, Union
 
 import attr
@@ -46,6 +47,45 @@ _INSTANCE_OR_WORKER_RE = re.compile(
 )
 # Used in use_shared_pool_selector,
 _TIDB_CLUSTER_SELECTOR_RE = re.compile(r"^\s*tidb_cluster(_id)?\s*(=~|=|!=|!~).*$")
+
+
+@attr.s(frozen=True)
+class PromQLPolicy:
+    """Implicit label selectors applied while constructing PromQL expressions."""
+
+    default_label_selectors: tuple[str, ...] = attr.ib(converter=tuple)
+    shared_pool_selector: Optional[str] = attr.ib(default=None)
+
+
+STANDARD_PROMQL_POLICY = PromQLPolicy(
+    default_label_selectors=(
+        r'k8s_cluster="$k8s_cluster"',
+        r'tidb_cluster="$tidb_cluster"',
+        r'instance=~"${instance:regex}"',
+        r'instance=~"${worker_instance:regex}"',
+    ),
+    shared_pool_selector=r'sharedpool_id="$tidb_cluster"',
+)
+SERVERLESS_PROMQL_POLICY = PromQLPolicy(
+    default_label_selectors=(
+        r'instance=~"${instance:regex}"',
+        r'instance=~"${worker_instance:regex}"',
+    ),
+)
+_active_promql_policy = STANDARD_PROMQL_POLICY
+
+
+@contextmanager
+def use_promql_policy(policy: PromQLPolicy):
+    """Use a PromQL policy for expressions created within this context."""
+
+    global _active_promql_policy
+    previous_policy = _active_promql_policy
+    _active_promql_policy = policy
+    try:
+        yield
+    finally:
+        _active_promql_policy = previous_policy
 
 
 @attr.s
@@ -96,13 +136,12 @@ class Expr(object):
     label_selectors: list[str] = attr.ib(default=[], validator=instance_of(list))
     by_labels: list[str] = attr.ib(default=[], validator=instance_of(list))
     default_label_selectors: list[str] = attr.ib(
-        default=[
-            r'k8s_cluster="$k8s_cluster"',
-            r'tidb_cluster="$tidb_cluster"',
-            r'instance=~"${instance:regex}"',
-            r'instance=~"${worker_instance:regex}"',
-        ],
+        factory=lambda: list(_active_promql_policy.default_label_selectors),
         validator=instance_of(list),
+    )
+    shared_pool_selector: Optional[str] = attr.ib(
+        factory=lambda: _active_promql_policy.shared_pool_selector,
+        init=False,
     )
     skip_default_instance: bool = attr.ib(default=False, validator=instance_of(bool))
     use_shared_pool: bool = attr.ib(default=False, validator=instance_of(bool))
@@ -122,12 +161,11 @@ class Expr(object):
                 l for l in label_selectors if not _INSTANCE_OR_WORKER_RE.match(l)
             ]
         if self.use_shared_pool:
-            # Use sharedpool_id="$tidb_cluster" instead of tidb_cluster="$tidb_cluster"
-            # This is needed to show metrics across keyspaces in next gen deployment.
             label_selectors = [
                 l for l in label_selectors if not _TIDB_CLUSTER_SELECTOR_RE.match(l)
             ]
-            label_selectors.append(r'sharedpool_id="$tidb_cluster"')
+            if self.shared_pool_selector is not None:
+                label_selectors.append(self.shared_pool_selector)
         label_selectors = label_selectors + self.label_selectors
 
         assert all(
@@ -773,15 +811,17 @@ def template(
     multi=False,
     include_all=False,
     all_value=None,
+    label=None,
+    refresh=2,
 ) -> Template:
     return Template(
         dataSource=data_source,
         hide=hide,
-        label=name,
+        label=name if label is None else label,
         multi=multi,
         name=name,
         query=query,
-        refresh=2,
+        refresh=refresh,
         sort=1,
         type=type,
         useTags=False,
