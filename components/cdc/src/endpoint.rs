@@ -67,6 +67,10 @@ use crate::{
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
+fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
+    local_file_gc_lifetime * 2 / 3
+}
+
 fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
     for (cf, details) in statistics.details() {
         for (stat, count) in details {
@@ -453,6 +457,7 @@ pub struct Endpoint<T, S> {
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
+    incremental_scan_timeout: Duration,
     sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
@@ -483,6 +488,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        local_file_gc_lifetime: Duration,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
             .thread_name("cdcwkr")
@@ -556,6 +562,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter,
             max_scan_batch_bytes,
             max_scan_batch_size,
+            incremental_scan_timeout: incremental_scan_timeout(local_file_gc_lifetime),
             sink_memory_quota,
 
             old_value_cache,
@@ -896,6 +903,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
+            incremental_scan_timeout: self.incremental_scan_timeout,
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             filter_loop,
@@ -1463,6 +1471,7 @@ pub mod tests {
             security_mgr,
             memory_quota,
             causal_ts_provider,
+            rfstore::store::Config::default().local_file_gc_timeout.0,
         );
 
         TestEndpointSuite {
@@ -1474,6 +1483,14 @@ pub mod tests {
             leader_resolver: Some(leader_resolver),
             kv_engine,
         }
+    }
+
+    #[test]
+    fn test_incremental_scan_timeout_uses_two_thirds_of_local_file_gc_lifetime() {
+        assert_eq!(
+            incremental_scan_timeout(Duration::from_secs(30)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]

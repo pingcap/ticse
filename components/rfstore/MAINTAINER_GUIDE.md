@@ -1107,6 +1107,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
