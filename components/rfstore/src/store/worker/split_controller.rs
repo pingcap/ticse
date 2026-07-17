@@ -295,8 +295,7 @@ struct ThreadUsage(f64);
 
 pub struct SplitInfo {
     pub(crate) region_id: RegionId,
-    pub(crate) split_key: Option<Key>,
-    pub(crate) key_range: Option<KeyRange>,
+    pub(crate) split_key: Key,
 }
 
 impl SplitInfo {
@@ -305,19 +304,7 @@ impl SplitInfo {
     fn with_split_key(region_id: RegionId, split_key: Key) -> Self {
         SplitInfo {
             region_id,
-            split_key: Some(split_key),
-            key_range: None,
-        }
-    }
-
-    // Create a SplitInfo with the given region_id and key range.
-    // This is used to split the region on half within the specified key range
-    // later.
-    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
-        SplitInfo {
-            region_id,
-            split_key: None,
-            key_range: Some(key_range),
+            split_key,
         }
     }
 }
@@ -770,35 +757,10 @@ impl AutoSplitController {
             }
         }
 
-        // Check if the top CPU usage region could be split.
-        // TODO: avoid unnecessary split by introducing the feedback mechanism from PD.
+        // CPU-range candidates require the split-checker stack. Do not emit a
+        // candidate that this PR's PD path cannot execute or count it as ready.
         if !top_cpu_usage.is_empty() {
-            // Only split the top CPU region when the gRPC poll is not busy.
-            if !is_grpc_poll_busy {
-                // Calculate by using the latest CPU usage.
-                top_cpu_usage.sort_unstable_by(|a, b| {
-                    let cpu_usage_a = self.recorders.get(a).unwrap().cpu_usage;
-                    let cpu_usage_b = self.recorders.get(b).unwrap().cpu_usage;
-                    cpu_usage_b.partial_cmp(&cpu_usage_a).unwrap()
-                });
-                let region_id = top_cpu_usage[0];
-                let recorder = self.recorders.get_mut(&region_id).unwrap();
-                if let Some(kr) = recorder.hottest_key_range.as_ref() {
-                    LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
-                    info!("load base split region";
-                        "region_id" => region_id.0,
-                        "start_key" => log_wrappers::Value::key(kr.get_start_key()),
-                        "end_key" => log_wrappers::Value::key(kr.get_end_key()),
-                        "cpu_usage" => recorder.cpu_usage.0,
-                    );
-                    split_infos.push(SplitInfo::with_key_range(region_id, kr.clone()));
-                } else {
-                    LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
-                }
-            } else {
-                LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
-            }
-            // Clean up the rest top CPU usage recorders.
+            LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
             for region_id in top_cpu_usage {
                 self.recorders.remove(&region_id);
             }
@@ -1083,7 +1045,7 @@ mod tests {
             for obtain in &split_infos {
                 let mut equal = false;
                 for expect in &split_keys {
-                    if obtain.split_key.as_ref().unwrap().as_encoded() == *expect {
+                    if obtain.split_key.as_encoded() == *expect {
                         equal = true;
                         break;
                     }
@@ -1120,14 +1082,10 @@ mod tests {
         Arc::new(raw_records)
     }
 
-    fn check_split_key_range(
-        mode: &[u8],
+    fn check_cpu_range_split_is_deferred(
         qps_stats: Vec<ReadStats>,
         cpu_stats: Vec<Arc<RawRecords>>,
-        start_key: &[u8],
-        end_key: &[u8],
     ) {
-        let mode = String::from_utf8(Vec::from(mode)).unwrap();
         let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
         hub.cfg.enable_load_based_split = true;
         hub.cfg.qps_threshold = 1;
@@ -1147,12 +1105,7 @@ mod tests {
             if (i + 1) % hub.cfg.detect_times != 0 {
                 continue;
             }
-            assert_eq!(split_infos.len(), 1, "mode: {:?}", mode);
-            let split_info = &split_infos[0];
-            assert!(split_info.split_key.is_none(), "mode: {:?}", mode);
-            let kr = split_info.key_range.as_ref().unwrap();
-            assert_eq!(kr.start_key, start_key.to_vec(), "mode: {:?}", mode);
-            assert_eq!(kr.end_key, end_key.to_vec(), "mode: {:?}", mode);
+            assert!(split_infos.is_empty());
         }
     }
 
@@ -1347,47 +1300,17 @@ mod tests {
             );
         }
 
-        // Test high CPU usage without global failpoints by passing the measured
-        // thread usage into the controller's pure decision path.
-        for _ in 0..100 {
-            let key_ranges = vec![
-                build_key_range(b"a", b"l", false),
-                build_key_range(b"a", b"m", false),
-            ];
-            check_split_key_range(
-                b"right-angle trapezoid with high CPU usage",
-                vec![gen_read_stats(1, key_ranges.clone())],
-                vec![gen_cpu_stats(1, key_ranges.clone(), vec![100, 200])],
-                b"a",
-                b"m",
-            );
-            check_split_key_range(
-                b"right-angle trapezoid with high CPU usage",
-                vec![gen_read_stats(1, key_ranges.clone())],
-                vec![gen_cpu_stats(1, key_ranges, vec![200, 100])],
-                b"a",
-                b"l",
-            );
-
-            let key_ranges = vec![
-                build_key_range(b"a", b"l", false),
-                build_key_range(b"b", b"l", false),
-            ];
-            check_split_key_range(
-                b"right-angle trapezoid with high CPU usage",
-                vec![gen_read_stats(1, key_ranges.clone())],
-                vec![gen_cpu_stats(1, key_ranges.clone(), vec![100, 200])],
-                b"b",
-                b"l",
-            );
-            check_split_key_range(
-                b"right-angle trapezoid with high CPU usage",
-                vec![gen_read_stats(1, key_ranges.clone())],
-                vec![gen_cpu_stats(1, key_ranges, vec![200, 100])],
-                b"a",
-                b"l",
-            );
-        }
+        // CPU-range splitting is introduced together with its split-checker
+        // consumer in the next stack entry. This PR must not emit an
+        // unexecutable candidate.
+        let key_ranges = vec![
+            build_key_range(b"a", b"l", false),
+            build_key_range(b"a", b"m", false),
+        ];
+        check_cpu_range_split_is_deferred(
+            vec![gen_read_stats(1, key_ranges.clone())],
+            vec![gen_cpu_stats(1, key_ranges, vec![100, 200])],
+        );
     }
 
     #[test]

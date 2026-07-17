@@ -1073,8 +1073,9 @@ Flow stats reporting.
   to the Region leader is not implemented. Region refreshes are also performed
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
-- CPU-range half split is not executed by this path. It requires the load split
-  checker stack that consumes the recorded hottest key range.
+- CPU-range half split candidates are not emitted by this path. They are added
+  together with the load split checker that consumes the recorded hottest key
+  range.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

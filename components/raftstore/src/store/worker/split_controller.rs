@@ -78,7 +78,7 @@ impl RegionInfo {
             let n = usize::try_from(self.query_stats.get_read_query_num())
                 .unwrap_or(usize::MAX)
                 .saturating_add(i);
-            if n == 0 || self.key_ranges.len() < self.sample_num {
+            if self.key_ranges.len() < self.sample_num {
                 self.key_ranges.push(key_range);
             } else {
                 // This is the (n + 1)th observation, so it must be selected with

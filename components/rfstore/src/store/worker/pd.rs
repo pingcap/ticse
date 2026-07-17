@@ -2960,29 +2960,8 @@ impl Runnable for PdRunner {
                         let SplitInfo {
                             region_id,
                             split_key,
-                            key_range,
                         } = split_info;
                         let region_id = region_id.into();
-                        let Some(split_key) = split_key else {
-                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                            warn!(
-                                "CPU-range load split requires the split-checker stack";
-                                "region_id" => region_id,
-                                "start_key" => log_wrappers::Value::key(
-                                    key_range
-                                        .as_ref()
-                                        .map(|range| range.get_start_key())
-                                        .unwrap_or_default(),
-                                ),
-                                "end_key" => log_wrappers::Value::key(
-                                    key_range
-                                        .as_ref()
-                                        .map(|range| range.get_end_key())
-                                        .unwrap_or_default(),
-                                ),
-                            );
-                            continue;
-                        };
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
