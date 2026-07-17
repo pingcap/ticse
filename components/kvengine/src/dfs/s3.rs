@@ -46,7 +46,7 @@ use crate::dfs::{
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
     KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options, ReservableWriter,
     config::{Config, ConnOptions},
-    fingerprint64, get_file_type_from_key,
+    fingerprint64, get_file_type_from_key, retry_sleep_duration,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -590,7 +590,7 @@ impl S3FsCore {
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_name: &str) -> bool {
         if *retry_cnt < self.opts.max_retry_count {
             *retry_cnt += 1;
-            let retry_sleep = 2u32.pow(*retry_cnt) * self.opts.retry_sleep_interval.0;
+            let retry_sleep = retry_sleep_duration(*retry_cnt, self.opts.retry_sleep_interval.0);
             tokio::time::sleep(retry_sleep).await;
             true
         } else {
@@ -673,7 +673,7 @@ impl S3FsCore {
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
                 KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
                 retry_cnt += 1;
-                let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                let retry_sleep = retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                 tokio::time::sleep(retry_sleep).await;
                 continue;
             }
@@ -735,7 +735,7 @@ impl S3FsCore {
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
                 KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
                 retry_cnt += 1;
-                let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                let retry_sleep = retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                 tokio::time::sleep(retry_sleep).await;
                 continue;
             }
@@ -795,7 +795,7 @@ impl S3FsCore {
                     .get(MetricsFileType::from(file_type))
                     .inc();
                 retry_cnt += 1;
-                let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                let retry_sleep = retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                 warn!(
                     "Get file {} tagging fail {:?}, retry_cnt {}, retry after {:?}",
                     file_key, err, retry_cnt, retry_sleep
@@ -1228,7 +1228,8 @@ impl S3FsCore {
                         .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
-                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    let retry_sleep =
+                        retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                     tokio::time::sleep(retry_sleep).await;
                     warn!("retry create file {}, error {:?}", &file_name, &err);
                     continue;
@@ -1290,7 +1291,8 @@ impl S3FsCore {
                         .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
-                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    let retry_sleep =
+                        retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                     tokio::time::sleep(retry_sleep).await;
                     warn!(
                         "retry delete file {}, error {:?}, retry cnt {}, retry after {:?}",
@@ -1439,7 +1441,8 @@ impl S3FsCore {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER.copy.get(metrics_file_type).inc();
                     retry_cnt += 1;
-                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    let retry_sleep =
+                        retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                     warn!(
                         "retry copy file {}, retry count {}, retry after {:?}, err: {}",
                         target_key, retry_cnt, retry_sleep, err_msg,
@@ -1590,7 +1593,8 @@ impl S3FsCore {
                             .get(metrics_file_type)
                             .inc();
                         retry_cnt += 1;
-                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        let retry_sleep =
+                            retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                         warn!(
                             "retry begin multipart upload file {}, retry count {}, retry after {:?}, err {:?}",
                             key, retry_cnt, retry_sleep, err,
@@ -1689,7 +1693,8 @@ impl S3FsCore {
                             .get(metrics_file_type)
                             .inc();
                         retry_cnt += 1;
-                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        let retry_sleep =
+                            retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                         warn!(
                             "retry upload part {} for file {}, retry count {}, retry after {:?}, err {:?}",
                             part_number, key, retry_cnt, retry_sleep, err,
@@ -1774,7 +1779,8 @@ impl S3FsCore {
                             .get(metrics_file_type)
                             .inc();
                         retry_cnt += 1;
-                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        let retry_sleep =
+                            retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                         warn!(
                             "retry complete multipart upload for file {}, retry count {}, retry after {:?}, err {:?}",
                             key, retry_cnt, retry_sleep, err,
@@ -1870,7 +1876,8 @@ impl S3FsCore {
                             .get(metrics_file_type)
                             .inc();
                         retry_cnt += 1;
-                        let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                        let retry_sleep =
+                            retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
                         warn!(
                             "retry abort multipart upload for file {}, retry count {}, retry after {:?}, err {:?}",
                             key, retry_cnt, retry_sleep, err,

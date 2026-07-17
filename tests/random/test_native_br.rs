@@ -198,6 +198,7 @@ pub(crate) fn spawn_restore_keyspace(
     _enable_oss_chaos: bool,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
+    enable_cmek: bool,
     timeout: Duration,
     rfengine_cache: Option<RfEngineCache>,
 ) -> JoinHandle<()> {
@@ -235,6 +236,7 @@ pub(crate) fn spawn_restore_keyspace(
                     dfs.as_ref(),
                     0,
                     0.0,
+                    enable_cmek,
                     true,
                 ));
                 assert!(lock_guard.is_some());
