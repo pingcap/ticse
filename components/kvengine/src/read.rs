@@ -2797,6 +2797,10 @@ impl Iterator {
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
+    pub fn set_all_versions(&mut self, all_versions: bool) {
+        self.all_versions = all_versions;
+    }
+
     pub fn is_reverse(&self) -> bool {
         self.reversed
     }
