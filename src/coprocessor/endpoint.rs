@@ -64,6 +64,7 @@ use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
 };
+use tidb_query_executors::interface::{CoprRuntimeBudget, CoprRuntimeBudgetRef};
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
@@ -88,13 +89,13 @@ use crate::{
         keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
         remote_dispatcher::{
-            FallbackAdmission, FallbackAdmissionFuture, FallbackLocalAdmission, RemoteContext,
-            RemoteRequest, RemoteThenLocalFallbackDagHandler,
-            estimate_remote_dag_dispatch_extra_bytes, estimate_remote_db9_dispatch_extra_bytes,
-            remote_cop_request_tag, try_remote_dag_handler, try_remote_db9_handler,
-            unsupported_remote_db9_request_reason,
+            FallbackAdmission, FallbackAdmissionFuture, FallbackLocalAdmission,
+            FallbackLocalCpuAdmission, RemoteContext, RemoteRequest,
+            RemoteThenLocalFallbackDagHandler, estimate_remote_dag_dispatch_extra_bytes,
+            estimate_remote_db9_dispatch_extra_bytes, remote_cop_request_tag,
+            try_remote_dag_handler, try_remote_db9_handler, unsupported_remote_db9_request_reason,
         },
-        runtime_budget::CpuTokenRuntimeBudget,
+        runtime_budget::{CpuTokenRuntimeBudget, FairLowPriorityDagCpuRuntimeBudget},
         tracker::Tracker,
         *,
     },
@@ -1263,34 +1264,64 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = req_ctx.clone();
         Some(Box::new(move || {
             Box::pin(async move {
-                let (handle, estimated_cpu_us_opt) = if fair_global_cpu_gate_active {
-                    (None, None)
-                } else if let Some(read_limiter) = read_limiter.as_ref() {
-                    Self::allocate_dag_cpu_tokens(
-                        &req_ctx,
-                        read_limiter,
-                        resource_dry_run,
-                        resource_debug,
+                let is_low_priority_dag = read_limiter.as_ref().is_some_and(|limiter| {
+                    is_low_priority_dag_request(
+                        limiter,
+                        RequestType::CoprocessorDag,
                         req_ctx.context.get_priority(),
                     )
-                    .await?
-                } else {
-                    (None, None)
-                };
+                });
+                if fair_global_cpu_gate_active {
+                    if !is_low_priority_dag {
+                        return Ok(None);
+                    }
+                    let Some(runtime_budget) = read_limiter.clone().and_then(|limiter| {
+                        FairLowPriorityDagCpuRuntimeBudget::new(
+                            limiter,
+                            req_ctx.deadline.to_std_instant(),
+                            req_ctx.context.keyspace_id,
+                            req_ctx.context.region_id,
+                        )
+                    }) else {
+                        return Ok(None);
+                    };
+                    runtime_budget.wait_until_ready().await?;
+                    return Ok(Some(FallbackLocalAdmission {
+                        cpu_admission: FallbackLocalCpuAdmission::FairLowPriority {
+                            runtime_budget: Arc::new(runtime_budget),
+                        },
+                        keyspace_id: req_ctx.context.keyspace_id,
+                        region_id: req_ctx.context.region_id,
+                        peer: req_ctx.context.peer.clone().into_option(),
+                        is_low_priority_dag: true,
+                        resource_publisher,
+                        resource_debug,
+                    }));
+                }
+
+                let (handle, estimated_cpu_us_opt) =
+                    if let Some(read_limiter) = read_limiter.as_ref() {
+                        Self::allocate_dag_cpu_tokens(
+                            &req_ctx,
+                            read_limiter,
+                            resource_dry_run,
+                            resource_debug,
+                            req_ctx.context.get_priority(),
+                        )
+                        .await?
+                    } else {
+                        (None, None)
+                    };
 
                 Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
-                    cpu_token_handle,
+                    cpu_admission: FallbackLocalCpuAdmission::Legacy {
+                        cpu_token_handle,
+                        estimated_cpu_us: estimated_cpu_us_opt,
+                    },
                     keyspace_id: req_ctx.context.keyspace_id,
                     region_id: req_ctx.context.region_id,
                     peer: req_ctx.context.peer.clone().into_option(),
-                    estimated_cpu_us: estimated_cpu_us_opt,
-                    is_low_priority_dag: read_limiter.as_ref().is_some_and(|limiter| {
-                        is_low_priority_dag_request(
-                            limiter,
-                            RequestType::CoprocessorDag,
-                            req_ctx.context.get_priority(),
-                        )
-                    }),
+                    is_low_priority_dag,
                     resource_publisher,
                     resource_debug,
                 }))
@@ -1434,11 +1465,10 @@ impl<E: Engine> Endpoint<E> {
         // Pre-admission: allocate CPU tokens with deadline-aware retry.
         //
         // TODO(#5480): intermediate fair-gate state. When the fair global CPU gate
-        // is active, this legacy DAG admission path is intentionally skipped,
-        // including the low-priority DAG sub-bucket, keyspace buckets, and tenant
-        // caps. Admission then happens in the fair read-pool wrapper against the
-        // global bucket only. Converge these paths when keyspace-level throttle
-        // moves into the fair pool.
+        // is active, this legacy DAG admission path is intentionally skipped for
+        // keyspace buckets, tenant caps, burst allocation, and estimation. Global
+        // actual CPU is charged by the fair read-pool permit, while low-priority
+        // local DAGs use a separate actual-CPU runtime budget below.
         let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
             read_limiter.as_ref().filter(|_| {
                 !fair_global_cpu_gate_active
@@ -1459,6 +1489,36 @@ impl<E: Engine> Endpoint<E> {
             (handle, estimated_cpu_us)
         } else {
             (None, None)
+        };
+
+        let fair_low_priority_runtime_budget = if fair_global_cpu_gate_active && is_low_priority_dag
+        {
+            if let Some(runtime_budget) = read_limiter.clone().and_then(|limiter| {
+                FairLowPriorityDagCpuRuntimeBudget::new(
+                    limiter,
+                    tracker.req_ctx.deadline.to_std_instant(),
+                    tracker.req_ctx.context.keyspace_id,
+                    tracker.req_ctx.context.region_id,
+                )
+            }) {
+                let runtime_budget = Arc::new(runtime_budget);
+                runtime_budget.wait_until_ready().await?;
+                let budget_ref: CoprRuntimeBudgetRef = runtime_budget.clone();
+                let installed = handler.set_copr_runtime_budget(Some(budget_ref));
+                if resource_debug {
+                    info!(
+                        "[CPU throttle] Fair low-priority DAG runtime budget enabled";
+                        "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                        "region_id" => tracker.req_ctx.context.region_id,
+                        "batch_budget_installed" => installed,
+                    );
+                }
+                Some((runtime_budget, installed))
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         tracker.on_begin_all_items();
@@ -1504,6 +1564,17 @@ impl<E: Engine> Endpoint<E> {
             region_id,
         )
         .await?;
+
+        if let Some((runtime_budget, false)) = &fair_low_priority_runtime_budget {
+            runtime_budget.on_batch(duration_to_us(cpu_time)).await?;
+        }
+        if let Some((runtime_budget, _)) = &fair_low_priority_runtime_budget {
+            runtime_budget
+                .on_request_end(duration_to_us(cpu_time))
+                .await?;
+            CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
+                .observe(cpu_time.as_secs_f64());
+        }
 
         if let Some(ref handle) = cpu_token_handle {
             finalize_cpu_throttle_metrics(
@@ -7050,6 +7121,8 @@ mod tests {
     fn test_fair_global_cpu_gate_skips_dag_cpu_admission() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
         cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
         cpu_throttle_config.enable_runtime_token_management = false;
         cpu_throttle_config.enable_burst = false;
@@ -7068,6 +7141,8 @@ mod tests {
             .expect("cpu throttle manager should exist");
         assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
+        assert!(!manager.consume_fair_low_priority_dag_cpu(1_000));
+        assert_eq!(manager.low_priority_dag_available(), 0);
 
         let req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
@@ -7079,6 +7154,7 @@ mod tests {
 
         assert!(resp.get_other_error().is_empty());
         assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.low_priority_dag_available(), 0);
     }
 
     #[test]
@@ -7134,6 +7210,59 @@ mod tests {
     }
 
     #[test]
+    fn test_fair_global_cpu_gate_installs_low_priority_runtime_budget() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.enable_runtime_token_management = true;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            10_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let read_limiter = copr.read_limiter.clone().unwrap();
+        let request_deadline = StdInstant::now() + Duration::from_secs(2);
+        let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            1,
+            0,
+            request_deadline,
+            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
+            false,
+            copr.resource_publisher.clone().unwrap(),
+        ));
+
+        let runtime_budget_installed = Arc::new(AtomicBool::new(false));
+        let runtime_budget_installed_clone = runtime_budget_installed.clone();
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_runtime_budget_observer(
+                Ok(coppb::Response::default()),
+                runtime_budget_installed_clone.clone(),
+            )
+            .into_boxed())
+        });
+        let resp = run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            true,
+            Some(read_limiter),
+            Some(poll_cpu_recorder),
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert!(runtime_budget_installed.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn test_fair_global_cpu_gate_skips_remote_fallback_dag_cpu_admission() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
@@ -7171,6 +7300,50 @@ mod tests {
         let admission = block_on(fallback_admission()).unwrap();
         assert!(admission.is_none());
         assert_eq!(manager.global_available(), 0);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_builds_low_priority_remote_fallback_budget() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, _engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let read_limiter = copr.read_limiter.clone().unwrap();
+        let manager = read_limiter
+            .get_cpu_throttle_manager()
+            .expect("cpu throttle manager should exist");
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let fallback_admission = Endpoint::<RocksEngine>::build_dag_fallback_admission(
+            &req_ctx,
+            Some(read_limiter),
+            copr.resource_publisher.clone(),
+            true,
+            false,
+            false,
+            true,
+        )
+        .expect("resource control should build fallback admission");
+
+        let admission = block_on(fallback_admission())
+            .unwrap()
+            .expect("low-priority local fallback should receive a runtime budget");
+        assert!(matches!(
+            admission.cpu_admission,
+            FallbackLocalCpuAdmission::FairLowPriority { .. }
+        ));
+        assert_eq!(manager.global_available(), 1_000);
+        assert_eq!(manager.low_priority_dag_available(), 1_000);
     }
 
     #[test]

@@ -26,7 +26,9 @@ use kvproto::{
     metapb,
 };
 use protobuf::Message;
-use resource_control::{CpuTokenHandle, TotalCpuMonitor};
+use resource_control::{
+    CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM, CpuTokenHandle, TotalCpuMonitor,
+};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
@@ -39,6 +41,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::HeapSize,
     retry::sleep_async,
+    time::duration_to_us,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
@@ -70,12 +73,22 @@ const REMOTE_LOAD_STATE_REMOTE_ALLOWED: u8 = 2;
 type FallbackCpuTokenObserver = Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>;
 
 #[derive(Clone)]
+pub(crate) enum FallbackLocalCpuAdmission {
+    Legacy {
+        cpu_token_handle: Arc<CpuTokenHandle>,
+        estimated_cpu_us: Option<u64>,
+    },
+    FairLowPriority {
+        runtime_budget: CoprRuntimeBudgetRef,
+    },
+}
+
+#[derive(Clone)]
 pub struct FallbackLocalAdmission {
-    pub(crate) cpu_token_handle: Arc<CpuTokenHandle>,
+    pub(crate) cpu_admission: FallbackLocalCpuAdmission,
     pub(crate) keyspace_id: u32,
     pub(crate) region_id: u64,
     pub(crate) peer: Option<metapb::Peer>,
-    pub(crate) estimated_cpu_us: Option<u64>,
     pub(crate) is_low_priority_dag: bool,
     pub(crate) resource_publisher: Option<Arc<dyn resource_control::ResourcePublisher>>,
     pub(crate) resource_debug: bool,
@@ -851,13 +864,12 @@ impl RemoteThenLocalFallbackDagHandler {
         let Some(admission) = admission else {
             return local.handle_request().await;
         };
-        let record_actual_usage = if let Some(observer) = cpu_token_observer {
-            observer(admission.cpu_token_handle.clone());
-            false
-        } else {
-            true
+        let estimated_cpu_us = match &admission.cpu_admission {
+            FallbackLocalCpuAdmission::Legacy {
+                estimated_cpu_us, ..
+            } => *estimated_cpu_us,
+            FallbackLocalCpuAdmission::FairLowPriority { .. } => None,
         };
-
         let cpu_metrics_ctx = crate::coprocessor::endpoint::CpuThrottleMetricsContext {
             keyspace_id: admission.keyspace_id,
             region_id: admission.region_id,
@@ -865,32 +877,66 @@ impl RemoteThenLocalFallbackDagHandler {
             request_type: ::tracker::RequestType::CoprocessorDag,
             is_remote: false,
             is_low_priority_dag: admission.is_low_priority_dag,
-            estimated_cpu_us: admission.estimated_cpu_us,
+            estimated_cpu_us,
             resource_publisher: admission.resource_publisher,
             resource_debug: admission.resource_debug,
         };
-        let runtime_check_handle = crate::coprocessor::endpoint::prepare_cpu_token_runtime_check(
-            local,
-            Some(admission.cpu_token_handle.clone()),
-            cpu_metrics_ctx.resource_debug,
-            cpu_metrics_ctx.keyspace_id,
-            cpu_metrics_ctx.region_id,
-        );
-        let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
-            local.handle_request(),
-            runtime_check_handle,
-            cpu_metrics_ctx.resource_debug,
-            cpu_metrics_ctx.keyspace_id,
-            cpu_metrics_ctx.region_id,
-        )
-        .await?;
-        crate::coprocessor::endpoint::finalize_cpu_throttle_metrics(
-            &cpu_metrics_ctx,
-            &admission.cpu_token_handle,
-            cpu_time,
-            record_actual_usage,
-        );
-        result
+        match admission.cpu_admission {
+            FallbackLocalCpuAdmission::Legacy {
+                cpu_token_handle, ..
+            } => {
+                let record_actual_usage = if let Some(observer) = cpu_token_observer {
+                    observer(cpu_token_handle.clone());
+                    false
+                } else {
+                    true
+                };
+                let runtime_check_handle =
+                    crate::coprocessor::endpoint::prepare_cpu_token_runtime_check(
+                        local,
+                        Some(cpu_token_handle.clone()),
+                        cpu_metrics_ctx.resource_debug,
+                        cpu_metrics_ctx.keyspace_id,
+                        cpu_metrics_ctx.region_id,
+                    );
+                let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
+                    local.handle_request(),
+                    runtime_check_handle,
+                    cpu_metrics_ctx.resource_debug,
+                    cpu_metrics_ctx.keyspace_id,
+                    cpu_metrics_ctx.region_id,
+                )
+                .await?;
+                crate::coprocessor::endpoint::finalize_cpu_throttle_metrics(
+                    &cpu_metrics_ctx,
+                    &cpu_token_handle,
+                    cpu_time,
+                    record_actual_usage,
+                );
+                result
+            }
+            FallbackLocalCpuAdmission::FairLowPriority { runtime_budget } => {
+                let runtime_budget_installed =
+                    local.set_copr_runtime_budget(Some(runtime_budget.clone()));
+                let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
+                    local.handle_request(),
+                    None,
+                    cpu_metrics_ctx.resource_debug,
+                    cpu_metrics_ctx.keyspace_id,
+                    cpu_metrics_ctx.region_id,
+                )
+                .await?;
+                if !runtime_budget_installed {
+                    runtime_budget.on_batch(duration_to_us(cpu_time)).await?;
+                }
+                runtime_budget
+                    .on_request_end(duration_to_us(cpu_time))
+                    .await?;
+                CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
+                    .observe(cpu_time.as_secs_f64());
+                result
+            }
+        }
     }
 }
 
@@ -1459,6 +1505,18 @@ mod tests {
         }
     }
 
+    struct CountingRuntimeBudget {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl CoprRuntimeBudget for CountingRuntimeBudget {
+        async fn on_batch(&self, _cpu_delta_us: u64) -> tidb_query_common::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn test_remote_then_local_fallback_no_local_build_on_success() {
         let remote_calls = Arc::new(AtomicUsize::new(0));
@@ -1491,6 +1549,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_remote_success_skips_fair_low_priority_fallback_admission() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_builds = Arc::new(AtomicUsize::new(0));
+        let admission_calls = Arc::new(AtomicUsize::new(0));
+        let remote = Box::new(OkRequestHandler {
+            calls: remote_calls.clone(),
+        });
+        let local_builder = {
+            let local_builds = local_builds.clone();
+            Box::new(move || {
+                local_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(OkRequestHandler {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }) as _)
+            })
+        };
+        let fallback_admission = {
+            let admission_calls = admission_calls.clone();
+            Box::new(move || {
+                admission_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(None) }) as FallbackAdmissionFuture
+            }) as FallbackAdmission
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            Some(fallback_admission),
+            "ks1:1:1:1".to_owned(),
+        );
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 0);
+        assert_eq!(admission_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn test_remote_then_local_fallback_builds_local_on_network_error() {
         let remote_calls = Arc::new(AtomicUsize::new(0));
         let local_builds = Arc::new(AtomicUsize::new(0));
@@ -1520,6 +1616,49 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_local_fallback_charges_fair_low_priority_runtime_budget() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let budget_calls = Arc::new(AtomicUsize::new(0));
+        let runtime_budget: CoprRuntimeBudgetRef = Arc::new(CountingRuntimeBudget {
+            calls: budget_calls.clone(),
+        });
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::RemoteNetwork("mock network error".to_string()),
+        });
+        let local_builder = {
+            let local_calls = local_calls.clone();
+            Box::new(move || Ok(Box::new(OkRequestHandler { calls: local_calls }) as _))
+        };
+        let fallback_admission = Box::new(move || {
+            Box::pin(async move {
+                Ok(Some(FallbackLocalAdmission {
+                    cpu_admission: FallbackLocalCpuAdmission::FairLowPriority { runtime_budget },
+                    keyspace_id: 1,
+                    region_id: 2,
+                    peer: None,
+                    is_low_priority_dag: true,
+                    resource_publisher: None,
+                    resource_debug: false,
+                }))
+            }) as FallbackAdmissionFuture
+        }) as FallbackAdmission;
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            Some(fallback_admission),
+            "ks1:2:3:4".to_owned(),
+        );
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(budget_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1588,11 +1727,13 @@ mod tests {
                 let cpu_token_handle = cpu_token_handle.clone();
                 Box::pin(async move {
                     Ok(Some(FallbackLocalAdmission {
-                        cpu_token_handle,
+                        cpu_admission: FallbackLocalCpuAdmission::Legacy {
+                            cpu_token_handle,
+                            estimated_cpu_us: Some(1000),
+                        },
                         keyspace_id: 1,
                         region_id: 2,
                         peer: None,
-                        estimated_cpu_us: Some(1000),
                         is_low_priority_dag: false,
                         resource_publisher: None,
                         resource_debug: false,
