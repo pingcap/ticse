@@ -20,7 +20,7 @@ use crate::{
 struct StorageLocalMetrics {
     local_scan_details: HashMap<CommandKind, Statistics>,
     local_read_stats: ReadStats,
-    last_collect_time: tikv_util::time::Instant,
+    read_stats_window_start: tikv_util::time::Instant,
 }
 
 thread_local! {
@@ -28,7 +28,7 @@ thread_local! {
         StorageLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats:ReadStats::default(),
-            last_collect_time: tikv_util::time::Instant::now_coarse(),
+            read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -36,6 +36,9 @@ thread_local! {
 pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        m.read_stats_window_start = now;
 
         for (cmd, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -51,47 +54,38 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
-            let mut read_stats = ReadStats::default();
-            mem::swap(&mut read_stats, &mut m.local_read_stats);
+            let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
     });
 }
 
-const TLS_TAKE_READ_STATS_DURATION: Duration = Duration::from_secs(3);
+// Read-pool metrics and load-based split are both evaluated once per second.
+// Sync point reads execute on caller threads without a metrics ticker, so
+// report their complete query and flow statistics at the same cadence.
+const SYNC_READ_STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
+pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
         if m.local_read_stats.is_empty() {
+            m.read_stats_window_start = now;
             return None;
         }
-        if m.last_collect_time.saturating_elapsed() > TLS_TAKE_READ_STATS_DURATION {
-            m.last_collect_time = tikv_util::time::Instant::now_coarse();
-        } else {
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        if report_interval < SYNC_READ_STATS_REPORT_INTERVAL {
             return None;
         }
-        Some(mem::take(&mut m.local_read_stats))
-    })
-}
-
-pub(crate) fn tls_merge_read_stats(read_stats: ReadStats) {
-    TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        // We only merge region stats because the bucket stats is less useful and
-        // expensive to merge.
-        for (id, region_info) in read_stats.region_infos {
-            match m.local_read_stats.region_infos.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let old = e.get_mut();
-                    old.flow.read_bytes += region_info.flow.read_bytes;
-                    old.flow.read_keys += region_info.flow.read_keys;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(region_info);
-                }
-            }
-        }
+        m.read_stats_window_start = now;
+        let mut read_stats = mem::take(&mut m.local_read_stats);
+        // Preserve the previous sync-read behavior: bucket aggregation is
+        // intentionally left to ticker-driven read-pool observations because
+        // merging per-gRPC-thread bucket samples is comparatively expensive.
+        read_stats.region_buckets.clear();
+        read_stats.set_report_interval(report_interval);
+        Some(read_stats)
     })
 }
 
@@ -152,6 +146,60 @@ pub fn tls_collect_query_batch(
         m.local_read_stats
             .add_query_num_batch(region_id, peer, key_ranges, kind);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reset_tls_storage_metrics() {
+        TLS_STORAGE_METRICS.with(|m| {
+            *m.borrow_mut() = StorageLocalMetrics {
+                local_scan_details: HashMap::default(),
+                local_read_stats: ReadStats::default(),
+                read_stats_window_start: tikv_util::time::Instant::now_coarse(),
+            };
+        });
+    }
+
+    #[test]
+    fn test_take_sync_read_stats_preserves_complete_observation() {
+        reset_tls_storage_metrics();
+
+        let mut peer = metapb::Peer::default();
+        peer.set_id(42);
+        peer.set_store_id(7);
+        for _ in 0..4 {
+            tls_collect_query(1, &peer, b"a", b"z", false, QueryKind::Get);
+        }
+        let mut statistics = Statistics::default();
+        statistics.write.flow_stats.read_keys = 3;
+        statistics.write.flow_stats.read_bytes = 128;
+        tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
+
+        TLS_STORAGE_METRICS.with(|m| {
+            m.borrow_mut().read_stats_window_start =
+                tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
+        });
+        let read_stats = tls_maybe_take_sync_read_stats().unwrap();
+        let region_info = &read_stats.region_infos[&1];
+
+        assert_eq!(region_info.query_stats.get_read_query_num(), 4);
+        assert!(region_info.get_read_qps() <= 2);
+        assert_eq!(region_info.peer, peer);
+        assert!(!region_info.key_ranges.is_empty());
+        assert!(
+            region_info
+                .key_ranges
+                .iter()
+                .all(|range| range == &build_key_range(b"a", b"z", false))
+        );
+        assert_eq!(region_info.flow.read_keys, 3);
+        assert_eq!(region_info.flow.read_bytes, 128);
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+
+        reset_tls_storage_metrics();
+    }
 }
 
 make_auto_flush_static_metric! {

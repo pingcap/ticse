@@ -3041,6 +3041,12 @@ impl TikvConfig {
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
+        // Keep disabled load-split settings upgrade-compatible. Cross-field
+        // constraints are validated when the feature is enabled, including
+        // through online config.
+        if self.split.enable_load_based_split {
+            self.split.validate()?;
+        }
         self.security.validate()?;
         self.import.validate()?;
         self.backup.validate()?;
@@ -4779,6 +4785,55 @@ mod tests {
             cfg.validate().unwrap();
             assert_eq!(c, cfg);
         }
+    }
+
+    #[test]
+    fn test_split_config_is_validated_on_startup() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.split.qps_threshold = 10;
+        cfg.split.sample_num = 10;
+
+        // Legacy cross-field combinations remain accepted while the feature is
+        // disabled.
+        cfg.validate().unwrap();
+
+        cfg.split.enable_load_based_split = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("sample_num should be less than qps_threshold"));
+
+        cfg.split.qps_threshold = 0;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_split_config_is_validated_on_online_update() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.split.qps_threshold = 10;
+        cfg.split.sample_num = 1;
+        cfg.validate().unwrap();
+
+        let cfg_controller = ConfigController::new(cfg.clone());
+        cfg_controller
+            .update_config("split.sample-num", "10")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().split.sample_num, 10);
+
+        let err = cfg_controller
+            .update_config("split.enable-load-based-split", "true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sample_num should be less than qps_threshold"));
+        assert!(!cfg_controller.get_current().split.enable_load_based_split);
+
+        cfg_controller
+            .update_config("split.qps-threshold", "0")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().split.qps_threshold, 0);
+
+        cfg_controller
+            .update_config("split.enable-load-based-split", "true")
+            .unwrap();
+        assert!(cfg_controller.get_current().split.enable_load_based_split);
     }
 
     #[test]
