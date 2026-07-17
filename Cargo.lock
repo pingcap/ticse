@@ -5614,7 +5614,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/YuhaoZhang00/kvproto?branch=feat%2Fru-discount-signal#11b7c6e0356329f119898b41d81713c2be63a452"
+source = "git+https://github.com/YuhaoZhang00/kvproto?branch=feat%2Fru-discount-signal#2c5a1af9f8fab29be9455759abbfef23236f20a4"
 dependencies = [
  "bytes",
  "futures 0.3.28",

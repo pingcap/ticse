@@ -302,37 +302,34 @@ pub(crate) fn prepare_cpu_token_runtime_check(
     }
 }
 
-fn set_remote_cop_ru_size_details(
+fn set_remote_cop_scan_details(
     exec_details_v2: &mut kvrpcpb::ExecDetailsV2,
     processed_size: usize,
     total_size: usize,
-    client_applies_ru_discount: bool,
+    client_prices_remote_reads: bool,
     size_discount_percent: u32,
 ) {
     debug_assert!((1..=100).contains(&size_discount_percent));
 
-    let (processed_size, total_size) = if client_applies_ru_discount {
-        (processed_size as u64, total_size as u64)
-    } else {
-        let discount = size_discount_percent as u128;
-        (
-            (processed_size as u128 * discount / 100) as u64,
-            (total_size as u128 * discount / 100) as u64,
-        )
-    };
-    exec_details_v2
-        .mut_scan_detail_v2()
-        .set_processed_versions_size(processed_size);
-    exec_details_v2
-        .mut_scan_detail_v2()
-        .set_total_versions_size(total_size);
-    exec_details_v2
-        .mut_ru_v2()
-        .set_size_discount_percent(if client_applies_ru_discount {
-            size_discount_percent
+    let (processed_size, total_size, remote_processed_size, remote_total_size) =
+        if client_prices_remote_reads {
+            let processed_size = processed_size as u64;
+            let total_size = total_size as u64;
+            (processed_size, total_size, processed_size, total_size)
         } else {
-            0
-        });
+            let discount = size_discount_percent as u128;
+            (
+                (processed_size as u128 * discount / 100) as u64,
+                (total_size as u128 * discount / 100) as u64,
+                0,
+                0,
+            )
+        };
+    let scan_detail = exec_details_v2.mut_scan_detail_v2();
+    scan_detail.set_processed_versions_size(processed_size);
+    scan_detail.set_total_versions_size(total_size);
+    scan_detail.set_remote_processed_versions_size(remote_processed_size);
+    scan_detail.set_remote_total_versions_size(remote_total_size);
 }
 
 fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
@@ -2283,7 +2280,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
-    let client_applies_ru_discount = context.get_client_applies_ru_discount();
+    let client_prices_remote_reads = context.get_client_prices_remote_reads();
     let cache_match_version = if req.get_is_cache_enabled() {
         Some(req.get_cache_if_match_version())
     } else {
@@ -2512,11 +2509,11 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
     with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
-    set_remote_cop_ru_size_details(
+    set_remote_cop_scan_details(
         &mut exec_details_v2,
         storage_stats.processed_size,
         storage_stats.total_size,
-        client_applies_ru_discount,
+        client_prices_remote_reads,
         ru_size_discount_percent,
     );
     resp.set_exec_details_v2(exec_details_v2);
@@ -3003,29 +3000,51 @@ mod tests {
     };
 
     #[test]
-    fn test_remote_cop_ru_size_details_for_legacy_client() {
+    fn test_remote_cop_scan_details_for_legacy_client() {
         let mut details = kvrpcpb::ExecDetailsV2::default();
-        set_remote_cop_ru_size_details(&mut details, 101, 203, false, 50);
+        set_remote_cop_scan_details(&mut details, 101, 203, false, 50);
 
         assert_eq!(
             details.get_scan_detail_v2().get_processed_versions_size(),
             50
         );
         assert_eq!(details.get_scan_detail_v2().get_total_versions_size(), 101);
-        assert_eq!(details.get_ru_v2().get_size_discount_percent(), 0);
+        assert_eq!(
+            details
+                .get_scan_detail_v2()
+                .get_remote_processed_versions_size(),
+            0
+        );
+        assert_eq!(
+            details
+                .get_scan_detail_v2()
+                .get_remote_total_versions_size(),
+            0
+        );
     }
 
     #[test]
-    fn test_remote_cop_ru_size_details_for_new_client() {
+    fn test_remote_cop_scan_details_for_new_client() {
         let mut details = kvrpcpb::ExecDetailsV2::default();
-        set_remote_cop_ru_size_details(&mut details, 101, 203, true, 37);
+        set_remote_cop_scan_details(&mut details, 101, 203, true, 37);
 
         assert_eq!(
             details.get_scan_detail_v2().get_processed_versions_size(),
             101
         );
         assert_eq!(details.get_scan_detail_v2().get_total_versions_size(), 203);
-        assert_eq!(details.get_ru_v2().get_size_discount_percent(), 37);
+        assert_eq!(
+            details
+                .get_scan_detail_v2()
+                .get_remote_processed_versions_size(),
+            101
+        );
+        assert_eq!(
+            details
+                .get_scan_detail_v2()
+                .get_remote_total_versions_size(),
+            203
+        );
     }
 
     fn build_endpoint_with_cpu_throttle(

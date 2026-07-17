@@ -1166,6 +1166,8 @@ fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &m
         // but it should be enough here.
         dest.write.next = scan_detail.total_versions as usize;
         dest.total_size = scan_detail.total_versions_size as usize;
+        dest.remote_processed_size = scan_detail.remote_processed_versions_size as usize;
+        dest.remote_total_size = scan_detail.remote_total_versions_size as usize;
     }
 }
 
@@ -1179,9 +1181,6 @@ fn set_remote_ru_v2_metrics(
     ru_v2.set_coprocessor_response_bytes(resp_bytes);
     ru_v2.set_coprocessor_executor_iterations(collect_remote_executor_iterations(exec_details));
     ru_v2.set_executor_inputs(inputs);
-    if let Some(details) = exec_details {
-        ru_v2.set_size_discount_percent(details.get_ru_v2().get_size_discount_percent());
-    }
 }
 
 fn collect_remote_executor_inputs(
@@ -1563,10 +1562,6 @@ mod tests {
         handler.collect_scan_statistics(&mut statistics);
         assert_eq!(statistics.processed_size, 101);
         assert_eq!(statistics.total_size, 203);
-
-        let mut ru_v2 = kvproto::kvrpcpb::Ruv2::default();
-        handler.set_ru_v2_metrics(&mut ru_v2, 13);
-        assert_eq!(ru_v2.get_size_discount_percent(), 0);
     }
 
     #[tokio::test]
@@ -1949,6 +1944,12 @@ mod tests {
         exec_details
             .mut_scan_detail_v2()
             .set_total_versions_size(203);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_remote_processed_versions_size(101);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_remote_total_versions_size(203);
         exec_details.mut_scan_detail_v2().set_processed_versions(7);
         exec_details.mut_scan_detail_v2().set_total_versions(11);
         exec_details
@@ -1958,14 +1959,22 @@ mod tests {
             .mut_ru_v2()
             .mut_executor_inputs()
             .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
-        exec_details.mut_ru_v2().set_size_discount_percent(50);
-
         let mut statistics = Statistics::default();
         collect_remote_scan_statistics(Some(&exec_details), &mut statistics);
         assert_eq!(statistics.processed_size, 101);
         assert_eq!(statistics.total_size, 203);
+        assert_eq!(statistics.remote_processed_size, 101);
+        assert_eq!(statistics.remote_total_size, 203);
         assert_eq!(statistics.write.processed_keys, 7);
         assert_eq!(statistics.write.next, 11);
+
+        let mut forwarded_scan_detail = kvproto::kvrpcpb::ScanDetailV2::default();
+        statistics.write_scan_detail(&mut forwarded_scan_detail);
+        assert_eq!(
+            forwarded_scan_detail.get_remote_processed_versions_size(),
+            101
+        );
+        assert_eq!(forwarded_scan_detail.get_remote_total_versions_size(), 203);
 
         let mut ru_v2 = kvproto::kvrpcpb::Ruv2::default();
         set_remote_ru_v2_metrics(Some(&exec_details), &mut ru_v2, 13);
@@ -1977,11 +1986,10 @@ mod tests {
                 .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
             11
         );
-        assert_eq!(ru_v2.get_size_discount_percent(), 50);
     }
 
     #[test]
-    fn test_collect_legacy_remote_ru_v2_keeps_discount_signal_zero() {
+    fn test_collect_legacy_remote_scan_statistics_has_no_remote_subset() {
         let mut exec_details = ExecDetailsV2::default();
         exec_details
             .mut_scan_detail_v2()
@@ -1994,10 +2002,8 @@ mod tests {
         collect_remote_scan_statistics(Some(&exec_details), &mut statistics);
         assert_eq!(statistics.processed_size, 50);
         assert_eq!(statistics.total_size, 101);
-
-        let mut ru_v2 = kvproto::kvrpcpb::Ruv2::default();
-        set_remote_ru_v2_metrics(Some(&exec_details), &mut ru_v2, 13);
-        assert_eq!(ru_v2.get_size_discount_percent(), 0);
+        assert_eq!(statistics.remote_processed_size, 0);
+        assert_eq!(statistics.remote_total_size, 0);
     }
 
     #[test]
