@@ -111,7 +111,7 @@ services:
 
   tikv-1:
     <<: *service-limits
-    image: ${NEXTGEN_TIKV_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
@@ -134,7 +134,7 @@ services:
 
   tikv-2:
     <<: *service-limits
-    image: ${NEXTGEN_TIKV_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
@@ -157,7 +157,7 @@ services:
 
   tikv-3:
     <<: *service-limits
-    image: ${NEXTGEN_TIKV_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
@@ -180,7 +180,7 @@ services:
 
   tikv-worker:
     <<: *service-limits
-    image: ${NEXTGEN_TIKV_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/config.toml --log-file /var/log/tikv-worker/tikv-worker.log"]
     environment: *common-env
@@ -200,7 +200,7 @@ services:
 
   copr-worker:
     <<: *service-limits
-    image: ${NEXTGEN_TIKV_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
     entrypoint: ["/bin/sh"]
     command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/config.toml --log-file /var/log/tikv-worker/copr-worker.log"]
     environment: *common-env

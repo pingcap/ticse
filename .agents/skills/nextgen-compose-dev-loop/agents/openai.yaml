@@ -1,4 +1,0 @@
-interface:
-  display_name: "NextGen Compose Dev Loop"
-  short_description: "Build and debug TiKV in compose"
-  default_prompt: "Use $nextgen-compose-dev-loop to build a local TiKV image, refresh the compose cluster, and debug failures."

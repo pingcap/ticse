@@ -13,10 +13,11 @@ docker compose up -d
 
 PD, all three TiKV stores, both TiKV worker containers, and both TiDB containers are limited to `4.0` CPUs and `8G` memory in `docker-compose.yml`.
 
-If the cluster is already running, recreate the affected containers so the runtime applies the new limits:
+If the cluster is already running, recreate it so the runtime applies the new limits. This preserves named volumes and works with Docker Compose and Podman Compose:
 
 ```bash
-docker compose up -d --force-recreate pd tikv-1 tikv-2 tikv-3 tikv-worker copr-worker tidb-system tidb-normal
+docker compose down
+docker compose up -d
 ```
 
 Docker Engine and cgroups-v2/rootful Podman apply these limits. Rootless Podman on cgroups-v1 accepts the compose file but logs that resource limits are ignored.
@@ -26,20 +27,22 @@ Docker Engine and cgroups-v2/rootful Podman apply these limits. Rootless Podman 
 From the repository root, build debug `tikv-server` and `tikv-worker` binaries and place them into a local image based on the release NextGen TiKV image:
 
 ```bash
-make docker-compose-tikv-image
+make build-compose-tikv-image
 ```
 
 By default this builds:
 
 ```text
-tikv:release-nextgen-202603-local
+tikv:compose-debug
 ```
 
 Run the compose cluster with that image:
 
 ```bash
 cd scripts/docker-compose
-NEXTGEN_TIKV_IMAGE=tikv:release-nextgen-202603-local docker compose up -d --force-recreate
+export TIKV_COMPOSE_IMAGE=tikv:compose-debug
+docker compose down
+docker compose up -d
 ```
 
 The local image replaces `/tikv-server` and `/tikv-worker`. It inherits the rest of the filesystem from `hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603`.
@@ -47,8 +50,8 @@ The local image replaces `/tikv-server` and `/tikv-worker`. It inherits the rest
 Useful overrides:
 
 ```bash
-NEXTGEN_TIKV_IMAGE=my-tikv:test make docker-compose-tikv-image
-NEXTGEN_TIKV_BASE_IMAGE=hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603 make docker-compose-tikv-image
+TIKV_COMPOSE_IMAGE=my-tikv:test make build-compose-tikv-image
+TIKV_COMPOSE_BASE_IMAGE=hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603 make build-compose-tikv-image
 ```
 
 ## Stop And Clean

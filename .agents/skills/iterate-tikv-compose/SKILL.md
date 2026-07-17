@@ -1,9 +1,9 @@
 ---
-name: nextgen-compose-dev-loop
+name: iterate-tikv-compose
 description: Edit-compile-debug workflow for this branch's local TiDB NextGen Docker Compose cluster. Use when changing TiKV or TiKV worker code and validating it with scripts/docker-compose, building the local debug TiKV image, refreshing tikv-1/tikv-2/tikv-3/tikv-worker/copr-worker containers, debugging failed compose startup, checking logs, or handling Podman Compose image-refresh issues.
 ---
 
-# NextGen Compose Dev Loop
+# TiKV Compose Iteration
 
 ## Scope
 
@@ -29,22 +29,22 @@ If `docker compose` is backed by rootless Podman, expect possible cgroups-v1 war
 Build debug `tikv-server` and `tikv-worker`, then place both into a local image based on `release-nextgen-202603`:
 
 ```bash
-export NEXTGEN_TIKV_IMAGE="${NEXTGEN_TIKV_IMAGE:-tikv:release-nextgen-202603-local}"
-make docker-compose-tikv-image
+export TIKV_COMPOSE_IMAGE="${TIKV_COMPOSE_IMAGE:-tikv:compose-debug}"
+make build-compose-tikv-image
 ```
 
 Use a custom tag when comparing multiple builds:
 
 ```bash
-export NEXTGEN_TIKV_IMAGE=tikv:nextgen-dev-$(git rev-parse --short HEAD)
-make docker-compose-tikv-image
+export TIKV_COMPOSE_IMAGE=tikv:compose-debug-$(git rev-parse --short HEAD)
+make build-compose-tikv-image
 ```
 
 Verify the image exists before touching the cluster:
 
 ```bash
-docker image inspect "$NEXTGEN_TIKV_IMAGE" --format '{{.Id}} {{.Created}}'
-docker run --rm --entrypoint /bin/sh "$NEXTGEN_TIKV_IMAGE" -ec '/tikv-server --version; /tikv-worker --help >/dev/null'
+docker image inspect "$TIKV_COMPOSE_IMAGE" --format '{{.Id}} {{.Created}}'
+docker run --rm --entrypoint /bin/sh "$TIKV_COMPOSE_IMAGE" -ec '/tikv-server --version; /tikv-worker --help >/dev/null'
 ```
 
 ## Refresh The Cluster
@@ -53,9 +53,9 @@ Prefer the reliable path when the user needs correctness over speed, when Podman
 
 ```bash
 cd scripts/docker-compose
-: "${NEXTGEN_TIKV_IMAGE:=tikv:release-nextgen-202603-local}"
+: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
 docker compose down
-NEXTGEN_TIKV_IMAGE="$NEXTGEN_TIKV_IMAGE" docker compose up -d
+TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d
 ```
 
 `docker compose down` preserves named volumes. Use `docker compose down -v` only when the user explicitly wants a clean PD/TiKV/MinIO state.
@@ -64,23 +64,23 @@ For a faster TiKV-only refresh on an already healthy cluster, avoid dependency r
 
 ```bash
 cd scripts/docker-compose
-: "${NEXTGEN_TIKV_IMAGE:=tikv:release-nextgen-202603-local}"
+: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
 docker compose stop tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
 docker compose rm -f tidb-normal tidb-system tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
-NEXTGEN_TIKV_IMAGE="$NEXTGEN_TIKV_IMAGE" docker compose up -d --no-deps tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
-NEXTGEN_TIKV_IMAGE="$NEXTGEN_TIKV_IMAGE" docker compose up -d --no-deps tidb-system tidb-normal
+TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d --no-deps tikv-1 tikv-2 tikv-3 tikv-worker copr-worker
+TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose up -d --no-deps tidb-system tidb-normal
 ```
 
 If PD or MinIO is not already running and healthy, use the reliable full `down` then `up -d` path instead of `--no-deps`.
 
 ## Confirm The New Image Is Running
 
-Always pass `NEXTGEN_TIKV_IMAGE` on compose commands that create or recreate TiKV-side containers. Then compare the running container image IDs with the target image:
+Always pass `TIKV_COMPOSE_IMAGE` on compose commands that create or recreate TiKV-side containers. Then compare the running container image IDs with the target image:
 
 ```bash
 cd scripts/docker-compose
-: "${NEXTGEN_TIKV_IMAGE:=tikv:release-nextgen-202603-local}"
-target=$(docker image inspect "$NEXTGEN_TIKV_IMAGE" --format '{{.Id}}')
+: "${TIKV_COMPOSE_IMAGE:=tikv:compose-debug}"
+target=$(docker image inspect "$TIKV_COMPOSE_IMAGE" --format '{{.Id}}')
 echo "target ${target}"
 for service in tikv-1 tikv-2 tikv-3 tikv-worker copr-worker; do
   cid=$(docker compose ps -q "$service")
@@ -163,7 +163,6 @@ Skip `make clippy` only when no Rust, Cargo, or workspace files were changed. Tr
 
 ## Invariants
 
-- Keep the compose stack non-TLS: PD endpoints and worker URLs must stay `http://...`.
-- Keep `NEXTGEN_TIKV_IMAGE` set consistently across build, recreate, and verification commands.
+- Keep `TIKV_COMPOSE_IMAGE` set consistently across build, recreate, and verification commands.
 - Do not use `docker compose down -v` as a debugging shortcut unless volume loss is intended.
 - Do not discard user changes while debugging a failed build or compose run.
