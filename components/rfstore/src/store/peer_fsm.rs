@@ -391,6 +391,13 @@ impl PeerFsm {
 
     fn set_cold_state(&mut self, state: ColdPeerState, reason: &'static str) -> bool {
         let previous_state = self.peer.cold_state();
+        if previous_state != ColdPeerState::Cold
+            && state == ColdPeerState::Cold
+            && self.peer.is_leader()
+        {
+            // Propagate the final commit index before stopping Raft heartbeats.
+            self.peer.ping();
+        }
         self.peer.set_cold_state(state, reason);
         if state != ColdPeerState::Cold {
             self.cold_campaign_task = None;

@@ -551,9 +551,6 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
-    #[online_config(skip)]
-    pub cold_region: ColdRegionConfig,
-
     pub peer_idle_duration: ReadableDuration,
 
     /// Discount factor for IA kv size when folding it into approximate kv size.
@@ -574,6 +571,9 @@ pub struct Config {
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    #[online_config(skip)]
+    pub cold_region: ColdRegionConfig,
 
     #[online_config(submodule)]
     pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,

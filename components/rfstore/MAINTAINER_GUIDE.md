@@ -245,6 +245,9 @@ Idle and cold peer criteria.
   split-check revalidates the shard before entering `Cold`. Surrounding base-tick
   and maintenance tasks continue to run, and explicit request- or
   recovery-driven campaigns remain separate from this timeout suppression.
+- A leader sends one final Raft heartbeat when it enters `Cold`. This propagates
+  its latest commit index before periodic heartbeats stop, so a follower that
+  already has the log entry cannot remain `TempRegular` waiting to apply it.
 - Cold peers stay in `peers` for routing and local metadata lookup, but they are
   removed from the main worker's active segment-tick set. A separate cold
   region ticker registers all cold peers and sweeps them over

@@ -1792,6 +1792,40 @@ impl<'a> StoreMsgHandler<'a> {
                 self.store.stopped = true;
             }
             #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::QueryColdPeerStates {
+                region_ids,
+                callback,
+            } => {
+                let mut snapshot = ColdPeerStateSnapshot::default();
+                for peer_state in self.ctx.peers.iter().flat_map(|peers| peers.values()) {
+                    let peer_fsm = peer_state.peer_fsm.lock().unwrap();
+                    if !region_ids.contains(&peer_fsm.region_id()) {
+                        continue;
+                    }
+                    snapshot.peer_count += 1;
+                    let state = match peer_fsm.peer.cold_state() {
+                        ColdPeerState::Cold => {
+                            snapshot.cold_count += 1;
+                            continue;
+                        }
+                        ColdPeerState::Regular => {
+                            snapshot.regular_count += 1;
+                            ColdPeerStateKind::Regular
+                        }
+                        ColdPeerState::TempRegular => {
+                            snapshot.temp_regular_count += 1;
+                            ColdPeerStateKind::TempRegular
+                        }
+                    };
+                    snapshot.non_cold_peers.push(NonColdPeerState {
+                        region_id: peer_fsm.region_id(),
+                        peer_id: peer_fsm.peer_id(),
+                        state,
+                    });
+                }
+                callback(snapshot);
+            }
+            #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
                 self.on_pd_heartbeat_tick();
             }

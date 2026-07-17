@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#[cfg(any(test, feature = "testexport"))]
+use std::collections::HashSet;
 use std::{
     collections::VecDeque,
     fmt,
@@ -327,7 +329,48 @@ pub enum StoreMsg {
     },
     Stop,
     #[cfg(any(test, feature = "testexport"))]
+    QueryColdPeerStates {
+        region_ids: Arc<HashSet<u64>>,
+        callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
+    },
+    #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
+}
+
+/// Observable non-Cold states exposed only to tests.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColdPeerStateKind {
+    Regular,
+    TempRegular,
+}
+
+/// Identifies a tracked peer that is not currently Cold.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonColdPeerState {
+    /// Region containing the peer.
+    pub region_id: u64,
+    /// Peer ID local to the region.
+    pub peer_id: u64,
+    /// Current non-Cold scheduling state.
+    pub state: ColdPeerStateKind,
+}
+
+/// Aggregate Cold state for the tracked peers on one store.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Debug, Default)]
+pub struct ColdPeerStateSnapshot {
+    /// Number of tracked peers found on the store.
+    pub peer_count: usize,
+    /// Number of tracked peers in Cold.
+    pub cold_count: usize,
+    /// Number of tracked peers in Regular.
+    pub regular_count: usize,
+    /// Number of tracked peers in TempRegular.
+    pub temp_regular_count: usize,
+    /// Details for Regular and TempRegular peers.
+    pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
 impl fmt::Debug for StoreMsg {

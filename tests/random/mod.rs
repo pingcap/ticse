@@ -4,6 +4,7 @@
 mod sql_util;
 mod test_all;
 mod test_cdc;
+mod test_cold_region;
 mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
