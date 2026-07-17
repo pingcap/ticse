@@ -24,11 +24,19 @@ pub struct CpuThrottleSettings {
     pub low_priority_dag_global_ratio: f64,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
+    /// Token refill cadence. This controls how frequently new CPU budget
+    /// becomes available, independently of bucket capacity.
     pub refill_interval: ReadableDuration,
+    /// Maximum duration of CPU tokens retained by a bucket. The 100ms default
+    /// preserves the effective bucket capacity from before refill cadence and
+    /// capacity were decoupled; increasing it permits proportionally larger
+    /// bursts.
     pub burst_window: ReadableDuration,
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,
+    /// Enable proportional burst-share enforcement in the legacy throttle
+    /// path. This is independent of keyspace fairness in the read pool.
     pub enable_fair_allocation: bool,
     pub fair_allocation_threshold: f64,
     pub enable_burst: bool,

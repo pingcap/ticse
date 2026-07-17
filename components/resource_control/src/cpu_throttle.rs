@@ -458,8 +458,10 @@ impl BurstUsageTracker {
         }
         let mut global = self.global_window.lock().unwrap();
         // A request can sample its window ID, get descheduled, and acquire the
-        // lock after another request has advanced the tracker. Charge it to
-        // the newer window instead of moving the shared state backwards.
+        // lock after another request has advanced the tracker. Returning and
+        // charging the effective (newer) window fixes the race where a stale
+        // request could reset current usage or later release tokens from the
+        // wrong window.
         let effective_window_id = window_id
             .max(self.current_window_id())
             .max(global.window_id);
@@ -632,6 +634,11 @@ impl CpuTokenBucket {
             });
     }
 
+    /// Clear fair-gate debt after a dry-run sample.
+    ///
+    /// Production admission never resets a bucket this way. The manager only
+    /// calls it from `reset_fair_global_cpu_after_dry_run` after the fair gate
+    /// has explicitly registered its dry-run reset hook.
     fn reset_to_capacity(&self) {
         let now_ms = self.elapsed_since_start_ms();
         let interval_ms = self.refill_interval.as_millis().max(1) as u64;
@@ -692,6 +699,10 @@ impl CpuTokenBucket {
             }
 
             let intervals = elapsed_ms / interval_ms;
+            // Advance by complete intervals instead of storing `now_ms`.
+            // Keeping `elapsed_ms % interval_ms` as remainder makes the next
+            // refill occur at the original boundary; discarding it would push
+            // every later refill back and accumulate timestamp drift.
             let new_last_ms = last_ms.saturating_add(interval_ms.saturating_mul(intervals));
             if self
                 .last_refill_elapsed_ms
@@ -1859,8 +1870,12 @@ impl CpuThrottleManager {
         }
     }
 
-    /// Calculate a keyspace's share of the burst budget for one refill
-    /// interval.
+    /// Calculate a keyspace's share of the legacy throttle burst budget for
+    /// one refill interval.
+    ///
+    /// This is used only when the legacy `enable_fair_allocation` guard is
+    /// enabled. It is unrelated to read-pool keyspace fairness, whose fair
+    /// queue and global admission controller perform dispatch-time fairness.
     ///
     /// # Arguments
     /// * `keyspace_id` - Keyspace ID
@@ -3515,8 +3530,8 @@ mod tests {
     const REFILL_INTERVAL_MATRIX_MS: [u64; 6] = [100, 50, 20, 10, 5, 1];
 
     /// Preserve the explicit 100ms interval used by the fixed microsecond
-    /// quotas in legacy behavior tests. Production defaults are asserted in
-    /// `cpu_config::tests::test_config_default`.
+    /// quotas in legacy behavior tests. Production defaults and their capacity
+    /// compatibility are covered separately below.
     fn test_cpu_throttle_config() -> CpuThrottleConfig {
         let mut config = CpuThrottleConfig::default();
         config.refill_interval_ms = 100;
@@ -3770,6 +3785,22 @@ mod tests {
             refill_rate_to_capacity(u64::MAX - 1, 1, BURST_WINDOW_MS),
             u64::MAX
         );
+    }
+
+    #[test]
+    fn test_default_burst_window_preserves_pre_decoupling_capacity() {
+        let config = CpuThrottleConfig::default();
+        assert_eq!(config.refill_interval_ms, 10);
+        assert_eq!(config.burst_window_ms, 100);
+
+        // One CPU core contributes 10ms of tokens per default refill. The
+        // 100ms burst window retains 100ms of tokens, matching the bucket
+        // capacity before refill cadence and capacity were decoupled.
+        let refill_rate_us = config.refill_interval_ms * 1_000;
+        let manager =
+            CpuThrottleManager::new(config, refill_rate_us, std::collections::HashMap::new());
+        assert_eq!(manager.global_bucket.current_refill_rate(), 10_000);
+        assert_eq!(manager.global_capacity(), 100_000);
     }
 
     #[test]
@@ -5540,9 +5571,12 @@ mod tests {
             Some(new_window)
         );
         assert_eq!(tracker.global_window.lock().unwrap().used_us, 200);
+        tracker.release_global(old_window, 100);
+        assert_eq!(tracker.global_window.lock().unwrap().used_us, 200);
 
         tracker.add_usage_in_window(1, new_window, 100);
         tracker.add_usage_in_window(1, old_window, 50);
+        assert_eq!(tracker.usage_in_window(1, old_window), 0);
         assert_eq!(tracker.usage_in_window(1, new_window), 100);
     }
 

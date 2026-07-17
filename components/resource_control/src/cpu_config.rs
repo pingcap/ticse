@@ -54,6 +54,8 @@ pub struct CpuThrottleConfig {
     pub refill_interval_ms: u64,
 
     /// Maximum duration of CPU tokens retained by a bucket, in milliseconds.
+    /// The 100ms default preserves the pre-decoupling default bucket capacity;
+    /// a larger value allows a proportionally larger short-term burst.
     pub burst_window_ms: u64,
 
     /// Enable dynamic refill rate adjustment based on CPU watermarks
@@ -67,13 +69,14 @@ pub struct CpuThrottleConfig {
     /// When CPU usage falls below this threshold, refill rate will be restored
     pub low_watermark: f64,
 
-    /// Enable fair allocation mechanism
-    /// When enabled and global CPU exceeds fair_allocation_threshold,
-    /// remaining CPU will be allocated proportionally based on keyspace quotas
+    /// Enable the legacy throttle path's proportional burst-share guard.
+    /// This is separate from keyspace fairness in the read pool. When enabled
+    /// and global CPU exceeds `fair_allocation_threshold`, the per-interval
+    /// burst budget is allocated proportionally based on keyspace quotas.
     pub enable_fair_allocation: bool,
 
-    /// Fair allocation threshold (0.0 - 1.0)
-    /// Fair allocation kicks in when global CPU usage exceeds this threshold
+    /// Legacy burst fair-allocation threshold (0.0 - 1.0).
+    /// Fair allocation kicks in when global CPU usage exceeds this threshold.
     pub fair_allocation_threshold: f64,
 
     /// Enable burst capability

@@ -471,6 +471,7 @@ burst-window = "100ms"
 enable-dynamic-adjustment = true
 high-watermark = 0.8
 low-watermark = 0.5
+# Legacy admission burst-share guard; separate from read-pool keyspace fairness.
 enable-fair-allocation = true
 fair-allocation-threshold = 0.7
 enable-burst = true
@@ -490,6 +491,15 @@ configured in millicores and converted to microseconds per refill interval.
 Burst allocations from the global bucket remain capped by the per-interval
 refill budget, so a larger burst capacity does not increase the long-term CPU
 rate.
+
+The `100ms` burst-window default is a compatibility choice rather than a claim
+that it is optimal for every workload. Before capacity and refill cadence were
+decoupled, the default `100ms` refill budget was also the bucket capacity, so
+retaining a `100ms` capacity window avoids silently increasing burst allowance.
+For the same CPU rate, `300ms` or `500ms` would cache three or five times as many
+tokens and permit correspondingly larger short-term bursts. Such values remain
+configurable, but should be selected with workload-specific CPU-cap and tail
+latency validation rather than used as a larger fleet-wide default.
 
 Upgrade compatibility notes:
 
