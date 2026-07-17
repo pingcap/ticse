@@ -489,6 +489,16 @@ It registers subscribers for read and transfer leader tasks.
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
+- CPU throttling separates burst capacity (`burst-window`) from refill cadence
+  (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
+  legacy request admission, and runtime token allocation retry at the exact
+  absolute deadline of the bucket that blocked them.
+- The `100ms` burst-window default preserves the effective bucket capacity from
+  before this separation. Raising it to `300ms` or `500ms` would allow three or
+  five times as many cached tokens and therefore requires explicit burst/cap
+  validation instead of being treated as a refill-cadence optimization.
+- `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
+  read-pool keyspace fairness switch.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.

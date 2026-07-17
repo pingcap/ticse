@@ -59,8 +59,6 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-const FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-const FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
 const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
@@ -314,7 +312,6 @@ impl FairCpuPermit for FairGlobalCpuPermit {
 pub struct FairGlobalCpuAdmissionController {
     manager: Arc<CpuThrottleManager>,
     read_limiter: ReadLimiter,
-    retry_interval: Duration,
 }
 
 impl FairGlobalCpuAdmissionController {
@@ -322,13 +319,9 @@ impl FairGlobalCpuAdmissionController {
     /// CPU token manager.
     pub fn new(manager: Arc<CpuThrottleManager>, read_limiter: ReadLimiter) -> Self {
         manager.register_fair_global_cpu_gate();
-        let max_retry_interval = Duration::from_millis(manager.refill_interval_ms().max(1))
-            .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
-        let retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
         Self {
             manager,
             read_limiter,
-            retry_interval,
         }
     }
 }
@@ -337,17 +330,17 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
     fn precheck(&self) -> FairQueueAdmissionResult {
         // Refill and publish the bucket state even in dry-run mode, but never
         // block queue admission there.
-        let has_positive_tokens = self.manager.has_positive_fair_global_cpu_dispatch_tokens();
-        if has_positive_tokens || self.read_limiter.is_dry_run() {
+        let Some(retry_at) = self.manager.fair_global_cpu_dispatch_retry_at() else {
+            return FairQueueAdmissionResult::Ready;
+        };
+        if self.read_limiter.is_dry_run() {
             return FairQueueAdmissionResult::Ready;
         }
         // TODO(#5480): add fair-gate observability before enabling this path in
         // production. The fair path should expose admit/pending counters and a
         // per-keyspace token-wait histogram instead of logging expected global
         // bucket waits.
-        FairQueueAdmissionResult::Pending {
-            retry_at: StdInstant::now() + self.retry_interval,
-        }
+        FairQueueAdmissionResult::Pending { retry_at }
     }
 
     fn admit(&self, _keyspace_id: u32, _task_type: u8, deadline: StdInstant) -> FairAdmitOutcome {
