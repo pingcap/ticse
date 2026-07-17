@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use crossbeam::atomic::AtomicCell;
@@ -40,7 +40,7 @@ use tokio::sync::Semaphore;
 use txn_types::{Key, LockType, OldValue, TimeStamp};
 
 use crate::{
-    channel::CdcEvent,
+    channel::{CdcEvent, SendError},
     delegate::{
         post_init_downstream, Delegate, DownstreamId, DownstreamState, MiniLock, ObservedRange,
     },
@@ -89,6 +89,7 @@ pub(crate) struct Initializer {
 
     pub(crate) max_scan_batch_bytes: usize,
     pub(crate) max_scan_batch_size: usize,
+    pub(crate) incremental_scan_timeout: Duration,
 
     #[allow(dead_code)]
     pub(crate) ts_filter_ratio: f64,
@@ -117,6 +118,7 @@ impl Initializer {
                 "conn_id" => ?self.conn_id);
             return Err(Error::Other(box_err!("scan canceled")));
         }
+        let deadline = self.new_incremental_scan_deadline();
 
         // To avoid holding too many snapshots and holding them too long,
         // we need to acquire scan concurrency permit before taking snapshot.
@@ -164,16 +166,20 @@ impl Initializer {
         }
 
         match fut.await {
-            Ok(resp) => self.on_change_cmd_response(resp).await,
+            Ok(resp) => self.on_change_cmd_response(resp, deadline).await,
             Err(e) => Err(Error::Other(box_err!(e))),
         }
     }
 
-    pub(crate) async fn on_change_cmd_response(&mut self, mut resp: ReadResponse) -> Result<()> {
+    pub(crate) async fn on_change_cmd_response(
+        &mut self,
+        mut resp: ReadResponse,
+        deadline: StdInstant,
+    ) -> Result<()> {
         if let Some(region_snapshot) = resp.snapshot {
             let region = region_snapshot.region.as_deref().unwrap().clone();
             assert_eq!(self.region_id, region.get_id());
-            self.async_incremental_scan(region_snapshot, region)
+            self.async_incremental_scan(region_snapshot, region, deadline)
                 .await
                 .map(|_| ())
         } else {
@@ -191,6 +197,7 @@ impl Initializer {
         &mut self,
         snap: RegionSnapshot,
         region: Region,
+        deadline: StdInstant,
     ) -> Result<ScanStat> {
         CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
         defer!(CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec());
@@ -210,6 +217,7 @@ impl Initializer {
             Err(box_err!("scan canceled"))
         };
 
+        self.check_incremental_scan_deadline(deadline)?;
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
@@ -260,6 +268,9 @@ impl Initializer {
             }
             self.finish_scan_locks(region, locks);
         };
+        if self.downstream_state.load() == DownstreamState::Stopped {
+            return on_cancel();
+        }
         let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
 
         let upper_boundary = if end_key.as_encoded().is_empty() {
@@ -309,8 +320,10 @@ impl Initializer {
                     "region_id" => region_id, "conn_id" => ?self.conn_id,
                 );
             }
-            // When downstream_state is Stopped, it means the corresponding
-            // delegate is stopped. The initialization can be safely canceled.
+            // The deadline is checked between scan batches. This bounds how
+            // long a snapshot can continue opening local files without
+            // requiring a separate timeout task to be scheduled.
+            self.check_incremental_scan_deadline(deadline)?;
             if self.downstream_state.load() == DownstreamState::Stopped {
                 return on_cancel();
             }
@@ -495,6 +508,25 @@ impl Initializer {
         }
     }
 
+    fn check_incremental_scan_deadline(&self, deadline: StdInstant) -> Result<()> {
+        if StdInstant::now() < deadline {
+            return Ok(());
+        }
+
+        warn!("cdc incremental scan timed out";
+            "timeout" => ?self.incremental_scan_timeout,
+            "downstream_id" => ?self.downstream_id,
+            "request_id" => ?self.request_id,
+            "region_id" => self.region_id,
+            "conn_id" => ?self.conn_id);
+        self.scan_truncated.store(true, Ordering::Release);
+        Err(Error::Sink(SendError::Congested))
+    }
+
+    fn new_incremental_scan_deadline(&self) -> StdInstant {
+        StdInstant::now() + self.incremental_scan_timeout
+    }
+
     fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
         if self.ts_filter_ratio < f64::EPSILON {
             return false;
@@ -656,12 +688,34 @@ mod tests {
             fetch_speed_limiter: Limiter::new(fetch_limit as _),
             max_scan_batch_bytes: 1024 * 1024,
             max_scan_batch_size: 1024,
+            incremental_scan_timeout: Duration::from_secs(30 * 60) * 2 / 3,
 
             ts_filter_ratio: 1.0, // always enable it.
             filter_loop,
         };
 
         (receiver_worker, pool, initializer, rx, drain)
+    }
+
+    #[test]
+    fn test_incremental_scan_deadline_returns_congested() {
+        let (mut worker, _pool, initializer, _rx, _drain) = mock_initializer(
+            usize::MAX,
+            usize::MAX,
+            1,
+            None,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+        );
+        let deadline = StdInstant::now() - Duration::from_millis(1);
+
+        let err = initializer
+            .check_incremental_scan_deadline(deadline)
+            .unwrap_err();
+
+        assert!(matches!(err, Error::Sink(SendError::Congested)));
+        assert!(initializer.scan_truncated.load(Ordering::Acquire));
+        worker.stop();
     }
 
     #[test]
@@ -727,14 +781,18 @@ mod tests {
             }
         });
 
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone())).unwrap();
+        let deadline = initializer.new_incremental_scan_deadline();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+            .unwrap();
         check_result();
 
         initializer.build_resolver.store(false, Ordering::Release);
         initializer
             .downstream_state
             .store(DownstreamState::Initializing);
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone())).unwrap();
+        let deadline = initializer.new_incremental_scan_deadline();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+            .unwrap();
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(t) => panic!("unexpected task {} received", t),
             Err(RecvTimeoutError::Timeout) => (),
@@ -743,14 +801,17 @@ mod tests {
 
         // Test cancellation.
         initializer.downstream_state.store(DownstreamState::Stopped);
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone())).unwrap_err();
+        let deadline = initializer.new_incremental_scan_deadline();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+            .unwrap_err();
 
         // Disconnect sink by dropping runtime (it also drops drain).
         initializer
             .downstream_state
             .store(DownstreamState::Initializing);
         drop(pool);
-        block_on(initializer.async_incremental_scan(snap, region)).unwrap_err();
+        let deadline = initializer.new_incremental_scan_deadline();
+        block_on(initializer.async_incremental_scan(snap, region, deadline)).unwrap_err();
 
         worker.stop();
     }
@@ -778,9 +839,10 @@ mod tests {
             ChangeDataRequestKvApi::TiDb,
             filter_loop,
         );
+        let deadline = initializer.new_incremental_scan_deadline();
         let th = pool.spawn(async move {
             initializer
-                .async_incremental_scan(snap, Region::default())
+                .async_incremental_scan(snap, Region::default(), deadline)
                 .await
                 .unwrap();
         });
@@ -870,9 +932,10 @@ mod tests {
                 let mut drain = drain.drain();
 
                 let snap = engine.snapshot(Default::default()).unwrap();
+                let deadline = initializer.new_incremental_scan_deadline();
                 let th = pool.spawn(async move {
                     initializer
-                        .async_incremental_scan(snap, Region::default())
+                        .async_incremental_scan(snap, Region::default(), deadline)
                         .await
                         .unwrap();
                 });
@@ -1039,12 +1102,13 @@ mod tests {
 
         initializer.observed_range = ObservedRange::new(km, kz).unwrap();
         initializer.checkpoint_ts = 150.into();
+        let deadline = initializer.new_incremental_scan_deadline();
 
         let th = pool.spawn(async move {
             let snap = engine.snapshot(Default::default()).unwrap();
             let region = Region::default();
             let scan_stat = initializer
-                .async_incremental_scan(snap, region)
+                .async_incremental_scan(snap, region, deadline)
                 .await
                 .unwrap();
             // FIXME: update ScanStat to fix kvengine better.
