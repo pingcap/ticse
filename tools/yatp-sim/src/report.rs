@@ -77,8 +77,8 @@ mod tests {
         config::SimulatorConfig,
         metrics::{
             DistributionReport, HistogramBucketReport, KeyspaceDescriptor, KeyspaceMetricsReport,
-            MetricsWindow, ReportPhase, RunSummary, TaskDescriptor, TaskMetricsReport,
-            WorkloadPhaseReport,
+            MetricsWindow, ReportPhase, RunSummary, SlowPollReport, SlowTaskReport, TaskDescriptor,
+            TaskMetricsReport, WorkloadPhaseReport,
         },
     };
 
@@ -105,6 +105,7 @@ arrival-mode = "closed-loop"
 concurrency = 1
 task-cpu-us = 10
 slice-cpu-us = 5
+slow-threshold = "1ms"
 "#,
         )
         .unwrap()
@@ -148,7 +149,11 @@ slice-cpu-us = 5
             throughput_qps: 2.0,
             task_latency_seconds: distribution(),
             task_poll_cpu_seconds: 0.5,
+            task_poll_wall_seconds: 0.6,
             task_poll_cpu_cores: 0.5,
+            task_poll_wall_cores: 0.6,
+            task_slice_wait_seconds: distribution(),
+            task_slice_waits: distribution(),
         };
         let keyspace = KeyspaceMetricsReport {
             keyspace_id: 1,
@@ -169,7 +174,7 @@ slice-cpu-us = 5
             task_poll_wall_cores: 0.6,
             accounted_seconds: None,
             accounted_service_share: None,
-            fair_queue_length: None,
+            fair_queue_length: Some(distribution()),
             fair_queue_task_slice_waits: None,
             fair_queue_task_slice_wait_seconds: None,
         };
@@ -178,6 +183,8 @@ slice-cpu-us = 5
             start_seconds: 0.0,
             end_seconds: 1.0,
             duration_seconds: 1.0,
+            total_cpu_seconds: 0.75,
+            total_cpu_cores: 0.75,
             keyspaces: vec![keyspace],
             tasks: vec![task],
         };
@@ -200,6 +207,59 @@ slice-cpu-us = 5
                 task_name: "read".to_owned(),
             }],
             windows: vec![measurement.clone()],
+            slow_tasks: vec![SlowTaskReport {
+                task_id: 7,
+                runtime_id: 0,
+                offer_sequence: 3,
+                submitted_at_seconds: 0.1,
+                completed_at_seconds: 0.135,
+                latency_seconds: 0.035,
+                slow_threshold_seconds: 0.001,
+                polls: vec![
+                    SlowPollReport {
+                        poll_index: 1,
+                        dispatch_index: 1,
+                        immediate_repoll: false,
+                        interval_start_seconds: 0.1,
+                        poll_start_seconds: 0.105,
+                        poll_end_seconds: 0.115,
+                        wait_seconds: 0.005,
+                        queue_wait_seconds: 0.004,
+                        other_wait_seconds: 0.001,
+                        poll_wall_seconds: 0.01,
+                        poll_cpu_seconds: 0.008,
+                        fair_queue_waited_task_slices: Some(2),
+                    },
+                    SlowPollReport {
+                        poll_index: 2,
+                        dispatch_index: 1,
+                        immediate_repoll: true,
+                        interval_start_seconds: 0.115,
+                        poll_start_seconds: 0.1155,
+                        poll_end_seconds: 0.12,
+                        wait_seconds: 0.0005,
+                        queue_wait_seconds: 0.0,
+                        other_wait_seconds: 0.0005,
+                        poll_wall_seconds: 0.0045,
+                        poll_cpu_seconds: 0.004,
+                        fair_queue_waited_task_slices: None,
+                    },
+                    SlowPollReport {
+                        poll_index: 3,
+                        dispatch_index: 2,
+                        immediate_repoll: false,
+                        interval_start_seconds: 0.12,
+                        poll_start_seconds: 0.125,
+                        poll_end_seconds: 0.135,
+                        wait_seconds: 0.005,
+                        queue_wait_seconds: 0.004,
+                        other_wait_seconds: 0.001,
+                        poll_wall_seconds: 0.01,
+                        poll_cpu_seconds: 0.009,
+                        fair_queue_waited_task_slices: Some(1),
+                    },
+                ],
+            }],
             summary: RunSummary {
                 warmup: None,
                 measurement: measurement.clone(),
@@ -208,6 +268,8 @@ slice-cpu-us = 5
                     start_seconds: 1.0,
                     end_seconds: 1.1,
                     duration_seconds: 0.1,
+                    total_cpu_seconds: 0.05,
+                    total_cpu_cores: 0.5,
                     keyspaces: measurement.keyspaces.clone(),
                     tasks: measurement.tasks.clone(),
                 }),
@@ -253,6 +315,11 @@ slice-cpu-us = 5
 
         let embedded: Value = serde_json::from_str(embedded_report_json(&html)).unwrap();
         assert_eq!(embedded, serde_json::to_value(report).unwrap());
+        assert_eq!(embedded["schema_version"], 1);
+        assert_eq!(
+            embedded["slow_tasks"][0]["polls"].as_array().unwrap().len(),
+            3
+        );
     }
 
     #[test]
@@ -282,6 +349,8 @@ slice-cpu-us = 5
             "configuration-details",
             "workload-summary",
             "workload-phase-summary",
+            "slow-tasks",
+            "slow-task-list",
             "windows",
             "window-details",
             "task-latency-avg-chart",
@@ -289,8 +358,8 @@ slice-cpu-us = 5
             "slice-wait-p99-chart",
             "qps-chart",
             "cpu-chart",
-            "fair-queue-length-chart",
-            "fair-queue-task-slice-waits-chart",
+            "task-slice-waits-chart",
+            "keyspace-queue-length-chart",
         ] {
             assert!(
                 REPORT_TEMPLATE.contains(&format!("id=\"{section}\"")),
@@ -299,13 +368,13 @@ slice-cpu-us = 5
         }
         let mut previous_title_position = 0;
         for title in [
-            "Task latency avg by task runtime",
-            "Task latency p99 by task runtime",
-            "Task-slice wait p99 by keyspace",
-            "Task QPS by task runtime",
-            "Task CPU consume by keyspace",
-            "Keyspace Fair Queue Length",
-            "Keyspace Fair Queue Task Slice Waits",
+            "Task latency avg",
+            "Task latency p99",
+            "Task-slice wait p99",
+            "Task QPS",
+            "CPU consume",
+            "Fair-queue task-slice waits p99",
+            "Keyspace queue length p99",
         ] {
             let marker = format!("<h3>{title}</h3>");
             let position = REPORT_TEMPLATE
@@ -321,10 +390,21 @@ slice-cpu-us = 5
         assert!(!REPORT_TEMPLATE.contains("<details id=\"configuration-details\" open"));
         assert!(REPORT_TEMPLATE.contains("<details id=\"window-details\">"));
         assert!(!REPORT_TEMPLATE.contains("<details id=\"window-details\" open"));
+        assert!(REPORT_TEMPLATE.contains("<h2 id=\"slow-task-title\">Slow tasks</h2>"));
+        assert!(!REPORT_TEMPLATE.contains("slow-tasks-details"));
+        assert!(
+            REPORT_TEMPLATE.find("<section id=\"slow-tasks\">").unwrap()
+                > REPORT_TEMPLATE.find("<section id=\"windows\">").unwrap(),
+            "slow tasks should follow the interval charts"
+        );
         for interactive_marker in [
             "tooltip.className = \"chart-tooltip hidden\"",
             "addEventListener(\"pointermove\"",
             "classList.toggle(\"is-disabled\"",
+            "item.title = \"Click to isolate this series; Shift-click to toggle it\"",
+            "if (event.shiftKey)",
+            "hiddenSeries.delete(entry.id)",
+            "hiddenSeries.add(entry.id)",
             "const isOnlyVisibleSeries =",
             "hiddenSeries.clear()",
             "candidate.id !== entry.id",
@@ -342,10 +422,9 @@ slice-cpu-us = 5
             "function taskRuntimeSeries(labels, metricName, value)",
             "function keyspaceSeries(labels, metricName, value)",
             "const series = options.series",
-            "const cpuSeries = keyspaceSeries(",
+            "const cpuSeries = [",
             "id: \"total:cpu\"",
-            "label: \"total\"",
-            "validValues.length ? sum(validValues, (value) => value) : null",
+            "value: (window) => window.total_cpu_cores",
             "const xDisplay = timeDisplayUnit(totalDurationSeconds)",
             "const paddedMaxY = rawMaxY > 0 ? rawMaxY * 1.08 : 0",
             "timeDisplayUnit(paddedMaxY)",
@@ -360,6 +439,8 @@ slice-cpu-us = 5
                 "missing chart implementation marker {chart_marker}"
             );
         }
+        assert!(REPORT_TEMPLATE.contains("row.fair_queue_length"));
+        assert!(!REPORT_TEMPLATE.contains("row.task_queue_length"));
         assert!(REPORT_TEMPLATE.contains("grid-template-columns: minmax(0, 1fr)"));
         assert!(REPORT_TEMPLATE.contains("min-height: 210px"));
         assert!(REPORT_TEMPLATE.contains("const height = 215;"));
@@ -380,6 +461,152 @@ slice-cpu-us = 5
                 "missing workload summary implementation marker {summary_marker}"
             );
         }
+        for slow_task_marker in [
+            "const slowTasks = Array.isArray(report.slow_tasks)",
+            "const NANOSECONDS_PER_SECOND = 1000000000;",
+            "const MIN_SLOW_POLL_WIDTH_PX = 72;",
+            "const MAX_SLOW_BREAKDOWN_PHASE_RATIO = 6;",
+            "const MAX_SLOW_BREAKDOWN_INNER_RATIO = 10;",
+            "function clampSlowBreakdownPhaseWeights(firstSeconds, secondSeconds)",
+            "function smallerSlowBreakdownPartWithoutLabel(parts)",
+            "function initializeSlowTasks()",
+            "function renderSlowTasks()",
+            "function groupSlowTasksByWorkload()",
+            "function renderSlowTaskCard(container, task, taskIndex, workload)",
+            "function renderSlowTaskTimeline(body, task, taskIndex, workload, polls)",
+            "function renderSlowTaskOverview(body, task, polls)",
+            "function renderSlowPollSelection(selection, poll)",
+            "function renderSlowPollDetail(detail, poll)",
+            "function formatSignificantNumber(value, significantDigits = 4)",
+            "function formatTimelineDuration(seconds)",
+            "const card = document.createElement(\"details\");",
+            "const header = document.createElement(\"summary\");",
+            "card.addEventListener(\"toggle\", () => {",
+            "ensureTimelineRendered();",
+            "button.className = \"slow-poll-button\";",
+            "button.setAttribute(\"aria-expanded\", \"false\");",
+            "button.addEventListener(\"click\", () => {",
+            "button.classList.add(\"is-selected\");",
+            "selection.hidden = false;",
+            "track.style.minWidth = `${polls.length * MIN_SLOW_POLL_WIDTH_PX}px`;",
+            "setTimelineFlex(button, pollSpan);",
+            "nonNegativeSeconds(seconds) * NANOSECONDS_PER_SECOND",
+            "slow-poll-block",
+            "Timeline example",
+            "poll-block-example",
+            "Poll block: Wait before poll | Actual poll wall",
+            "waitPart.className = \"slow-poll-overview-part wait\";",
+            "setTimelineFlex(waitPart, waitSeconds);",
+            "pollPart.className = \"slow-poll-overview-part poll\";",
+            "setTimelineFlex(pollPart, pollWallSeconds);",
+            "slow-breakdown-track",
+            "slow-breakdown-phase",
+            "slow-breakdown-phase-segments",
+            "is-label-hidden",
+            "displaySeconds = layoutSeconds",
+            "slow-breakdown-segment-annotation",
+            "slow-queue-wait",
+            "slow-other-wait",
+            "slow-poll-cpu",
+            "slow-poll-non-cpu",
+            "Queue wait",
+            "Other wait",
+            "Poll CPU",
+            "Non-CPU wall",
+            "duration composition",
+            "slice waits",
+            "N/A slice waits",
+            "const rawCpuSeconds = nonNegativeSeconds(poll.poll_cpu_seconds);",
+            "const cpuLayoutSeconds = Math.min(",
+            "annotation: cpuLayoutCapped ? \"layout capped\" : null",
+            "selection.setAttribute(\"aria-live\", \"polite\");",
+            "Task overview",
+            "Task start",
+            "slow-task-group",
+            "slow-task-group-header",
+            "slow-task-group-body",
+            "slow-task-group-title",
+            "group.tasks.sort((left, right)",
+            "let groupTasksRendered = false;",
+            "if (!group.open || groupTasksRendered) return;",
+            "[runtime.keyspace_name, runtime.task_name]",
+            "${tasks.length} slow ${tasks.length === 1 ? \"task\" : \"tasks\"}",
+            "`[${workload}] start ${formatPreciseDuration(task.submitted_at_seconds)} · duration ${formatPreciseDuration(task.latency_seconds)} · ${polls.length}",
+            "Task duration / latency",
+            "Total wait",
+            "Total queue wait",
+            "Total other wait",
+            "Total poll wall",
+            "Total poll CPU",
+            "Total waited slices",
+            "else if (!poll.immediate_repoll)",
+            "fair_queue_waited_task_slices",
+            "Poll CPU / wall",
+            "initializeSlowTasks();",
+        ] {
+            assert!(
+                REPORT_TEMPLATE.contains(slow_task_marker),
+                "missing slow-task timeline behavior {slow_task_marker}"
+            );
+        }
+        assert!(REPORT_TEMPLATE.contains("min-width: 72px"));
+        assert!(!REPORT_TEMPLATE.contains("MIN_SLOW_BREAKDOWN_SEGMENT_WIDTH_PX"));
+        assert!(!REPORT_TEMPLATE.contains("phase.style.minWidth"));
+        assert!(!REPORT_TEMPLATE.contains("minimumTrackWidth"));
+        assert!(REPORT_TEMPLATE.contains(
+            "larger.layoutSeconds / smaller.layoutSeconds > MAX_SLOW_BREAKDOWN_INNER_RATIO"
+        ));
+        assert!(REPORT_TEMPLATE.contains("outline: 4px solid #f59e0b"));
+        assert!(REPORT_TEMPLATE.contains(
+            ".slow-task-overview .slow-poll-detail-item dt,\n    .slow-task-overview .slow-poll-detail-item dd {\n      white-space: nowrap;"
+        ));
+        assert!(REPORT_TEMPLATE.contains("overflow-x: auto"));
+        assert!(REPORT_TEMPLATE.contains(".slow-breakdown-scroll {\n      width: 100%;"));
+        assert!(REPORT_TEMPLATE.contains("\"Actual poll wall\","));
+        assert!(
+            REPORT_TEMPLATE
+                .contains(".slow-task-legend-example-segment.wait-overview {\n      flex: 1;")
+        );
+        assert!(
+            REPORT_TEMPLATE
+                .contains(".slow-task-legend-example-segment.poll-overview {\n      flex: 1;")
+        );
+        assert!(
+            REPORT_TEMPLATE.contains(".slow-task-legend-example-segment.queue {\n      flex: 3;")
+        );
+        assert!(!REPORT_TEMPLATE.contains("gap: 3px"));
+        assert!(!REPORT_TEMPLATE.contains("appendSlowPollDetailItem(grid, \"Workload\""));
+        assert!(!REPORT_TEMPLATE.contains("appendSlowPollDetailItem(grid, \"Task ID\""));
+        assert!(!REPORT_TEMPLATE.contains("appendSlowPollDetailItem(grid, \"Task latency\""));
+        assert!(!REPORT_TEMPLATE.contains(" from sim start"));
+        assert!(!REPORT_TEMPLATE.contains("task #${task.task_id} · runtime #"));
+        assert!(
+            !REPORT_TEMPLATE
+                .contains("`interval [${formatTimelineOffset(task.submitted_at_seconds)}")
+        );
+        assert!(!REPORT_TEMPLATE.contains("\"Dispatch mode\""));
+        assert!(!REPORT_TEMPLATE.contains("\"Poll interval\""));
+        assert!(!REPORT_TEMPLATE.contains("detail.setAttribute(\"aria-live\""));
+        assert!(!REPORT_TEMPLATE.contains("group.open = true"));
+        assert!(
+            REPORT_TEMPLATE
+                .contains("`Slow tasks (${slowTasks.length})`;\n        renderSlowTasks();")
+        );
+        assert!(
+            REPORT_TEMPLATE.find("label: \"Other wait\"").unwrap()
+                < REPORT_TEMPLATE.find("label: \"Queue wait\"").unwrap(),
+            "other wait should precede queue wait in the wait breakdown"
+        );
+        assert!(
+            REPORT_TEMPLATE
+                .find("renderSlowTaskOverview(body, task, polls);")
+                .unwrap()
+                < REPORT_TEMPLATE
+                    .find("appendText(body, \"h3\", \"Poll timeline\"")
+                    .unwrap(),
+            "task overview should precede the poll timeline"
+        );
+        assert!(!REPORT_TEMPLATE.contains("card.open = true"));
         assert!(!REPORT_TEMPLATE.contains("Measurement keyspace internals"));
         assert!(!REPORT_TEMPLATE.contains("Measurement task classes"));
         assert!(!REPORT_TEMPLATE.contains("measurement-keyspace-table"));
