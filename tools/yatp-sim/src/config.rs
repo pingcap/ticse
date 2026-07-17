@@ -7,12 +7,44 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tikv_util::config::ReadableDuration;
 
 const MAX_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const YATP_SIM_ROOT: &str = env!("CARGO_MANIFEST_DIR");
+const GLOBAL_OVERRIDE_FIELDS: &str = concat!(
+    "duration, warmup-duration, stats-print-interval, random-seed, drain-on-stop, ",
+    "cooldown-duration, report-path, summary-path, read-pool.workers, ",
+    "read-pool.keyspace-fairness.enabled, read-pool.keyspace-fairness.use-wall-time, ",
+    "read-pool.keyspace-fairness.slice-precharge-us, ",
+    "read-pool.fair-global-cpu-admission.enabled, ",
+    "read-pool.fair-global-cpu-admission.max-cpu-cores, ",
+    "read-pool.fair-global-cpu-admission.refill-interval, ",
+    "read-pool.fair-global-cpu-admission.admit-interval-us, ",
+    "read-pool.fair-global-cpu-admission.request-timeout"
+);
+const KEYSPACE_OVERRIDE_FIELDS: &str = "count";
+const TASK_OVERRIDE_FIELDS: &str = concat!(
+    "enabled, arrival-mode, qps, concurrency, task-cpu-us, task-cpu-jitter-us, slice-cpu-us, ",
+    "slice-cpu-jitter-us, blocking-wall-us, blocking-wall-jitter-us, priority, ",
+    "start-time, duration, slow-threshold"
+);
+
+/// A command-line assignment applied after the TOML file is deserialized.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigOverride {
+    /// Override a top-level or `read-pool.*` field.
+    Global(String),
+    /// Override a keyspace group selected by its configured name.
+    Keyspace { group: String, assignment: String },
+    /// Override a task selected by its keyspace group and configured task name.
+    Task {
+        group: String,
+        task: String,
+        assignment: String,
+    },
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -139,6 +171,8 @@ pub struct KeyspaceGroupConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TaskConfig {
     pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub arrival_mode: ArrivalMode,
     #[serde(default)]
     pub qps: Option<f64>,
@@ -159,6 +193,8 @@ pub struct TaskConfig {
     pub start_time: ReadableDuration,
     #[serde(default = "zero_duration")]
     pub duration: ReadableDuration,
+    #[serde(default = "zero_duration")]
+    pub slow_threshold: ReadableDuration,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,21 +214,121 @@ pub enum Priority {
 }
 
 impl SimulatorConfig {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Loads a TOML config, applies command-line overrides, and validates the
+    /// resulting effective configuration.
+    pub fn load(path: &Path, overrides: &[ConfigOverride]) -> Result<Self> {
         let path = resolve_config_path(path);
         let source = fs::read_to_string(&path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
         let config: Self = toml::from_str(&source)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
-        config.validate()?;
-        Ok(config)
+        config.apply_overrides_and_validate(overrides)
     }
 
     #[cfg(test)]
     fn parse(source: &str) -> Result<Self> {
+        Self::parse_with_overrides(source, &[])
+    }
+
+    #[cfg(test)]
+    fn parse_with_overrides(source: &str, overrides: &[ConfigOverride]) -> Result<Self> {
         let config: Self = toml::from_str(source)?;
-        config.validate()?;
-        Ok(config)
+        config.apply_overrides_and_validate(overrides)
+    }
+
+    fn apply_overrides_and_validate(mut self, overrides: &[ConfigOverride]) -> Result<Self> {
+        for config_override in overrides {
+            self.apply_override(config_override)?;
+        }
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn apply_override(&mut self, config_override: &ConfigOverride) -> Result<()> {
+        match config_override {
+            ConfigOverride::Global(assignment) => self.apply_global_override(assignment),
+            ConfigOverride::Keyspace { group, assignment } => {
+                self.apply_keyspace_override(group, assignment)
+            }
+            ConfigOverride::Task {
+                group,
+                task,
+                assignment,
+            } => self.apply_task_override(group, task, assignment),
+        }
+    }
+
+    fn apply_global_override(&mut self, assignment: &str) -> Result<()> {
+        let (field, value) = split_assignment("--set", assignment)?;
+        match field {
+            "duration" => self.duration = parse_override_value(value, field)?,
+            "warmup-duration" => self.warmup_duration = parse_override_value(value, field)?,
+            "stats-print-interval" => {
+                self.stats_print_interval = parse_override_value(value, field)?
+            }
+            "random-seed" => self.random_seed = parse_override_value(value, field)?,
+            "drain-on-stop" => self.drain_on_stop = parse_override_value(value, field)?,
+            "cooldown-duration" => self.cooldown_duration = parse_override_value(value, field)?,
+            "report-path" => self.report_path = PathBuf::from(value),
+            "summary-path" => self.summary_path = PathBuf::from(value),
+            "read-pool.workers" => self.read_pool.workers = parse_override_value(value, field)?,
+            "read-pool.keyspace-fairness.enabled" => {
+                self.read_pool.keyspace_fairness.enabled = parse_override_value(value, field)?
+            }
+            "read-pool.keyspace-fairness.use-wall-time" => {
+                self.read_pool.keyspace_fairness.use_wall_time = parse_override_value(value, field)?
+            }
+            "read-pool.keyspace-fairness.slice-precharge-us" => {
+                self.read_pool.keyspace_fairness.slice_precharge_us =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.fair-global-cpu-admission.enabled" => {
+                self.read_pool.fair_global_cpu_admission.enabled =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.fair-global-cpu-admission.max-cpu-cores" => {
+                self.read_pool.fair_global_cpu_admission.max_cpu_cores =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.fair-global-cpu-admission.refill-interval" => {
+                self.read_pool.fair_global_cpu_admission.refill_interval =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.fair-global-cpu-admission.admit-interval-us" => {
+                self.read_pool.fair_global_cpu_admission.admit_interval_us =
+                    parse_override_value(value, field)?
+            }
+            "read-pool.fair-global-cpu-admission.request-timeout" => {
+                self.read_pool.fair_global_cpu_admission.request_timeout =
+                    parse_override_value(value, field)?
+            }
+            _ => bail!("unknown --set field {field:?}; supported fields: {GLOBAL_OVERRIDE_FIELDS}"),
+        }
+        Ok(())
+    }
+
+    fn apply_keyspace_override(&mut self, group_name: &str, assignment: &str) -> Result<()> {
+        let (field, value) = split_assignment("--set-keyspace", assignment)?;
+        let group = find_keyspace_group_mut(&mut self.keyspace_groups, group_name)?;
+        apply_keyspace_field(group, field, value).with_context(|| {
+            format!("failed to apply --set-keyspace {assignment:?} to group {group_name:?}")
+        })
+    }
+
+    fn apply_task_override(
+        &mut self,
+        group_name: &str,
+        task_name: &str,
+        assignment: &str,
+    ) -> Result<()> {
+        let (field, value) = split_assignment("--set-task", assignment)?;
+        let group = find_keyspace_group_mut(&mut self.keyspace_groups, group_name)?;
+        let task = find_task_mut(group, task_name)?;
+        apply_task_field(task, field, value).with_context(|| {
+            format!(
+                "failed to apply --set-task {assignment:?} to task {group_name:?}/{task_name:?}"
+            )
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -255,7 +391,7 @@ impl SimulatorConfig {
 
         let mut group_names = HashSet::new();
         let mut total_keyspaces = 0usize;
-        let mut total_task_classes = 0usize;
+        let mut enabled_task_classes = 0usize;
         for group in &self.keyspace_groups {
             ensure!(
                 !group.name.trim().is_empty(),
@@ -277,7 +413,9 @@ impl SimulatorConfig {
 
             let mut task_names = HashSet::new();
             for task in &group.tasks {
-                total_task_classes += 1;
+                if task.enabled {
+                    enabled_task_classes += 1;
+                }
                 ensure!(
                     !task.name.trim().is_empty(),
                     "task name in group {:?} must not be empty",
@@ -299,8 +437,8 @@ impl SimulatorConfig {
             u32::MAX
         );
         ensure!(
-            total_task_classes > 0,
-            "at least one task class is required"
+            enabled_task_classes > 0,
+            "at least one enabled task class is required"
         );
         Ok(())
     }
@@ -403,6 +541,151 @@ impl SimulatorConfig {
     }
 }
 
+fn apply_keyspace_field(group: &mut KeyspaceGroupConfig, field: &str, value: &str) -> Result<()> {
+    match field {
+        "count" => group.count = parse_override_value(value, field)?,
+        _ => bail!(
+            "unknown --set-keyspace field {field:?}; supported fields: {KEYSPACE_OVERRIDE_FIELDS}"
+        ),
+    }
+    Ok(())
+}
+
+fn apply_task_field(task: &mut TaskConfig, field: &str, value: &str) -> Result<()> {
+    match field {
+        "enabled" => task.enabled = parse_override_value(value, field)?,
+        "arrival-mode" => task.arrival_mode = parse_arrival_mode(value, field)?,
+        "qps" => {
+            task.qps = if value == "null" {
+                None
+            } else {
+                Some(parse_override_value(value, field)?)
+            }
+        }
+        "concurrency" => task.concurrency = parse_override_value(value, field)?,
+        "task-cpu-us" => task.task_cpu_us = parse_override_value(value, field)?,
+        "task-cpu-jitter-us" => task.task_cpu_jitter_us = parse_override_value(value, field)?,
+        "slice-cpu-us" => task.slice_cpu_us = parse_override_value(value, field)?,
+        "slice-cpu-jitter-us" => task.slice_cpu_jitter_us = parse_override_value(value, field)?,
+        "blocking-wall-us" => task.blocking_wall_us = parse_override_value(value, field)?,
+        "blocking-wall-jitter-us" => {
+            task.blocking_wall_jitter_us = parse_override_value(value, field)?
+        }
+        "priority" => task.priority = parse_priority(value, field)?,
+        "start-time" => task.start_time = parse_override_value(value, field)?,
+        "duration" => task.duration = parse_override_value(value, field)?,
+        "slow-threshold" => task.slow_threshold = parse_override_value(value, field)?,
+        _ => bail!("unknown --set-task field {field:?}; supported fields: {TASK_OVERRIDE_FIELDS}"),
+    }
+    Ok(())
+}
+
+fn split_assignment<'a>(option: &str, assignment: &'a str) -> Result<(&'a str, &'a str)> {
+    let (field, value) = assignment
+        .split_once('=')
+        .with_context(|| format!("{option} expects FIELD=VALUE, got {assignment:?}"))?;
+    ensure!(
+        !field.is_empty(),
+        "{option} expects a non-empty field before '='"
+    );
+    Ok((field, value))
+}
+
+fn parse_override_value<T>(value: &str, field: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value.parse().map_err(|error| {
+        anyhow::anyhow!("invalid value {value:?} for override field {field:?}: {error}")
+    })
+}
+
+fn parse_arrival_mode(value: &str, field: &str) -> Result<ArrivalMode> {
+    match value {
+        "open-loop" => Ok(ArrivalMode::OpenLoop),
+        "closed-loop" => Ok(ArrivalMode::ClosedLoop),
+        _ => bail!(
+            "invalid value {value:?} for override field {field:?}; expected open-loop or closed-loop"
+        ),
+    }
+}
+
+fn parse_priority(value: &str, field: &str) -> Result<Priority> {
+    match value {
+        "high" => Ok(Priority::High),
+        "normal" => Ok(Priority::Normal),
+        "low" => Ok(Priority::Low),
+        _ => bail!(
+            "invalid value {value:?} for override field {field:?}; expected high, normal, or low"
+        ),
+    }
+}
+
+fn find_keyspace_group_mut<'a>(
+    groups: &'a mut [KeyspaceGroupConfig],
+    name: &str,
+) -> Result<&'a mut KeyspaceGroupConfig> {
+    let mut matching_index = None;
+    for (index, group) in groups.iter().enumerate() {
+        if group.name == name {
+            ensure!(
+                matching_index.is_none(),
+                "keyspace group selector {name:?} is ambiguous because the name is duplicated"
+            );
+            matching_index = Some(index);
+        }
+    }
+
+    let index = matching_index.with_context(|| {
+        format!(
+            "keyspace group {name:?} not found; available groups: {}",
+            format_group_names(groups)
+        )
+    })?;
+    Ok(&mut groups[index])
+}
+
+fn find_task_mut<'a>(group: &'a mut KeyspaceGroupConfig, name: &str) -> Result<&'a mut TaskConfig> {
+    let mut matching_index = None;
+    for (index, task) in group.tasks.iter().enumerate() {
+        if task.name == name {
+            ensure!(
+                matching_index.is_none(),
+                "task selector {}/{name:?} is ambiguous because the task name is duplicated",
+                group.name
+            );
+            matching_index = Some(index);
+        }
+    }
+
+    let index = matching_index.with_context(|| {
+        format!(
+            "task {name:?} not found in keyspace group {:?}; available tasks: {}",
+            group.name,
+            format_task_names(&group.tasks)
+        )
+    })?;
+    Ok(&mut group.tasks[index])
+}
+
+fn format_group_names(groups: &[KeyspaceGroupConfig]) -> String {
+    format_names(groups.iter().map(|group| group.name.as_str()))
+}
+
+fn format_task_names(tasks: &[TaskConfig]) -> String {
+    format_names(tasks.iter().map(|task| task.name.as_str()))
+}
+
+fn format_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names = names.map(|name| format!("{name:?}")).collect::<Vec<_>>();
+    if names.is_empty() {
+        "<none>".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
 fn resolve_config_path(path: &Path) -> PathBuf {
     if path.is_absolute() || path.exists() {
         return path.to_owned();
@@ -487,6 +770,272 @@ task-cpu-us = 100
 slice-cpu-us = 10
 "#;
 
+    fn global_override(assignment: &str) -> ConfigOverride {
+        ConfigOverride::Global(assignment.to_owned())
+    }
+
+    fn keyspace_override(group: &str, assignment: &str) -> ConfigOverride {
+        ConfigOverride::Keyspace {
+            group: group.to_owned(),
+            assignment: assignment.to_owned(),
+        }
+    }
+
+    fn task_override(group: &str, task: &str, assignment: &str) -> ConfigOverride {
+        ConfigOverride::Task {
+            group: group.to_owned(),
+            task: task.to_owned(),
+            assignment: assignment.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_global_and_read_pool_overrides() {
+        let overrides = [
+            global_override("duration=2m"),
+            global_override("warmup-duration=5s"),
+            global_override("stats-print-interval=250ms"),
+            global_override("random-seed=42"),
+            global_override("drain-on-stop=false"),
+            global_override("cooldown-duration=0s"),
+            global_override("report-path=target/report=override.html"),
+            global_override("summary-path=target/summary.json"),
+            global_override("read-pool.workers=8"),
+            global_override("read-pool.keyspace-fairness.enabled=true"),
+            global_override("read-pool.keyspace-fairness.use-wall-time=false"),
+            global_override("read-pool.keyspace-fairness.slice-precharge-us=500"),
+            global_override("read-pool.fair-global-cpu-admission.enabled=true"),
+            global_override("read-pool.fair-global-cpu-admission.max-cpu-cores=2.5"),
+            global_override("read-pool.fair-global-cpu-admission.refill-interval=20ms"),
+            global_override("read-pool.fair-global-cpu-admission.admit-interval-us=250"),
+            global_override("read-pool.fair-global-cpu-admission.request-timeout=5s"),
+        ];
+        let config =
+            SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &overrides).unwrap();
+
+        assert_eq!(config.duration, ReadableDuration::minutes(2));
+        assert_eq!(config.warmup_duration, ReadableDuration::secs(5));
+        assert_eq!(config.stats_print_interval, ReadableDuration::millis(250));
+        assert_eq!(config.random_seed, 42);
+        assert!(!config.drain_on_stop);
+        assert_eq!(config.cooldown_duration, ReadableDuration::ZERO);
+        assert_eq!(
+            config.report_path,
+            PathBuf::from("target/report=override.html")
+        );
+        assert_eq!(config.summary_path, PathBuf::from("target/summary.json"));
+        assert_eq!(config.read_pool.workers, 8);
+        assert!(config.read_pool.keyspace_fairness.enabled);
+        assert!(!config.read_pool.keyspace_fairness.use_wall_time);
+        assert_eq!(config.read_pool.keyspace_fairness.slice_precharge_us, 500);
+        let admission = &config.read_pool.fair_global_cpu_admission;
+        assert!(admission.enabled);
+        assert_eq!(admission.max_cpu_cores, 2.5);
+        assert_eq!(admission.refill_interval, ReadableDuration::millis(20));
+        assert_eq!(admission.admit_interval_us, 250);
+        assert_eq!(admission.request_timeout, ReadableDuration::secs(5));
+    }
+
+    #[test]
+    fn test_keyspace_and_task_overrides() {
+        let overrides = [
+            keyspace_override("test", "count=3"),
+            task_override("test", "read", "arrival-mode=open-loop"),
+            task_override("test", "read", "qps=12.5"),
+            task_override("test", "read", "concurrency=4"),
+            task_override("test", "read", "task-cpu-us=200"),
+            task_override("test", "read", "task-cpu-jitter-us=10"),
+            task_override("test", "read", "slice-cpu-us=20"),
+            task_override("test", "read", "slice-cpu-jitter-us=2"),
+            task_override("test", "read", "blocking-wall-us=30"),
+            task_override("test", "read", "blocking-wall-jitter-us=3"),
+            task_override("test", "read", "priority=high"),
+            task_override("test", "read", "start-time=5s"),
+            task_override("test", "read", "duration=30s"),
+            task_override("test", "read", "slow-threshold=25ms"),
+        ];
+        let config =
+            SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &overrides).unwrap();
+
+        let group = &config.keyspace_groups[0];
+        assert_eq!(group.count, 3);
+        let task = &group.tasks[0];
+        assert_eq!(task.arrival_mode, ArrivalMode::OpenLoop);
+        assert_eq!(task.qps, Some(12.5));
+        assert_eq!(task.concurrency, 4);
+        assert_eq!(task.task_cpu_us, 200);
+        assert_eq!(task.task_cpu_jitter_us, 10);
+        assert_eq!(task.slice_cpu_us, 20);
+        assert_eq!(task.slice_cpu_jitter_us, 2);
+        assert_eq!(task.blocking_wall_us, 30);
+        assert_eq!(task.blocking_wall_jitter_us, 3);
+        assert_eq!(task.priority, Priority::High);
+        assert_eq!(task.start_time, ReadableDuration::secs(5));
+        assert_eq!(task.duration, ReadableDuration::secs(30));
+        assert_eq!(task.slow_threshold, ReadableDuration::millis(25));
+    }
+
+    #[test]
+    fn test_task_overrides_can_clear_qps_before_final_validation() {
+        let source = MINIMAL_CLOSED_LOOP
+            .replace("closed-loop", "open-loop")
+            .replace("concurrency = 2", "qps = 10\nconcurrency = 2");
+        let overrides = [
+            task_override("test", "read", "arrival-mode=closed-loop"),
+            task_override("test", "read", "qps=null"),
+        ];
+        let config = SimulatorConfig::parse_with_overrides(&source, &overrides).unwrap();
+
+        let task = &config.keyspace_groups[0].tasks[0];
+        assert_eq!(task.arrival_mode, ArrivalMode::ClosedLoop);
+        assert_eq!(task.qps, None);
+    }
+
+    #[test]
+    fn test_task_enabled_can_be_overridden() {
+        let overrides = [task_override("B", "burst", "enabled=false")];
+        let config = SimulatorConfig::parse_with_overrides(
+            include_str!("../configs/five-tenants.toml"),
+            &overrides,
+        )
+        .unwrap();
+
+        assert!(!config.keyspace_groups[1].tasks[1].enabled);
+    }
+
+    #[test]
+    fn test_at_least_one_task_must_be_enabled() {
+        let source =
+            MINIMAL_CLOSED_LOOP.replace("name = \"read\"", "name = \"read\"\nenabled = false");
+        let error = SimulatorConfig::parse(&source).unwrap_err().to_string();
+
+        assert!(
+            error.contains("at least one enabled task class is required"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_disabled_tasks_are_still_validated() {
+        let source = format!(
+            r#"{MINIMAL_CLOSED_LOOP}
+[[keyspace-groups.tasks]]
+name = "disabled"
+enabled = false
+arrival-mode = "closed-loop"
+concurrency = 0
+task-cpu-us = 100
+slice-cpu-us = 10
+"#
+        );
+        let error = SimulatorConfig::parse(&source).unwrap_err().to_string();
+
+        assert!(error.contains("concurrency"), "{error}");
+    }
+
+    #[test]
+    fn test_last_override_for_the_same_field_wins() {
+        let overrides = [
+            global_override("duration=30s"),
+            global_override("duration=45s"),
+            task_override("test", "read", "concurrency=4"),
+            task_override("test", "read", "concurrency=8"),
+        ];
+        let config =
+            SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &overrides).unwrap();
+
+        assert_eq!(config.duration, ReadableDuration::secs(45));
+        assert_eq!(config.keyspace_groups[0].tasks[0].concurrency, 8);
+    }
+
+    #[test]
+    fn test_override_selectors_accept_spaces_and_punctuation() {
+        let source = MINIMAL_CLOSED_LOOP
+            .replace("name = \"test\"", "name = \"noisy = tenant\"")
+            .replace("name = \"read\"", "name = \"normal / read\"");
+        let overrides = [
+            keyspace_override("noisy = tenant", "count=2"),
+            task_override("noisy = tenant", "normal / read", "concurrency=7"),
+        ];
+        let config = SimulatorConfig::parse_with_overrides(&source, &overrides).unwrap();
+
+        assert_eq!(config.keyspace_groups[0].count, 2);
+        assert_eq!(config.keyspace_groups[0].tasks[0].concurrency, 7);
+    }
+
+    #[test]
+    fn test_malformed_and_unknown_overrides_are_rejected() {
+        for (config_override, expected) in [
+            (global_override("duration"), "expects FIELD=VALUE"),
+            (global_override("=30s"), "non-empty field"),
+            (global_override("workers=8"), "unknown --set field"),
+            (
+                keyspace_override("missing", "count=2"),
+                "keyspace group \"missing\" not found",
+            ),
+            (
+                task_override("test", "missing", "concurrency=4"),
+                "task \"missing\" not found",
+            ),
+            (
+                keyspace_override("test", "name=renamed"),
+                "unknown --set-keyspace field",
+            ),
+            (
+                task_override("test", "read", "name=renamed"),
+                "unknown --set-task field",
+            ),
+            (
+                global_override("read-pool.workers=many"),
+                "invalid value \"many\"",
+            ),
+            (
+                task_override("test", "read", "priority=urgent"),
+                "expected high, normal, or low",
+            ),
+            (
+                task_override("test", "read", "enabled=maybe"),
+                "invalid value \"maybe\"",
+            ),
+        ] {
+            let error = format!(
+                "{:#}",
+                SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &[config_override])
+                    .unwrap_err()
+            );
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_scoped_override_value_error_includes_selector() {
+        let error = format!(
+            "{:#}",
+            SimulatorConfig::parse_with_overrides(
+                MINIMAL_CLOSED_LOOP,
+                &[task_override("test", "read", "concurrency=many")],
+            )
+            .unwrap_err()
+        );
+
+        assert!(error.contains("task \"test\"/\"read\""), "{error}");
+        assert!(error.contains("invalid value \"many\""), "{error}");
+    }
+
+    #[test]
+    fn test_overrides_still_validate_the_effective_config() {
+        for config_override in [
+            global_override("duration=0s"),
+            global_override("read-pool.workers=0"),
+            keyspace_override("test", "count=0"),
+            task_override("test", "read", "concurrency=0"),
+            task_override("test", "read", "qps=10"),
+        ] {
+            SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &[config_override])
+                .unwrap_err();
+        }
+    }
+
     #[test]
     fn test_defaults() {
         let config = SimulatorConfig::parse(MINIMAL_CLOSED_LOOP).unwrap();
@@ -516,6 +1065,7 @@ slice-cpu-us = 10
         assert_eq!(admission.global_cpu_quota_us().unwrap(), 400_000);
 
         let task = &config.keyspace_groups[0].tasks[0];
+        assert!(task.enabled);
         assert_eq!(task.task_cpu_jitter_us, 0);
         assert_eq!(task.slice_cpu_jitter_us, 0);
         assert_eq!(task.blocking_wall_us, 0);
@@ -523,6 +1073,21 @@ slice-cpu-us = 10
         assert_eq!(task.priority, Priority::Normal);
         assert_eq!(task.start_time, ReadableDuration::ZERO);
         assert_eq!(task.duration, ReadableDuration::ZERO);
+        assert_eq!(task.slow_threshold, ReadableDuration::ZERO);
+    }
+
+    #[test]
+    fn test_task_slow_threshold_can_be_configured() {
+        let source = MINIMAL_CLOSED_LOOP.replace(
+            "slice-cpu-us = 10",
+            "slice-cpu-us = 10\nslow-threshold = \"25ms\"",
+        );
+        let config = SimulatorConfig::parse(&source).unwrap();
+
+        assert_eq!(
+            config.keyspace_groups[0].tasks[0].slow_threshold,
+            ReadableDuration::millis(25)
+        );
     }
 
     #[test]
@@ -621,11 +1186,19 @@ slice-cpu-us = 10
     }
 
     #[test]
-    fn test_example_configs_are_valid_and_use_distinct_outputs() {
-        let fairness_on =
-            SimulatorConfig::parse(include_str!("../configs/fairness-on.toml")).unwrap();
-        let fairness_off =
-            SimulatorConfig::parse(include_str!("../configs/fairness-off.toml")).unwrap();
+    fn test_example_config_supports_fairness_comparison_overrides() {
+        let source = include_str!("../configs/five-tenants.toml");
+        let fairness_on = SimulatorConfig::parse(source).unwrap();
+        let fairness_off = SimulatorConfig::parse_with_overrides(
+            source,
+            &[
+                global_override("read-pool.keyspace-fairness.enabled=false"),
+                global_override("read-pool.fair-global-cpu-admission.enabled=false"),
+                global_override("report-path=target/yatp-sim/five-tenants-fairness-off.html"),
+                global_override("summary-path=target/yatp-sim/five-tenants-fairness-off.json"),
+            ],
+        )
+        .unwrap();
 
         assert!(fairness_on.read_pool.keyspace_fairness.enabled);
         assert!(!fairness_off.read_pool.keyspace_fairness.enabled);
@@ -635,8 +1208,8 @@ slice-cpu-us = 10
 
     #[test]
     fn test_config_path_falls_back_to_yatp_sim_root() {
-        let path = resolve_config_path(Path::new("configs/fairness-on.toml"));
-        let expected = Path::new(YATP_SIM_ROOT).join("configs/fairness-on.toml");
+        let path = resolve_config_path(Path::new("configs/five-tenants.toml"));
+        let expected = Path::new(YATP_SIM_ROOT).join("configs/five-tenants.toml");
         assert_eq!(
             fs::canonicalize(path).unwrap(),
             fs::canonicalize(expected).unwrap()
@@ -651,7 +1224,7 @@ slice-cpu-us = 10
 
     #[test]
     fn test_absolute_config_path_is_unchanged() {
-        let path = Path::new(YATP_SIM_ROOT).join("configs/fairness-on.toml");
+        let path = Path::new(YATP_SIM_ROOT).join("configs/five-tenants.toml");
         assert_eq!(resolve_config_path(&path), path);
     }
 }

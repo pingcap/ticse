@@ -1,0 +1,26 @@
+host = "0.0.0.0"
+advertise-address = "tidb-normal"
+keyspace-name = "local_normal"
+path = "pd:2379"
+store = "tikv"
+tikv-worker-url = "http://tikv-worker:19000"
+tmp-storage-path = "/tmp/tidb_tmp"
+tmp-storage-quota = 21474836480
+initialize-sql-file = "/etc/tidb-bootstrap/bootstrap.sql"
+disaggregated-tiflash = true
+use-autoscaler = false
+
+[instance]
+tidb_stmt_summary_enable_persistent = true
+tidb_stmt_summary_filename = "/var/log/auditlog/tidb-statements.log"
+
+[log]
+slow-query-file = "/var/log/auditlog/slowlog"
+
+[log.file]
+filename = "/var/log/auditlog/tidb.log"
+
+[status]
+record-db-label = true
+
+[tikv-client]

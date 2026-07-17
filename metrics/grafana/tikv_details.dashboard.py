@@ -372,6 +372,7 @@ def Cluster() -> RowPanel:
                 description="The storage size per TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -388,6 +389,7 @@ def Cluster() -> RowPanel:
                 description="The available capacity size of each TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -404,6 +406,7 @@ def Cluster() -> RowPanel:
                 description="The capacity size per TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -6857,10 +6860,10 @@ def RaftEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_avg(
+                        expr=expr_sum_delta(
                             "raft_engine_backup_counter",
                             by_labels=["status"],
-                        ),
+                        ).extra("> -10"),
                         additional_groupby=True,
                     ),
                 ],
