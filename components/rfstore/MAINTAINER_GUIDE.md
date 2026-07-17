@@ -1059,9 +1059,11 @@ Flow stats reporting.
   collector. Its region and hottest-range calculations use unified-read CPU
   time, and disabling or semantically reconfiguring detection discards queued
   samples and prior recorder history.
-- A load-split config or read-pool-size change drains queued observations and
-  skips that detection tick. The next tick starts from one configuration and
-  one CPU-rate interval.
+- A load-split config or read-pool-size change drains observations already in
+  the bounded channels, primes a new thread-CPU baseline, and skips that
+  detection tick. A TLS or resource-metering window already in progress can
+  still arrive after the drain; the boundary is best effort until producers
+  carry a configuration generation.
 - Normal load-split candidates carry only the Region id and split key. The PD
   worker refreshes the Region epoch, then routes the request through the
   current local peer FSM; that peer revalidates leadership, epoch, key range,

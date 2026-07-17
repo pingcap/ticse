@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{convert::TryFrom, sync::Arc};
 
 use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
@@ -12,6 +12,13 @@ use tikv_util::{config::VersionTrack, info};
 const DEFAULT_DETECT_TIMES: u64 = 10;
 const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
+// Each producer keeps one reservoir per active Region. This leaves substantial
+// tuning room over the default while bounding the allocation for one reservoir.
+const MAX_SAMPLE_NUM: usize = 1024;
+// A hot Region retains one reservoir per detection round and clones the
+// retained ranges when selecting a split key. Bound that history independently
+// of QPS.
+const MAX_RECORDED_SAMPLES_PER_REGION: usize = 4096;
 const DEFAULT_QPS_THRESHOLD: usize = 3000;
 const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
 
@@ -51,12 +58,18 @@ lazy_static! {
 }
 
 pub fn get_sample_num() -> usize {
-    let sample_num = if let Some(ref config) = *SPLIT_CONFIG.lock() {
-        config.value().sample_num
-    } else {
-        DEFAULT_SAMPLE_NUM
+    let config = SPLIT_CONFIG.lock();
+    let Some(config) = config.as_ref() else {
+        return DEFAULT_SAMPLE_NUM;
     };
-    sample_num
+    let config = config.value();
+    if config.enable_load_based_split {
+        config.sample_num
+    } else {
+        // ReadStats is also used by always-on PD accounting. Dormant load-split
+        // settings must not control its per-Region producer allocation.
+        DEFAULT_SAMPLE_NUM
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -115,6 +128,27 @@ impl Default for SplitConfig {
 
 impl SplitConfig {
     pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !(1..=MAX_SAMPLE_NUM).contains(&self.sample_num) {
+            return Err(format!(
+                "sample_num should be between 1 and {} for load-base-split.",
+                MAX_SAMPLE_NUM
+            )
+            .into());
+        }
+        if self.detect_times == 0 {
+            return Err("detect_times must be greater than 0 for load-base-split.".into());
+        }
+        let recorded_sample_num = usize::try_from(self.detect_times)
+            .ok()
+            .and_then(|detect_times| self.sample_num.checked_mul(detect_times));
+        if recorded_sample_num.is_none_or(|sample_num| sample_num > MAX_RECORDED_SAMPLES_PER_REGION)
+        {
+            return Err(format!(
+                "sample_num * detect_times should not exceed {} for load-base-split.",
+                MAX_RECORDED_SAMPLES_PER_REGION
+            )
+            .into());
+        }
         if self.split_balance_score > 1.0
             || self.split_balance_score < 0.0
             || self.split_contained_score > 1.0
@@ -128,9 +162,6 @@ impl SplitConfig {
             return Err(
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );
-        }
-        if self.sample_num == 0 {
-            return Err("sample_num must be greater than 0 for load-base-split.".into());
         }
         if self.grpc_thread_cpu_overload_threshold_ratio > 1.0
             || self.grpc_thread_cpu_overload_threshold_ratio < 0.0
@@ -198,7 +229,9 @@ mod tests {
 
     use crate::store::{
         SplitConfig, SplitConfigManager,
-        worker::split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
+        worker::split_config::{
+            DEFAULT_SAMPLE_NUM, MAX_RECORDED_SAMPLES_PER_REGION, MAX_SAMPLE_NUM, get_sample_num,
+        },
     };
 
     #[test]
@@ -209,23 +242,48 @@ mod tests {
         split_config.sample_num = 30;
         let mut cfg_manager = SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
 
-        assert_eq!(get_sample_num(), 30);
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
 
         let mut config_change = ConfigChange::new();
         config_change.insert(String::from("sample_num"), ConfigValue::Usize(50));
         cfg_manager.dispatch(config_change).unwrap();
 
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
+
+        let mut config_change = ConfigChange::new();
+        config_change.insert(
+            String::from("enable_load_based_split"),
+            ConfigValue::Bool(true),
+        );
+        cfg_manager.dispatch(config_change).unwrap();
         assert_eq!(get_sample_num(), 50);
     }
 
     #[test]
-    fn test_validate_rejects_zero_sample_num() {
-        let mut split_config = SplitConfig::default();
-        split_config.sample_num = 0;
+    fn test_validate_sampling_memory_budget() {
+        let mut config = SplitConfig {
+            qps_threshold: 0,
+            ..Default::default()
+        };
 
-        assert_eq!(
-            split_config.validate().unwrap_err().to_string(),
-            "sample_num must be greater than 0 for load-base-split."
-        );
+        config.sample_num = 0;
+        assert!(config.validate().is_err());
+
+        config.sample_num = MAX_SAMPLE_NUM + 1;
+        assert!(config.validate().is_err());
+
+        config.sample_num = MAX_SAMPLE_NUM;
+        config.detect_times = (MAX_RECORDED_SAMPLES_PER_REGION / MAX_SAMPLE_NUM) as u64;
+        config.validate().unwrap();
+
+        config.detect_times += 1;
+        assert!(config.validate().is_err());
+
+        config.sample_num = 1;
+        config.detect_times = 0;
+        assert!(config.validate().is_err());
+
+        config.detect_times = u64::MAX;
+        assert!(config.validate().is_err());
     }
 }

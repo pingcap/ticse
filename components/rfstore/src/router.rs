@@ -453,11 +453,12 @@ mod tests {
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
                 region_epoch,
                 split_keys,
+                callback,
                 source,
-                ..
             }) => {
                 assert_eq!(region_epoch, epoch);
                 assert_eq!(split_keys, vec![b"k".to_vec()]);
+                assert!(matches!(callback, Callback::None));
                 assert_eq!(source, SplitSource::Load);
             }
             _ => panic!("unexpected peer message"),

@@ -28,7 +28,10 @@ use kvproto::{
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
-use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
+use raftstore::{
+    coprocessor::ObserveHandle,
+    store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
+};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -53,11 +56,17 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
-    let (engines, tmp_dir) = new_test_engines();
     let mut region = initial_region(1, 1, 1);
     append_peer(&mut region, 2, 2);
     append_peer(&mut region, 3, 3);
+    build_test_env_with_region(cfg, region)
+}
 
+fn build_test_env_with_region(
+    cfg: TestConfig,
+    region: metapb::Region,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (engines, tmp_dir) = new_test_engines_with_region(&region);
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
     let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
@@ -706,7 +715,16 @@ fn test_split_source_schedules_expected_reason() {
             .recv_timeout(TASK_RECV_TIMEOUT)
             .expect("expected split task scheduled");
         match task {
-            PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, expected_reason),
+            PdTask::AskBatchSplit {
+                region,
+                peer,
+                reason,
+                ..
+            } => {
+                assert_eq!(region, *fsm.peer.region());
+                assert_eq!(peer, fsm.peer.peer);
+                assert_eq!(reason, expected_reason);
+            }
             other => panic!("expected AskBatchSplit task, got {}", other),
         }
     }
@@ -717,7 +735,90 @@ fn test_split_source_schedules_expected_reason() {
 }
 
 #[test]
+fn test_load_split_revalidates_current_peer_state() {
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let mut current_region = initial_region(1, 1, 101);
+    append_peer(&mut current_region, 2, 2);
+    append_peer(&mut current_region, 3, 3);
+    set_region_epoch(&mut current_region, 2, 2);
+    let current_peer = current_region.get_peers()[0].clone();
+    let mut stale_epoch = current_region.get_region_epoch().clone();
+    stale_epoch.set_version(1);
+
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler.clone()),
+        },
+        current_region.clone(),
+    );
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    // The routed message contains no sampled peer identity, so the current FSM
+    // peer must be used for the PD task.
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let new_load_split = |epoch| {
+        PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: epoch,
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source: SplitSource::Load,
+        })
+    };
+    let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(current_region.get_region_epoch().clone())],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    match rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap() {
+        PdTask::AskBatchSplit {
+            region,
+            peer,
+            reason,
+            ..
+        } => {
+            assert_eq!(region, current_region);
+            assert_eq!(peer, current_peer);
+            assert_eq!(reason, SplitReason::Load);
+        }
+        other => panic!("expected AskBatchSplit task, got {}", other),
+    }
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+
+    fsm.peer.raft_group.raft.state = Follower;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(current_region.get_region_epoch().clone())],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![new_load_split(stale_epoch)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 2);
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_only_load_split_rejects_out_of_region_keys_early() {
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     ::test_util::init_log_for_test();
 
     let mut pd_worker = LazyWorker::new("test-pd-worker");

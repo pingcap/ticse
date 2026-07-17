@@ -3601,18 +3601,172 @@ pub async fn build_encryption_meta(
 
 #[cfg(test)]
 mod tests {
-    use std::{iter::FromIterator, sync::Arc};
+    use std::{
+        iter::FromIterator,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            mpsc,
+        },
+    };
 
     use cloud_encryption::{KmsVendor, master_key_encryption_context};
     use futures::executor::block_on;
     use kvengine::dfs::Dfs;
+    use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
     use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
+    use tikv_util::config::VersionTrack;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct TestStatsReporter {
+        auto_split_calls: Arc<AtomicUsize>,
+        candidate_count: Arc<AtomicUsize>,
+    }
+
+    impl Collector for TestStatsReporter {
+        fn collect(&self, _records: Arc<RawRecords>) {}
+    }
+
+    impl StoreStatsReporter for TestStatsReporter {
+        fn report_store_infos(
+            &self,
+            _cpu_usages: RecordPairVec,
+            _read_io_rates: RecordPairVec,
+            _write_io_rates: RecordPairVec,
+        ) {
+        }
+
+        fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+            self.auto_split_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.candidate_count
+                .fetch_add(split_infos.len(), AtomicOrdering::SeqCst);
+        }
+
+        fn update_latency_stats(&self, _timer_tick: u64, _factor: InspectFactor) {}
+    }
+
+    fn enabled_split_config() -> raftstore::store::SplitConfig {
+        raftstore::store::SplitConfig {
+            enable_load_based_split: true,
+            detect_times: 1,
+            qps_threshold: 0,
+            byte_threshold: 1,
+            sample_num: 2,
+            sample_threshold: 0,
+            ..Default::default()
+        }
+    }
+
+    fn hot_read_stats() -> ReadStats {
+        let mut read_stats = ReadStats::with_sample_num(2);
+        for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
+            read_stats.add_query_num(
+                1,
+                &metapb::Peer::default(),
+                util::build_key_range(start, end, false),
+                pdpb::QueryKind::Get,
+            );
+        }
+        read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 100;
+        read_stats
+    }
+
+    #[test]
+    fn test_load_base_split_reset_drains_queues_before_flush() {
+        let mut manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(manager.clone(), 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(8);
+        let (read_sender, read_receiver) = mpsc::sync_channel(8);
+        let (cpu_sender, cpu_receiver) = mpsc::sync_channel(8);
+        read_sender.send(hot_read_stats()).unwrap();
+        cpu_sender.send(Arc::new(RawRecords::default())).unwrap();
+
+        let mut change = ConfigChange::new();
+        change.insert(String::from("byte_threshold"), ConfigValue::Usize(2));
+        manager.dispatch(change).unwrap();
+
+        let reporter = TestStatsReporter::default();
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            read_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            cpu_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // A normal tick reaches the reporter, proving the reset tick returned
+        // before flush rather than the mock swallowing every call.
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_load_base_split_callback_records_one_terminal_outcome() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+        let success_before = LOAD_BASE_SPLIT_EVENT.split_success.get();
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+
+        let calls = callback_calls.clone();
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(kvproto::raft_cmdpb::RaftCmdResponse::default());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let calls = callback_calls.clone();
+        let mut error_response = kvproto::raft_cmdpb::RaftCmdResponse::default();
+        let mut error = kvproto::errorpb::Error::default();
+        error.set_message("load split failed".to_owned());
+        error_response.mut_header().set_error(error);
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(error_response);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
+    }
 
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {

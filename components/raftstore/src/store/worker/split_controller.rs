@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
 use kvproto::{
     kvrpcpb::KeyRange,
@@ -12,7 +12,10 @@ use pd_client::{BucketMeta, BucketStat, merge_bucket_stats, new_bucket_stats};
 use rand::Rng;
 use tikv_util::store::{QueryStats, is_read_query};
 
-use crate::store::worker::{FlowStatistics, split_config::get_sample_num};
+use crate::store::worker::{
+    FlowStatistics,
+    split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
+};
 
 // RegionInfo will maintain key_ranges with sample_num length by reservoir
 // sampling. And it will save qps num and peer.
@@ -31,7 +34,10 @@ impl RegionInfo {
         RegionInfo {
             sample_num,
             query_stats: QueryStats::default(),
-            key_ranges: Vec::with_capacity(sample_num),
+            // Most Regions only see a few requests in one reporting window. Let
+            // larger configured reservoirs grow with observations instead of
+            // eagerly reserving the full capacity for every active Region.
+            key_ranges: Vec::with_capacity(sample_num.min(DEFAULT_SAMPLE_NUM)),
             peer: Peer::default(),
             flow: FlowStatistics::default(),
             report_interval: Duration::from_secs(1),
@@ -62,14 +68,22 @@ impl RegionInfo {
     }
 
     fn add_key_ranges(&mut self, key_ranges: Vec<KeyRange>) {
+        self.add_key_ranges_with_rng(key_ranges, &mut rand::thread_rng());
+    }
+
+    fn add_key_ranges_with_rng<R: Rng + ?Sized>(&mut self, key_ranges: Vec<KeyRange>, rng: &mut R) {
         for (i, key_range) in key_ranges.into_iter().enumerate() {
             // Reservoir weights are based on the raw number of observations.
             // Rate normalization is only for load-threshold evaluation.
-            let n = self.query_stats.get_read_query_num() as usize + i;
+            let n = usize::try_from(self.query_stats.get_read_query_num())
+                .unwrap_or(usize::MAX)
+                .saturating_add(i);
             if n == 0 || self.key_ranges.len() < self.sample_num {
                 self.key_ranges.push(key_range);
             } else {
-                let j = rand::thread_rng().gen_range(0..n);
+                // This is the (n + 1)th observation, so it must be selected with
+                // probability sample_num / (n + 1).
+                let j = rng.gen_range(0..=n);
                 if j < self.sample_num {
                     self.key_ranges[j] = key_range;
                 }
@@ -239,6 +253,8 @@ pub enum SplitConfigChange {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::mock::StepRng;
+
     use super::*;
 
     #[test]
@@ -262,5 +278,30 @@ mod tests {
         read_stats.set_report_interval(Duration::from_millis(500));
         assert_eq!(read_stats.region_infos[&1].get_read_qps(), 12);
         assert_eq!(read_stats.region_infos[&1].get_read_bytes_per_sec(), 240);
+    }
+
+    #[test]
+    fn test_region_info_limits_initial_reservoir_allocation() {
+        let region_info = RegionInfo::new(usize::MAX);
+
+        assert_eq!(region_info.sample_num, usize::MAX);
+        assert_eq!(region_info.key_ranges.capacity(), DEFAULT_SAMPLE_NUM);
+    }
+
+    #[test]
+    fn test_reservoir_sampling_includes_the_current_observation() {
+        let mut first = KeyRange::default();
+        first.set_start_key(b"first".to_vec());
+        let mut second = KeyRange::default();
+        second.set_start_key(b"second".to_vec());
+        let mut region_info = RegionInfo::new(1);
+
+        // This accepted upper-half value selects index 1 from the inclusive
+        // [0, 1] range, so the second observation is not placed in a reservoir of one.
+        // An exclusive [0, 1) range would always replace the first observation.
+        let mut rng = StepRng::new(1 << 63, 0);
+        region_info.add_key_ranges_with_rng(vec![first.clone(), second], &mut rng);
+
+        assert_eq!(region_info.key_ranges, vec![first]);
     }
 }

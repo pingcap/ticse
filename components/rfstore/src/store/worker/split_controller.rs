@@ -818,7 +818,7 @@ impl AutoSplitController {
         // considered stale and dropped. The unit is elapsed seconds, not
         // check intervals, so the actual staleness threshold also depends on
         // `load_base_split_check_interval`.
-        let interval = Duration::from_secs(self.cfg.detect_times * 2);
+        let interval = Duration::from_secs(self.cfg.detect_times.saturating_mul(2));
         self.recorders
             .retain(|_, recorder| recorder.create_time.saturating_elapsed() < interval);
     }
