@@ -24,6 +24,7 @@ use kvproto::kvrpcpb::LockInfo;
 use thiserror::Error;
 use txn_types::{Key, TimeStamp, Value};
 
+pub(crate) use self::store::nextgen_scanned_bytes;
 pub use self::{
     actions::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},

@@ -561,6 +561,13 @@ where
     }
 
     #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        // Only the index-scan side is counted here. Byte-budget paging is gated
+        // off for IndexLookUp plans because table-lookup bytes are not included.
+        self.src.peek_scanned_bytes_sum()
+    }
+
+    #[inline]
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
         // TODO: support collecting storage stats for index lookup executors.
         self.src.collect_storage_stats(dest)
@@ -698,6 +705,7 @@ impl<S: Storage> TableTask<S> {
             self.key_ranges,
             None,
             scan_limiter,
+            true,
         )
     }
 }
