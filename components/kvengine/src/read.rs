@@ -4013,7 +4013,8 @@ mod tests {
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
     use cloud_encryption::{
-        EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig, ToEncryptionState,
+        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
+        ToEncryptionState,
     };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
@@ -4023,13 +4024,13 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
-        UserMeta, WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, EXTRA_CF, GLOBAL_SHARD_END_KEY, LOCK_CF, Shard, ShardRange,
+        SnapAccess, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
-        shard::ShardDataBuilder,
+        shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
             TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
@@ -4038,7 +4039,13 @@ mod tests {
             fts::{FtsCache, FtsDeltaCache},
             memtable::CfTable,
             schema_file::{Schema, SchemaBuf},
-            sstable::{BlockCache, test_util::build_test_table_with_kvs},
+            sstable::{
+                BlockCache, SsTable,
+                test_util::{
+                    TEST_ID_ALLOC, build_test_table_with_kvs, new_table_builder_for_test,
+                    new_test_cache,
+                },
+            },
             vector_index::VectorIndexes,
         },
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -4297,6 +4304,141 @@ mod tests {
         assert_eq!(change_set.get_sequence(), 57);
         assert_eq!(snapshot.get_base_version(), 13);
         assert_eq!(snapshot.get_data_sequence(), 89);
+    }
+
+    fn new_sst_read_iterator(kvs: &[(&[u8], u64, &[u8])], read_ts: u64) -> super::Iterator {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        for &(key, version, value) in kvs {
+            let value = table::Value::new_with_meta_version(OP_PUT, version, 0, value);
+            sst_builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+
+        // Every fixture contains both single-version keys in the normal data
+        // section and a multi-version key whose history is in old data.
+        assert!(sst.footer().data_len() > 0);
+        assert!(sst.footer().old_data_len() > 0);
+
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+        write_cf_builder.add_table(sst, 1);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        // ShardData requires a writable memtable. Keep it empty so all records
+        // observed by the iterator still come from the SST.
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        builder.set_cfs([
+            write_cf_builder.build(),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ]);
+        shard.set_data(builder.build());
+
+        shard
+            .new_snap_access()
+            .new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_stays_false_without_newer_versions() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 15, b"v15"),
+            ],
+            20,
+        );
+
+        assert!(!iter.met_newer_ts());
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(!iter.met_newer_ts());
+
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 15);
+        assert!(!iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_newer_version_with_visible_history() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 10, b"v10"),
+                (b"key2", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key2", 10, b"v10"),
+                (b"key3", 20, b"v20"),
+            ],
+            20,
+        );
+
+        iter.rewind();
+        assert_eq!(iter.key(), b"key1");
+        assert_eq!(iter.version(), 10);
+        assert!(!iter.met_newer_ts());
+
+        // The latest key2 version is in the normal data section. Selecting its
+        // visible version crosses into the SST old-data section.
+        iter.next();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+    }
+
+    #[test]
+    fn test_sst_iterator_met_newer_ts_tracks_skipped_newer_only_key() {
+        let mut iter = new_sst_read_iterator(
+            &[
+                (b"key1", 30, b"v30"),
+                (b"key2", 20, b"v20"),
+                (b"key3", 40, b"v40"),
+                (b"key3", 10, b"v10"),
+            ],
+            20,
+        );
+
+        // key1 has no visible version, so rewind skips it but records that a
+        // version newer than read_ts was observed.
+        iter.rewind();
+        assert_eq!(iter.key(), b"key2");
+        assert_eq!(iter.version(), 20);
+        assert!(iter.met_newer_ts());
+
+        // The observation is iterator-wide and remains set after later reads.
+        iter.next();
+        assert_eq!(iter.key(), b"key3");
+        assert_eq!(iter.version(), 10);
+        assert!(iter.met_newer_ts());
     }
 
     const MAX_I: usize = 100;
