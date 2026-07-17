@@ -46,8 +46,14 @@ pub struct PackedBackupReader {
 
 impl PackedBackupReader {
     /// Construct a reader from an already decoded manifest and the object
-    /// store that contains every `content_file_refs` object.
-    pub fn new(packed: &PackedBackup, object_dfs: Arc<dyn Dfs>) -> Result<Self> {
+    /// store that contains every `content_file_refs` object. The legacy master
+    /// key is used only for shards carrying the legacy exported-key property;
+    /// CMEK shards resolve their keys from the manifest metadata.
+    pub fn new(
+        packed: &PackedBackup,
+        object_dfs: Arc<dyn Dfs>,
+        legacy_master_key: MasterKey,
+    ) -> Result<Self> {
         if packed.shards.is_empty() {
             return Err(invalid_data("packed backup contains no shards"));
         }
@@ -108,7 +114,11 @@ impl PackedBackupReader {
             keyspace_id,
             read_ts: TimeStamp::new(packed.backup_ts),
             keyspace_prefix: ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-            io: Arc::new(PackedContentDfs::new(object_dfs, file_keys)),
+            io: Arc::new(PackedContentDfs::new(
+                object_dfs,
+                file_keys,
+                legacy_master_key,
+            )),
             shard_metas,
         })
     }
@@ -230,15 +240,21 @@ struct PackedContentDfs {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
     txn_chunk_manager: OnceLock<TxnChunkManager>,
+    legacy_master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
 }
 
 impl PackedContentDfs {
-    fn new(object_dfs: Arc<dyn Dfs>, file_keys: HashMap<(u64, FileType), String>) -> Self {
+    fn new(
+        object_dfs: Arc<dyn Dfs>,
+        file_keys: HashMap<(u64, FileType), String>,
+        legacy_master_key: MasterKey,
+    ) -> Self {
         Self {
             object_dfs,
             file_keys,
             txn_chunk_manager: OnceLock::new(),
+            legacy_master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
         }
     }
@@ -272,7 +288,7 @@ impl PackedContentDfs {
             .clone();
         SnapCtx {
             dfs,
-            master_key: MasterKey::new(&[]),
+            master_key: self.legacy_master_key.clone(),
             block_cache: BlockCache::None,
             vector_index_cache: None,
             columnar_file_cache: None,
@@ -349,6 +365,7 @@ mod tests {
     };
 
     use kvengine::{
+        ENCRYPTION_KEY,
         dfs::InMemFs,
         table::{ChecksumType, InnerKey, SnapVersion, Value, sstable::L0Builder},
     };
@@ -463,7 +480,7 @@ mod tests {
     }
 
     fn reader_error(packed: &PackedBackup) -> String {
-        match PackedBackupReader::new(packed, Arc::new(InMemFs::new())) {
+        match PackedBackupReader::new(packed, Arc::new(InMemFs::new()), MasterKey::new(&[])) {
             Ok(_) => panic!("malformed packed backup was accepted"),
             Err(err) => err.to_string(),
         }
@@ -483,13 +500,14 @@ mod tests {
         inner_key_off: usize,
         outer_range: Range<Vec<u8>>,
         rows: &[(&[u8], &[u8])],
+        encryption_key: Option<cloud_encryption::EncryptionKey>,
     ) -> (ChangeSet, FileRef, String, Vec<u8>) {
         let mut builder = L0Builder::new(
             file_id,
             4096,
             SnapVersion::new(1, 1),
             ChecksumType::Crc32,
-            None,
+            encryption_key.clone(),
         );
         for &(key, value) in rows {
             let encoded = Value::encode_buf(0, &[], 10, value);
@@ -514,6 +532,16 @@ mod tests {
         snapshot.outer_end = outer_range.end;
         snapshot.l0_creates.push(l0);
         snapshot.mut_properties().shard_id = shard_id;
+        if let Some(encryption_key) = encryption_key {
+            snapshot
+                .mut_properties()
+                .mut_keys()
+                .push(ENCRYPTION_KEY.to_owned());
+            snapshot
+                .mut_properties()
+                .mut_values()
+                .push(encryption_key.export());
+        }
 
         let object_key = format!("shard-{shard_id}");
         let file_ref = FileRef {
@@ -529,12 +557,15 @@ mod tests {
     fn scan_range_releases_each_shard_before_loading_next() {
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let master_key = MasterKey::new(&[7; 32]);
+        let encryption_key = master_key.generate_encryption_key();
         let (shard_1, file_1, key_1, data_1) = packed_shard(
             1,
             101,
             keyspace_prefix.len(),
             outer_range(&keyspace_prefix, b"a", b"c"),
             &[(b"a1", b"one"), (b"b2", b"two")],
+            Some(encryption_key),
         );
         let (shard_2, file_2, key_2, data_2) = packed_shard(
             2,
@@ -542,6 +573,7 @@ mod tests {
             keyspace_prefix.len(),
             outer_range(&keyspace_prefix, b"c", b"d"),
             &[(b"c3", b"three")],
+            None,
         );
         let mut packed = PackedBackup::default();
         packed.keyspace_id = keyspace_id;
@@ -555,7 +587,7 @@ mod tests {
             objects: HashMap::from([(key_1, data_1), (key_2, data_2)]),
             tracker: tracker.clone(),
         });
-        let reader = PackedBackupReader::new(&packed, object_dfs.clone()).unwrap();
+        let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
@@ -608,8 +640,12 @@ mod tests {
         assert!(reader_error(&packed).contains("empty object key for file 43"));
 
         let dfs = Arc::new(InMemFs::new());
-        let reader =
-            PackedBackupReader::new(&manifest_covering_range(b"a", b"b"), dfs.clone()).unwrap();
+        let reader = PackedBackupReader::new(
+            &manifest_covering_range(b"a", b"b"),
+            dfs.clone(),
+            MasterKey::new(&[]),
+        )
+        .unwrap();
         for (start, end) in [
             (&[][..], &[1][..]),
             (&[1][..], &[][..]),
@@ -636,7 +672,7 @@ mod tests {
             size: 1,
             ..Default::default()
         });
-        let reader = PackedBackupReader::new(&packed, dfs.clone()).unwrap();
+        let reader = PackedBackupReader::new(&packed, dfs.clone(), MasterKey::new(&[])).unwrap();
         let err = dfs
             .get_runtime()
             .block_on(reader.scan_range(b"a", b"b", |_, _| Ok(())))

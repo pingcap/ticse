@@ -148,6 +148,11 @@ recorded in the packed manifest, and streams visible raw key-value pairs at
 `backup_ts`. Emitted keys have the prefix removed again. The reader does not
 parse TiDB schema, table IDs, or row values.
 
+The caller supplies the process-wide legacy master key when constructing the
+reader. Shards carrying the legacy exported-key property use that key, while
+CMEK shards continue to resolve their KMS and data-key metadata through
+`EncryptionKeyManager`.
+
 The scan must preserve three invariants. Packed shards must cover the entire
 requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
 through `SnapAccess`, so file lookup, decompression, checksums, and MVCC

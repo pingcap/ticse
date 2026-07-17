@@ -6,6 +6,7 @@ use std::{
 };
 
 use clap::Args;
+use cloud_encryption::{MasterKey, MasterKeyConfig};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
@@ -32,6 +33,11 @@ pub struct DumperArgs {
     /// keyspace prefix.
     #[clap(long)]
     pub end_key_hex: String,
+
+    /// Decrypt legacy-encrypted content using the CSE_MASTER_KEY_* environment
+    /// configuration.
+    #[clap(long)]
+    pub legacy_encryption: bool,
 }
 
 struct PackedSource {
@@ -47,13 +53,14 @@ pub fn execute_dumper(args: DumperArgs) -> Result<()> {
     let source = parse_source(&args.metadata_url)?;
     let metadata_dfs = new_dfs_from_config(source.config.clone());
     let packed = load_manifest(metadata_dfs.as_ref(), &source.metadata_key)?;
+    let legacy_master_key = load_legacy_master_key(metadata_dfs.as_ref(), args.legacy_encryption)?;
 
     let mut content_config = source.config;
     if !packed.content_bucket.is_empty() {
         content_config.s3_bucket.clone_from(&packed.content_bucket);
     }
     let content_dfs = new_dfs_from_config(content_config);
-    let reader = PackedBackupReader::new(&packed, content_dfs)?;
+    let reader = PackedBackupReader::new(&packed, content_dfs, legacy_master_key)?;
 
     let stdout = io::stdout();
     let mut output = BufWriter::with_capacity(256 * 1024, stdout.lock());
@@ -64,6 +71,26 @@ pub fn execute_dumper(args: DumperArgs) -> Result<()> {
     ))?;
     output.flush()?;
     Ok(())
+}
+
+fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
+    if !enabled {
+        return Ok(MasterKey::new(&[]));
+    }
+    let mut config = MasterKeyConfig::default();
+    config.override_from_env();
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.decrypt())
+        .map_err(|err| io::Error::other(format!("decrypt legacy master key: {err}")))?;
+    if !master_key.is_valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--legacy-encryption requires CSE_MASTER_KEY_* environment configuration",
+        )
+        .into());
+    }
+    Ok(master_key)
 }
 
 fn load_manifest(dfs: &dyn Dfs, metadata_key: &str) -> Result<PackedBackup> {
