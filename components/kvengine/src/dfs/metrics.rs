@@ -132,6 +132,13 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_dfs_remote_cache_fallback_total",
+            "Remote DFS cache fallbacks to the inner DFS by bounded reason",
+            &["reason"]
+        )
+        .unwrap();
     pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
         "kv_engine_strict_file_memory_quota_wait_timeout",
         "Strict file memory quota reservations that exhausted the wait budget and failed",

@@ -209,7 +209,7 @@ impl MemoryLimiter {
                 self.release(request, false);
                 return Err(after - self.cap);
             }
-            self.set_metric(after);
+            self.inc_metric(request);
         }
         Ok(MemoryLimiterGuard {
             limiter: self.clone(),
@@ -219,19 +219,24 @@ impl MemoryLimiter {
 
     fn release(&self, request: u64, set_metric: bool) {
         if request > 0 {
-            let after = self
-                .used
-                .fetch_sub(request, Ordering::AcqRel)
-                .saturating_sub(request);
+            self.used.fetch_sub(request, Ordering::AcqRel);
             if set_metric {
-                self.set_metric(after);
+                self.dec_metric(request);
             }
         }
     }
 
-    fn set_metric(&self, current: u64) {
+    fn inc_metric(&self, bytes: u64) {
         if let Some(ref metric) = self.metric {
-            metric.set(current as i64);
+            // Updating the gauge by deltas keeps concurrent limiter operations
+            // from publishing stale absolute snapshots out of order.
+            metric.add(bytes as i64);
+        }
+    }
+
+    fn dec_metric(&self, bytes: u64) {
+        if let Some(ref metric) = self.metric {
+            metric.sub(bytes as i64);
         }
     }
 
@@ -407,27 +412,40 @@ mod tests {
     #[test]
     fn test_memory_limiter() {
         let cap = 1024;
-        let limiter = MemoryLimiter::new(cap, None);
+        let metric = prometheus::IntGauge::new(
+            "test_memory_limiter_usage_bytes",
+            "Memory tracked by the test limiter",
+        )
+        .unwrap();
+        let limiter = MemoryLimiter::new(cap, Some(metric.clone()));
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
+        assert_eq!(metric.get(), 0);
 
         let guard = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), 512);
+        assert_eq!(metric.get(), 512);
         let guard1 = limiter.acquire(512).unwrap();
         assert_eq!(limiter.used(), cap);
+        assert_eq!(metric.get(), cap as i64);
 
         assert!(matches!(limiter.acquire(1), Err(1)));
+        assert_eq!(metric.get(), cap as i64);
 
         drop(guard);
         assert_eq!(limiter.used(), 512);
+        assert_eq!(metric.get(), 512);
         drop(guard1);
         assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
 
         {
             let _guard = limiter.acquire(0).unwrap();
             assert_eq!(limiter.used(), 0);
+            assert_eq!(metric.get(), 0);
         }
         assert_eq!(limiter.used(), 0);
+        assert_eq!(metric.get(), 0);
     }
 
     #[test]

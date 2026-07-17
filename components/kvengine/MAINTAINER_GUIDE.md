@@ -1251,6 +1251,10 @@ Why:
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- `RemoteCachedDfs` treats remote-cache failures as misses and falls back to its
+  inner DFS. `kv_engine_dfs_remote_cache_fallback_total` records a bounded
+  fallback reason. Admission HTTP 503 is expected control flow and is logged at
+  debug level; transport, body, and unexpected HTTP failures remain warnings.
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.

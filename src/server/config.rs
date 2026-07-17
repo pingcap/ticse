@@ -13,6 +13,7 @@ use tikv_util::{
     config::{self, ReadableDuration, ReadableSize, VersionTrack},
     sys::SysQuota,
 };
+use tokio::sync::Semaphore;
 
 use super::Result;
 use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
@@ -63,6 +64,8 @@ const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_DFS_FILE_READ_MAX_CONCURRENCY: usize = 64;
+const DEFAULT_DFS_FILE_READ_MAX_IN_FLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -141,6 +144,14 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    /// Maximum number of concurrent `/dfs/<file_id>` read responses.
+    #[online_config(skip)]
+    pub dfs_file_read_max_concurrency: usize,
+
+    /// Maximum source bytes retained by active `/dfs/<file_id>` read responses.
+    #[online_config(skip)]
+    pub dfs_file_read_max_in_flight_bytes: ReadableSize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -306,6 +317,10 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_max_concurrency: DEFAULT_DFS_FILE_READ_MAX_CONCURRENCY,
+            dfs_file_read_max_in_flight_bytes: ReadableSize(
+                DEFAULT_DFS_FILE_READ_MAX_IN_FLIGHT_BYTES,
+            ),
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -435,11 +450,31 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            (
+                "dfs-file-read-max-concurrency",
+                self.dfs_file_read_max_concurrency,
+            ),
+            (
+                "dfs-file-read-max-in-flight-bytes",
+                self.dfs_file_read_max_in_flight_bytes.0 as usize,
+            ),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {
                 return Err(box_err!("server.{} should not be 0.", label));
             }
+        }
+        if self.dfs_file_read_max_concurrency > Semaphore::MAX_PERMITS {
+            return Err(box_err!(
+                "server.dfs-file-read-max-concurrency should not exceed {}.",
+                Semaphore::MAX_PERMITS
+            ));
+        }
+        if self.dfs_file_read_max_in_flight_bytes.0 > i64::MAX as u64 {
+            return Err(box_err!(
+                "server.dfs-file-read-max-in-flight-bytes should not exceed {} bytes.",
+                i64::MAX
+            ));
         }
 
         if self.end_point_recursion_limit < 100 {
@@ -624,6 +659,22 @@ mod tests {
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.grpc_memory_pool_quota = ReadableSize::mb(0);
+        invalid_cfg.validate().unwrap_err();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.dfs_file_read_max_concurrency = 0;
+        invalid_cfg.validate().unwrap_err();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.dfs_file_read_max_in_flight_bytes = ReadableSize::mb(0);
+        invalid_cfg.validate().unwrap_err();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.dfs_file_read_max_concurrency = Semaphore::MAX_PERMITS + 1;
+        invalid_cfg.validate().unwrap_err();
+
+        let mut invalid_cfg = cfg.clone();
+        invalid_cfg.dfs_file_read_max_in_flight_bytes = ReadableSize(i64::MAX as u64 + 1);
         invalid_cfg.validate().unwrap_err();
 
         let mut invalid_cfg = cfg.clone();

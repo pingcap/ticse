@@ -4,16 +4,31 @@ use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::Uri;
+use http::{StatusCode, Uri};
 use security::HttpClient;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::dfs::{Dfs, ListObjectContent, MultipartUploadPart, Options};
+use crate::dfs::{
+    Dfs, KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL, ListObjectContent, MultipartUploadPart, Options,
+};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
 const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
+const FALLBACK_CACHE_EXPIRED: &str = "cache_expired";
+const FALLBACK_REQUEST_TIMEOUT: &str = "request_timeout";
+const FALLBACK_REQUEST_ERROR: &str = "request_error";
+const FALLBACK_HTTP_503: &str = "http_503";
+const FALLBACK_HTTP_OTHER: &str = "http_other";
+const FALLBACK_BODY_TIMEOUT: &str = "body_timeout";
+const FALLBACK_BODY_ERROR: &str = "body_error";
+
+fn record_fallback(reason: &'static str) {
+    KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL
+        .with_label_values(&[reason])
+        .inc();
+}
 
 pub struct RemoteCachedDfs {
     inner: Arc<dyn Dfs>,
@@ -55,6 +70,7 @@ impl RemoteCachedDfs {
 
     async fn try_read_remote_cache(&self, file_id: u64, opts: Options) -> Option<Bytes> {
         if self.cache_expired(file_id) {
+            record_fallback(FALLBACK_CACHE_EXPIRED);
             debug!("cache expired"; "file_id" => file_id);
             return None;
         }
@@ -70,6 +86,7 @@ impl RemoteCachedDfs {
         .unwrap();
         let res = tokio::time::timeout(READ_REMOTE_CACHE_TIMEOUT, self.http_client.get(uri)).await;
         if res.is_err() {
+            record_fallback(FALLBACK_REQUEST_TIMEOUT);
             warn!("read from cache timeout";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -78,6 +95,7 @@ impl RemoteCachedDfs {
         }
         let resp_res = res.unwrap();
         if resp_res.is_err() {
+            record_fallback(FALLBACK_REQUEST_ERROR);
             warn!("read cache failed";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -87,11 +105,22 @@ impl RemoteCachedDfs {
         }
         let resp = resp_res.unwrap();
         if !resp.status().is_success() {
-            warn!("read cache failed";
-                "file_id" => file_id,
-                "addr" => &self.remote_cache_addr,
-                "status" => ?resp.status(),
-            );
+            let status = resp.status();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                record_fallback(FALLBACK_HTTP_503);
+                debug!("remote cache admission rejected";
+                    "file_id" => file_id,
+                    "addr" => &self.remote_cache_addr,
+                    "status" => ?status,
+                );
+            } else {
+                record_fallback(FALLBACK_HTTP_OTHER);
+                warn!("read cache failed";
+                    "file_id" => file_id,
+                    "addr" => &self.remote_cache_addr,
+                    "status" => ?status,
+                );
+            }
             return None;
         }
         let res = tokio::time::timeout(
@@ -100,6 +129,7 @@ impl RemoteCachedDfs {
         )
         .await;
         if res.is_err() {
+            record_fallback(FALLBACK_BODY_TIMEOUT);
             warn!("read body from cache timeout";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -108,6 +138,7 @@ impl RemoteCachedDfs {
         }
         let body_res = res.unwrap();
         if body_res.is_err() {
+            record_fallback(FALLBACK_BODY_ERROR);
             warn!("read cache body failed";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -210,5 +241,72 @@ impl Dfs for RemoteCachedDfs {
         upload_id: &str,
     ) -> std::result::Result<(), String> {
         self.inner.abort_multipart_upload(key, upload_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, net::TcpListener};
+
+    use hyper::{
+        Body, Response, Server,
+        service::{make_service_fn, service_fn},
+    };
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::dfs::InMemFs;
+
+    #[test]
+    fn test_remote_cache_503_falls_back_to_inner_dfs() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let file_id = TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner();
+            let expected = Bytes::from_static(b"inner dfs data");
+            inner
+                .create(file_id, expected.clone(), Options::default())
+                .await
+                .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let make_service = make_service_fn(|_| async {
+                Ok::<_, Infallible>(service_fn(|_| async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                }))
+            });
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server = Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                });
+            let server_task = tokio::spawn(server);
+
+            let fallback_counter =
+                KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL.with_label_values(&[FALLBACK_HTTP_503]);
+            let fallback_before = fallback_counter.get();
+            let cached = RemoteCachedDfs::new(
+                inner.clone(),
+                addr.to_string(),
+                Arc::new(HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(60),
+            );
+            let actual = cached.read_file(file_id, Options::default()).await.unwrap();
+
+            assert_eq!(actual, expected);
+            assert_eq!(fallback_counter.get(), fallback_before + 1);
+
+            drop(cached);
+            let _ = shutdown_tx.send(());
+            server_task.await.unwrap().unwrap();
+        });
     }
 }

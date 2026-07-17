@@ -86,6 +86,8 @@ fn test_serde_custom_tikv_config() {
         grpc_min_message_size_to_compress: 4096,
         advertise_status_addr: "example.com:443".to_owned(),
         status_thread_pool_size: 1,
+        dfs_file_read_max_concurrency: 23,
+        dfs_file_read_max_in_flight_bytes: ReadableSize::mb(321),
         max_grpc_send_msg_len: 6 * (1 << 20),
         raft_client_grpc_send_msg_buffer: 1234 * 1024,
         raft_client_queue_size: 1234,

@@ -1041,12 +1041,27 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses a semaphore to bound concurrency.
+The DFS file read path uses two independent admission limits:
+- a request semaphore bounds sockets, blocking tasks, and per-request overhead;
+- a byte limiter bounds complete source buffers retained by active responses.
+The restart-only settings are `server.dfs-file-read-max-concurrency` (default
+64) and `server.dfs-file-read-max-in-flight-bytes` (default 1 GiB).
 
 Why.
 - DFS file reads can be large and block the runtime.
-- Limiting concurrency avoids memory spikes and IO starvation.
+- A request count alone cannot distinguish small range reads from large
+  full-file reads.
+- Byte admission happens before the source buffer is allocated.
+- Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
+  can fall back to their inner DFS without an unbounded wait queue.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
+
+Lifetime invariant.
+- The request permit enters the blocking task before file-size lookup and read.
+- The byte guard is acquired after validating the requested size and before
+  allocating the source buffer.
+- Both guards move into the response body and are released only on completion,
+  cancellation, or body drop.
 
 ### Store info cache
 Store stats are cached with a TTL.

@@ -1344,6 +1344,8 @@ impl TikvServer {
         if status_enabled {
             let mut status_server = match StatusServer::new(
                 self.config.server.status_thread_pool_size,
+                self.config.server.dfs_file_read_max_concurrency,
+                self.config.server.dfs_file_read_max_in_flight_bytes.0,
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
