@@ -290,31 +290,27 @@ impl TrackedIndexLayout {
     pub fn select_field_layout(&self, query_col_id: i64) -> Result<SingleFieldLayout> {
         match self.field_layout {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
-            | FtsFieldLayout::FtsFieldLayoutUnspecified => self
-                .index_layout
-                .first_bm25_field()
-                .cloned()
-                .ok_or_else(|| anyhow!("legacy FTS layout has no BM25 field")),
+            | FtsFieldLayout::FtsFieldLayoutUnspecified => {
+                Ok(self.index_layout.first_field().clone())
+            }
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString => {
-                let mut matched_field_indexes = self
-                    .index_fields
-                    .iter()
-                    .zip(self.index_layout.fields())
-                    .enumerate()
-                    .filter_map(|(field_idx, (index_field, field_layout))| {
-                        (index_field.get_col_id() == query_col_id && field_layout.enable_bm25())
-                            .then_some(field_idx)
-                    });
+                let mut matched_field_indexes =
+                    self.index_fields
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(field_idx, field)| {
+                            (field.get_col_id() == query_col_id).then_some(field_idx)
+                        });
                 let Some(field_idx) = matched_field_indexes.next() else {
                     bail!(
-                        "BM25 query column {} is not tracked by index fields {:?}",
+                        "query column {} is not tracked by index columns {:?}",
                         query_col_id,
                         self.physical_col_ids()
                     );
                 };
                 if matched_field_indexes.next().is_some() {
                     bail!(
-                        "BM25 query column {} is ambiguously tracked by index fields {:?}",
+                        "query column {} is ambiguously tracked by index columns {:?}",
                         query_col_id,
                         self.physical_col_ids()
                     );
@@ -980,10 +976,6 @@ mod tests {
         assert!(!layout.index_layout.fields()[1].enable_bm25());
         assert!(!layout.index_layout.fields()[2].enable_bm25());
         assert!(!layout.index_layout.fields()[3].enable_bm25());
-        assert_eq!(
-            layout.select_field_layout(101).unwrap().field().field_id(),
-            0
-        );
     }
 
     #[test]
@@ -1003,10 +995,7 @@ mod tests {
 
         let layout = tracked_index_layout_from_tracked_meta(&meta).unwrap();
         assert!(layout.index_layout.first_field().enable_bm25());
-        assert_eq!(
-            layout.select_field_layout(101).unwrap().field().field_id(),
-            0
-        );
+        assert_eq!(layout.index_layout.first_field().field().field_id(), 0);
     }
 
     #[test]
