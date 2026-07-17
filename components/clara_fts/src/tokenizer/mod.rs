@@ -45,22 +45,12 @@ fn all_tokenizers() -> TokenizerManager {
 /// hierarchy tokenizers. Keeping the manager per index allows configurable
 /// analyzer parameters without global tokenizer-name collisions.
 pub(crate) fn index_tokenizers() -> TokenizerManager {
-    let manager = all_tokenizers();
-    manager.register("default", RawTokenizer::default());
-    manager
+    all_tokenizers()
 }
 
 #[cfg(test)]
 pub mod tests {
     use tantivy::tokenizer::TokenStream;
-
-    use super::{TOKENIZERS, index_tokenizers};
-
-    #[test]
-    fn test_default_tokenizer_is_writer_only() {
-        assert!(TOKENIZERS.get("default").is_none());
-        assert!(index_tokenizers().get("default").is_some());
-    }
 
     /// A helper function to debug tokenize API in tests. It turns "世界你好"
     /// into "世界/你好".
