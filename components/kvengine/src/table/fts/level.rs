@@ -359,14 +359,6 @@ fn build_index_layout(
                         index_field.get_col_id()
                     );
                 }
-                if analyzer_type == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 && enable_bm25
-                {
-                    bail!(
-                        "path hierarchy FTS field {} for column {} requires enable_bm25=false",
-                        field_idx,
-                        index_field.get_col_id()
-                    );
-                }
                 if analyzer_type == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
                     && option.get_path_hierarchy().get_delimiter().is_empty()
                 {
@@ -995,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ordinal_layout_rejects_bm25_path_hierarchy() {
+    fn test_ordinal_layout_accepts_bm25_path_hierarchy() {
         let mut path_field =
             tracked_field_with_option(101, FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1, true);
         path_field
@@ -1009,8 +1001,12 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
 
-        let err = tracked_index_layout_from_tracked_meta(&meta).unwrap_err();
-        assert!(err.to_string().contains("requires enable_bm25=false"));
+        let layout = tracked_index_layout_from_tracked_meta(&meta).unwrap();
+        assert!(layout.index_layout.first_field().enable_bm25());
+        assert_eq!(
+            layout.select_field_layout(101).unwrap().field().field_id(),
+            0
+        );
     }
 
     #[test]

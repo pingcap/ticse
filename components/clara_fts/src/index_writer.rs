@@ -86,19 +86,13 @@ impl<D: Directory> TantivyIndexWriter<D> {
             );
         }
         let option = index_field.get_index_field_option();
-        if option.get_analyzer_type() == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 {
-            if option.get_enable_bm25() {
-                bail!(
-                    "path hierarchy field with col_id {} requires enable_bm25=false",
-                    index_field.get_col_id()
-                );
-            }
-            if option.get_path_hierarchy().get_delimiter().is_empty() {
-                bail!(
-                    "path hierarchy field with col_id {} requires a non-empty delimiter",
-                    index_field.get_col_id()
-                );
-            }
+        if option.get_analyzer_type() == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+            && option.get_path_hierarchy().get_delimiter().is_empty()
+        {
+            bail!(
+                "path hierarchy field with col_id {} requires a non-empty delimiter",
+                index_field.get_col_id()
+            );
         }
         Ok(option)
     }
@@ -348,14 +342,15 @@ mod tests {
         index_field
     }
 
-    fn filter_index_field(
+    fn index_field(
         analyzer_type: FullTextAnalyzerType,
+        enable_bm25: bool,
         delimiter: Option<&str>,
     ) -> FullTextIndexFieldDef {
         let mut index_field = FullTextIndexFieldDef::new();
         let option = index_field.mut_index_field_option();
         option.set_analyzer_type(analyzer_type);
-        option.set_enable_bm25(false);
+        option.set_enable_bm25(enable_bm25);
         if let Some(delimiter) = delimiter {
             option
                 .mut_path_hierarchy()
@@ -395,9 +390,12 @@ mod tests {
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
         ]);
-        let exact_field = filter_index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, None);
-        let path_field =
-            filter_index_field(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1, Some("/"));
+        let exact_field = index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, false, None);
+        let path_field = index_field(
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            false,
+            Some("/"),
+        );
 
         let schema =
             TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema_with_index_fields(
@@ -441,13 +439,21 @@ mod tests {
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(3), "3", false),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(3), "3", true),
         ]);
         let index_fields = [
             standard_index_field(true),
-            filter_index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, None),
-            filter_index_field(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1, Some("/")),
-            filter_index_field(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1, Some("::")),
+            index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, false, None),
+            index_field(
+                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+                false,
+                Some("/"),
+            ),
+            index_field(
+                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+                true,
+                Some("::"),
+            ),
         ];
         let mut writer =
             TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
@@ -458,6 +464,18 @@ mod tests {
             (Field::from_field_id(3), "database::table::column"),
         ])?;
         let index = writer.finalize()?;
+        let schema = index.schema();
+        let FieldType::Str(scored_path_options) =
+            schema.get_field_entry(Field::from_field_id(3)).field_type()
+        else {
+            unreachable!()
+        };
+        let scored_path_indexing = scored_path_options.get_indexing_options().unwrap();
+        assert!(scored_path_indexing.fieldnorms());
+        assert_eq!(
+            scored_path_indexing.index_option(),
+            IndexRecordOption::WithFreqsAndPositions
+        );
         let searcher = index.reader()?.searcher();
 
         assert_eq!(
@@ -470,7 +488,7 @@ mod tests {
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
                 Field::from_field_id(2),
-                "/src/",
+                "/src",
             ))?,
             1
         );
@@ -479,12 +497,12 @@ mod tests {
                 Field::from_field_id(2),
                 "/src/pkg/main.go",
             ))?,
-            0
+            1
         );
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
                 Field::from_field_id(3),
-                "database::table::",
+                "database::table",
             ))?,
             1
         );

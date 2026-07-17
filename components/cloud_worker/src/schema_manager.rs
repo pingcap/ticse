@@ -1945,16 +1945,6 @@ fn build_fulltext_index_field_option(
             FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
         }
     };
-    if analyzer_type == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
-        && option_info.enable_bm25()
-    {
-        return Err(SchemaError(format!(
-            "fulltext index id={}, name={}, analyzer_type={} requires enable_bm25=false",
-            idx_info.id,
-            idx_info.idx_name.o,
-            option_info.analyzer_type()
-        )));
-    }
     let mut option_def = kvenginepb::fts::FullTextIndexFieldOption::new();
     option_def.set_analyzer_type(analyzer_type);
     option_def.set_enable_bm25(option_info.enable_bm25());
@@ -2495,7 +2485,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_fulltext_indexes_rejects_bm25_path_hierarchy() {
+    fn test_parse_fulltext_indexes_preserves_bm25_path_hierarchy() {
         let table_info = columnar_table_info(1);
         let mut idx_info = fulltext_index_info();
         idx_info.idx_cols = vec![IndexColumn {
@@ -2520,13 +2510,16 @@ mod tests {
         });
 
         let idx_infos = vec![idx_info];
-        let err = parse_fulltext_indexes(table_info.cols.as_ref().unwrap(), Some(&idx_infos))
-            .unwrap_err();
+        let idxes =
+            parse_fulltext_indexes(table_info.cols.as_ref().unwrap(), Some(&idx_infos)).unwrap();
 
-        assert!(
-            err.to_string()
-                .contains("PATH_HIERARCHY_V1 requires enable_bm25=false")
+        let option = idxes[0].index_fields[0].get_index_field_option();
+        assert_eq!(
+            option.analyzer_type,
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
         );
+        assert!(option.enable_bm25);
+        assert_eq!(option.get_path_hierarchy().delimiter, "/");
     }
 
     #[test]
@@ -2649,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_fulltext_index_field_option_rejects_bm25_path_hierarchy() {
+    fn test_build_fulltext_index_field_option_preserves_bm25_path_hierarchy() {
         let idx_info = fulltext_index_info();
         let option_info = FullTextIndexFieldOption::PathHierarchyV1 {
             enable_bm25: true,
@@ -2658,11 +2651,13 @@ mod tests {
             },
         };
 
-        let err = build_fulltext_index_field_option(&idx_info, &option_info).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("PATH_HIERARCHY_V1 requires enable_bm25=false")
+        let option = build_fulltext_index_field_option(&idx_info, &option_info).unwrap();
+        assert_eq!(
+            option.analyzer_type,
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
         );
+        assert!(option.enable_bm25);
+        assert_eq!(option.get_path_hierarchy().delimiter, "/");
     }
 
     #[test]
