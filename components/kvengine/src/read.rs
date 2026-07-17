@@ -1425,6 +1425,20 @@ impl SnapAccessCore {
         item
     }
 
+    /// Returns whether `key` has a version newer than `version`.
+    ///
+    /// This metadata-only probe deliberately leaves blob references unresolved.
+    /// Callers that only need version existence must not pay the object-store
+    /// IO or failure cost of materializing an invisible blob value.
+    #[maybe_async::both]
+    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
+        let inner_key = InnerKey::from_outer_key(key);
+        let mut value_owner = vec![];
+        self.get_newer_val(cf, inner_key, version, &mut value_owner)
+            .await
+            .is_valid()
+    }
+
     #[maybe_async::both]
     async fn get_newer_val(
         &self,
@@ -4053,6 +4067,7 @@ mod tests {
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
             TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            blobtable::BlobRef,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -4422,25 +4437,7 @@ mod tests {
         assert_eq!(snapshot.get_data_sequence(), 89);
     }
 
-    fn new_sst_read_iterator(kvs: &[(&[u8], u64, &[u8])], read_ts: u64) -> super::Iterator {
-        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let mut sst_builder = new_table_builder_for_test(sst_id);
-        for &(key, version, value) in kvs {
-            let value = table::Value::new_with_meta_version(OP_PUT, version, 0, value);
-            sst_builder
-                .add(InnerKey::from_inner_buf(key), &value, None)
-                .unwrap();
-        }
-        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
-        sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
-        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
-
-        // Every fixture contains both single-version keys in the normal data
-        // section and a multi-version key whose history is in old data.
-        assert!(sst.footer().data_len() > 0);
-        assert!(sst.footer().old_data_len() > 0);
-
+    fn new_snap_access_with_sst(sst: SsTable) -> SnapAccess {
         let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         let shard = Shard::new(
             1,
@@ -4465,9 +4462,62 @@ mod tests {
         ]);
         shard.set_data(builder.build());
 
-        shard
-            .new_snap_access()
-            .new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+        shard.new_snap_access()
+    }
+
+    fn new_sst_read_iterator(kvs: &[(&[u8], u64, &[u8])], read_ts: u64) -> super::Iterator {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        for &(key, version, value) in kvs {
+            let value = table::Value::new_with_meta_version(OP_PUT, version, 0, value);
+            sst_builder
+                .add(InnerKey::from_inner_buf(key), &value, None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+
+        // Every fixture contains both single-version keys in the normal data
+        // section and a multi-version key whose history is in old data.
+        assert!(sst.footer().data_len() > 0);
+        assert!(sst.footer().old_data_len() > 0);
+
+        new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_has_newer_does_not_resolve_hidden_blob_value() {
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        let key = InnerKey::from_inner_buf(b"blob-key");
+
+        // The latest version references a blob table that is deliberately not
+        // installed in the snapshot. Resolving this value would panic.
+        let mut newer = table::Value::new_with_meta_version(OP_PUT, 30, 0, b"hidden");
+        newer.set_blob_ref();
+        let missing_blob_ref = BlobRef::new(u64::MAX, 0, 1, 1);
+        sst_builder
+            .add(key, &newer, Some(missing_blob_ref))
+            .unwrap();
+
+        let older = table::Value::new_with_meta_version(OP_PUT, 20, 0, b"visible");
+        sst_builder.add(key, &older, None).unwrap();
+
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(InMemFile::new(sst_id, sst_buf.into()));
+        let sst = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
+        assert!(sst.footer().old_data_len() > 0);
+
+        let snap = new_snap_access_with_sst(sst);
+        let visible = snap.get(WRITE_CF, b"blob-key", 20);
+        assert_eq!(visible.version, 20);
+        assert_eq!(visible.get_value(), b"visible");
+
+        assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
+        assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
     }
 
     #[test]

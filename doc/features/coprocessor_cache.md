@@ -186,6 +186,10 @@ CSE handles this through the query executor storage layer:
   `NewerTsCheckState::NotMetYet` when checking is enabled.
 - Scans and incremental point gets update that state when they observe newer
   writes or locks.
+- Incremental point gets use the metadata-only `SnapAccess::has_newer` probe.
+  It detects hidden newer MVCC versions without resolving a `BlobRef`, so cache
+  admission does not add object-store IO or blob-read failures for values that
+  are invisible at the request timestamp.
 - The executor chain exposes this as `BatchExecutor::can_be_cached()`.
 - `handle_qe_response` copies the final value to `Response.can_be_cached`.
 

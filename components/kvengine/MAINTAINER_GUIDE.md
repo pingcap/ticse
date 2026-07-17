@@ -400,6 +400,10 @@ Ensures the latest visible version is returned.
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
 - Reads may prefetch blob data to reduce tail latency.
+- Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
+  payloads. Coprocessor cache admission only needs to know whether a newer
+  version exists and must not add object-store IO or failures for an invisible
+  value.
 
 Why:
 

@@ -308,9 +308,9 @@ impl<S: Snapshot> CloudStore<S> {
             // `start_ts`, peek for any newer write on the same raw key. Newer
             // puts and deletes both mean a response for this timestamp cannot
             // be reused by a later timestamp just because the snapshot data
-            // version still matches.
-            let newer_item = snap.get_newer(WRITE_CF, &raw_key, start_ts).await;
-            if newer_item.version > start_ts {
+            // version still matches. `has_newer` intentionally does not resolve
+            // a hidden blob value because only version existence matters here.
+            if snap.has_newer(WRITE_CF, &raw_key, start_ts).await {
                 mark_met_newer_ts_data(met_newer_ts_data);
             }
         }
