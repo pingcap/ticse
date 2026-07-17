@@ -15,36 +15,42 @@ use test_cloud_server::{alloc_node_id, must_wait, ServerCluster};
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableDuration, future::block_on_timeout};
 
-use crate::cases::{cfg_notify_once, i_to_key, i_to_val, FailpointGuard};
+use crate::cases::{i_to_key, i_to_val};
 
 const ENTRY_COUNT: usize = 1_000;
 const ENTRIES_PER_FLUSH: usize = 100;
 
 fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
-    dirs.push(Path::new(&config.storage.data_dir).join("db"));
-    dirs.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+    let dir = Path::new(&config.storage.data_dir).join("db");
+    std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("failed to read kvengine directory {:?}: {}", dir, err))
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .collect()
+}
 
-    let mut files = Vec::new();
-    for dir in dirs {
-        files.extend(
-            std::fs::read_dir(&dir)
-                .unwrap_or_else(|err| {
-                    panic!("failed to read kvengine directory {:?}: {}", dir, err)
-                })
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "sst")),
-        );
-    }
-    files
+fn cfg_notify_once(name: &str) -> tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = std::sync::Mutex::new(Some(tx));
+    fail::cfg_callback(name, move || {
+        let Some(tx) = tx.lock().unwrap().take() else {
+            return;
+        };
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(resume_tx);
+        tokio::task::block_in_place(|| {
+            let _ = resume_rx.blocking_recv();
+        });
+    })
+    .unwrap();
+    rx
 }
 
 #[test]
 fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
-        cfg.cdc.enable = true;
         cfg.storage.check_backup_ts = false;
         cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
@@ -54,7 +60,7 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     // Keep all flushed SSTs in L0 until the CDC scanner has captured its
     // snapshot. This makes every path collected below an input of the
     // compaction that is resumed later.
-    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    fail::cfg("kvengine_compact", "return").unwrap();
     let mut client = cluster.new_client();
     let region_id = client.get_region_id(&i_to_key(0));
     for start in (0..ENTRY_COUNT).step_by(ENTRIES_PER_FLUSH) {
@@ -74,8 +80,10 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
         || "test setup did not create enough L0 SSTs for compaction".to_owned(),
     );
 
-    let (scan_started, _scan_guard) = cfg_notify_once("cdc_incremental_scan_start");
-    let region = client.get_region_by_id(region_id);
+    let scan_started = cfg_notify_once("cdc_incremental_scan_start");
+    let region = block_on(client.pd_client().get_region_by_id(region_id))
+        .unwrap()
+        .unwrap();
     let server_addr = cluster.get_node_config(node_id).server.addr.clone();
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     let channel = ChannelBuilder::new(env)
@@ -88,7 +96,7 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     let mut req = ChangeDataRequest::default();
     req.set_region_id(region_id);
     req.set_request_id(1);
-    req.set_region_epoch(region.epoch);
+    req.set_region_epoch(region.get_region_epoch().clone());
     req.set_checkpoint_ts(0);
     req.mut_header()
         .set_cluster_id(cluster.get_pd_client().get_cluster_id().unwrap());
