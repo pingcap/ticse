@@ -1,43 +1,49 @@
-duration = "100s"
-warmup-duration = "5s"
-stats-print-interval = "5s"
-random-seed = 1
-drain-on-stop = true
-cooldown-duration = "5s"
-report-path = "target/yatp-sim/fairness-on.html"
-summary-path = "target/yatp-sim/fairness-on.json"
+duration = "120s"
+stats-print-interval = "10s"
+warmup-duration = "10s"
+report-path = "target/yatp-sim/five-tenants.html"
+summary-path = "target/yatp-sim/five-tenants.json"
 
 [read-pool]
-workers = 4
+workers = 5
 
 [read-pool.keyspace-fairness]
 enabled = true
-use-wall-time = false
-slice-precharge-us = 1000
 
 [read-pool.fair-global-cpu-admission]
 enabled = true
-max-cpu-cores = 2.8
+max-cpu-cores = 3
 refill-interval = "1ms"
-admit-interval-us = 1000
-request-timeout = "1h"
 
 [[keyspace-groups]]
-name = "noisy"
+name = "A"
 
 [[keyspace-groups.tasks]]
 name = "normal"
 arrival-mode = "open-loop"
-concurrency = 10
-qps = 200
-task-cpu-us = 5000
+concurrency = 20
+qps = 100
+task-cpu-us = 3000
+slice-cpu-us = 500
+slice-cpu-jitter-us = 50
+
+
+[[keyspace-groups]]
+name = "B"
+
+[[keyspace-groups.tasks]]
+name = "normal"
+arrival-mode = "open-loop"
+concurrency = 20
+qps = 100
+task-cpu-us = 3000
 slice-cpu-us = 500
 slice-cpu-jitter-us = 50
 
 [[keyspace-groups.tasks]]
 name = "burst"
 arrival-mode = "closed-loop"
-concurrency = 128
+concurrency = 200
 start-time = "20s"
 duration = "60s"
 task-cpu-us = 5000
@@ -45,13 +51,15 @@ slice-cpu-us = 500
 slice-cpu-jitter-us = 50
 
 [[keyspace-groups]]
-name = "victim"
+name = "other"
+count = 3
 
 [[keyspace-groups.tasks]]
 name = "normal"
 arrival-mode = "open-loop"
-concurrency = 10
-qps = 200
-task-cpu-us = 5000
+concurrency = 20
+qps = 100
+task-cpu-us = 3000
 slice-cpu-us = 500
 slice-cpu-jitter-us = 50
+slow-threshold = "50ms"
