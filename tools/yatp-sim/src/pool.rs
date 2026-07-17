@@ -1,31 +1,45 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use prometheus::IntGauge;
 use resource_control::{CpuThrottleConfig, CpuThrottleManager, ReadLimiter};
-use tikv::read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle};
+use tikv::{
+    config::FairnessConfig,
+    read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle},
+};
 use tikv_util::yatp_pool::{
     DefaultTicker, FairQueueAdmissionController, KeyspaceMetrics, YatpPoolBuilder,
 };
 
-use crate::config::{FairGlobalCpuAdmissionConfig, ReadPoolConfig};
+use crate::{
+    config::{FairGlobalCpuAdmissionConfig, ReadPoolConfig},
+    metrics::WorkerCpuTimeSource,
+};
 
 pub struct SimulatorReadPool {
     read_pool: ReadPool,
+    worker_cpu_time: Arc<WorkerCpuTimeSampler>,
 }
 
 impl SimulatorReadPool {
     pub fn new(config: &ReadPoolConfig, keyspace_metrics: Arc<KeyspaceMetrics>) -> Result<Self> {
+        let worker_cpu_time = Arc::new(WorkerCpuTimeSampler::new());
+        let register_worker_cpu_time = worker_cpu_time.clone();
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
         builder
             .name_prefix("yatp-sim")
             .thread_count(config.workers, config.workers, config.workers)
-            .keyspace_metrics(Some(keyspace_metrics.clone()));
+            .keyspace_metrics(Some(keyspace_metrics.clone()))
+            .after_start(move || register_worker_cpu_time.register_current_thread());
 
         let fair_global_cpu_admission_controller =
             build_fair_global_cpu_admission_controller(&config.fair_global_cpu_admission)?;
@@ -63,6 +77,9 @@ impl SimulatorReadPool {
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(
                 config.keyspace_fairness.slice_precharge_us,
             )),
+            batch_get_checkpoint_keys: Arc::new(AtomicUsize::new(
+                FairnessConfig::default().batch_get_checkpoint_keys,
+            )),
             keyspace_metrics: Some(keyspace_metrics),
             running_tasks,
             running_threads,
@@ -71,16 +88,165 @@ impl SimulatorReadPool {
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
             fair_global_cpu_admission_controller,
         };
-        Ok(Self { read_pool })
+        worker_cpu_time.wait_for_threads(config.workers)?;
+        Ok(Self {
+            read_pool,
+            worker_cpu_time,
+        })
     }
 
     pub fn handle(&self) -> ReadPoolHandle {
         self.read_pool.handle()
     }
 
+    pub(crate) fn worker_cpu_time_source(&self) -> Arc<dyn WorkerCpuTimeSource> {
+        self.worker_cpu_time.clone()
+    }
+
     pub fn shutdown(self) {
         self.read_pool.shutdown();
     }
+}
+
+struct WorkerCpuTimeSampler {
+    thread_handles: Mutex<Vec<usize>>,
+}
+
+impl WorkerCpuTimeSampler {
+    fn new() -> Self {
+        Self {
+            thread_handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register_current_thread(&self) {
+        if let Some(handle) = current_native_thread_handle() {
+            self.thread_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(handle);
+        }
+    }
+
+    fn wait_for_threads(&self, expected_threads: usize) -> Result<()> {
+        ensure!(
+            native_thread_cpu_supported(),
+            "yatp-sim worker thread CPU sampling is unsupported on this platform"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let registered_threads = self
+                .thread_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            if registered_threads >= expected_threads {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected_threads} YATP workers to register for CPU sampling; registered {registered_threads}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl WorkerCpuTimeSource for WorkerCpuTimeSampler {
+    fn snapshot_cpu_nanos(&self) -> Result<u64> {
+        let thread_handles = self
+            .thread_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        ensure!(
+            !thread_handles.is_empty(),
+            "no YATP worker threads are registered for CPU sampling"
+        );
+        thread_handles.into_iter().try_fold(0u64, |total, handle| {
+            let cpu_nanos = read_native_thread_cpu_nanos(handle)
+                .context("failed to read CPU time from a YATP worker thread")?;
+            total
+                .checked_add(cpu_nanos)
+                .context("YATP worker thread CPU time overflow")
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_thread_cpu_supported() -> bool {
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn native_thread_cpu_supported() -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn current_native_thread_handle() -> Option<usize> {
+    Some(unsafe { libc::pthread_self() as usize })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn current_native_thread_handle() -> Option<usize> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_native_thread_cpu_nanos(thread_handle: usize) -> Option<u64> {
+    let mut clock_id = 0;
+    let result =
+        unsafe { libc::pthread_getcpuclockid(thread_handle as libc::pthread_t, &mut clock_id) };
+    if result != 0 {
+        return None;
+    }
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(clock_id, &mut time) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanoseconds = u64::try_from(time.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanoseconds)
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_thread_cpu_nanos(thread_handle: usize) -> Option<u64> {
+    let mach_thread = unsafe { libc::pthread_mach_thread_np(thread_handle as libc::pthread_t) };
+    if mach_thread == 0 {
+        return None;
+    }
+    let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+    let mut count = libc::THREAD_BASIC_INFO_COUNT;
+    let result = unsafe {
+        libc::thread_info(
+            mach_thread,
+            libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
+            &mut info as *mut libc::thread_basic_info as libc::thread_info_t,
+            &mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    time_value_to_nanos(info.user_time)?.checked_add(time_value_to_nanos(info.system_time)?)
+}
+
+#[cfg(target_os = "macos")]
+fn time_value_to_nanos(time: libc::time_value_t) -> Option<u64> {
+    let seconds = u64::try_from(time.seconds).ok()?;
+    let microseconds = u64::try_from(time.microseconds).ok()?;
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(microseconds.checked_mul(1_000)?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_native_thread_cpu_nanos(_: usize) -> Option<u64> {
+    None
 }
 
 fn build_fair_global_cpu_admission_controller(

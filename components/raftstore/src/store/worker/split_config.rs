@@ -63,8 +63,9 @@ pub fn get_sample_num() -> usize {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SplitConfig {
-    /// Master switch for load-based region split. When false, no splitting
-    /// occurs and the background CPU collector thread is not started.
+    /// Master switch for load-based region split. When false, no load-based
+    /// split is scheduled. Region CPU collection can remain active for PD
+    /// heartbeat observability.
     pub enable_load_based_split: bool,
     pub qps_threshold: usize,
     pub split_balance_score: f64,
@@ -123,7 +124,7 @@ impl SplitConfig {
                 ("split_balance_score or split_contained_score should be between 0 and 1.").into(),
             );
         }
-        if self.sample_num >= self.qps_threshold {
+        if self.qps_threshold > 0 && self.sample_num >= self.qps_threshold {
             return Err(
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );

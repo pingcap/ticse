@@ -134,7 +134,7 @@ impl AzureConfig {
     }
 }
 
-const MAX_RETRY_COUNT: u32 = 9;
+const DEFAULT_MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,7 +160,7 @@ pub struct ConnOptions {
 impl Default for ConnOptions {
     fn default() -> Self {
         Self {
-            max_retry_count: MAX_RETRY_COUNT,
+            max_retry_count: DEFAULT_MAX_RETRY_COUNT,
             retry_sleep_interval: ReadableDuration(RETRY_SLEEP_INTERVAL),
             conn_timeout: ReadableDuration(CONNECTION_TIMEOUT),
             dispatch_timeout: ReadableDuration(DISPATCH_TIMEOUT),
