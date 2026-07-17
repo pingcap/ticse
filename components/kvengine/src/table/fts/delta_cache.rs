@@ -11,7 +11,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use super::util::{build_stringify_fn, empty_stringify_fn, for_each_pretokenized_value_term};
+use super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::blobtable::BlobTable,
@@ -430,45 +430,31 @@ async fn build_delta_index(
         any_rows = true;
 
         // Tantivy docs align with doc_id in the packed LP.
-        let mut text_fields =
-            Vec::with_capacity(tracked_index_layout.index_layout.text_fields().count());
-        let mut pretokenized_terms =
-            Vec::with_capacity(tracked_index_layout.index_layout.bytes_fields().count());
+        let mut text_fields = Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
             text_fields.clear();
-            pretokenized_terms.clear();
-            for (field_idx, (&col_pos, field_layout)) in resolved_col_positions
+            for (&col_pos, field_layout) in resolved_col_positions
                 .iter()
                 .zip(tracked_index_layout.index_layout.fields().iter())
-                .enumerate()
             {
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                if field_layout.is_text() {
-                    let text = match (stringifiers[col_pos])(raw) {
-                        Ok(text) if !text.is_empty() => text,
-                        _ => continue,
-                    };
-                    text_fields.push((field_layout.field(), text));
-                } else {
-                    let option = tracked_index_layout.field_option(field_idx)?;
-                    let field = field_layout.field();
-                    for_each_pretokenized_value_term(option, raw, |term| {
-                        pretokenized_terms.push((field, term));
-                    });
-                }
+                // Filter analyzers use decoded UTF-8 search semantics. SQL
+                // collation keys are deliberately outside this write path.
+                let text = match (stringifiers[col_pos])(raw) {
+                    Ok(text) if !text.is_empty() => text,
+                    _ => continue,
+                };
+                text_fields.push((field_layout.field(), text));
             }
-            if text_fields.is_empty() && pretokenized_terms.is_empty() {
+            if text_fields.is_empty() {
                 index_writer.add_null()?;
             } else {
-                index_writer.add_document_with_terms(
+                index_writer.add_document_fields(
                     text_fields
                         .iter()
                         .map(|(field, text)| (*field, text.as_ref())),
-                    pretokenized_terms
-                        .iter()
-                        .map(|(field, term)| (*field, *term)),
                 )?;
             }
         }

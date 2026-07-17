@@ -11,9 +11,7 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
-use super::super::util::{
-    build_stringify_fn, empty_stringify_fn, for_each_pretokenized_value_term,
-};
+use super::super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -393,7 +391,6 @@ async fn build_fts_dirs_for_table(
         }
 
         let mut text_fields = vec![];
-        let mut pretokenized_terms = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
@@ -401,36 +398,27 @@ async fn build_fts_dirs_for_table(
             for (index_i, index) in ordered_indexes.iter().enumerate() {
                 text_fields.truncate(0);
                 text_fields.reserve(index.resolved_col_positions.len());
-                pretokenized_terms.truncate(0);
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    if field_layout.is_text() {
-                        let text = match (stringifiers[index_i][field_i])(value_ref) {
-                            Ok(text) if !text.is_empty() => text,
-                            _ => continue,
-                        };
-                        text_fields.push((field_layout.field(), text));
-                    } else {
-                        let option = index.tracked_layout.field_option(field_i)?;
-                        let field = field_layout.field();
-                        for_each_pretokenized_value_term(option, value_ref, |term| {
-                            pretokenized_terms.push((field, term));
-                        });
-                    }
+                    // Filter analyzers intentionally share the same UTF-8
+                    // decoding path as full-text analyzers. This is search
+                    // analyzer semantics, not TiDB collation semantics.
+                    let text = match (stringifiers[index_i][field_i])(value_ref) {
+                        Ok(text) if !text.is_empty() => text,
+                        _ => continue,
+                    };
+                    text_fields.push((field_layout.field(), text));
                 }
-                if text_fields.is_empty() && pretokenized_terms.is_empty() {
+                if text_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
-                    indexers[index_i].add_document_with_terms(
+                    indexers[index_i].add_document_fields(
                         text_fields
                             .iter()
                             .map(|(field, text)| (*field, text.as_ref())),
-                        pretokenized_terms
-                            .iter()
-                            .map(|(field, term)| (*field, *term)),
                     )?;
                 }
             }

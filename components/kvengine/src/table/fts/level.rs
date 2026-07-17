@@ -287,31 +287,14 @@ impl TrackedIndexLayout {
         tracked_index_field_col_ids(&self.index_fields)
     }
 
-    pub fn field_option(&self, field_idx: usize) -> Result<&FullTextIndexFieldOption> {
-        let index_field = self.index_fields.get(field_idx).ok_or_else(|| {
-            anyhow!(
-                "FTS physical field {} is missing its persisted index definition",
-                field_idx
-            )
-        })?;
-        if !index_field.has_index_field_option() {
-            bail!(
-                "FTS physical field {} for column {} is missing its index option",
-                field_idx,
-                index_field.get_col_id()
-            );
-        }
-        Ok(index_field.get_index_field_option())
-    }
-
     pub fn select_field_layout(&self, query_col_id: i64) -> Result<SingleFieldLayout> {
         match self.field_layout {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
             | FtsFieldLayout::FtsFieldLayoutUnspecified => self
                 .index_layout
-                .first_text_field()
+                .first_bm25_field()
                 .cloned()
-                .ok_or_else(|| anyhow!("legacy FTS layout has no text field")),
+                .ok_or_else(|| anyhow!("legacy FTS layout has no BM25 field")),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString => {
                 let mut matched_field_indexes = self
                     .index_fields
@@ -396,15 +379,11 @@ fn build_index_layout(
 
                 let field = Field::from_field_id(field_idx as u32);
                 let field_name = field_idx.to_string();
-                let field_layout = match (analyzer_type, enable_bm25) {
-                    (
-                        FullTextAnalyzerType::FtsAnalyzerExactValueV1
-                        | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
-                        false,
-                    ) => SingleFieldLayout::new_bytes_with_field(field, field_name),
-                    (_, true) => SingleFieldLayout::new_text_with_field(field, field_name, true),
-                    (_, false) => SingleFieldLayout::new_text_with_field(field, field_name, false),
-                };
+                // Every analyzer writes UTF-8 Tantivy text terms. Disabling
+                // BM25 only removes field norms/frequencies/positions; whether
+                // a query contributes to scoring is decided by the query AST.
+                let field_layout =
+                    SingleFieldLayout::new_with_field_and_bm25(field, field_name, enable_bm25);
                 fields.push(field_layout);
             }
             Ok(IndexLayout::new(fields))
@@ -978,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ordinal_layout_maps_field_options_to_physical_types() {
+    fn test_ordinal_layout_maps_field_options_to_bm25_layout() {
         let mut path_field =
             tracked_field_with_option(101, FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1, false);
         path_field
@@ -1006,9 +985,8 @@ mod tests {
         assert_eq!(layout.physical_col_ids(), vec![101, 101, 101, 202]);
         assert_eq!(layout.index_layout.fields()[0].field_name(), "0");
         assert!(layout.index_layout.fields()[0].enable_bm25());
-        assert!(layout.index_layout.fields()[1].is_bytes());
-        assert!(layout.index_layout.fields()[2].is_bytes());
-        assert!(layout.index_layout.fields()[3].is_text());
+        assert!(!layout.index_layout.fields()[1].enable_bm25());
+        assert!(!layout.index_layout.fields()[2].enable_bm25());
         assert!(!layout.index_layout.fields()[3].enable_bm25());
         assert_eq!(
             layout.select_field_layout(101).unwrap().field().field_id(),

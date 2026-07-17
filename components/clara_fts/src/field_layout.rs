@@ -7,17 +7,13 @@ use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema};
 
 pub const SINGLE_TEXT_FIELD: Field = Field::from_field_id(0);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum PhysicalFieldType {
-    Text { enable_bm25: bool },
-    Bytes,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SingleFieldLayout {
     field: Field,
     field_name: String,
-    physical_type: PhysicalFieldType,
+    /// Whether the physical text field stores BM25 frequencies, positions and
+    /// field norms. Query scoring/filter behavior remains a query-AST choice.
+    enable_bm25: bool,
 }
 
 impl Default for SingleFieldLayout {
@@ -32,32 +28,20 @@ impl SingleFieldLayout {
     }
 
     pub fn new_with_field(field: Field, field_name: impl Into<String>) -> Self {
-        Self::new_text_with_field(field, field_name, true)
+        Self::new_with_field_and_bm25(field, field_name, true)
     }
 
-    pub fn new_text_with_field(
+    pub fn new_with_field_and_bm25(
         field: Field,
         field_name: impl Into<String>,
         enable_bm25: bool,
-    ) -> Self {
-        Self::new_physical(field, field_name, PhysicalFieldType::Text { enable_bm25 })
-    }
-
-    pub fn new_bytes_with_field(field: Field, field_name: impl Into<String>) -> Self {
-        Self::new_physical(field, field_name, PhysicalFieldType::Bytes)
-    }
-
-    fn new_physical(
-        field: Field,
-        field_name: impl Into<String>,
-        physical_type: PhysicalFieldType,
     ) -> Self {
         let field_name = field_name.into();
         assert!(!field_name.is_empty());
         Self {
             field,
             field_name,
-            physical_type,
+            enable_bm25,
         }
     }
 
@@ -76,26 +60,8 @@ impl SingleFieldLayout {
     }
 
     #[inline]
-    pub fn physical_type(&self) -> PhysicalFieldType {
-        self.physical_type
-    }
-
-    #[inline]
-    pub fn is_text(&self) -> bool {
-        matches!(self.physical_type, PhysicalFieldType::Text { .. })
-    }
-
-    #[inline]
-    pub fn is_bytes(&self) -> bool {
-        self.physical_type == PhysicalFieldType::Bytes
-    }
-
-    #[inline]
     pub fn enable_bm25(&self) -> bool {
-        matches!(
-            self.physical_type,
-            PhysicalFieldType::Text { enable_bm25: true }
-        )
+        self.enable_bm25
     }
 
     pub fn validate_schema(&self, schema: &Schema) -> Result<()> {
@@ -109,34 +75,32 @@ impl SingleFieldLayout {
             );
         }
         let field_type = schema.get_field_entry(field).field_type();
-        match (self.physical_type, field_type) {
-            (PhysicalFieldType::Text { enable_bm25 }, FieldType::Str(options)) => {
+        match field_type {
+            FieldType::Str(options) => {
                 let indexing = options.get_indexing_options().ok_or_else(|| {
                     anyhow::anyhow!("FTS text field {:?} is not indexed", self.field_name())
                 })?;
-                let expected_record = if enable_bm25 {
+                let expected_record = if self.enable_bm25 {
                     IndexRecordOption::WithFreqsAndPositions
                 } else {
                     IndexRecordOption::Basic
                 };
-                if indexing.fieldnorms() != enable_bm25
+                if indexing.fieldnorms() != self.enable_bm25
                     || indexing.index_option() != expected_record
                 {
                     bail!(
                         "unexpected text index options for field {:?}, expected bm25={}, got fieldnorms={} and record={:?}",
                         self.field_name(),
-                        enable_bm25,
+                        self.enable_bm25,
                         indexing.fieldnorms(),
                         indexing.index_option()
                     );
                 }
             }
-            (PhysicalFieldType::Bytes, FieldType::Bytes(options)) if options.is_indexed() => {}
-            (expected, actual) => {
+            actual => {
                 bail!(
-                    "unexpected physical type for field {:?}, expected {:?}, got {:?}",
+                    "unexpected physical type for field {:?}, expected indexed text, got {:?}",
                     self.field_name(),
-                    expected,
                     actual
                 );
             }
@@ -195,21 +159,13 @@ impl IndexLayout {
         &self.fields
     }
 
-    pub fn text_fields(&self) -> impl Iterator<Item = &SingleFieldLayout> {
-        self.fields.iter().filter(|field| field.is_text())
-    }
-
-    pub fn bytes_fields(&self) -> impl Iterator<Item = &SingleFieldLayout> {
-        self.fields.iter().filter(|field| field.is_bytes())
-    }
-
     #[inline]
     pub fn first_field(&self) -> &SingleFieldLayout {
         &self.fields[0]
     }
 
-    pub fn first_text_field(&self) -> Option<&SingleFieldLayout> {
-        self.text_fields().next()
+    pub fn first_bm25_field(&self) -> Option<&SingleFieldLayout> {
+        self.fields.iter().find(|field| field.enable_bm25())
     }
 
     pub fn field_by_name(&self, field_name: &str) -> Option<SingleFieldLayout> {

@@ -16,17 +16,16 @@ use lazy_static::lazy_static;
 use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenizerManager};
 
 mod multilingual_v1;
+mod path_hierarchy_v1;
 mod standard_v1;
 
 pub use multilingual_v1::*;
+pub use path_hierarchy_v1::*;
 pub use standard_v1::*;
 
 lazy_static! {
     /// Shared for both indexed search and on-demand search.
     pub static ref TOKENIZERS: TokenizerManager = all_tokenizers();
-    /// Tantivy requires a tokenizer named `default` while initializing every
-    /// schema field, including pretokenized bytes fields that never use it.
-    pub static ref INDEX_TOKENIZERS: TokenizerManager = index_tokenizers();
 }
 
 fn all_tokenizers() -> TokenizerManager {
@@ -40,26 +39,27 @@ fn all_tokenizers() -> TokenizerManager {
     manager
 }
 
-fn index_tokenizers() -> TokenizerManager {
+/// Creates the base manager for one physical index.
+///
+/// Writers extend this manager with field-specific analyzers such as path
+/// hierarchy tokenizers. Keeping the manager per index allows configurable
+/// analyzer parameters without global tokenizer-name collisions.
+pub(crate) fn index_tokenizers() -> TokenizerManager {
     let manager = all_tokenizers();
     manager.register("default", RawTokenizer::default());
     manager
-}
-
-pub fn supports_tokenizer(tokenizer_name: &str) -> bool {
-    TOKENIZERS.get(tokenizer_name).is_some()
 }
 
 #[cfg(test)]
 pub mod tests {
     use tantivy::tokenizer::TokenStream;
 
-    use super::{INDEX_TOKENIZERS, TOKENIZERS};
+    use super::{TOKENIZERS, index_tokenizers};
 
     #[test]
     fn test_default_tokenizer_is_writer_only() {
         assert!(TOKENIZERS.get("default").is_none());
-        assert!(INDEX_TOKENIZERS.get("default").is_some());
+        assert!(index_tokenizers().get("default").is_some());
     }
 
     /// A helper function to debug tokenize API in tests. It turns "世界你好"

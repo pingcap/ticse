@@ -473,24 +473,24 @@ async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
 
     let exact_field = layout.index_layout.fields()[1].field();
     assert_eq!(
-        searcher.doc_freq(&tantivy::Term::from_field_bytes(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
             exact_field,
-            b"/src/pkg/main.go"
+            "/src/pkg/main.go"
         ))?,
         1
     );
     assert_eq!(
-        searcher.doc_freq(&tantivy::Term::from_field_bytes(exact_field, b"/src/"))?,
+        searcher.doc_freq(&tantivy::Term::from_field_text(exact_field, "/src/"))?,
         0
     );
 
     let prefix_field = layout.index_layout.fields()[2].field();
     assert_eq!(
-        searcher.doc_freq(&tantivy::Term::from_field_bytes(prefix_field, b"/src/"))?,
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/"))?,
         2
     );
     assert_eq!(
-        searcher.doc_freq(&tantivy::Term::from_field_bytes(prefix_field, b"/src/pkg/"))?,
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/pkg/"))?,
         1
     );
 

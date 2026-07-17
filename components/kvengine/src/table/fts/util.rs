@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldOption};
 use tidb_query_datatype::{
     Collation, FieldTypeAccessor,
     codec::collation::{Encoding, encoding::*},
@@ -11,7 +10,11 @@ use tipb::ColumnInfo;
 
 use crate::table::{Error, Result};
 
-/// Converts raw column bytes into UTF-8 text for FTS.
+/// Converts raw column bytes into UTF-8 text for FTS analyzers.
+///
+/// The column collation selects its character-set decoder only. This path does
+/// not generate TiDB collation keys or promise SQL equality/LIKE semantics;
+/// exact and hierarchy fields follow their configured search analyzers.
 ///
 /// Callers may choose to treat decoding errors as "non-searchable" content by
 /// falling back to an empty string, but this function itself does not hide
@@ -73,45 +76,6 @@ pub fn build_stringify_fn(col_info: &ColumnInfo) -> Result<StringifyFn> {
     }
 }
 
-#[inline]
-pub fn for_each_path_prefix_term<'a, F>(path: &'a [u8], delimiter: &[u8], mut on_term: F)
-where
-    F: FnMut(&'a [u8]),
-{
-    if delimiter.is_empty() {
-        return;
-    }
-    let mut offset = 0;
-    while offset + delimiter.len() <= path.len() {
-        if &path[offset..offset + delimiter.len()] == delimiter {
-            let end = offset + delimiter.len();
-            on_term(&path[..end]);
-            offset = end;
-        } else {
-            offset += 1;
-        }
-    }
-}
-
-#[inline]
-pub fn for_each_pretokenized_value_term<'a, F>(
-    option: &FullTextIndexFieldOption,
-    value: &'a [u8],
-    mut on_term: F,
-) where
-    F: FnMut(&'a [u8]),
-{
-    match option.get_analyzer_type() {
-        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => on_term(value),
-        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => for_each_path_prefix_term(
-            value,
-            option.get_path_hierarchy().get_delimiter().as_bytes(),
-            on_term,
-        ),
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tidb_query_datatype::FieldTypeTp;
@@ -159,24 +123,5 @@ mod tests {
         let gb18030 = EncodingGb18030::encode(src.as_bytes()).unwrap();
         let decoded = f(&gb18030).unwrap();
         assert_eq!(decoded.as_ref(), src);
-    }
-
-    #[test]
-    fn test_for_each_path_prefix_term_splits_on_directory_delimiter() {
-        fn collect<'a>(path: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
-            let mut terms = Vec::new();
-            for_each_path_prefix_term(path, delimiter, |term| terms.push(term));
-            terms
-        }
-
-        assert_eq!(
-            collect(b"/src/pkg/main.go", b"/"),
-            vec![b"/".as_slice(), b"/src/", b"/src/pkg/"]
-        );
-        assert_eq!(
-            collect(b"src.pkg.main.go", b"."),
-            vec![b"src.".as_slice(), b"src.pkg.", b"src.pkg.main."]
-        );
-        assert!(collect(b"src/pkg/main.go", b"").is_empty());
     }
 }
