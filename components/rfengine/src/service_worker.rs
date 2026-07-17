@@ -10,7 +10,6 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
 };
 
 use arc_swap::ArcSwap;
@@ -31,7 +30,9 @@ use crate::{
     BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
-    dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
+    dfs_worker::{
+        DfsResultCallback, Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker,
+    },
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -86,6 +87,8 @@ pub(crate) enum ServiceTask {
         wb: Arc<Vec<PeerBatch>>,
     },
     Backup(BackupTask),
+    SlowBackupReady(bool),
+    SlowBackupFlushed(bool),
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
     Close {
@@ -101,6 +104,8 @@ impl fmt::Debug for ServiceTask {
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
+            ServiceTask::SlowBackupReady(_) => write!(f, "ServiceTask::SlowBackupReady"),
+            ServiceTask::SlowBackupFlushed(_) => write!(f, "ServiceTask::SlowBackupFlushed"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
             ServiceTask::Close { force } => write!(f, "ServiceTask::Close({})", force),
@@ -110,11 +115,6 @@ impl fmt::Debug for ServiceTask {
 
 const ASYNC_WRITER_SYNC_SIZE: u64 = 256 * 1024;
 
-struct FinishingSlowBackups {
-    flush_done: tokio::sync::oneshot::Receiver<bool>,
-    completions: Vec<(BackupTask, Result<StoreBackupMeta>)>,
-}
-
 /// Service worker maintains the async WAL files, provide read service for HTTP
 /// API, compaction and backup tasks.
 pub(crate) struct ServiceWorker {
@@ -122,6 +122,7 @@ pub(crate) struct ServiceWorker {
     epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
     bytes_since_last_sync: u64,
+    task_sender: Sender<ServiceTask>,
     rx: Receiver<ServiceTask>,
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -129,7 +130,7 @@ pub(crate) struct ServiceWorker {
     lightweight: Arc<AtomicBool>,
     pending_slow_backups: Vec<BackupTask>,
     slow_backup_restore_disabled: Option<bool>,
-    finishing_slow_backups: Option<FinishingSlowBackups>,
+    finishing_slow_backups: Option<Vec<(BackupTask, Result<StoreBackupMeta>)>>,
     // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
 }
@@ -139,6 +140,7 @@ impl ServiceWorker {
         dir: PathBuf,
         cfg: &RfEngineConfig,
         async_wal_writer: Option<WalWriter>,
+        task_sender: Sender<ServiceTask>,
         rx: Receiver<ServiceTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
@@ -253,6 +255,7 @@ impl ServiceWorker {
             epoch_id: service_worker_epoch,
             async_wal_writer,
             bytes_since_last_sync: 0,
+            task_sender,
             dfs_worker_handle,
             rx,
             compact_worker_handle,
@@ -275,13 +278,8 @@ impl ServiceWorker {
 
     pub(crate) fn run(&mut self) {
         loop {
-            let task = match self.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(task) => task,
-                Err(err) if err.is_timeout() => {
-                    self.try_finish_slow_backups();
-                    continue;
-                }
-                Err(_) => break,
+            let Ok(task) = self.rx.recv() else {
+                break;
             };
             match task {
                 ServiceTask::Write { wb } => {
@@ -301,6 +299,12 @@ impl ServiceWorker {
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
+                ServiceTask::SlowBackupReady(healthy) => {
+                    self.handle_slow_backup_ready(healthy);
+                }
+                ServiceTask::SlowBackupFlushed(healthy) => {
+                    self.handle_slow_backup_flushed(healthy);
+                }
                 ServiceTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
@@ -318,7 +322,6 @@ impl ServiceWorker {
                     break;
                 }
             }
-            self.try_finish_slow_backups();
         }
         self.fail_slow_backups("service worker is closed");
     }
@@ -516,52 +519,75 @@ impl ServiceWorker {
         join_handle.join().unwrap();
     }
 
-    fn set_lightweight_backup_enabled(
-        &mut self,
-        enabled: bool,
-    ) -> Result<Option<tokio::sync::oneshot::Receiver<bool>>> {
-        if self.lightweight.load(Ordering::SeqCst) == enabled {
-            return Ok(None);
-        }
-        if enabled {
-            let Some(async_writer) = self.async_wal_writer.as_ref() else {
-                return Err(Error::Backup("async wal writer is not set".to_string()));
-            };
-            let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
-                return Err(Error::Backup("dfs worker is not set".to_string()));
-            };
+    fn slow_backup_dfs_callback(&self, make_task: fn(bool) -> ServiceTask) -> DfsResultCallback {
+        let task_sender = self.task_sender.clone();
+        Box::new(move |healthy| {
+            let task = make_task(healthy);
+            if let Err(SendError(task)) = task_sender.send(task) {
+                warn!("send slow backup result failed"; "task" => ?task);
+            }
+        })
+    }
+
+    fn wait_for_lightweight_backup(&mut self) -> Result<()> {
+        let Some(async_writer) = self.async_wal_writer.as_ref() else {
+            return Err(Error::Backup("async wal writer is not set".to_string()));
+        };
+        let epoch_id = async_writer.epoch_id;
+        let callback = self.slow_backup_dfs_callback(ServiceTask::SlowBackupReady);
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            return Err(Error::Backup("dfs worker is not set".to_string()));
+        };
+
+        let was_enabled = self.is_lightweight_enabled();
+        if !was_enabled {
             self.dfs_worker_healthy.set_unhealthy();
             self.lightweight.store(true, Ordering::SeqCst);
-            if let Err(SendError(ObjectStorageTask::Enable { .. })) =
-                dfs_worker_handle.send(ObjectStorageTask::Enable {
-                    epoch_id: async_writer.epoch_id,
-                })
-            {
+        }
+        if let Err(SendError(ObjectStorageTask::Enable { callback, .. })) =
+            dfs_worker_handle.send(ObjectStorageTask::Enable { epoch_id, callback })
+        {
+            drop(callback);
+            if !was_enabled {
                 self.lightweight.store(false, Ordering::SeqCst);
                 self.dfs_worker_healthy.set_unhealthy();
-                return Err(Error::Backup("dfs worker is closed".to_string()));
             }
-            Ok(None)
-        } else {
-            self.lightweight.store(false, Ordering::SeqCst);
-            self.compact_worker_handle
-                .try_send(CompactTask::ClearRlogCache);
-            let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
-                self.dfs_worker_healthy.set_unhealthy();
-                return Err(Error::Backup("dfs worker is not set".to_string()));
-            };
-            let (disable_done, receiver) = tokio::sync::oneshot::channel();
-            if let Err(SendError(ObjectStorageTask::Disable { callback })) =
-                dfs_worker_handle.send(ObjectStorageTask::Disable {
-                    callback: disable_done,
-                })
-            {
-                drop(callback);
-                self.dfs_worker_healthy.set_unhealthy();
-                return Err(Error::Backup("dfs worker is closed".to_string()));
-            }
-            Ok(Some(receiver))
+            return Err(Error::Backup("dfs worker is closed".to_string()));
         }
+        Ok(())
+    }
+
+    fn disable_lightweight_backup(&mut self) -> Result<()> {
+        self.lightweight.store(false, Ordering::SeqCst);
+        self.compact_worker_handle
+            .try_send(CompactTask::ClearRlogCache);
+        let callback = self.slow_backup_dfs_callback(ServiceTask::SlowBackupFlushed);
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            self.dfs_worker_healthy.set_unhealthy();
+            return Err(Error::Backup("dfs worker is not set".to_string()));
+        };
+        if let Err(SendError(ObjectStorageTask::Disable { callback })) =
+            dfs_worker_handle.send(ObjectStorageTask::Disable { callback })
+        {
+            drop(callback);
+            self.dfs_worker_healthy.set_unhealthy();
+            return Err(Error::Backup("dfs worker is closed".to_string()));
+        }
+        Ok(())
+    }
+
+    fn flush_lightweight_backup(&self) -> Result<()> {
+        let callback = self.slow_backup_dfs_callback(ServiceTask::SlowBackupFlushed);
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            return Err(Error::Backup("dfs worker is not set".to_string()));
+        };
+        if let Err(SendError(ObjectStorageTask::FlushSlowBackup { callback })) =
+            dfs_worker_handle.send(ObjectStorageTask::FlushSlowBackup { callback })
+        {
+            drop(callback);
+            return Err(Error::Backup("dfs worker is closed".to_string()));
+        }
+        Ok(())
     }
 
     fn handle_backup(&mut self, mut task: BackupTask) {
@@ -608,45 +634,26 @@ impl ServiceWorker {
         }
         let restore_disabled = !self.is_lightweight_enabled();
         self.slow_backup_restore_disabled = Some(restore_disabled);
-        if restore_disabled {
-            if let Err(err) = self.set_lightweight_backup_enabled(true) {
-                self.complete_pending_slow_backups_with_error(err);
-                self.slow_backup_restore_disabled = None;
-            }
+        if let Err(err) = self.wait_for_lightweight_backup() {
+            self.complete_pending_slow_backups_with_error(err);
+            self.slow_backup_restore_disabled = None;
         }
     }
 
-    fn try_finish_slow_backups(&mut self) {
-        if let Some(finishing) = self.finishing_slow_backups.as_mut() {
-            match finishing.flush_done.try_recv() {
-                Ok(healthy) => {
-                    let mut finishing = self.finishing_slow_backups.take().unwrap();
-                    if !healthy {
-                        Self::fail_slow_backup_completions(
-                            &mut finishing.completions,
-                            "DFS worker became unhealthy while flushing slow backup",
-                        );
-                    }
-                    self.complete_slow_backups(finishing.completions);
-                    self.slow_backup_restore_disabled = None;
-                    self.start_slow_backup_session();
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    let mut finishing = self.finishing_slow_backups.take().unwrap();
-                    Self::fail_slow_backup_completions(
-                        &mut finishing.completions,
-                        "DFS worker closed while flushing slow backup",
-                    );
-                    self.complete_slow_backups(finishing.completions);
-                    self.slow_backup_restore_disabled = None;
-                    self.start_slow_backup_session();
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            }
+    fn handle_slow_backup_ready(&mut self, healthy: bool) {
+        if self.slow_backup_restore_disabled.is_none() {
             return;
         }
-        self.start_slow_backup_session();
-        if self.pending_slow_backups.is_empty() || !self.dfs_worker_healthy.is_healthy() {
+        if !healthy {
+            if self.slow_backup_restore_disabled == Some(true) {
+                self.lightweight.store(false, Ordering::SeqCst);
+                self.compact_worker_handle
+                    .try_send(CompactTask::ClearRlogCache);
+            }
+            self.complete_pending_slow_backups_with_error(Error::Backup(
+                "DFS worker closed while enabling slow backup".to_string(),
+            ));
+            self.slow_backup_restore_disabled = None;
             return;
         }
 
@@ -663,74 +670,36 @@ impl ServiceWorker {
                 (task, result)
             })
             .collect();
-        if self.slow_backup_restore_disabled == Some(true) {
-            match self.set_lightweight_backup_enabled(false) {
-                Ok(Some(disable_done)) => {
-                    self.finishing_slow_backups = Some(FinishingSlowBackups {
-                        flush_done: disable_done,
-                        completions,
-                    });
-                }
-                Ok(None) => {
-                    self.complete_slow_backups(completions);
-                    self.slow_backup_restore_disabled = None;
-                }
-                Err(err) => {
-                    self.complete_slow_backups(
-                        completions
-                            .into_iter()
-                            .map(|(task, _)| {
-                                (
-                                    task,
-                                    Err(Error::Backup(format!(
-                                        "failed to restore lightweight backup state: {err}"
-                                    ))),
-                                )
-                            })
-                            .collect(),
-                    );
-                    self.slow_backup_restore_disabled = None;
-                }
-            }
+        self.finishing_slow_backups = Some(completions);
+        let send_result = if self.slow_backup_restore_disabled == Some(true) {
+            self.disable_lightweight_backup().map_err(|err| {
+                Error::Backup(format!("failed to restore lightweight backup state: {err}"))
+            })
         } else {
-            let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
-                self.complete_slow_backups(
-                    completions
-                        .into_iter()
-                        .map(|(task, _)| {
-                            (
-                                task,
-                                Err(Error::Backup("dfs worker is not set".to_string())),
-                            )
-                        })
-                        .collect(),
-                );
-                self.slow_backup_restore_disabled = None;
-                return;
-            };
-            let (flush_done, receiver) = tokio::sync::oneshot::channel();
-            if let Err(SendError(ObjectStorageTask::FlushSlowBackup { callback })) =
-                dfs_worker_handle.send(ObjectStorageTask::FlushSlowBackup {
-                    callback: flush_done,
-                })
-            {
-                drop(callback);
-                self.complete_slow_backups(
-                    completions
-                        .into_iter()
-                        .map(|(task, _)| {
-                            (task, Err(Error::Backup("dfs worker is closed".to_string())))
-                        })
-                        .collect(),
-                );
-                self.slow_backup_restore_disabled = None;
-                return;
-            }
-            self.finishing_slow_backups = Some(FinishingSlowBackups {
-                flush_done: receiver,
-                completions,
-            });
+            self.flush_lightweight_backup()
+        };
+        if let Err(err) = send_result {
+            let mut completions = self.finishing_slow_backups.take().unwrap();
+            Self::fail_slow_backup_completions(&mut completions, &err.to_string());
+            self.complete_slow_backups(completions);
+            self.slow_backup_restore_disabled = None;
+            self.start_slow_backup_session();
         }
+    }
+
+    fn handle_slow_backup_flushed(&mut self, healthy: bool) {
+        let Some(mut completions) = self.finishing_slow_backups.take() else {
+            return;
+        };
+        if !healthy {
+            Self::fail_slow_backup_completions(
+                &mut completions,
+                "DFS worker became unhealthy while flushing slow backup",
+            );
+        }
+        self.complete_slow_backups(completions);
+        self.slow_backup_restore_disabled = None;
+        self.start_slow_backup_session();
     }
 
     fn fail_slow_backup_completions(
@@ -767,7 +736,6 @@ impl ServiceWorker {
         if let Some(finishing) = self.finishing_slow_backups.take() {
             self.complete_slow_backups(
                 finishing
-                    .completions
                     .into_iter()
                     .map(|(task, _)| (task, Err(Error::Backup(message.to_string()))))
                     .collect(),

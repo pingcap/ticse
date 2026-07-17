@@ -634,6 +634,9 @@ Runtime state:
 - A backup accepting slowness flushes WAL before completing its callback.
   Temporarily enabled workers flush as part of disabling; workers that were
   already enabled remain enabled and use a dedicated flush acknowledgement.
+- DFS enable and flush acknowledgements return through callbacks that enqueue
+  completion tasks on the service worker. Slow backup progress does not depend
+  on periodically polling DFS health or acknowledgement receivers.
 
 ### WAL chunk format
 

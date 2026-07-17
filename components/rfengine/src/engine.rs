@@ -342,6 +342,7 @@ impl RfEngineCore {
                 dir.to_owned(),
                 cfg,
                 async_wal_writer,
+                en.task_sender.clone(),
                 service_rx,
                 manifest,
                 compacted_epoch.clone(),

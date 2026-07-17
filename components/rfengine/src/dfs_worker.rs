@@ -331,6 +331,7 @@ pub(crate) struct ObjectStorageWorker {
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
     runtime_enabled: bool,
+    ready_callbacks: Vec<DfsResultCallback>,
 }
 
 impl ObjectStorageWorker {
@@ -381,6 +382,7 @@ impl ObjectStorageWorker {
             statistic,
             last_chunk_upload_time: Instant::now(),
             runtime_enabled: initially_enabled,
+            ready_callbacks: Vec::new(),
         }
     }
 
@@ -505,18 +507,23 @@ impl ObjectStorageWorker {
             };
             if let ObjectStorageTask::Close = task {
                 info!("ObjectStorageWorker close");
+                self.complete_ready_callbacks(false);
                 return;
             }
             match task {
-                ObjectStorageTask::Enable { epoch_id } => {
+                ObjectStorageTask::Enable { epoch_id, callback } => {
+                    self.ready_callbacks.push(callback);
                     if self.runtime_enabled {
+                        if self.healthy.is_healthy() {
+                            self.complete_ready_callbacks(true);
+                        }
                         continue;
                     }
                     self.enable(epoch_id);
                 }
                 ObjectStorageTask::Disable { callback } => {
                     let healthy = self.disable();
-                    let _ = callback.send(healthy);
+                    callback(healthy);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.runtime_enabled {
@@ -554,7 +561,7 @@ impl ObjectStorageWorker {
                     drop(notify);
                 }
                 ObjectStorageTask::FlushSlowBackup { callback } => {
-                    let _ = callback.send(self.flush());
+                    callback(self.flush());
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
@@ -596,7 +603,7 @@ impl ObjectStorageWorker {
                     self.snapshot_state = SnapshotState::Preparing;
                 }
                 info!("dfs worker init ok, set healthy");
-                self.healthy.set_healthy();
+                self.set_healthy();
             }
             Err(err) => {
                 error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
@@ -613,6 +620,7 @@ impl ObjectStorageWorker {
         let healthy = self.flush();
         self.runtime_enabled = false;
         self.healthy.set_unhealthy();
+        self.complete_ready_callbacks(false);
         self.buf.clear();
         self.async_wal_file = None;
         self.background_uploads.clear();
@@ -735,7 +743,7 @@ impl ObjectStorageWorker {
                         self.get_engine_id(),
                         snap.delayed_to_epoch_id
                     );
-                    self.healthy.set_healthy();
+                    self.set_healthy();
                     fail_point!(
                         "dfs_worker_recover_healthy",
                         failpoint_target_matches_store(self.get_engine_id()),
@@ -752,6 +760,17 @@ impl ObjectStorageWorker {
                     self.set_unhealthy(snap.delayed_to_epoch_id);
                 }
             }
+        }
+    }
+
+    fn set_healthy(&mut self) {
+        self.healthy.set_healthy();
+        self.complete_ready_callbacks(true);
+    }
+
+    fn complete_ready_callbacks(&mut self, healthy: bool) {
+        for callback in std::mem::take(&mut self.ready_callbacks) {
+            callback(healthy);
         }
     }
 
@@ -1301,12 +1320,15 @@ impl ChunkHeader {
     }
 }
 
+pub(crate) type DfsResultCallback = Box<dyn FnOnce(bool) + Send>;
+
 pub(crate) enum ObjectStorageTask {
     Enable {
         epoch_id: u32,
+        callback: DfsResultCallback,
     },
     Disable {
-        callback: tokio::sync::oneshot::Sender<bool>,
+        callback: DfsResultCallback,
     },
     Sync {
         epoch_id: u32,
@@ -1319,7 +1341,7 @@ pub(crate) enum ObjectStorageTask {
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     FlushSlowBackup {
-        callback: tokio::sync::oneshot::Sender<bool>,
+        callback: DfsResultCallback,
     },
     Close,
 }
