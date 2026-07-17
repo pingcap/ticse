@@ -11,7 +11,9 @@ use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 /// This tokenizer defines search semantics over UTF-8 text. It deliberately
 /// does not apply TiDB collation rules. Query-side prefix filters must build an
 /// exact hierarchy term instead of running this tokenizer, which would also
-/// emit broader parents. For example, SQL `LIKE '/src/%'` maps to term `/src`.
+/// emit broader parents. The hierarchy prefix `/src/` is represented by term
+/// `/src`; SQL translation must separately preserve boundary and collation
+/// semantics.
 #[derive(Clone)]
 pub struct PathHierarchyTokenizer {
     delimiter: String,
