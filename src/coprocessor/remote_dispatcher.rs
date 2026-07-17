@@ -1152,10 +1152,6 @@ impl RequestHandler for RemoteDagDispatcher {
     fn collect_executor_iterations(&self) -> u64 {
         collect_remote_executor_iterations(self.exec_details.as_ref())
     }
-
-    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvproto::kvrpcpb::Ruv2, resp_bytes: u64) {
-        set_remote_ru_v2_metrics(self.exec_details.as_ref(), ru_v2, resp_bytes);
-    }
 }
 
 fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &mut Statistics) {
@@ -1169,18 +1165,6 @@ fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &m
         dest.remote_processed_size = scan_detail.remote_processed_versions_size as usize;
         dest.remote_total_size = scan_detail.remote_total_versions_size as usize;
     }
-}
-
-fn set_remote_ru_v2_metrics(
-    exec_details: Option<&ExecDetailsV2>,
-    ru_v2: &mut kvproto::kvrpcpb::Ruv2,
-    resp_bytes: u64,
-) {
-    let mut inputs = kvproto::kvrpcpb::ExecutorInputs::new();
-    collect_remote_executor_inputs(exec_details, &mut inputs);
-    ru_v2.set_coprocessor_response_bytes(resp_bytes);
-    ru_v2.set_coprocessor_executor_iterations(collect_remote_executor_iterations(exec_details));
-    ru_v2.set_executor_inputs(inputs);
 }
 
 fn collect_remote_executor_inputs(
@@ -1562,6 +1546,8 @@ mod tests {
         handler.collect_scan_statistics(&mut statistics);
         assert_eq!(statistics.processed_size, 101);
         assert_eq!(statistics.total_size, 203);
+        assert_eq!(statistics.remote_processed_size, 0);
+        assert_eq!(statistics.remote_total_size, 0);
     }
 
     #[tokio::test]
@@ -1936,7 +1922,28 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_remote_scan_statistics_and_ru_v2_metrics() {
+    fn test_collect_remote_ru_v2_metrics() {
+        let mut exec_details = ExecDetailsV2::default();
+        exec_details
+            .mut_ru_v2()
+            .set_coprocessor_executor_iterations(7);
+        exec_details
+            .mut_ru_v2()
+            .mut_executor_inputs()
+            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
+
+        let mut inputs = kvproto::kvrpcpb::ExecutorInputs::default();
+        collect_remote_executor_inputs(Some(&exec_details), &mut inputs);
+
+        assert_eq!(collect_remote_executor_iterations(Some(&exec_details)), 7);
+        assert_eq!(
+            inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            11
+        );
+    }
+
+    #[test]
+    fn test_collect_remote_scan_statistics() {
         let mut exec_details = ExecDetailsV2::default();
         exec_details
             .mut_scan_detail_v2()
@@ -1952,13 +1959,7 @@ mod tests {
             .set_remote_total_versions_size(203);
         exec_details.mut_scan_detail_v2().set_processed_versions(7);
         exec_details.mut_scan_detail_v2().set_total_versions(11);
-        exec_details
-            .mut_ru_v2()
-            .set_coprocessor_executor_iterations(7);
-        exec_details
-            .mut_ru_v2()
-            .mut_executor_inputs()
-            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
+
         let mut statistics = Statistics::default();
         collect_remote_scan_statistics(Some(&exec_details), &mut statistics);
         assert_eq!(statistics.processed_size, 101);
@@ -1975,17 +1976,6 @@ mod tests {
             101
         );
         assert_eq!(forwarded_scan_detail.get_remote_total_versions_size(), 203);
-
-        let mut ru_v2 = kvproto::kvrpcpb::Ruv2::default();
-        set_remote_ru_v2_metrics(Some(&exec_details), &mut ru_v2, 13);
-        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 13);
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 7);
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            11
-        );
     }
 
     #[test]
