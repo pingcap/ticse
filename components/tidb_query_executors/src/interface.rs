@@ -44,6 +44,15 @@ pub trait ScanLimiter: Send + Sync {
 pub trait CoprRuntimeBudget: Send + Sync {
     /// Called after one DAG batch finishes execution.
     async fn on_batch(&self, cpu_delta_us: u64) -> Result<()>;
+
+    /// Called after the complete request CPU time is available.
+    ///
+    /// Budgets that already account for all relevant CPU at batch boundaries
+    /// can keep the default no-op implementation. Budgets that need complete
+    /// request accounting can reconcile any residual CPU here.
+    async fn on_request_end(&self, _cpu_total_us: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Shared coprocessor runtime budget handle.

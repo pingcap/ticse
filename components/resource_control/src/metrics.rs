@@ -69,6 +69,13 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_DEBT_US: IntGauge =
+        register_int_gauge!(
+            "tikv_cpu_throttle_low_priority_dag_bucket_debt_us",
+            "CPU token debt in the low-priority DAG global bucket (microseconds)"
+        )
+        .unwrap();
+
     pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY: IntGauge =
         register_int_gauge!(
             "tikv_cpu_throttle_low_priority_dag_bucket_capacity_us",
@@ -187,6 +194,14 @@ lazy_static! {
         register_histogram!(
             "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
             "Histogram of low-priority DAG keyspace wait duration"
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_FAIR_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_fair_low_priority_dag_wait_duration_seconds",
+            "Histogram of fair-path low-priority DAG CPU wait duration",
+            &["stage", "result"]
         )
         .unwrap();
 
