@@ -373,7 +373,8 @@ Key wiring steps.
   short.
   Compaction refreshes the mtime of retired local files, so the deadline leaves
   one third of the configured lifetime for an in-flight batch. CDC does not
-  track online changes to the GC timeout.
+  track online changes to the GC timeout; rfstore preserves the same safety
+  bound by rejecting online decreases below the process startup value.
 
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
