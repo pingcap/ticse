@@ -144,16 +144,16 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
-const BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS: usize = 128;
-
 async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
     snap_store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
+    checkpoint_keys: usize,
 ) -> txn::Result<Vec<txn::Result<Option<Value>>>> {
+    debug_assert!(checkpoint_keys > 0);
     let mut results = Vec::with_capacity(keys.len());
     let is_sync = snap_store.is_sync();
-    for key_chunk in keys.chunks(BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS) {
+    for key_chunk in keys.chunks(checkpoint_keys) {
         for key in key_chunk {
             let mut key_statistics = Statistics::default();
             let result = if is_sync {
@@ -1029,6 +1029,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        // Capture the online value once so one request keeps a stable
+        // checkpoint interval while it is running.
+        let batch_get_checkpoint_keys = self.read_pool.batch_get_checkpoint_keys();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1090,6 +1093,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             &snap_store,
                             &keys,
                             &mut statistics,
+                            batch_get_checkpoint_keys,
                         )
                         .await;
                         let result = res.map_err(Error::from).map(|v| {
@@ -3457,6 +3461,8 @@ mod tests {
 
     #[test]
     fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
+        const CHECKPOINT_KEYS: usize = 2;
+
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3465,7 +3471,7 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys: Vec<_> = (0..BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS + 1)
+        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
             .map(|index| match index % 3 {
                 0 => Key::from_raw(b"b"),
                 1 => Key::from_raw(b"missing"),
@@ -3478,6 +3484,7 @@ mod tests {
             &snap_store,
             &keys,
             &mut statistics,
+            CHECKPOINT_KEYS,
         ))
         .unwrap();
 
@@ -3497,7 +3504,8 @@ mod tests {
     fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 1;
-        const KEY_COUNT: usize = BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS + 1;
+        const CHECKPOINT_KEYS: usize = 2;
+        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
 
         let state = Arc::new(BatchGetFairCpuTestState::default());
         let controller = Arc::new(BatchGetFairCpuTestController {
@@ -3539,8 +3547,13 @@ mod tests {
                     }
                 }
                 let mut statistics = Vec::new();
-                let results =
-                    batch_get_with_fair_cpu_checkpoints(&snap_store, &keys, &mut statistics).await;
+                let results = batch_get_with_fair_cpu_checkpoints(
+                    &snap_store,
+                    &keys,
+                    &mut statistics,
+                    CHECKPOINT_KEYS,
+                )
+                .await;
                 result_tx.send((results, statistics)).unwrap();
             },
             extras,

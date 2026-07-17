@@ -44,7 +44,9 @@ use yatp::{
 
 use self::metrics::*;
 use crate::{
-    config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
+    config::{
+        DEFAULT_BATCH_GET_CHECKPOINT_KEYS, UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig,
+    },
     storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
 };
 
@@ -251,6 +253,7 @@ pub enum ReadPool {
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
+        batch_get_checkpoint_keys: Arc<AtomicUsize>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
@@ -958,6 +961,7 @@ impl ReadPool {
                 fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                batch_get_checkpoint_keys,
                 keyspace_metrics,
                 running_tasks,
                 running_threads,
@@ -970,6 +974,7 @@ impl ReadPool {
                 fair_global_cpu_admission_controller: fair_global_cpu_admission_controller.clone(),
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
+                batch_get_checkpoint_keys: batch_get_checkpoint_keys.clone(),
                 keyspace_metrics: keyspace_metrics.clone(),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
@@ -1017,6 +1022,7 @@ pub enum ReadPoolHandle {
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
+        batch_get_checkpoint_keys: Arc<AtomicUsize>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
@@ -1450,6 +1456,26 @@ impl ReadPoolHandle {
         }
     }
 
+    pub(crate) fn batch_get_checkpoint_keys(&self) -> usize {
+        match self {
+            ReadPoolHandle::Yatp {
+                batch_get_checkpoint_keys,
+                ..
+            } => batch_get_checkpoint_keys.load(Ordering::Relaxed),
+            _ => DEFAULT_BATCH_GET_CHECKPOINT_KEYS,
+        }
+    }
+
+    fn set_batch_get_checkpoint_keys(&self, checkpoint_keys: usize) {
+        if let ReadPoolHandle::Yatp {
+            batch_get_checkpoint_keys,
+            ..
+        } = self
+        {
+            batch_get_checkpoint_keys.store(checkpoint_keys, Ordering::Relaxed);
+        }
+    }
+
     fn maintain_keyspaces_if_needed(&self) {
         if let ReadPoolHandle::Yatp {
             keyspace_fair_queue,
@@ -1612,6 +1638,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
         fairness_slice_precharge_us: Arc::new(AtomicU64::new(
             config.keyspace_fairness.slice_precharge_us,
+        )),
+        batch_get_checkpoint_keys: Arc::new(AtomicUsize::new(
+            config.keyspace_fairness.batch_get_checkpoint_keys,
         )),
         keyspace_metrics,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
@@ -1818,6 +1847,9 @@ impl Runnable for ReadPoolConfigRunner {
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 self.handle.set_max_tasks_per_keyspace(s);
             }
+            Task::KeyspaceFairnessBatchGetCheckpointKeys(s) => {
+                self.handle.set_batch_get_checkpoint_keys(s);
+            }
         }
     }
 }
@@ -1911,6 +1943,7 @@ enum Task {
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
     KeyspaceFairnessMaxTasksPerKeyspace(usize),
+    KeyspaceFairnessBatchGetCheckpointKeys(usize),
 }
 
 impl std::fmt::Display for Task {
@@ -1926,6 +1959,9 @@ impl std::fmt::Display for Task {
             }
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
+            }
+            Task::KeyspaceFairnessBatchGetCheckpointKeys(s) => {
+                write!(f, "KeyspaceFairnessBatchGetCheckpointKeys({})", *s)
             }
         }
     }
@@ -1998,6 +2034,14 @@ impl ConfigManager for ReadPoolConfigManager {
                     self.scheduler
                         .schedule(Task::KeyspaceFairnessMaxTasksPerKeyspace(
                             *max_tasks_per_keyspace,
+                        ))?;
+                }
+                if let Some(ConfigValue::Usize(batch_get_checkpoint_keys)) =
+                    keyspace_fairness.get("batch_get_checkpoint_keys")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessBatchGetCheckpointKeys(
+                            *batch_get_checkpoint_keys,
                         ))?;
                 }
             }
@@ -2316,6 +2360,7 @@ mod tests {
                 use_wall_time: false,
                 slice_precharge_us: 0,
                 max_tasks_per_keyspace: 10,
+                batch_get_checkpoint_keys: DEFAULT_BATCH_GET_CHECKPOINT_KEYS,
             },
             ..Default::default()
         }
@@ -3399,6 +3444,7 @@ mod tests {
                 enabled: false,
                 use_wall_time: false,
                 slice_precharge_us: 0,
+                batch_get_checkpoint_keys: 64,
                 ..Default::default()
             },
             ..Default::default()
@@ -3408,12 +3454,14 @@ mod tests {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                batch_get_checkpoint_keys,
                 keyspace_task_limiter,
                 ..
             } => {
                 assert!(keyspace_fair_queue.is_none());
                 assert!(!fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 0);
+                assert_eq!(batch_get_checkpoint_keys.load(Ordering::Relaxed), 64);
                 assert!(keyspace_task_limiter.is_none());
             }
             _ => unreachable!(),
@@ -3425,6 +3473,7 @@ mod tests {
                 enabled: true,
                 use_wall_time: true,
                 slice_precharge_us: 123,
+                batch_get_checkpoint_keys: 256,
                 ..Default::default()
             },
             ..config
@@ -3434,12 +3483,14 @@ mod tests {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                batch_get_checkpoint_keys,
                 keyspace_task_limiter,
                 ..
             } => {
                 assert!(keyspace_fair_queue.is_some());
                 assert!(fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 123);
+                assert_eq!(batch_get_checkpoint_keys.load(Ordering::Relaxed), 256);
                 assert!(keyspace_task_limiter.is_some());
             }
             _ => unreachable!(),
@@ -3783,6 +3834,7 @@ mod tests {
             keyspace_fairness: crate::config::FairnessConfig {
                 slice_precharge_us: 1,
                 max_tasks_per_keyspace: 2,
+                batch_get_checkpoint_keys: 64,
                 ..keyspace_fairness_yatp_config().keyspace_fairness
             },
             ..keyspace_fairness_yatp_config()
@@ -3794,16 +3846,19 @@ mod tests {
         handle.set_fairness_use_wall_time(true);
         handle.set_fairness_slice_precharge_us(456);
         handle.set_max_tasks_per_keyspace(3);
+        handle.set_batch_get_checkpoint_keys(256);
 
         match handle {
             ReadPoolHandle::Yatp {
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                batch_get_checkpoint_keys,
                 ..
             } => {
                 assert!(fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 456);
                 assert_eq!(limiter.max_tasks_per_keyspace(), 3);
+                assert_eq!(batch_get_checkpoint_keys.load(Ordering::Relaxed), 256);
             }
             _ => unreachable!(),
         }
@@ -3828,6 +3883,10 @@ mod tests {
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
         keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
         keyspace_fairness.insert("max_tasks_per_keyspace".to_owned(), ConfigValue::Usize(3));
+        keyspace_fairness.insert(
+            "batch_get_checkpoint_keys".to_owned(),
+            ConfigValue::Usize(256),
+        );
         let mut unified = ConfigChange::default();
         unified.insert(
             "keyspace_fairness".to_owned(),
@@ -3842,12 +3901,14 @@ mod tests {
             ReadPoolHandle::Yatp {
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                batch_get_checkpoint_keys,
                 keyspace_task_limiter: Some(limiter),
                 ..
             } => wait_until(Duration::from_secs(5), || {
                 fairness_use_wall_time.load(Ordering::Relaxed)
                     && fairness_slice_precharge_us.load(Ordering::Relaxed) == 789
                     && limiter.max_tasks_per_keyspace() == 3
+                    && batch_get_checkpoint_keys.load(Ordering::Relaxed) == 256
             }),
             _ => unreachable!(),
         }

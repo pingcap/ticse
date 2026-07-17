@@ -1417,6 +1417,8 @@ impl Default for MetricConfig {
     }
 }
 
+pub(crate) const DEFAULT_BATCH_GET_CHECKPOINT_KEYS: usize = 128;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1433,6 +1435,8 @@ pub struct FairnessConfig {
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
     pub max_tasks_per_keyspace: usize,
+    /// Maximum BatchGet keys processed between fair CPU checkpoints.
+    pub batch_get_checkpoint_keys: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1442,6 +1446,7 @@ impl Default for FairnessConfig {
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            batch_get_checkpoint_keys: DEFAULT_BATCH_GET_CHECKPOINT_KEYS,
         }
     }
 }
@@ -1527,6 +1532,11 @@ impl UnifiedReadPoolConfig {
         if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
             return Err(
                 "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
+            );
+        }
+        if self.keyspace_fairness.batch_get_checkpoint_keys == 0 {
+            return Err(
+                "readpool.unified.keyspace-fairness.batch-get-checkpoint-keys should be > 0".into(),
             );
         }
         Ok(())
@@ -1663,6 +1673,15 @@ mod unified_read_pool_tests {
         let invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 max_tasks_per_keyspace: 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                batch_get_checkpoint_keys: 0,
                 ..cfg.keyspace_fairness
             },
             ..cfg

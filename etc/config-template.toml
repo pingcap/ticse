@@ -126,6 +126,9 @@
 ## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
 # max-tasks-per-keyspace = 2048
 
+## Maximum BatchGet keys processed between fair CPU checkpoints.
+# batch-get-checkpoint-keys = 128
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
