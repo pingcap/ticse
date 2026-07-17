@@ -134,38 +134,10 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
-        txn_debug!(trace_event::types::Category::ReadDetails,
-            "CloudStore::batch_get entry";
-            "keys_count" => keys.len(),
-            "keys" => ?keys,
-            "start_ts" => ?self.start_ts,
-            "keyspace_id" => self.snapshot.get_keyspace_id(),
-            "region_id" => self.snapshot.get_id()
-        );
-
+        self.trace_batch_get_entry(keys);
         let mut res_vec = Vec::with_capacity(keys.len());
-        for key in keys {
-            let mut stats = Statistics::default();
-            let res = self.get(key, &mut stats).await;
-            res_vec.push(res);
-            statistics.push(stats);
-        }
-
-        txn_debug!(trace_event::types::Category::ReadDetails,
-            "CloudStore::batch_get result";
-            "keys_count" => keys.len(),
-            "start_ts" => ?self.start_ts,
-            "keyspace_id" => self.snapshot.get_keyspace_id(),
-            "region_id" => self.snapshot.get_id(),
-            "result" => ?res_vec.iter().map(|r| {
-                match r {
-                    Ok(Some(value)) => Ok(log_wrappers::Value::value(value)),
-                    Ok(None) => Ok(log_wrappers::Value::value(b"")),
-                    Err(e) => Err(e)
-                }
-            }).collect::<Vec<_>>()
-        );
-
+        super::store::append_batch_get_results(self, keys, statistics, &mut res_vec).await;
+        self.trace_batch_get_result(keys, &res_vec);
         Ok(res_vec)
     }
 
@@ -221,6 +193,54 @@ impl<S: Snapshot> CloudStore<S> {
             fill_cache,
             stats: Statistics::default(),
         }
+    }
+
+    fn trace_batch_get_entry(&self, keys: &[Key]) {
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::batch_get entry";
+            "keys_count" => keys.len(),
+            "keys" => ?keys,
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id()
+        );
+    }
+
+    fn trace_batch_get_result(&self, keys: &[Key], results: &[Result<Option<Value>>]) {
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::batch_get result";
+            "keys_count" => keys.len(),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?results.iter().map(|r| {
+                match r {
+                    Ok(Some(value)) => Ok(log_wrappers::Value::value(value)),
+                    Ok(None) => Ok(log_wrappers::Value::value(b"")),
+                    Err(e) => Err(e)
+                }
+            }).collect::<Vec<_>>()
+        );
+    }
+
+    /// Runs BatchGet through the canonical CloudStore path with fair-CPU
+    /// checkpoints while preserving the batch-level trace events.
+    pub(crate) async fn batch_get_with_fair_cpu_checkpoints(
+        &self,
+        keys: &[Key],
+        statistics: &mut Vec<Statistics>,
+        checkpoint_keys: usize,
+    ) -> Result<Vec<Result<Option<Value>>>> {
+        self.trace_batch_get_entry(keys);
+        let results = super::store::batch_get_with_fair_cpu_checkpoints(
+            self,
+            keys,
+            statistics,
+            checkpoint_keys,
+        )
+        .await?;
+        self.trace_batch_get_result(keys, &results);
+        Ok(results)
     }
 
     #[maybe_async::both]
