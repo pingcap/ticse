@@ -52,6 +52,7 @@ const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 const MASTER_KEY_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
 const MASTER_KEY_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MASTER_KEY_DECRYPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Use zero IV for exported key wrapping compatibility because newer openssl
 // versions do not allow None IV for AES-CTR.
@@ -894,10 +895,14 @@ impl MasterKeyConfig {
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
-    pub async fn decrypt(&self) -> Result<MasterKey> {
+    ///
+    /// `is_legacy` is only for the process-level legacy master-key config,
+    /// where an empty vendor means encryption is disabled. CMEK metadata must
+    /// pass `false` so missing or unknown vendors fail closed.
+    pub async fn decrypt(&self, is_legacy: bool) -> Result<MasterKey> {
         let start = Instant::now_coarse();
 
-        let result = async {
+        let decrypt = async {
             let vendor = self.parsed_vendor();
             match vendor {
                 Some(KmsVendor::Aws) => {
@@ -968,10 +973,17 @@ impl MasterKeyConfig {
                     master_key.resize(32, 11);
                     Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
                 }
+                None if is_legacy && self.vendor.is_empty() => Ok(MasterKey::new(&[])),
                 None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
-        }
-        .await;
+        };
+        let result = match tokio::time::timeout(MASTER_KEY_DECRYPT_TIMEOUT, decrypt).await {
+            Ok(result) => result,
+            Err(_) => Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                "master key decrypt timed out after {}s",
+                MASTER_KEY_DECRYPT_TIMEOUT.as_secs()
+            ))),
+        };
         match &result {
             Ok(_) => {
                 let elapsed = start.saturating_elapsed().as_secs_f64();
@@ -2007,7 +2019,7 @@ impl KeyspaceEncryptionEntry {
             }
         }
 
-        let fut = master_key_config.decrypt();
+        let fut = master_key_config.decrypt(false);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
             // `TxnChunkHandler::acquire_keyspace_info`), calling
@@ -2096,7 +2108,7 @@ impl KeyspaceEncryptionEntry {
                 };
                 // `decrypt` observes master key failure metrics on every
                 // failed attempt.
-                let result = master_key_config.decrypt().await;
+                let result = master_key_config.decrypt(false).await;
                 match result {
                     Ok(master_key) => {
                         let mut guard = entry.lock().unwrap();
@@ -2157,7 +2169,7 @@ impl KeyspaceEncryptionEntry {
     async fn check_cmek_health(&self) -> CheckCmekHealthResult {
         let meta = self.encryption_meta();
         let result = Self::build_master_key_config(&meta)
-            .decrypt()
+            .decrypt(false)
             .await
             .and_then(|master_key| {
                 if master_key.is_valid() {
@@ -2312,7 +2324,9 @@ mod tests {
             cipher_text: base64::encode(meta.get_master_key().get_ciphertext()),
             encryption_context: master_key_encryption_context(meta.get_master_key()),
         };
-        let master_key = new_test_runtime().block_on(master_key.decrypt()).unwrap();
+        let master_key = new_test_runtime()
+            .block_on(master_key.decrypt(false))
+            .unwrap();
         let data_key = loop {
             let data_key_id = generate_data_key_id();
             if !meta.get_data_keys().contains_key(&data_key_id) {
@@ -2337,7 +2351,7 @@ mod tests {
         let (master_key, encrypted_key) =
             runtime.block_on(config.generate_new_master_key()).unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
-        let decoded_master_key = runtime.block_on(config.decrypt()).unwrap();
+        let decoded_master_key = runtime.block_on(config.decrypt(false)).unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
     }
 
@@ -2350,7 +2364,7 @@ mod tests {
             ..Default::default()
         };
 
-        let err = match new_test_runtime().block_on(config.decrypt()) {
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
             Ok(_) => panic!("invalid aws ciphertext should return error"),
             Err(err) => err,
         };
@@ -2371,7 +2385,7 @@ mod tests {
             key_id: "test-key".to_owned(),
             ..Default::default()
         };
-        let err = match new_test_runtime().block_on(config.decrypt()) {
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
             Ok(_) => panic!("unsupported vendor should return error"),
             Err(err) => err,
         };
@@ -2380,6 +2394,23 @@ mod tests {
             EncryptionKeyError::UnsupportedVendor(v) if v == "unknown-vendor"
         ));
         assert_eq!(critical_error.get(), before + 1);
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_empty_vendor_only_allowed_for_legacy() {
+        let config = MasterKeyConfig::default();
+        let master_key = new_test_runtime().block_on(config.decrypt(true)).unwrap();
+        assert!(!master_key.is_valid());
+
+        let config = MasterKeyConfig::default();
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
+            Ok(_) => panic!("empty CMEK vendor should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            EncryptionKeyError::UnsupportedVendor(v) if v.is_empty()
+        ));
     }
 
     #[test]
@@ -2397,7 +2428,7 @@ mod tests {
             cipher_text: "%%%not-base64%%%".to_owned(),
             ..Default::default()
         };
-        let result = new_test_runtime().block_on(config.decrypt());
+        let result = new_test_runtime().block_on(config.decrypt(false));
         assert!(
             result.is_err(),
             "invalid AWS master key ciphertext should fail before calling KMS"
