@@ -9,6 +9,49 @@ use crate::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
 
+/// Appends the canonical per-key BatchGet results and one statistics entry per
+/// key while preserving request order.
+#[maybe_async::both]
+pub(crate) async fn append_batch_get_results<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    results: &mut Vec<Result<Option<Value>>>,
+) {
+    for key in keys {
+        let mut key_statistics = Statistics::default();
+        results.push(store.get(key, &mut key_statistics).await);
+        statistics.push(key_statistics);
+    }
+}
+
+/// Runs the canonical BatchGet loop in chunks and yields between chunks when
+/// the current fair-CPU permit is exhausted.
+pub(crate) async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<Option<Value>>>> {
+    debug_assert!(checkpoint_keys > 0);
+    let mut results = Vec::with_capacity(keys.len());
+    let is_sync = store.is_sync();
+    for key_chunk in keys.chunks(checkpoint_keys) {
+        if is_sync {
+            append_batch_get_results(store, key_chunk, statistics, &mut results);
+        } else {
+            append_batch_get_results_async(store, key_chunk, statistics, &mut results).await;
+        }
+
+        // The dispatch guard charges the final chunk when the task finishes,
+        // so only yield at checkpoints where more keys remain.
+        if results.len() < keys.len() {
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+        }
+    }
+    Ok(results)
+}
+
 /// Byte counter used by NextGen `paging_size_bytes`.
 ///
 /// Classic TiKV counts only returned entries. CloudStore also reports

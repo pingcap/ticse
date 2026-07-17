@@ -144,36 +144,6 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
-async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
-    snap_store: &S,
-    keys: &[Key],
-    statistics: &mut Vec<Statistics>,
-    checkpoint_keys: usize,
-) -> txn::Result<Vec<txn::Result<Option<Value>>>> {
-    debug_assert!(checkpoint_keys > 0);
-    let mut results = Vec::with_capacity(keys.len());
-    let is_sync = snap_store.is_sync();
-    for key_chunk in keys.chunks(checkpoint_keys) {
-        for key in key_chunk {
-            let mut key_statistics = Statistics::default();
-            let result = if is_sync {
-                snap_store.get(key, &mut key_statistics)
-            } else {
-                snap_store.get_async(key, &mut key_statistics).await
-            };
-            results.push(result);
-            statistics.push(key_statistics);
-        }
-
-        // The dispatch guard charges the final chunk when the task finishes,
-        // so only yield at checkpoints where more keys remain.
-        if results.len() < keys.len() {
-            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
-        }
-    }
-    Ok(results)
-}
-
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
 /// [`Engine`] has multiple implementations. When a TiKV server is running, a
@@ -1099,13 +1069,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let res = batch_get_with_fair_cpu_checkpoints(
-                            &snap_store,
-                            &keys,
-                            &mut statistics,
-                            batch_get_checkpoint_keys,
-                        )
-                        .await;
+                        let res = snap_store
+                            .batch_get_with_fair_cpu_checkpoints(
+                                &keys,
+                                &mut statistics,
+                                batch_get_checkpoint_keys,
+                            )
+                            .await;
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
                                 .into_iter()
@@ -3490,7 +3460,7 @@ mod tests {
             .collect();
         let mut statistics = Vec::new();
 
-        let results = block_on(batch_get_with_fair_cpu_checkpoints(
+        let results = block_on(txn::batch_get_with_fair_cpu_checkpoints(
             &snap_store,
             &keys,
             &mut statistics,
@@ -3557,7 +3527,7 @@ mod tests {
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = batch_get_with_fair_cpu_checkpoints(
+                let results = txn::batch_get_with_fair_cpu_checkpoints(
                     &snap_store,
                     &keys,
                     &mut statistics,
