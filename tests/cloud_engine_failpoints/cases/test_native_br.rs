@@ -828,6 +828,12 @@ fn test_slow_backup() {
     cluster.wait_region_replicated(&[], 3);
 
     let pd_client = cluster.get_pd_client();
+    assert!(
+        pd_client
+            .get_gc_service_safe_points()
+            .iter()
+            .all(|safe_point| safe_point.service != "native_br")
+    );
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
@@ -938,6 +944,13 @@ fn test_slow_backup() {
     };
     let second_resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
     assert_eq!(second_resp.backup_type, SlowBackupType::Heavy);
+
+    let backup_safe_point = pd_client
+        .get_gc_service_safe_points()
+        .into_iter()
+        .find(|safe_point| safe_point.service == "native_br")
+        .expect("slow backup should install the native-BR service safepoint");
+    assert!(backup_safe_point.safe_point > 0);
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();

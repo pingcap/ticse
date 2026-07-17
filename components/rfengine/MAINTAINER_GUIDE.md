@@ -994,10 +994,11 @@ durability and retention implications.
 
 - Only used when lightweight backup is enabled.
 - If DFS is configured but runtime lightweight backup is disabled, the cache
-  object may exist but does not serve reads or accept writes.
+  object may exist but does not serve reads or accept writes. A zero threshold
+  keeps the cache absent and remains valid if backup is enabled at runtime.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
-- `rlog_cache_size_threshold` must be non-zero when lightweight backup is
+- `rlog_cache_size_threshold` must be non-zero when lightweight backup starts
   enabled, otherwise engine open rejects the configuration.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`

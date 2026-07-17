@@ -2754,17 +2754,15 @@ pub mod v1x {
         let backup_config = cfg.to_backup_config();
         let pd_client = cx.pd_client.clone();
         let (backup_path, _) = tokio::task::spawn_blocking(move || {
-            let backup_ts = native_br::backup::get_backup_ts(pd_client.as_ref())?;
-            native_br::backup::slow_backup_cluster_with_ts(
+            native_br::backup::slow_backup_cluster(
                 backup_config,
                 String::new(),
                 pd_client.as_ref(),
-                backup_ts,
                 None,
             )
         })
         .await
-        .unwrap()?;
+        .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
         Ok(SlowBackupResponse {
             path: backup_path,
             backup_type: SlowBackupType::Heavy,

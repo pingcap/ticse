@@ -203,6 +203,31 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     Ok(())
 }
 
+fn advance_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<u64> {
+    match update_service_safe_point(pd_client, safepoint) {
+        Ok(()) => Ok(safepoint),
+        Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+            requested,
+            current_minimal,
+        })) => {
+            debug_assert_eq!(requested, safepoint.into());
+            info!("backup service safe point has already advanced";
+                "current" => ?current_minimal);
+            Ok(current_minimal.into_inner())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Installs the native-BR service safepoint at the current GC safepoint.
+///
+/// If another native-BR operation already installed a newer safepoint, this
+/// returns that safepoint instead of moving it backwards.
+pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
+    let gc_safe_point = block_on(pd_client.get_gc_safe_point())?;
+    advance_service_safe_point(pd_client, gc_safe_point)
+}
+
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
@@ -261,18 +286,19 @@ pub fn backup_cluster_with_ts(
     )
 }
 
-/// Creates a cluster backup that allows stores to use the slow backup path.
+/// Creates a slow cluster backup while protecting its data from GC.
 ///
 /// Stores temporarily start lightweight backup when necessary and restore
 /// their original state after producing the store backup metadata.
-pub fn slow_backup_cluster_with_ts(
+pub fn slow_backup_cluster(
     config: BackupConfig,
     name: String,
     pd_client: &dyn PdClient,
-    backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_pd_meta_provider_impl(
+    pin_service_safe_point(pd_client)?;
+    let backup_ts = get_backup_ts(pd_client)?;
+    let backup = backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         BackupType::Lightweight,
         name,
@@ -281,7 +307,9 @@ pub fn slow_backup_cluster_with_ts(
         last_backup_meta,
         None,
         true,
-    )
+    )?;
+    advance_service_safe_point(pd_client, backup_ts)?;
+    Ok(backup)
 }
 
 pub fn backup_cluster_with_ts_and_pd_meta_provider(

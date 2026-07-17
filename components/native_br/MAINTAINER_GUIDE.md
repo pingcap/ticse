@@ -190,7 +190,9 @@ Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
 fan-out and metadata assembly. Store-side rfengine owns temporary enablement,
 health waiting, WAL flush completion, and state restoration. Cluster-side
 native_br does not serialize slow backups or issue separate DFS worker toggle
-requests.
+requests. Before acquiring `backup_ts`, the slow path pins the native-BR service
+safepoint at the current GC safepoint. After the backup metadata is persisted,
+it advances the service safepoint to `backup_ts`.
 
 ### backup_pd_keyspace_meta and etcd behavior
 

@@ -124,6 +124,7 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
     rf_cfg.target_file_size = ReadableSize::kb(512);
     rf_cfg.lightweight_backup = false;
+    rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
     rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
     fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
 
