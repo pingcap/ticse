@@ -6,7 +6,7 @@ use std::{fmt, iter::Iterator as _};
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
     table::{
-        InnerKey, Iterator, Value, search,
+        Error, InnerKey, Iterator, Value, search,
         sstable::{SsTable, TableIterator},
     },
 };
@@ -186,6 +186,13 @@ impl Iterator for ConcatIterator {
             Some(x) => x.valid(),
             None => false,
         }
+    }
+
+    fn error(&self) -> Option<&Error> {
+        // `TableIterator` has an inherent `error()` returning `&Option<Error>`,
+        // which shadows the trait method. Use `as_ref()` on the `Option` returned
+        // by the inherent method to get `Option<&Error>`.
+        self.iter.as_ref()?.error().as_ref()
     }
 
     #[cfg(debug_assertions)]

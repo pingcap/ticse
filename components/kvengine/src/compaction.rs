@@ -60,11 +60,18 @@ use crate::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
         RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
-    Iterator, LOCK_CF, WRITE_CF, dfs,
+    Iterator, LOCK_CF, WRITE_CF,
+    context::IaCtx,
+    dfs,
     dfs::FileType,
+    ia::{ia_file::IaFile, util::IaConfig},
+    meta::FileMeta,
     metrics::{
-        ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
-        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
+        ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION, ENGINE_COMPACT_PHASE_LOAD_DURATION,
+        ENGINE_COMPACT_PHASE_MERGE_DURATION, ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION,
+        ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION, ENGINE_COMPACTION_PROCESS_BYTES_TOTAL,
+        ENGINE_COMPACTION_PROCESS_ROWS_TOTAL, ENGINE_COMPACTION_RESULT_COUNTER,
+        ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
     },
     shard::DeletePrefixes,
@@ -412,6 +419,11 @@ impl CompactionClient {
             local_dirs: self.local_dirs.clone(),
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
+            // Server-side local-compact fallback never enters IA dispatch:
+            // `local_dirs` is non-empty here, and `load_table_files` only
+            // routes through IA when `local_dirs.is_empty()`. Hard-coding
+            // `Disabled` keeps the safety property explicit.
+            ia_ctx: IaCtx::disabled(&IaConfig::default()),
         };
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
@@ -551,6 +563,72 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+
+    /// Per-input-file metadata for IA dispatch on the worker side.
+    /// Populated by V1+ servers; empty for legacy servers (default via
+    /// `#[serde(default)]`). The worker uses each entry to decide
+    /// `IaFile` vs `InMemFile` per file. Files absent from this map fall
+    /// through to the legacy full-download path.
+    pub input_files: HashMap<u64, FileMeta>,
+}
+
+/// V1 compaction-IA eligibility. Narrower than `FileMeta::can_use_ia()`,
+/// which also accepts Columnar / Vector / FTS — those are V2 candidates.
+/// Reused by both worker dispatch and the worker memory budget so the two
+/// can never disagree.
+pub fn remote_compaction_can_use_ia(file_meta: &FileMeta) -> bool {
+    match file_meta.file_type {
+        FileType::Sst => (file_meta.cf as usize) == WRITE_CF && file_meta.level > 0,
+        FileType::Blob => true,
+        _ => false,
+    }
+}
+
+/// Build a `FileMeta` for an L1+ SST input. The server attaches one entry
+/// per input file to `CompactionRequest::input_files` so the worker can
+/// route IA-eligible files through `IaFile` instead of full download.
+fn sst_input_file_meta(t: &SsTable, cf: i8, level: u8) -> FileMeta {
+    FileMeta {
+        cf,
+        level,
+        file_type: FileType::Sst,
+        smallest: t.clone_smallest(),
+        biggest: t.clone_biggest(),
+        l0_size: 0,
+        table_meta_off: t.meta_offset(),
+        snap_version: None,
+    }
+}
+
+/// Build a `FileMeta` for an L0 SST input. L0 falls through worker IA
+/// dispatch in V1 (`remote_compaction_can_use_ia` returns false for
+/// `level == 0`); we carry the entry for memory-budget visibility and
+/// V2 readiness.
+fn l0_input_file_meta(t: &sstable::L0Table) -> FileMeta {
+    FileMeta {
+        cf: 0,
+        level: 0,
+        file_type: FileType::Sst,
+        smallest: Bytes::new(),
+        biggest: Bytes::new(),
+        l0_size: t.size() as u32,
+        table_meta_off: 0,
+        snap_version: None,
+    }
+}
+
+/// Build a `FileMeta` for a Blob input table.
+fn blob_input_file_meta(t: &BlobTable) -> FileMeta {
+    FileMeta {
+        cf: 0,
+        level: 0,
+        file_type: FileType::Blob,
+        smallest: Bytes::new(),
+        biggest: Bytes::new(),
+        l0_size: 0,
+        table_meta_off: t.meta_offset(),
+        snap_version: None,
+    }
 }
 
 impl std::fmt::Debug for CompactionRequest {
@@ -582,6 +660,11 @@ impl std::fmt::Debug for CompactionRequest {
 impl CompactionRequest {
     pub fn inner_start(&self) -> InnerKey<'_> {
         InnerKey::from_outer_key(&self.outer_start)
+    }
+
+    /// Register one input file for worker-side IA dispatch.
+    pub fn add_input_file(&mut self, file_id: u64, file_meta: FileMeta) {
+        self.input_files.insert(file_id, file_meta);
     }
 
     pub fn inner_end(&self) -> InnerKey<'_> {
@@ -1483,6 +1566,7 @@ impl Engine {
             exported_encryption_key,
             exported_encryption_meta,
             input_size: 0,
+            input_files: HashMap::new(),
         }
     }
 
@@ -1503,6 +1587,9 @@ impl Engine {
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
         let mut total_size = 0;
+        // FileMeta entries for `CompactionRequest::input_files`, populated
+        // alongside `overlaps` so the worker can dispatch IA per input.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
@@ -1518,6 +1605,7 @@ impl Engine {
             {
                 overlaps.push((t.id(), 0, -1));
                 total_size += t.size();
+                input_metas.push((t.id(), l0_input_file_meta(t)));
             }
         }
         for cf in 0..NUM_CFS {
@@ -1538,6 +1626,8 @@ impl Engine {
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();
+                        input_metas
+                            .push((t.id(), sst_input_file_meta(t, cf as i8, lh.level as u8)));
                     }
                 }
             }
@@ -1604,6 +1694,9 @@ impl Engine {
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await?;
+            for (id, file_meta) in input_metas {
+                req.add_input_file(id, file_meta);
+            }
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1654,10 +1747,14 @@ impl Engine {
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
         let mut total_size = 0;
+        // FileMeta entries for `CompactionRequest::input_files`, populated
+        // alongside `overlaps` for worker-side IA dispatch.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for t in &data.l0_tbls {
             if truncate_ts < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
                 total_size += t.size();
+                input_metas.push((t.id(), l0_input_file_meta(t)));
             }
         }
         data.for_each_level(|cf, lh| {
@@ -1665,6 +1762,7 @@ impl Engine {
                 if truncate_ts < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
                     total_size += t.size();
+                    input_metas.push((t.id(), sst_input_file_meta(t, cf as i8, lh.level as u8)));
                 }
             }
             false
@@ -1704,6 +1802,9 @@ impl Engine {
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await?;
+            for (id, file_meta) in input_metas {
+                req.add_input_file(id, file_meta);
+            }
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1747,6 +1848,9 @@ impl Engine {
         let mut col_overlaps = vec![];
         let mut total_size = 0;
         let mut direct_destroy_stats = CompactionFileStats::default();
+        // FileMeta entries for `CompactionRequest::input_files`, populated
+        // alongside `overlaps` for worker-side IA dispatch.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         let shard_bound = shard.data_bound();
         for t in &data.l0_tbls {
             let table_bound = t.data_bound();
@@ -1761,6 +1865,7 @@ impl Engine {
             } else if !shard_bound.contains_bound(table_bound) {
                 overlaps.push((t.id(), 0, -1));
                 total_size += t.size();
+                input_metas.push((t.id(), l0_input_file_meta(t)));
             }
         }
         data.for_each_level(|cf, lh| {
@@ -1777,6 +1882,7 @@ impl Engine {
                 } else if !shard_bound.contains_bound(table_bound) {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
                     total_size += t.size();
+                    input_metas.push((t.id(), sst_input_file_meta(t, cf as i8, lh.level as u8)));
                 }
             }
             false
@@ -1830,6 +1936,9 @@ impl Engine {
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
                 .await?;
+            for (id, file_meta) in input_metas {
+                req.add_input_file(id, file_meta);
+            }
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
@@ -1871,6 +1980,10 @@ impl Engine {
         let mut over_bounds = vec![];
         let mut col_over_bounds = vec![];
         let mut total_size = 0;
+        // FileMeta entries for `CompactionRequest::input_files`, populated
+        // alongside `over_bounds` for worker-side IA dispatch. Sourced
+        // directly from the manifest (no live table objects here).
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for (&id, f) in &meta.files {
             let shard_bound = meta.range.data_bound();
             let file_bound = f.data_bound();
@@ -1892,6 +2005,7 @@ impl Engine {
                     col_over_bounds.push((id, f.level as u32));
                 } else {
                     over_bounds.push((id, f.level as u32, f.cf as i32));
+                    input_metas.push((id, f.clone()));
                 }
                 total_size += if f.is_l0_sst_with_size() {
                     f.l0_size
@@ -1924,6 +2038,9 @@ impl Engine {
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
             req.file_ids = self.id_allocator.alloc_id_async(over_bounds.len()).await?;
+            for (id, file_meta) in input_metas {
+                req.add_input_file(id, file_meta);
+            }
             let mut columnar_table_ids = meta.columnar_table_ids.clone();
             columnar_table_ids.sort();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
@@ -2219,6 +2336,9 @@ impl Engine {
             Self::select_l0_input_indices(&data, candidate, &unconverted_l0s, tag)?;
 
         let mut req = self.new_compact_request_with_shard(shard);
+        // FileMeta entries for `CompactionRequest::input_files`, populated
+        // alongside `l0_tbls` / `multi_cfs_l1_tbls` for worker-side IA.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0u64;
@@ -2235,6 +2355,7 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
+            input_metas.push((l0.id(), l0_input_file_meta(l0)));
             if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
                 estimated_blob_size += l0.size()
                     - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
@@ -2261,6 +2382,7 @@ impl Engine {
                     continue;
                 }
                 l1_tbls.push(tbl.id());
+                input_metas.push((tbl.id(), sst_input_file_meta(tbl, cf as i8, 1)));
                 total_size += tbl.size();
                 if tbl.size()
                     > tbl.entries as u64 * self.opts.blob_table_build_options.min_blob_size as u64
@@ -2296,6 +2418,9 @@ impl Engine {
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
             estimated_num_files
         );
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         let l0_compaction = L0Compaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls,
@@ -2522,6 +2647,14 @@ impl Engine {
         } else {
             (level, upper_level_table_ids, lower_level_table_ids)
         };
+        // L1+ inputs are the primary V1 IA target. Worker will dispatch
+        // each via `IaFile` when WRITE_CF + level > 0.
+        for t in &upper_level_candidates[upper_left_idx..upper_right_idx] {
+            req.add_input_file(t.id(), sst_input_file_meta(t, cf as i8, (level - 1) as u8));
+        }
+        for t in &lower_tables[lower_left_idx..lower_right_idx] {
+            req.add_input_file(t.id(), sst_input_file_meta(t, cf as i8, level as u8));
+        }
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level: req_level,
@@ -2755,6 +2888,10 @@ impl Engine {
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let mut num_ln_files = 0;
+        // FileMeta entries for `CompactionRequest::input_files`. Major
+        // compaction inputs cover L0 + L1+ + Blob; the worker dispatches
+        // WRITE_CF L1+ SST and Blob via IA.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for (cf, shard_cf) in data.cfs.iter().enumerate() {
             let mut ssts_for_cf = vec![];
             for lh in &shard_cf.levels {
@@ -2763,9 +2900,18 @@ impl Engine {
                 }
                 num_ln_files += lh.tables.len();
                 ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
+                for t in lh.tables.iter() {
+                    input_metas.push((t.id(), sst_input_file_meta(t, cf as i8, lh.level as u8)));
+                }
                 total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
             }
             ln_tables.insert(cf, ssts_for_cf);
+        }
+        for l0 in &data.l0_tbls {
+            input_metas.push((l0.id(), l0_input_file_meta(l0)));
+        }
+        for bt in data.blob_tbl_map.values() {
+            input_metas.push((bt.id(), blob_input_file_meta(bt)));
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
@@ -2805,6 +2951,9 @@ impl Engine {
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
             estimated_num_files
         );
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         let major_compaction = MajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -3500,29 +3649,30 @@ impl Engine {
         let mut total_size = 0;
         let shard_cf = data.get_cf(WRITE_CF);
         let mut ln_tables: Vec<(usize, Vec<u64>)> = vec![];
+        // FileMeta entries for `CompactionRequest::input_files`. L1+ SST
+        // (WRITE_CF) and Blob inputs are V1 IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for lh in &shard_cf.levels {
             if lh.tables.is_empty() {
                 continue;
             }
-            ln_tables.push((
-                lh.level,
-                lh.tables
+            let mut level_ids: Vec<u64> = vec![];
+            for t in lh.tables.iter() {
+                let data_bound = t.data_bound();
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                if tables_to_add
                     .iter()
-                    .filter_map(|t| {
-                        let data_bound = t.data_bound();
-                        let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                        if tables_to_add
-                            .iter()
-                            .any(|&id| id >= min_table_id && id <= max_table_id)
-                        {
-                            total_size += t.size();
-                            Some(t.id())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            ));
+                    .any(|&id| id >= min_table_id && id <= max_table_id)
+                {
+                    total_size += t.size();
+                    level_ids.push(t.id());
+                    input_metas.push((
+                        t.id(),
+                        sst_input_file_meta(t, WRITE_CF as i8, lh.level as u8),
+                    ));
+                }
+            }
+            ln_tables.push((lh.level, level_ids));
         }
 
         // Check if columnar file in level 2 overlaps with the tables to add.
@@ -3585,6 +3735,12 @@ impl Engine {
 
         total_size += l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += blob_tbls.iter().map(|t| t.size()).sum::<u64>();
+        for l0 in &l0_tbls {
+            input_metas.push((l0.id(), l0_input_file_meta(l0)));
+        }
+        for bt in &blob_tbls {
+            input_metas.push((bt.id(), blob_input_file_meta(bt)));
+        }
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         let num_ln_files = ln_tables
@@ -3597,6 +3753,9 @@ impl Engine {
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files
         );
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -4341,11 +4500,16 @@ async fn load_table_files(
     opts: dfs::Options,
     local_dirs: &[PathBuf],
     for_restore: bool,
+    ia_ctx: &IaCtx,
+    input_files: &HashMap<u64, FileMeta>,
 ) -> Result<Vec<Arc<dyn File>>> {
     if local_dirs.is_empty() {
-        return load_table_files_from_dfs(tbl_ids, fs, opts).await;
+        // Worker path: per-file IA dispatch.
+        return load_table_files_from_dfs_with_ia(tbl_ids, fs, opts, ia_ctx, input_files).await;
     }
 
+    // Server-side local-compact fallback. `local_dirs` is non-empty here;
+    // the DFS retry path stays on `InMemFile`, matching pre-IA behavior.
     let (mut files_loaded, files_failed) =
         load_table_files_from_local(tbl_ids, local_dirs, for_restore, opts);
     if !files_failed.is_empty() {
@@ -4427,6 +4591,79 @@ async fn load_table_files_from_dfs(
     Ok(files)
 }
 
+/// Worker-side parallel loader that dispatches per id between IA and the
+/// legacy whole-file `InMemFile` path.
+///
+/// An id is routed to IA iff:
+///   * `ia_ctx` is `Enabled`, AND
+///   * `input_files` carries a `FileMeta` for it, AND
+///   * that `FileMeta` passes [`remote_compaction_can_use_ia`].
+///
+/// Anything else falls through to the legacy full-download. The output
+/// order matches `tbl_ids`. Tasks are spawned on `fs.get_runtime()` to
+/// preserve the existing DFS-runtime ownership.
+async fn load_table_files_from_dfs_with_ia(
+    tbl_ids: &[u64],
+    fs: Arc<dyn dfs::Dfs>,
+    opts: dfs::Options,
+    ia_ctx: &IaCtx,
+    input_files: &HashMap<u64, FileMeta>,
+) -> Result<Vec<Arc<dyn File>>> {
+    let mut tasks = Vec::with_capacity(tbl_ids.len());
+    for &id in tbl_ids {
+        let afs = fs.clone();
+        // `ia_dispatch` is `Some(...)` when this id is eligible for IA
+        // and the worker has IA enabled; otherwise we fall through to
+        // the legacy `InMemFile` whole-file download.
+        let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
+            (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
+                if remote_compaction_can_use_ia(file_meta) =>
+            {
+                Some((ia_mgr.clone(), file_meta.clone()))
+            }
+            _ => None,
+        };
+        let task = fs.get_runtime().spawn(async move {
+            match ia_dispatch {
+                Some((ia_mgr, file_meta)) => {
+                    let meta_bytes = IaFile::prepare_table_meta_in_memory(
+                        id,
+                        file_meta.file_type,
+                        file_meta.table_meta_off as u64,
+                        &opts,
+                        afs.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| -> Error {
+                        box_err!("load_table_files_from_dfs_with_ia prepare meta: {:?}", e)
+                    })?;
+                    let table_meta_file: Arc<dyn File> = Arc::new(InMemFile::new(id, meta_bytes));
+                    let ia_file = IaFile::open(id, &file_meta, table_meta_file, ia_mgr).map_err(
+                        |e| -> Error {
+                            box_err!("load_table_files_from_dfs_with_ia open ia_file: {:?}", e)
+                        },
+                    )?;
+                    Ok::<_, Error>(Arc::new(ia_file) as Arc<dyn File>)
+                }
+                None => {
+                    let data = afs.read_file(id, opts).await.map_err(Error::DfsError)?;
+                    Ok(Arc::new(InMemFile::new(id, data)) as Arc<dyn File>)
+                }
+            }
+        });
+        tasks.push(task);
+    }
+    // `try_join_all` preserves spawn order, so the output is already in
+    // `tbl_ids` order — no HashMap re-index needed.
+    let files: Vec<Arc<dyn File>> = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("load_table_files_from_dfs_with_ia: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    debug_assert_eq!(files.len(), tbl_ids.len());
+    Ok(files)
+}
+
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
@@ -4465,20 +4702,62 @@ fn files_to_columnar_tables(
         .collect()
 }
 
+/// Worker-side parallel blob-table loader that mirrors the SST dispatch in
+/// [`load_table_files_from_dfs_with_ia`]: each id either goes through
+/// IA (`BlobTable::new(IaFile)`) or the legacy preloaded path
+/// (`BlobTable::from_bytes`).
+///
+/// Mixed result maps are intentional — compaction merge accesses blobs
+/// via [`BlobTable::read_blob_async`], which handles both backing types.
 async fn load_blob_tables(
     fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
     mut opts: dfs::Options,
+    ia_ctx: &IaCtx,
+    input_files: &HashMap<u64, FileMeta>,
 ) -> Result<HashMap<u64, BlobTable>> {
     opts.file_type = FileType::Blob;
     let mut tasks = Vec::with_capacity(blob_table_ids.len());
     for &id in blob_table_ids {
         let afs = fs.clone();
+        let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
+            (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
+                if remote_compaction_can_use_ia(file_meta) =>
+            {
+                Some((ia_mgr.clone(), file_meta.clone()))
+            }
+            _ => None,
+        };
         let task = fs.get_runtime().spawn(async move {
-            afs.read_file(id, opts.with_type(FileType::Blob))
-                .await
-                .map(|data| (id, data))
-                .map_err(|e| Error::DfsError(e))
+            match ia_dispatch {
+                Some((ia_mgr, file_meta)) => {
+                    let blob_opts = opts.with_type(FileType::Blob);
+                    let meta_bytes = IaFile::prepare_table_meta_in_memory(
+                        id,
+                        FileType::Blob,
+                        file_meta.table_meta_off as u64,
+                        &blob_opts,
+                        afs.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| -> Error { box_err!("load_blob_tables prepare meta: {:?}", e) })?;
+                    let table_meta_file: Arc<dyn File> = Arc::new(InMemFile::new(id, meta_bytes));
+                    let ia_file: Arc<dyn File> = Arc::new(
+                        IaFile::open(id, &file_meta, table_meta_file, ia_mgr).map_err(
+                            |e| -> Error { box_err!("load_blob_tables open ia_file: {:?}", e) },
+                        )?,
+                    );
+                    let bt = BlobTable::new(ia_file)?;
+                    Ok::<_, Error>((id, bt))
+                }
+                None => {
+                    let data = afs
+                        .read_file(id, opts.with_type(FileType::Blob))
+                        .await
+                        .map_err(Error::DfsError)?;
+                    Ok((id, BlobTable::from_bytes(data)?))
+                }
+            }
         });
         tasks.push(task);
     }
@@ -4488,8 +4767,8 @@ async fn load_blob_tables(
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let mut blob_tables = HashMap::new();
-    for (id, data) in results {
-        blob_tables.insert(id, BlobTable::from_bytes(data)?);
+    for (id, bt) in results {
+        blob_tables.insert(id, bt);
     }
     debug_assert_eq!(blob_tables.len(), blob_table_ids.len());
     Ok(blob_tables)
@@ -4505,6 +4784,14 @@ pub struct CompactionCtx {
     pub local_dirs: Vec<PathBuf>,
     pub for_restore: bool,
     pub columnar_meta_cache: ColumnarMetaCache,
+
+    /// IA dispatch context. `Enabled` enables per-file IA in
+    /// `load_table_files` / `load_blob_tables`; `Disabled` falls through
+    /// to the legacy `InMemFile` full-download path. The server-side
+    /// `CompactionClient::compact` fallback hard-codes `Disabled` because
+    /// its `local_dirs` is non-empty and IA dispatch is gated on
+    /// `local_dirs.is_empty()`.
+    pub ia_ctx: IaCtx,
 }
 
 fn merge_table_change(
@@ -4716,7 +5003,109 @@ async fn inplace_compact(
     }
 }
 
+/// Per-compaction phase timers. One instance lives in `COMPACTION_PHASE_TIMERS`
+/// for the duration of a single `local_compact` call and is observed into the
+/// `kv_engine_compact_phase_*_duration_seconds` histograms at the end.
+///
+/// Phase semantics:
+/// - `load`:         time inside `load_table_files` / `load_blob_tables` calls.
+/// - `merge`:        time iterating in `compact_for_cf` (includes inline
+///   `persist_sst` sync work for SST rotations during the loop).
+/// - `write_build`:  time of the final `persist_sst` / `persist_blob_table`
+///   sync work (builder.finish + spawn setup) outside the merge loop. Inline
+///   rotations remain inside `merge`.
+/// - `write_upload`: time waiting on `rx.recv().await` for spawned output SST
+///   uploads to complete after the merge loop ends.
+/// - `fetch_wait`:   cumulative IA cache-miss wait inside `IaFile::read_range`
+///   (a sub-component of `merge`, not additive).
+///
+/// Sum check: `load + merge + write_build + write_upload` should approximate
+/// `tikv_worker_remote_compact_request_duration_seconds` minus the queue wait
+/// (`tikv_worker_limiter_request_wait_duration_seconds{type="compact"}`).
+#[derive(Default)]
+pub struct CompactionPhaseTimers {
+    load_nanos: AtomicU64,
+    merge_nanos: AtomicU64,
+    write_build_nanos: AtomicU64,
+    write_upload_nanos: AtomicU64,
+    fetch_wait_nanos: AtomicU64,
+}
+
+impl CompactionPhaseTimers {
+    fn add(counter: &AtomicU64, d: Duration) {
+        // u64 nanos holds ~584 years; any per-phase accumulation fits trivially.
+        // Saturating cast from u128 keeps the call site edition-agnostic.
+        let n = d.as_nanos().min(u64::MAX as u128) as u64;
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn record_load(&self, d: Duration) {
+        Self::add(&self.load_nanos, d);
+    }
+
+    pub fn record_merge(&self, d: Duration) {
+        Self::add(&self.merge_nanos, d);
+    }
+
+    pub fn record_write_build(&self, d: Duration) {
+        Self::add(&self.write_build_nanos, d);
+    }
+
+    pub fn record_write_upload(&self, d: Duration) {
+        Self::add(&self.write_upload_nanos, d);
+    }
+
+    pub fn record_fetch_wait(&self, d: Duration) {
+        Self::add(&self.fetch_wait_nanos, d);
+    }
+
+    fn observe(&self) {
+        let to_secs = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1e9;
+        ENGINE_COMPACT_PHASE_LOAD_DURATION.observe(to_secs(&self.load_nanos));
+        ENGINE_COMPACT_PHASE_MERGE_DURATION.observe(to_secs(&self.merge_nanos));
+        ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION.observe(to_secs(&self.write_build_nanos));
+        ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION.observe(to_secs(&self.write_upload_nanos));
+        ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION.observe(to_secs(&self.fetch_wait_nanos));
+    }
+}
+
+tokio::task_local! {
+    pub static COMPACTION_PHASE_TIMERS: Arc<CompactionPhaseTimers>;
+}
+
+/// Accumulate fetch wait into the current compaction's phase timers. Called
+/// from `IaManager::read_segment` on the cache-miss path. Falls through
+/// silently when invoked outside a compaction scope (e.g. coprocessor reads).
+pub fn record_compaction_fetch_wait(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_fetch_wait(d));
+}
+
+fn record_compaction_load(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_load(d));
+}
+
+fn record_compaction_merge(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_merge(d));
+}
+
+fn record_compaction_write_build(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_write_build(d));
+}
+
+fn record_compaction_write_upload(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_write_upload(d));
+}
+
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+    let timers = Arc::new(CompactionPhaseTimers::default());
+    let result = COMPACTION_PHASE_TIMERS
+        .scope(timers.clone(), local_compact_inner(ctx))
+        .await;
+    timers.observe();
+    result
+}
+
+async fn local_compact_inner(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
         return Err(CompactionNotRetryable(format!(
@@ -4842,6 +5231,8 @@ async fn compact_fts_inplace(
             opts,
             &ctx.local_dirs,
             ctx.for_restore,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?;
         for file in files {
@@ -4864,6 +5255,8 @@ async fn compact_fts_inplace(
             opts,
             &ctx.local_dirs,
             ctx.for_restore,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?;
         for file in files {
@@ -4989,6 +5382,8 @@ async fn compact_destroy_range(
         opts,
         &ctx.local_dirs,
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5026,7 +5421,7 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek_async(req.inner_start()).await;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5036,7 +5431,14 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        next_all_version_async!(iter);
+                    }
+                    if let Some(e) = iter.error() {
+                        return Err(box_err!(
+                            "compact_destroy_range: iterator read error cf={}: {:?}",
+                            cf,
+                            e
+                        ));
                     }
                 }
             }
@@ -5059,7 +5461,7 @@ async fn compact_destroy_range(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek_async(req.inner_start()).await;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5069,7 +5471,14 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                next_all_version_async!(iter);
+            }
+            if let Some(e) = iter.error() {
+                return Err(box_err!(
+                    "compact_destroy_range: iterator read error id={}: {:?}",
+                    id,
+                    e
+                ));
             }
             if builder.is_empty() {
                 continue;
@@ -5146,6 +5555,8 @@ async fn compact_destroy_range_for_columnar(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5159,6 +5570,8 @@ async fn compact_destroy_range_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dirs.as_ref(),
             false,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?
         .pop()
@@ -5285,6 +5698,8 @@ async fn compact_truncate_ts(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5322,7 +5737,7 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
+                    iter.rewind_async().await;
                     while iter.valid() {
                         let key = iter.key();
                         let value = iter.value();
@@ -5332,7 +5747,14 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        next_all_version_async!(iter);
+                    }
+                    if let Some(e) = iter.error() {
+                        return Err(box_err!(
+                            "compact_truncate_ts: iterator read error cf={}: {:?}",
+                            cf,
+                            e
+                        ));
                     }
                 }
             }
@@ -5355,7 +5777,7 @@ async fn compact_truncate_ts(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind_async().await;
             while iter.valid() {
                 let key = iter.key();
                 let value = iter.value();
@@ -5365,7 +5787,14 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                next_all_version_async!(iter);
+            }
+            if let Some(e) = iter.error() {
+                return Err(box_err!(
+                    "compact_truncate_ts: iterator read error id={}: {:?}",
+                    id,
+                    e
+                ));
             }
             if builder.is_empty() {
                 continue;
@@ -5431,6 +5860,8 @@ async fn compact_truncate_ts_for_columnar(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5444,6 +5875,8 @@ async fn compact_truncate_ts_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dirs.as_ref(),
             false,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?
         .pop()
@@ -5563,6 +5996,8 @@ async fn compact_trim_over_bound(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5601,7 +6036,7 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek_async(req.inner_start()).await;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5609,7 +6044,14 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        iter.next_all_version();
+                        next_all_version_async!(iter);
+                    }
+                    if let Some(e) = iter.error() {
+                        return Err(box_err!(
+                            "compact_trim_over_bound: iterator read error cf={}: {:?}",
+                            cf,
+                            e
+                        ));
                     }
                 }
             }
@@ -5632,7 +6074,7 @@ async fn compact_trim_over_bound(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek_async(req.inner_start()).await;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5640,7 +6082,14 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                iter.next_all_version();
+                next_all_version_async!(iter);
+            }
+            if let Some(e) = iter.error() {
+                return Err(box_err!(
+                    "compact_trim_over_bound: iterator read error id={}: {:?}",
+                    id,
+                    e
+                ));
             }
             if builder.is_empty() {
                 continue;
@@ -5706,6 +6155,8 @@ async fn compact_trim_over_bound_for_columnar(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .into_iter()
@@ -5719,6 +6170,8 @@ async fn compact_trim_over_bound_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dirs.as_ref(),
             false,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?
         .pop()
@@ -6228,14 +6681,15 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek(start);
+    let merge_start = Instant::now();
+    iter.seek_async(start).await;
     while iter.valid() && iter.key() < end {
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                iter.next_all_version();
+                next_all_version_async!(iter);
                 continue;
             }
         } else {
@@ -6295,7 +6749,7 @@ async fn compact_for_cf(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    iter.next_all_version();
+                    next_all_version_async!(iter);
                     continue;
                 }
             } else {
@@ -6311,11 +6765,11 @@ async fn compact_for_cf(
                             )?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        next_all_version_async!(iter);
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        iter.next_all_version();
+                        next_all_version_async!(iter);
                         continue;
                     }
                 }
@@ -6345,14 +6799,14 @@ async fn compact_for_cf(
                     // The blob value is either the original blob value or the compressed blob
                     // depending on whether need_recompress_blob is true.
                     let blob_or_compressed_blob = blob_table
-                        .get_from_preloaded(
+                        .read_blob_async(
                             &blob_ref,
                             need_recompress_blob,
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
                         )
-                        .unwrap();
+                        .await?;
                     // The value needs to be added to the blob table, if:
                     //   1. need_recompress_blob is false, which means the val was already in the
                     //      blob table, and it is guaranteed that the blob size is larger than
@@ -6369,13 +6823,13 @@ async fn compact_for_cf(
                         };
                         let new_blob_ref = bt_builder.add_blob(
                             key,
-                            blob_or_compressed_blob,
+                            &blob_or_compressed_blob,
                             already_compressed,
                         )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
                         output_rows += 1;
                     } else {
-                        val.fill_in_blob(blob_or_compressed_blob);
+                        val.fill_in_blob(&blob_or_compressed_blob);
                         sst_builder.add(key, &val, None)?;
                         output_rows += 1;
                     }
@@ -6402,21 +6856,29 @@ async fn compact_for_cf(
                     )
                 });
                 let blob = blob_table
-                    .get_from_preloaded(
+                    .read_blob_async(
                         &blob_ref,
                         true,
                         &mut decompressed_blob_buf,
                         &mut decryption_buf,
                         ctx.encryption_key.clone(),
                     )
-                    .unwrap();
-                val.fill_in_blob(blob);
+                    .await?;
+                val.fill_in_blob(&blob);
             }
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        iter.next_all_version();
+        next_all_version_async!(iter);
     }
+    if let Some(e) = iter.error() {
+        return Err(box_err!("compact_for_cf: iterator read error: {:?}", e));
+    }
+    record_compaction_merge(merge_start.saturating_elapsed());
+    // write_build: final synchronous output construction outside the merge loop.
+    // Inline rotations during the loop remain attributed to `merge`; the
+    // dominant single-output case lands entirely here.
+    let build_start = Instant::now();
     if !sst_builder.is_empty() {
         cnt += 1;
         persist_sst(
@@ -6442,6 +6904,11 @@ async fn compact_for_cf(
             );
         }
     }
+    record_compaction_write_build(build_start.saturating_elapsed());
+    // write_upload: wait on spawned DFS create tasks. Uploads launched during
+    // merge may complete in parallel — this measures the tail still pending
+    // when the merge ends.
+    let upload_start = Instant::now();
     let mut errors = vec![];
     let mut sst_creates = vec![];
     let mut blob_table_creates = vec![];
@@ -6456,6 +6923,7 @@ async fn compact_for_cf(
             }
         }
     }
+    record_compaction_write_upload(upload_start.saturating_elapsed());
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
@@ -6473,14 +6941,18 @@ async fn l0_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
+    let load_start = Instant::now();
     let l0_files = load_table_files(
         &l0_compaction.l0_tables,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables.
@@ -6507,14 +6979,18 @@ async fn l0_compact(
     let mut all_bt_creates = vec![];
     for cf in 0..NUM_CFS {
         let l1_ids = &l0_compaction.multi_cf_l1_tables[cf];
+        let load_start = Instant::now();
         let l1_files = load_table_files(
             l1_ids,
             fs.clone(),
             opts,
             ctx.local_dirs.as_ref(),
             ctx.for_restore,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?;
+        record_compaction_load(load_start.saturating_elapsed());
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         // Track input from L1 tables that participate in the merge.
@@ -6533,7 +7009,8 @@ async fn l0_compact(
             let iter = ConcatIterator::new_with_tables(l1_tbls, false, false);
             iters.push(Box::new(iter));
         }
-        let mut iter = table::new_merge_iterator(iters, false);
+        let mut iter: Box<dyn table::Iterator> =
+            Box::new(table::AsyncMergeIterator::new(iters, false, false));
         let (sst_creates, bt_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -6573,24 +7050,32 @@ async fn l1_plus_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
+    let load_start = Instant::now();
     let upper_files = load_table_files(
         &l1_plus_compaction.upper_level,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+    let load_start = Instant::now();
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     // Track input kv_size from source tables.
@@ -6600,7 +7085,11 @@ async fn l1_plus_compact(
         + lower_tables.iter().map(|t| t.entries as u64).sum::<u64>();
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
-    let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
+    let mut iter: Box<dyn table::Iterator> = Box::new(table::AsyncMergeIterator::new(
+        vec![upper_iter, lower_iter],
+        false,
+        false,
+    ));
 
     let (sst_creates, _) = compact_for_cf(
         ctx,
@@ -6648,15 +7137,26 @@ async fn major_compact(
     // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    let load_start = Instant::now();
+    let blob_tables = load_blob_tables(
+        fs.clone(),
+        &major_compaction.blob_tables,
+        opts,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
+    )
+    .await?;
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables (sum across all CFs).
@@ -6694,14 +7194,18 @@ async fn major_compact(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
+                let load_start = Instant::now();
                 let files = load_table_files(
                     table_ids,
                     fs.clone(),
                     opts,
                     ctx.local_dirs.as_ref(),
                     ctx.for_restore,
+                    &ctx.ia_ctx,
+                    &ctx.req.input_files,
                 )
                 .await?;
+                record_compaction_load(load_start.saturating_elapsed());
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 // Track input kv_size from source Ln tables.
                 stats.input_kv_from_sst += tables.iter().map(|t| t.kv_size).sum::<u64>();
@@ -6715,7 +7219,8 @@ async fn major_compact(
         if iters.is_empty() {
             continue;
         }
-        let mut iter = table::new_merge_iterator(iters, false);
+        let mut iter: Box<dyn table::Iterator> =
+            Box::new(table::AsyncMergeIterator::new(iters, false, false));
         let (sst_creates, blob_table_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -6916,7 +7421,14 @@ async fn columnar_major_compact_for_add_tables(
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
-    let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    let blob_tbls = load_blob_tables(
+        fs.clone(),
+        &major_compaction.blob_tables,
+        opts,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
+    )
+    .await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
@@ -6924,6 +7436,8 @@ async fn columnar_major_compact_for_add_tables(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
@@ -6941,6 +7455,8 @@ async fn columnar_major_compact_for_add_tables(
             opts,
             ctx.local_dirs.as_ref(),
             ctx.for_restore,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
         )
         .await?;
         let mut tables = files_to_tables(files, ctx.encryption_key.clone());
@@ -7006,6 +7522,8 @@ async fn columnar_major_compact_for_clear_tables(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let mut columnar_files = columnar_files
@@ -7137,6 +7655,8 @@ async fn columnar_major_compact(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7265,6 +7785,8 @@ async fn convert_row_file_to_columnar_file(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
@@ -7387,6 +7909,8 @@ async fn compact_columnar_l0_files(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7419,6 +7943,8 @@ async fn compact_columnar_l0_files(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
@@ -7532,6 +8058,8 @@ async fn compact_columnar_l1_files(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7559,6 +8087,8 @@ async fn compact_columnar_l1_files(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     if l1_tbl_files.is_empty() {
@@ -7580,6 +8110,8 @@ async fn compact_columnar_l1_files(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone());
@@ -7708,6 +8240,8 @@ async fn compact_all_columnar_files(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7734,8 +8268,16 @@ async fn compact_all_columnar_files(
     let mut cnt = 0;
     let mut all_col_tbls = HashMap::new();
     for (&level, tbl_ids) in &col_file_ids {
-        let tbl_files =
-            load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
+        let tbl_files = load_table_files(
+            tbl_ids,
+            fs.clone(),
+            opts,
+            ctx.local_dirs.as_ref(),
+            false,
+            &ctx.ia_ctx,
+            &ctx.req.input_files,
+        )
+        .await?;
         let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone());
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
@@ -7850,6 +8392,8 @@ async fn update_vector_index(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7886,6 +8430,8 @@ async fn update_vector_index(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let mut columnar_files = vec![];
@@ -7975,6 +8521,8 @@ async fn fts_create_l0_update(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -7996,6 +8544,8 @@ async fn fts_create_l0_update(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
     let mut columnar_files = Vec::with_capacity(files.len());
@@ -8068,6 +8618,8 @@ async fn fts_add_index_update(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?
     .pop()
@@ -8091,6 +8643,8 @@ async fn fts_add_index_update(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
 
@@ -8213,6 +8767,8 @@ async fn fts_l0_compact(
         opts,
         ctx.local_dirs.as_ref(),
         false,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
 
@@ -8296,6 +8852,8 @@ async fn fts_l2_compact(
         dfs_opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
+        &ctx.ia_ctx,
+        &ctx.req.input_files,
     )
     .await?;
 
@@ -9354,5 +9912,463 @@ mod tests {
             col_id_layout.select_field_layout(202).unwrap().field_name(),
             "202"
         );
+    }
+
+    /// `remote_compaction_can_use_ia` is the SINGLE source of truth for V1
+    /// compaction-IA eligibility, used by both worker dispatch (in
+    /// `load_table_files_from_dfs_with_ia` / `load_blob_tables`) and the
+    /// worker memory budget. Drift between any two would silently
+    /// over-subscribe memory; this test pins the predicate.
+    #[test]
+    fn test_remote_compaction_can_use_ia_truth_table() {
+        let base = FileMeta {
+            cf: WRITE_CF as i8,
+            level: 1,
+            file_type: FileType::Sst,
+            smallest: Bytes::new(),
+            biggest: Bytes::new(),
+            l0_size: 0,
+            table_meta_off: 4096,
+            snap_version: None,
+        };
+        // Eligible: WRITE_CF SST at L1+.
+        assert!(remote_compaction_can_use_ia(&base));
+        assert!(remote_compaction_can_use_ia(&FileMeta {
+            level: 5,
+            ..base.clone()
+        }));
+        // L0 SST falls through.
+        assert!(!remote_compaction_can_use_ia(&FileMeta {
+            level: 0,
+            l0_size: 1024,
+            table_meta_off: 0,
+            ..base.clone()
+        }));
+        // LOCK_CF SST falls through (only WRITE_CF SST is V1).
+        assert!(!remote_compaction_can_use_ia(&FileMeta {
+            cf: LOCK_CF as i8,
+            ..base.clone()
+        }));
+        // EXTRA_CF SST falls through.
+        assert!(!remote_compaction_can_use_ia(&FileMeta {
+            cf: EXTRA_CF as i8,
+            ..base.clone()
+        }));
+        // Blob always eligible regardless of cf/level (file_type drives).
+        assert!(remote_compaction_can_use_ia(&FileMeta {
+            file_type: FileType::Blob,
+            cf: 0,
+            level: 0,
+            ..base.clone()
+        }));
+        // V2-deferred types fall through in V1.
+        for ft in [
+            FileType::Columnar,
+            FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+            FileType::Schema,
+            FileType::TxnChunk,
+            FileType::EncryptionDict,
+        ] {
+            assert!(
+                !remote_compaction_can_use_ia(&FileMeta {
+                    file_type: ft,
+                    ..base.clone()
+                }),
+                "{:?} must fall through in V1",
+                ft
+            );
+        }
+    }
+
+    /// JSON wire-compat: a legacy request (no `input_files`) deserializes
+    /// into an empty map (via `#[serde(default)]`); a request from a newer
+    /// server carrying unknown fields still deserializes (no
+    /// `deny_unknown_fields`); and a request with `input_files` populated
+    /// round-trips through serde-json without losing entries.
+    #[test]
+    fn test_compaction_request_input_files_serde_compat() {
+        // Legacy request from an old server: no `input-files` key.
+        let legacy_json = r#"{"engine-id":1,"shard-id":2,"shard-ver":3}"#;
+        let parsed: CompactionRequest = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.input_files.is_empty());
+        // Unknown forward field: must not reject (no `deny_unknown_fields`).
+        let with_unknown = r#"{"engine-id":1,"some-future-field":42}"#;
+        let parsed: CompactionRequest = serde_json::from_str(with_unknown).unwrap();
+        assert_eq!(parsed.engine_id, 1);
+        // Round-trip with populated input_files.
+        let mut req = CompactionRequest::default();
+        req.add_input_file(
+            7,
+            FileMeta {
+                cf: WRITE_CF as i8,
+                level: 2,
+                file_type: FileType::Sst,
+                smallest: Bytes::from_static(b"a"),
+                biggest: Bytes::from_static(b"z"),
+                l0_size: 0,
+                table_meta_off: 8192,
+                snap_version: None,
+            },
+        );
+        req.add_input_file(
+            42,
+            FileMeta {
+                cf: 0,
+                level: 0,
+                file_type: FileType::Blob,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 16384,
+                snap_version: None,
+            },
+        );
+        let json = serde_json::to_string(&req).unwrap();
+        // `kebab-case` rename should be in effect.
+        assert!(
+            json.contains("input-files"),
+            "kebab-case rename missing: {json}"
+        );
+        let parsed: CompactionRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.input_files.len(), 2);
+        let fm_sst = parsed.input_files.get(&7).unwrap();
+        assert_eq!(fm_sst.file_type, FileType::Sst);
+        assert_eq!(fm_sst.cf, WRITE_CF as i8);
+        assert_eq!(fm_sst.level, 2);
+        assert_eq!(fm_sst.smallest, Bytes::from_static(b"a"));
+        assert_eq!(fm_sst.biggest, Bytes::from_static(b"z"));
+        assert_eq!(fm_sst.table_meta_off, 8192);
+        let fm_blob = parsed.input_files.get(&42).unwrap();
+        assert_eq!(fm_blob.file_type, FileType::Blob);
+        assert_eq!(fm_blob.table_meta_off, 16384);
+    }
+
+    /// Disabled-path dispatch in `load_table_files_from_dfs_with_ia`:
+    /// when `ia_ctx` is `Disabled`, EVERY id (including those marked
+    /// IA-eligible in `input_files`) falls through to `InMemFile` —
+    /// IA is gated on `is_enabled()`, never on `input_files` presence.
+    /// This guards against a regression where `input_files` accidentally
+    /// drives IA dispatch even on cop-less pods.
+    ///
+    /// Use a plain `#[test]` driving the DFS's own runtime so the
+    /// embedded multi-thread runtime in `InMemFs` is dropped outside
+    /// any tokio context (see `test_prepare_table_meta_in_memory`).
+    #[test]
+    fn test_load_table_files_dispatch_disabled_falls_through() {
+        use crate::{
+            dfs::{Dfs, InMemFs},
+            ia::util::IaConfig,
+        };
+
+        let dfs = Arc::new(InMemFs::new());
+        let rt = dfs.get_runtime().handle().clone();
+        // Seed three files.
+        for id in [1u64, 2, 3] {
+            let payload = Bytes::from(format!("payload-{id}"));
+            rt.block_on(dfs.create(id, payload, dfs::Options::default()))
+                .unwrap();
+        }
+        // Mix: id 1 has an IA-eligible FileMeta in `input_files`, id 3
+        // has an ineligible one (L0), id 2 has no entry at all.
+        let mut input_files = HashMap::new();
+        input_files.insert(
+            1,
+            FileMeta {
+                cf: WRITE_CF as i8,
+                level: 2,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 8,
+                snap_version: None,
+            },
+        );
+        input_files.insert(
+            3,
+            FileMeta {
+                cf: 0,
+                level: 0,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 9,
+                table_meta_off: 0,
+                snap_version: None,
+            },
+        );
+        let ia_ctx = IaCtx::disabled(&IaConfig::default());
+        let ids = vec![3, 1, 2];
+        let files = rt
+            .block_on(load_table_files_from_dfs_with_ia(
+                &ids,
+                dfs.clone() as Arc<dyn dfs::Dfs>,
+                dfs::Options::default().with_type(FileType::Sst),
+                &ia_ctx,
+                &input_files,
+            ))
+            .unwrap();
+        // Output order matches input order, even though we fetch in
+        // parallel and join on a HashMap.
+        assert_eq!(files.len(), 3);
+        let got_ids: Vec<u64> = files.iter().map(|f| f.id()).collect();
+        assert_eq!(got_ids, ids);
+        // Disabled path always returns plain `InMemFile`-shaped files
+        // (their data round-trips the seeded bytes).
+        for (i, &id) in ids.iter().enumerate() {
+            let expected = format!("payload-{id}");
+            let got = files[i].read(0, expected.len()).unwrap();
+            assert_eq!(got.as_ref(), expected.as_bytes());
+        }
+    }
+
+    /// Disabled-path dispatch in `load_blob_tables`: same fall-through
+    /// guarantee as `load_table_files_from_dfs_with_ia`. We seed three
+    /// real blob-table-shaped payloads (via `BlobTableBuilder`) so the
+    /// non-IA branch can construct them via `BlobTable::from_bytes`.
+    #[test]
+    fn test_load_blob_tables_dispatch_disabled_falls_through() {
+        use crate::{
+            dfs::{Dfs, InMemFs},
+            ia::util::IaConfig,
+            table::{InnerKey, NO_COMPRESSION, Value, blobtable::builder::BlobTableBuilder},
+        };
+        // Same constant as the existing blobtable tests.
+        const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
+
+        let dfs = Arc::new(InMemFs::new());
+        let rt = dfs.get_runtime().handle().clone();
+        for id in [10u64, 11, 12] {
+            let mut builder =
+                BlobTableBuilder::new(id, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+            let payload = format!("blob-payload-{id}").into_bytes();
+            let encoded = Value::encode_buf(0, &[0], 0, &payload);
+            let value = Value::decode(encoded.as_slice());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(format!("k{id}").as_bytes()),
+                    &value,
+                )
+                .unwrap();
+            rt.block_on(dfs.create(id, builder.finish(), dfs::Options::default()))
+                .unwrap();
+        }
+        let mut input_files = HashMap::new();
+        input_files.insert(
+            10,
+            FileMeta {
+                cf: 0,
+                level: 0,
+                file_type: FileType::Blob,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 64,
+                snap_version: None,
+            },
+        );
+        let ia_ctx = IaCtx::disabled(&IaConfig::default());
+        let ids = vec![10u64, 11, 12];
+        let map = rt
+            .block_on(load_blob_tables(
+                dfs.clone() as Arc<dyn dfs::Dfs>,
+                &ids,
+                dfs::Options::default(),
+                &ia_ctx,
+                &input_files,
+            ))
+            .unwrap();
+        assert_eq!(map.len(), 3);
+        for &id in &ids {
+            // Disabled → `BlobTable::from_bytes` path → `file: None`.
+            // `is_sync` returns true for preloaded BlobTables.
+            let bt = map.get(&id).expect("blob table missing");
+            assert!(bt.is_sync(), "id {id}: preloaded blob tables are sync");
+        }
+    }
+
+    /// The 3-predicate guard in `load_table_files_from_dfs_with_ia`:
+    ///
+    /// ```ignore
+    /// (IaCtx::Enabled(_), Some(file_meta))
+    ///     if remote_compaction_can_use_ia(file_meta) => Some(...)
+    /// _ => None
+    /// ```
+    ///
+    /// Disabled + populated map is covered by
+    /// `test_load_table_files_dispatch_disabled_falls_through` above.
+    /// This test pins the third corner: even with an `IaCtx::Enabled`
+    /// IaManager, an INELIGIBLE `FileMeta` (L0 SST here) MUST still
+    /// take the `None` arm and produce an `InMemFile`. Constructing a
+    /// real `IaManager` against `InMemFs` (memory-only capacity) makes
+    /// the test self-contained without needing a full engine fixture.
+    #[test]
+    fn test_load_table_files_dispatch_enabled_ineligible_falls_through() {
+        use crate::{
+            dfs::{Dfs, InMemFs},
+            ia::{
+                manager::IaManager,
+                util::{IaCapacity, IaManagerOptionsBuilder},
+            },
+        };
+
+        let dfs = Arc::new(InMemFs::new());
+        let rt = dfs.get_runtime().handle().clone();
+        // Seed a file.
+        let payload = Bytes::from_static(b"legacy-payload");
+        rt.block_on(dfs.create(99, payload.clone(), dfs::Options::default()))
+            .unwrap();
+        // Build a memory-only IaManager — capacity stays in RAM via
+        // `LocalMemoryStore` (the `new_local_store` factory picks it
+        // when both queue paths are empty).
+        let ia_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(4096.into()))
+            .segment_size(4096)
+            .build()
+            .unwrap();
+        let ia_mgr = IaManager::new(
+            options,
+            dfs.clone() as Arc<dyn dfs::Dfs>,
+            None,
+            ia_rt.handle().clone().into(),
+        )
+        .unwrap();
+        let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(vec![]));
+
+        // L0 SST is V1-ineligible (`remote_compaction_can_use_ia` returns
+        // false for level == 0). The guard MUST short-circuit to `None`
+        // even though `IaCtx::Enabled` matches.
+        let mut input_files = HashMap::new();
+        input_files.insert(
+            99,
+            FileMeta {
+                cf: 0,
+                level: 0,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: payload.len() as u32,
+                table_meta_off: 0,
+                snap_version: None,
+            },
+        );
+
+        let files = rt
+            .block_on(load_table_files_from_dfs_with_ia(
+                &[99],
+                dfs.clone() as Arc<dyn dfs::Dfs>,
+                dfs::Options::default().with_type(FileType::Sst),
+                &ia_ctx,
+                &input_files,
+            ))
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id(), 99);
+        // The fall-through fetches the whole file as `InMemFile`. Reading
+        // the full payload back round-trips the seeded bytes — IaFile
+        // would have read a meta-range only and would not match here.
+        let got = files[0].read(0, payload.len()).unwrap();
+        assert_eq!(got.as_ref(), payload.as_ref());
+    }
+
+    /// `blob_input_file_meta` fills `file_type = Blob` and copies
+    /// `meta_offset` from the BlobTable. Combined with the truth table
+    /// this is what makes the worker route the blob through IA.
+    #[test]
+    fn test_blob_input_file_meta() {
+        use crate::table::{InnerKey, NO_COMPRESSION, Value, blobtable::builder::BlobTableBuilder};
+        const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
+        let mut builder = BlobTableBuilder::new(7, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let encoded = Value::encode_buf(0, &[0], 0, b"x");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"k"),
+                &Value::decode(encoded.as_slice()),
+            )
+            .unwrap();
+        let bt = BlobTable::from_bytes(builder.finish()).unwrap();
+        let file_meta = blob_input_file_meta(&bt);
+        assert_eq!(file_meta.file_type, FileType::Blob);
+        assert_eq!(file_meta.table_meta_off, bt.meta_offset());
+        assert_eq!(file_meta.cf, 0);
+        assert_eq!(file_meta.level, 0);
+        assert_eq!(file_meta.l0_size, 0);
+        // Sanity: the produced meta must pass the dispatch predicate so
+        // the worker actually routes this blob through IA.
+        assert!(remote_compaction_can_use_ia(&file_meta));
+    }
+
+    /// `sst_input_file_meta` copies `cf` / `level` from the caller's
+    /// loop scope and pulls `smallest` / `biggest` / `meta_offset` from
+    /// the SsTable. We feed a tiny built SST and verify the output meta
+    /// passes the dispatch predicate at WRITE_CF L1+.
+    #[test]
+    fn test_sst_input_file_meta() {
+        use crate::table::{
+            ChecksumType, InnerKey, NO_COMPRESSION, Value,
+            file::InMemFile,
+            sstable::{BlockCache, builder::Builder},
+        };
+        let mut builder = Builder::new(11, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        let key = b"some-key";
+        let value = Value::decode(Value::encode_buf(0, &[0], 1, b"v").as_slice());
+        builder
+            .add(InnerKey::from_inner_buf(key), &value, None)
+            .unwrap();
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut buf).unwrap();
+        let file = Arc::new(InMemFile::new(11, Bytes::from(buf)));
+        let sst = SsTable::new(file, BlockCache::None, None).unwrap();
+        let file_meta = sst_input_file_meta(&sst, WRITE_CF as i8, 2);
+        assert_eq!(file_meta.file_type, FileType::Sst);
+        assert_eq!(file_meta.cf, WRITE_CF as i8);
+        assert_eq!(file_meta.level, 2);
+        assert_eq!(file_meta.table_meta_off, sst.meta_offset());
+        assert_eq!(file_meta.l0_size, 0);
+        assert!(remote_compaction_can_use_ia(&file_meta));
+    }
+
+    /// `add_input_file` overwrites prior entry for the same id (last write
+    /// wins). The 12 server-side sites only ever register each id once, but
+    /// the contract is documented via this test.
+    #[test]
+    fn test_compaction_request_add_input_file_overwrites() {
+        let mut req = CompactionRequest::default();
+        req.add_input_file(
+            1,
+            FileMeta {
+                cf: WRITE_CF as i8,
+                level: 1,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 100,
+                snap_version: None,
+            },
+        );
+        req.add_input_file(
+            1,
+            FileMeta {
+                cf: WRITE_CF as i8,
+                level: 2,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: 200,
+                snap_version: None,
+            },
+        );
+        assert_eq!(req.input_files.len(), 1);
+        assert_eq!(req.input_files.get(&1).unwrap().level, 2);
+        assert_eq!(req.input_files.get(&1).unwrap().table_meta_off, 200);
     }
 }

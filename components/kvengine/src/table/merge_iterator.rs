@@ -47,6 +47,10 @@ impl<'a> MergeIteratorChild<'a> {
     }
 }
 
+// `MergeIterator` is NOT used in compaction (compaction uses
+// `AsyncMergeIterator`). Its `error()` returns the trait default `None`. If it
+// is ever wired into compaction, add an `err` field and capture child errors
+// the same way `AsyncMergeIterator` does.
 impl Iterator for MergeIterator<'_> {
     fn next(&mut self) {
         self.smaller.iter.next();
@@ -263,6 +267,12 @@ pub struct AsyncMergeIterator<'a> {
     len: usize,
     reverse: bool,
     is_always_sync: bool,
+    /// First read error captured from a child iterator that went invalid
+    /// mid-scan. Normal EOF leaves this as `None`; only DFS/IO failures
+    /// set it. Compaction callers check this after the merge loop to
+    /// detect silent truncation and return `Err` instead of committing a
+    /// partial output.
+    err: Option<Error>,
 }
 
 impl<'a> AsyncMergeIterator<'a> {
@@ -273,6 +283,7 @@ impl<'a> AsyncMergeIterator<'a> {
             len: 0,
             reverse,
             is_always_sync,
+            err: None,
         }
     }
 
@@ -375,6 +386,11 @@ impl Iterator for AsyncMergeIterator<'_> {
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
+                    if let Some(e) = self.heap[i].iter.error() {
+                        if self.err.is_none() {
+                            self.err = Some(e.clone());
+                        }
+                    }
                     self.remove(i, true);
                 }
             }
@@ -403,7 +419,15 @@ impl Iterator for AsyncMergeIterator<'_> {
 
         next_version!(self.heap[0]).await;
         self.down(0);
-        self.heap[0].ver.is_some()
+        let has_version = self.heap[0].ver.is_some();
+        if !has_version {
+            if let Some(e) = self.heap[0].iter.error() {
+                if self.err.is_none() {
+                    self.err = Some(e.clone());
+                }
+            }
+        }
+        has_version
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -450,8 +474,144 @@ impl Iterator for AsyncMergeIterator<'_> {
         self.len > 0
     }
 
+    fn error(&self) -> Option<&Error> {
+        self.err.as_ref()
+    }
+
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         "merge".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::table::{
+        ChecksumType, Error, InnerKey, Iterator, NO_COMPRESSION, Result, Value,
+        file::{File, InMemFile},
+        sstable::{BlockCache, Builder, SsTable},
+    };
+
+    /// A `File` wrapper that succeeds for the first `ok_reads` calls to
+    /// `read()` then returns an injected IO error for all subsequent calls.
+    /// Used to simulate a mid-scan DFS read failure inside a `TableIterator`.
+    struct ErrorAfterNReads {
+        inner: InMemFile,
+        ok_reads: u32,
+        read_count: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl File for ErrorAfterNReads {
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn is_sync(&self) -> bool {
+            true
+        }
+
+        fn read(&self, off: u64, length: usize) -> Result<Bytes> {
+            let n = self.read_count.fetch_add(1, Ordering::Relaxed);
+            if n >= self.ok_reads {
+                return Err(Error::Io(format!("injected read error at call {}", n)));
+            }
+            self.inner.read(off, length)
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+            let n = self.read_count.fetch_add(1, Ordering::Relaxed);
+            if n >= self.ok_reads {
+                return Err(Error::Io(format!("injected read_at error at call {}", n)));
+            }
+            self.inner.read_at(buf, offset)
+        }
+
+        fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
+            // Always succeed so SsTable::new() can parse the footer.
+            self.inner.read_table_meta(off, length)
+        }
+    }
+
+    /// Build an `SsTable` whose underlying `File` succeeds for the first
+    /// `ok_reads` block reads then injects an IO error. Returns the table
+    /// together with the number of keys that were written so the caller
+    /// knows what to expect.
+    fn build_failing_table(ok_reads: u32) -> (SsTable, usize) {
+        let id = 999;
+        // Build a table with enough keys to span at least two data blocks
+        // (block size 64 bytes forces many blocks).
+        let mut builder = Builder::new(id, 64, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        let n = 30usize;
+        let meta = 0u8;
+        for i in 0..n {
+            let key = format!("key{:04}", i);
+            let val_buf = Value::encode_buf(meta, &[0], 0, b"value");
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut raw = Vec::new();
+        builder.finish(0, &mut raw).unwrap();
+        let data = Bytes::from(raw);
+        let inner = InMemFile::new(id, data);
+        let failing_file = Arc::new(ErrorAfterNReads {
+            inner,
+            ok_reads,
+            read_count: AtomicU32::new(0),
+        });
+        let table = SsTable::new(failing_file, BlockCache::None, None).unwrap();
+        (table, n)
+    }
+
+    /// `AsyncMergeIterator` propagates a child's mid-scan read error into
+    /// its own `error()` field instead of silently returning EOF.
+    ///
+    /// Before the error-capture fix, `merge.error()` would be `None` even
+    /// after the child iterator failed; this test would have failed at the
+    /// final `assert!`.
+    #[maybe_async::test]
+    async fn test_async_merge_iterator_captures_child_error() {
+        // Footer and index reads go through `read_table_meta` (always
+        // succeeds). Only data-block loads call `read()`, so ok_reads=2
+        // lets the first two data blocks succeed before injecting a failure.
+        let (table, _n) = build_failing_table(2);
+        let iter: Box<dyn Iterator> = table.new_iterator(false, true);
+        let mut merge = AsyncMergeIterator::new(vec![iter], false, true);
+
+        merge.rewind().await;
+        // Advance until invalid. With ok_reads=2, the iterator fails after
+        // the first two data-block loads, before exhausting all 30 keys.
+        let mut steps = 0usize;
+        while merge.valid() {
+            merge.next().await;
+            steps += 1;
+            // Guard against an infinite loop if the test setup is wrong.
+            assert!(steps < 1000, "merge iterator did not stop");
+        }
+
+        assert!(
+            merge.error().is_some(),
+            "expected an error after mid-scan read failure, got None \
+             (iterated {} steps before becoming invalid)",
+            steps
+        );
     }
 }

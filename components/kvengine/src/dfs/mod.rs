@@ -38,6 +38,7 @@ use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
 pub use s3_overlay::OverlaidFs;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tikv_util::{
     memory::{MemoryQuota, OwnedAllocated},
@@ -502,7 +503,7 @@ impl Dfs for InMemFs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum FileType {
     Sst = 0,

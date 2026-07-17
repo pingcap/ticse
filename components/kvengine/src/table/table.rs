@@ -79,6 +79,19 @@ macro_rules! next_version_async {
     }};
 }
 
+/// Hybrid async dispatcher mirroring `Iterator::next_all_version`. The
+/// compaction-merge loops use this so that cache-hit reads stay on the
+/// sync fast path and only block-boundary fetches go through the async
+/// DFS path (no `block_in_place`, no `sync_read_concurrency` gate).
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !next_version_async!($expr) {
+            next_async!($expr);
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -147,6 +160,15 @@ pub trait Iterator: Send {
     fn value(&self) -> Value;
 
     fn valid(&self) -> bool;
+
+    /// Returns the error that caused the iterator to become invalid, if any.
+    /// Returns `None` for normal EOF or for implementations that do not track
+    /// read errors (e.g. memtable iterators). Compaction callers check this
+    /// after the merge loop to detect silent truncation from mid-scan DFS
+    /// failures.
+    fn error(&self) -> Option<&Error> {
+        None
+    }
 
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {

@@ -674,6 +674,10 @@ impl table::Iterator for TableIterator {
         self.err.is_none()
     }
 
+    fn error(&self) -> Option<&table::Error> {
+        self.err.as_ref()
+    }
+
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         format!("sst:{:?}", self.t.id())

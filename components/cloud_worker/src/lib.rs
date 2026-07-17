@@ -40,7 +40,10 @@ use dashmap::DashMap;
 use kvengine::{
     context::{IaCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs},
-    ia::{manager::IaManager, util::IaConfig},
+    ia::{
+        manager::IaManager,
+        util::{IaCapacity, IaConfig, IaManagerType},
+    },
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
@@ -619,28 +622,44 @@ fn create_ia_ctx(
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<IaCtx, String> {
-    if config.is_ia_enabled() {
-        let ia_path = PathBuf::from(&config.data_dir).join("ia");
-
-        let segment_path = ia_path.join("segment");
-        fs::create_dir_all(&segment_path)
-            .map_err(|err| format!("create segment path failed: {err:?}"))?;
-        let mut opts = config
-            .ia
-            .to_manager_options(vec![segment_path])
-            .map_err(|err| format!("build IA options failed: {err:?}"))?;
-        opts.dynamic_capacity = false; // Always disable dynamic capacity.
-
-        let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
-            .map_err(|err| format!("create IA manager failed: {err:?}"))?;
-
-        let meta_path = ia_path.join("meta");
-        fs::create_dir_all(&meta_path)
-            .map_err(|err| format!("create meta path failed: {err:?}"))?;
-        Ok(IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path])))
-    } else {
-        Ok(IaCtx::disabled(&config.ia))
+    if !config.is_ia_enabled() {
+        return Ok(IaCtx::disabled(&config.ia));
     }
+    let (capacity, meta_paths) = match config.ia.manager_type {
+        IaManagerType::DiskBased => {
+            let ia_path = PathBuf::from(&config.data_dir).join("ia");
+            let segment_path = ia_path.join("segment");
+            fs::create_dir_all(&segment_path)
+                .map_err(|err| format!("create segment path failed: {err:?}"))?;
+            let meta_path = ia_path.join("meta");
+            fs::create_dir_all(&meta_path)
+                .map_err(|err| format!("create meta path failed: {err:?}"))?;
+            (
+                IaCapacity::MemoryAndDiskCap(
+                    config.ia.mem_cap,
+                    vec![segment_path],
+                    config.ia.disk_cap,
+                ),
+                Arc::new(vec![meta_path]),
+            )
+        }
+        IaManagerType::MemoryOnly => {
+            // Memory-only IA. `LocalStore` factory at `ia/util.rs` picks
+            // `LocalMemoryStore` when paths are empty, so no disk artifacts
+            // are written. Meta-cache path list is empty too — the
+            // compaction worker uses `prepare_table_meta_in_memory`, which
+            // never touches the on-disk meta cache.
+            (IaCapacity::MemoryCap(config.ia.mem_cap), Arc::new(vec![]))
+        }
+    };
+    let mut opts = config
+        .ia
+        .to_manager_options_with_capacity(capacity)
+        .map_err(|err| format!("build IA options failed: {err:?}"))?;
+    opts.dynamic_capacity = false; // Always disable dynamic capacity.
+    let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
+        .map_err(|err| format!("create IA manager failed: {err:?}"))?;
+    Ok(IaCtx::Enabled(ia_mgr, meta_paths))
 }
 
 fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
@@ -1181,9 +1200,23 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.is_remote_cop_enabled()
-            && !self.data_dir.is_empty()
-            && (!self.ia.mem_cap.is_zero() && !self.ia.disk_cap.is_zero())
+        if self.ia.mem_cap.is_zero() {
+            return false;
+        }
+        match self.ia.manager_type {
+            IaManagerType::DiskBased => {
+                // Unchanged from today: cop / hybrid pod layout requires a
+                // local data dir for the disk-backed main queue.
+                self.is_remote_cop_enabled()
+                    && !self.data_dir.is_empty()
+                    && !self.ia.disk_cap.is_zero()
+            }
+            IaManagerType::MemoryOnly => {
+                // Compaction / analyze / checksum pod: no disk, no cop
+                // dependency. Only the memory cap matters.
+                true
+            }
+        }
     }
 }
 
@@ -1270,5 +1303,53 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
+    }
+    /// `is_ia_enabled` is the gate that decides whether `create_ia_ctx`
+    /// returns `Enabled` or `Disabled`. V1 splits the predicate into
+    /// two branches depending on `IaConfig.manager_type`; this pins
+    /// every transition so a future config refactor cannot silently
+    /// re-enable IA on a misconfigured pod or disable it on a
+    /// correctly-configured cop pod.
+    #[test]
+    fn test_is_ia_enabled_truth_table() {
+        // `mem_cap == 0` short-circuits in either mode.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 0.into();
+        cfg.ia.disk_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::DiskBased;
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.data_dir = "/tmp/x".into();
+        assert!(!cfg.is_ia_enabled(), "mem_cap == 0 must disable IA");
+        cfg.ia.manager_type = IaManagerType::MemoryOnly;
+        assert!(
+            !cfg.is_ia_enabled(),
+            "mem_cap == 0 must disable IA even on MemoryOnly"
+        );
+
+        // DiskBased: requires cop, data_dir, mem_cap, disk_cap all set.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 1024.into();
+        cfg.ia.disk_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::DiskBased;
+        assert!(
+            !cfg.is_ia_enabled(),
+            "DiskBased needs cop addr and data_dir"
+        );
+        cfg.addr = "127.0.0.1:0".into();
+        assert!(!cfg.is_ia_enabled(), "DiskBased still needs data_dir");
+        cfg.data_dir = "/tmp/x".into();
+        assert!(cfg.is_ia_enabled(), "DiskBased ready");
+        cfg.ia.disk_cap = 0.into();
+        assert!(!cfg.is_ia_enabled(), "DiskBased needs disk_cap > 0");
+
+        // MemoryOnly: only mem_cap > 0 is required; addr / data_dir /
+        // disk_cap are ignored.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::MemoryOnly;
+        assert!(
+            cfg.is_ia_enabled(),
+            "MemoryOnly needs only mem_cap > 0, no cop / data_dir / disk_cap"
+        );
     }
 }

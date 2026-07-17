@@ -470,6 +470,16 @@ lazy_static! {
         "Counter of IA remote segment cache miss",
     )
     .unwrap();
+    pub static ref ENGINE_IA_PREFETCH_INITIATED: IntCounter = register_int_counter!(
+        "kv_engine_ia_prefetch_initiated_count",
+        "Counter of IA segment read-ahead prefetch tasks spawned",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_PREFETCH_HIT: IntCounter = register_int_counter!(
+        "kv_engine_ia_prefetch_hit_count",
+        "Counter of cache misses that found an in-flight or just-completed prefetch",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
         register_static_histogram_vec!(
             IaIoThrottleDurationVec,
@@ -714,6 +724,52 @@ lazy_static! {
         "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
         &["overlap_bucket"]
     ).unwrap();
+}
+
+// Per-compaction phase timers. Together they account for the wall-clock of one
+// `local_compact` call:
+//   load + merge + write_build + write_upload ≈ total request duration.
+//
+// load:         load_table_files / load_blob_tables (parallel DFS fetch
+// barrier). merge:        iterator merge loop in compact_for_cf (per CF,
+// accumulated). write_build:  synchronous output SST build inside persist_sst
+// (builder.finish). write_upload: wait for spawned output SST uploads to
+// complete after merge. fetch_wait:   IA cache-miss wait inside
+// IaFile::read_range (subset of merge).
+//
+// Lives in its own `lazy_static!` to keep the main block under the
+// `histogram_opts!` macro recursion limit.
+lazy_static! {
+    pub static ref ENGINE_COMPACT_PHASE_LOAD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_load_duration_seconds",
+        "Histogram of compaction load-input-files phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap() // 0.5ms ~ 524s
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_MERGE_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_merge_duration_seconds",
+        "Histogram of compaction merge-iterator phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_write_build_duration_seconds",
+        "Histogram of compaction in-memory output SST build phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_write_upload_duration_seconds",
+        "Histogram of compaction output SST DFS upload wait phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_fetch_wait_duration_seconds",
+        "Histogram of cumulative IA cache-miss wait time during one compaction merge",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
