@@ -517,6 +517,7 @@ impl TestSuiteBuilder {
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
                 sim.get_causal_ts_provider(*id),
+                cluster.cfg.raft_store.local_file_gc_timeout.0,
             );
             let mut updated_cfg = cfg.clone();
             updated_cfg.min_ts_interval = ReadableDuration::millis(100);
