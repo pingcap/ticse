@@ -9,9 +9,7 @@ use std::{
 use cdc::recv_timeout;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{ChannelBuilder, EnvBuilder, WriteFlags};
-use kvproto::cdcpb::{
-    ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister, EventLogType,
-};
+use kvproto::cdcpb::{ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
 use tikv::config::TikvConfig;
@@ -43,7 +41,7 @@ fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
 }
 
 #[test]
-fn test_cdc_incremental_scan_survives_local_gc_of_compaction_inputs() {
+fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.cdc.enable = true;
@@ -120,19 +118,15 @@ fn test_cdc_incremental_scan_survives_local_gc_of_compaction_inputs() {
         },
     );
 
+    // The scan timeout is two thirds of the local GC lifetime. On resuming, the
+    // scanner must check its deadline and send Congested before Iterator::set_range
+    // is allowed to reopen the removed paths.
     resume_scan.send(()).unwrap();
-
-    // A scanner snapshot must remain readable after its SST paths retire. On
-    // the buggy implementation, Iterator::set_range reaches FdCache::get here
-    // and the CDC scan worker reports NotFound instead of Initialized.
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut committed = 0;
     loop {
         assert!(
             Instant::now() < deadline,
-            "CDC incremental scan did not finish; received {}/{} committed entries",
-            committed,
-            ENTRY_COUNT
+            "CDC incremental scan did not return a timeout error"
         );
         let Some(event) = recv_timeout(&mut resp_rx, Duration::from_secs(1)).unwrap() else {
             continue;
@@ -141,21 +135,20 @@ fn test_cdc_incremental_scan_survives_local_gc_of_compaction_inputs() {
         for event in event.get_events() {
             assert_eq!(event.get_region_id(), region_id);
             assert_eq!(event.get_request_id(), 1);
-            assert!(
-                !event.has_error(),
-                "CDC incremental scan returned an error: {:?}",
-                event.get_error()
-            );
-            for row in event.get_entries().get_entries() {
-                match row.get_type() {
-                    EventLogType::Committed => committed += 1,
-                    EventLogType::Initialized => {
-                        assert_eq!(committed, ENTRY_COUNT);
-                        cluster.stop();
-                        return;
-                    }
-                    ty => panic!("unexpected incremental scan event type: {:?}", ty),
-                }
+            if event.has_error() {
+                assert!(
+                    event.get_error().has_congested(),
+                    "CDC incremental scan returned an unexpected error: {:?}",
+                    event.get_error()
+                );
+                cluster.stop();
+                return;
+            }
+            if let Some(row) = event.get_entries().get_entries().first() {
+                panic!(
+                    "incremental scan emitted {:?} after timing out",
+                    row.get_type()
+                );
             }
         }
     }
