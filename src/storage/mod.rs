@@ -143,6 +143,8 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
+const BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS: usize = 128;
+
 async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
     snap_store: &S,
     keys: &[Key],
@@ -150,17 +152,23 @@ async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
 ) -> txn::Result<Vec<txn::Result<Option<Value>>>> {
     let mut results = Vec::with_capacity(keys.len());
     let is_sync = snap_store.is_sync();
-    for key in keys {
-        let mut key_statistics = Statistics::default();
-        let result = if is_sync {
-            snap_store.get(key, &mut key_statistics)
-        } else {
-            snap_store.get_async(key, &mut key_statistics).await
-        };
-        results.push(result);
-        statistics.push(key_statistics);
+    for key_chunk in keys.chunks(BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS) {
+        for key in key_chunk {
+            let mut key_statistics = Statistics::default();
+            let result = if is_sync {
+                snap_store.get(key, &mut key_statistics)
+            } else {
+                snap_store.get_async(key, &mut key_statistics).await
+            };
+            results.push(result);
+            statistics.push(key_statistics);
+        }
 
-        tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+        // The dispatch guard charges the final chunk when the task finishes,
+        // so only yield at checkpoints where more keys remain.
+        if results.len() < keys.len() {
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+        }
     }
     Ok(results)
 }
@@ -3292,7 +3300,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_with_fair_cpu_checkpoints() {
+    fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3301,12 +3309,13 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys = vec![
-            Key::from_raw(b"b"),
-            Key::from_raw(b"missing"),
-            Key::from_raw(b"a"),
-            Key::from_raw(b"b"),
-        ];
+        let keys: Vec<_> = (0..BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS + 1)
+            .map(|index| match index % 3 {
+                0 => Key::from_raw(b"b"),
+                1 => Key::from_raw(b"missing"),
+                _ => Key::from_raw(b"a"),
+            })
+            .collect();
         let mut statistics = Vec::new();
 
         let results = block_on(batch_get_with_fair_cpu_checkpoints(
@@ -3318,19 +3327,14 @@ mod tests {
 
         assert_eq!(results.len(), keys.len());
         assert_eq!(statistics.len(), keys.len());
-        assert_eq!(
-            results[0].as_ref().unwrap().as_deref(),
-            Some(b"bb".as_slice())
-        );
-        assert_eq!(results[1].as_ref().unwrap().as_deref(), None);
-        assert_eq!(
-            results[2].as_ref().unwrap().as_deref(),
-            Some(b"aa".as_slice())
-        );
-        assert_eq!(
-            results[3].as_ref().unwrap().as_deref(),
-            Some(b"bb".as_slice())
-        );
+        for (index, result) in results.iter().enumerate() {
+            let expected = match index % 3 {
+                0 => Some(b"bb".as_slice()),
+                1 => None,
+                _ => Some(b"aa".as_slice()),
+            };
+            assert_eq!(result.as_ref().unwrap().as_deref(), expected);
+        }
     }
 
     #[test]
