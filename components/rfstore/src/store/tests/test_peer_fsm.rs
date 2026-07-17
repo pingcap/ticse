@@ -717,6 +717,53 @@ fn test_split_source_schedules_expected_reason() {
 }
 
 #[test]
+fn test_only_load_split_rejects_out_of_region_keys_early() {
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(b"b"));
+    region.set_end_key(encode_bytes(b"y"));
+    fsm.peer.mut_store().set_region(region.clone());
+
+    let load_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"z")],
+        callback: Callback::None,
+        source: SplitSource::Load,
+    });
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.handle_msgs(&mut vec![Box::new(load_msg)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+
+    let schema_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k"), encode_bytes(b"z")],
+        callback: Callback::None,
+        source: SplitSource::Schema,
+    });
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.handle_msgs(&mut vec![Box::new(schema_msg)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(matches!(
+        rx.recv_timeout(TASK_RECV_TIMEOUT),
+        Ok(PdTask::AskBatchSplit { .. })
+    ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_rotation_encryption_meta_request_checks_conf_ver() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());

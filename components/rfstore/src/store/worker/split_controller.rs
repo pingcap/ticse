@@ -11,7 +11,7 @@ use std::{
 };
 
 use collections::HashMap;
-use kvproto::{kvrpcpb::KeyRange, metapb::Peer};
+use kvproto::kvrpcpb::KeyRange;
 use raftstore::store::{
     ReadStats, RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager,
     metrics::{
@@ -39,14 +39,11 @@ use crate::store::SplitValidator;
 // case each iteration has a 1/N chance of picking a non-empty provider.
 // `sample_num * 100` gives ample iterations for typical cases; 10000 is an
 // absolute ceiling to bound CPU even with unusually large `sample_num`.
-#[allow(dead_code)]
 const DEFAULT_MAX_SAMPLE_LOOP_COUNT: usize = 10000;
-#[allow(dead_code)]
 pub const TOP_N: usize = 10;
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
-#[allow(dead_code)]
 #[inline(always)]
 fn prefix_sum<F, T>(iter: Iter<'_, T>, read: F) -> Vec<usize>
 where
@@ -60,7 +57,6 @@ where
     .collect()
 }
 
-#[allow(dead_code)]
 #[inline(always)]
 fn prefix_sum_mut<F, T>(iter: IterMut<'_, T>, read: F) -> Vec<usize>
 where
@@ -77,7 +73,6 @@ where
 // This function uses the distributed/parallel reservoir sampling algorithm.
 // It will sample min(sample_num, all_key_ranges_num) key ranges from multiple
 // `key_ranges_provider` with the same possibility.
-#[allow(dead_code)]
 fn sample<F, T>(
     sample_num: usize,
     mut key_ranges_providers: Vec<T>,
@@ -150,7 +145,6 @@ where
     sampled_key_ranges
 }
 
-#[allow(dead_code)]
 pub struct Sample {
     pub key: Key,
     // left means the number of key ranges located on the sample's left.
@@ -179,13 +173,11 @@ impl Sample {
     }
 }
 
-#[allow(dead_code)]
 struct Samples(Vec<Sample>);
 
 impl Samples {
     // evaluate the samples according to the given key range, it will update the
     // sample's left, right and contained counter.
-    #[allow(dead_code)]
     fn evaluate(&mut self, key_range: &KeyRange) {
         for sample in self.0.iter_mut() {
             let order_start = if key_range.start_key.is_empty() {
@@ -211,7 +203,6 @@ impl Samples {
     }
 
     // split the keys with the given split config and sampled data.
-    #[allow(dead_code)]
     fn split_key(&self, split_balance_score: f64, split_contained_score: f64) -> Key {
         let mut best_index: i32 = -1;
         let mut best_score = 2.0;
@@ -302,10 +293,8 @@ pub struct CpuUsage(f64);
 #[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
 struct ThreadUsage(f64);
 
-#[allow(dead_code)]
 pub struct SplitInfo {
     pub(crate) region_id: RegionId,
-    pub(crate) peer: Peer,
     pub(crate) split_key: Option<Key>,
     pub(crate) key_range: Option<KeyRange>,
 }
@@ -313,11 +302,9 @@ pub struct SplitInfo {
 impl SplitInfo {
     // Create a SplitInfo with the given region_id and split_key.
     // This is used to split the region with this specified split key later.
-    #[allow(dead_code)]
-    fn with_split_key(region_id: RegionId, peer: Peer, split_key: Key) -> Self {
+    fn with_split_key(region_id: RegionId, split_key: Key) -> Self {
         SplitInfo {
             region_id,
-            peer,
             split_key: Some(split_key),
             key_range: None,
         }
@@ -326,11 +313,9 @@ impl SplitInfo {
     // Create a SplitInfo with the given region_id and key range.
     // This is used to split the region on half within the specified key range
     // later.
-    #[allow(dead_code)]
-    fn with_key_range(region_id: RegionId, peer: Peer, key_range: KeyRange) -> Self {
+    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
         SplitInfo {
             region_id,
-            peer,
             split_key: None,
             key_range: Some(key_range),
         }
@@ -341,7 +326,6 @@ impl SplitInfo {
 // sample and split them according to the split config appropriately.
 pub struct Recorder {
     pub detect_times: usize,
-    pub peer: Peer,
     pub key_ranges: Vec<Vec<KeyRange>>,
     pub create_time: Instant,
     pub cpu_usage: CpuUsage,
@@ -349,11 +333,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    #[allow(dead_code)]
     fn new(detect_times: u64) -> Recorder {
         Recorder {
             detect_times: detect_times as usize,
-            peer: Peer::default(),
             key_ranges: vec![],
             create_time: Instant::now_coarse(),
             cpu_usage: CpuUsage(0.0),
@@ -361,29 +343,18 @@ impl Recorder {
         }
     }
 
-    #[allow(dead_code)]
     fn record(&mut self, key_ranges: Vec<KeyRange>) {
         self.key_ranges.push(key_ranges);
     }
 
-    #[allow(dead_code)]
-    fn update_peer(&mut self, peer: &Peer) {
-        if self.peer != *peer {
-            self.peer = peer.clone();
-        }
-    }
-
-    #[allow(dead_code)]
     fn update_cpu_usage(&mut self, cpu_usage: CpuUsage) {
         self.cpu_usage = cpu_usage;
     }
 
-    #[allow(dead_code)]
     fn update_hottest_key_range(&mut self, key_range: KeyRange) {
         self.hottest_key_range = Some(key_range);
     }
 
-    #[allow(dead_code)]
     fn is_ready(&self) -> bool {
         self.key_ranges.len() >= self.detect_times
     }
@@ -392,7 +363,6 @@ impl Recorder {
     // This will start a second-level sampling on the previous sampled key ranges,
     // evaluate the samples according to the given key range, and compute the split
     // keys finally.
-    #[allow(dead_code)]
     fn collect(&self, config: &SplitConfig) -> Key {
         let sampled_key_ranges = sample(config.sample_num, self.key_ranges.clone(), |x| x);
         let mut samples = Samples::from(sampled_key_ranges);
@@ -418,15 +388,12 @@ pub struct AutoSplitController {
     pub cfg: SplitConfig,
     cfg_tracker: Tracker<SplitConfig>,
     // Thread-related info
-    #[allow(dead_code)]
     max_grpc_thread_count: usize,
     max_unified_read_pool_thread_count: usize,
     unified_read_pool_scale_receiver: Option<Receiver<usize>>,
-    #[allow(dead_code)]
     grpc_thread_usage_vec: Vec<ThreadUsage>,
 }
 
-#[allow(dead_code)]
 impl AutoSplitController {
     pub fn new(
         config_manager: SplitConfigManager,
@@ -749,7 +716,6 @@ impl AutoSplitController {
                 .recorders
                 .entry(region_id)
                 .or_insert_with(|| Recorder::new(detect_times));
-            recorder.update_peer(&region_infos[0].peer);
             recorder.update_cpu_usage(cpu_usage);
             if let Some(hottest_key_range) = hottest_key_range {
                 recorder.update_hottest_key_range(hottest_key_range);
@@ -777,11 +743,7 @@ impl AutoSplitController {
                         "start_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_start_key()).unwrap_or_default()),
                         "end_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_end_key()).unwrap_or_default()),
                     );
-                    split_infos.push(SplitInfo::with_split_key(
-                        region_id,
-                        recorder.peer.clone(),
-                        key,
-                    ));
+                    split_infos.push(SplitInfo::with_split_key(region_id, key));
                     LOAD_BASE_SPLIT_EVENT.ready_to_split.inc();
                     self.recorders.remove(&region_id);
                 } else {
@@ -829,11 +791,7 @@ impl AutoSplitController {
                         "end_key" => log_wrappers::Value::key(kr.get_end_key()),
                         "cpu_usage" => recorder.cpu_usage.0,
                     );
-                    split_infos.push(SplitInfo::with_key_range(
-                        region_id,
-                        recorder.peer.clone(),
-                        kr.clone(),
-                    ));
+                    split_infos.push(SplitInfo::with_key_range(region_id, kr.clone()));
                 } else {
                     LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                 }
@@ -869,23 +827,28 @@ impl AutoSplitController {
         let mut cfg_change = SplitConfigChange::Noop;
         let incoming = self.cfg_tracker.any_new().map(|cfg| cfg.clone());
         if let Some(incoming) = incoming {
-            if self.cfg != incoming {
-                self.cfg = incoming;
-                self.reset_stats();
-                cfg_change = SplitConfigChange::ResetStats;
-            }
+            // Producers may have observed an intermediate configuration even when
+            // multiple updates return to the previous value before this tick.
+            self.cfg = incoming;
+            self.reset_stats();
+            cfg_change = SplitConfigChange::ResetStats;
         }
         // Adjust with the size change of the Unified Read Pool.
-        let max_thread_count = self
-            .unified_read_pool_scale_receiver
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
-        if let Some(max_thread_count) = max_thread_count {
-            if self.max_unified_read_pool_thread_count != max_thread_count {
+        let mut pool_size_changed = false;
+        if let Some(receiver) = self.unified_read_pool_scale_receiver.as_ref() {
+            // An intermediate size change invalidates the current CPU interval even
+            // if the final notification returns to the previous size.
+            for max_thread_count in receiver.try_iter() {
+                if self.max_unified_read_pool_thread_count == max_thread_count {
+                    continue;
+                }
                 self.max_unified_read_pool_thread_count = max_thread_count;
-                self.reset_stats();
-                cfg_change = SplitConfigChange::ResetStats;
+                pool_size_changed = true;
             }
+        }
+        if pool_size_changed {
+            self.reset_stats();
+            cfg_change = SplitConfigChange::ResetStats;
         }
         cfg_change
     }
@@ -898,12 +861,10 @@ impl Default for AutoSplitController {
 }
 
 #[derive(Default)]
-#[allow(dead_code)]
 pub struct CpuStatsCache {
     region_cpu_map: HashMap<RegionId, (CpuUsage, Option<KeyRange>)>,
     hottest_key_range_cpu_time_map: HashMap<RegionId, CpuTime>,
 }
-#[allow(dead_code)]
 pub struct AutoSplitControllerContext {
     read_stats_vec: Vec<ReadStats>,
     cpu_stats_vec: Vec<Arc<RawRecords>>,
@@ -955,7 +916,6 @@ impl AutoSplitControllerContext {
         while cpu_stats_receiver.try_recv().is_ok() {}
     }
 
-    #[allow(dead_code)]
     pub fn batch_recv_read_stats(
         &mut self,
         read_stats_receiver: &Receiver<ReadStats>,
@@ -971,7 +931,6 @@ impl AutoSplitControllerContext {
         &mut self.read_stats_vec
     }
 
-    #[allow(dead_code)]
     pub fn batch_recv_cpu_stats(
         &mut self,
         cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
@@ -989,13 +948,11 @@ impl AutoSplitControllerContext {
         (&mut self.cpu_stats_vec, &mut self.cpu_stats_cache)
     }
 
-    #[allow(dead_code)]
     pub fn empty_region_cpu_map(&mut self) -> &HashMap<RegionId, (CpuUsage, Option<KeyRange>)> {
         self.cpu_stats_cache.region_cpu_map.clear();
         &self.cpu_stats_cache.region_cpu_map
     }
 
-    #[allow(dead_code)]
     pub fn maybe_gc(&mut self) {
         let now = Instant::now_coarse();
         if now.saturating_duration_since(self.last_gc_time) > self.gc_duration {
@@ -1803,6 +1760,31 @@ mod tests {
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
         );
+        // A round trip still invalidates samples produced between the updates.
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.2),
+        );
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.1),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::ResetStats,
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            0.1
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
         // Disabling the master switch also invalidates accumulated statistics.
         dispatch_split_cfg_change(
             &mut split_cfg_manager,
@@ -1813,6 +1795,34 @@ mod tests {
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::ResetStats,
         );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut auto_split_controller =
+            AutoSplitController::new(split_cfg_manager, 0, 1, Some(receiver));
+        sender.send(2).unwrap();
+        sender.send(3).unwrap();
+        sender.send(4).unwrap();
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::ResetStats,
+        );
+        assert_eq!(auto_split_controller.max_unified_read_pool_thread_count, 4);
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+
+        sender.send(3).unwrap();
+        sender.send(4).unwrap();
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::ResetStats,
+        );
+        assert_eq!(auto_split_controller.max_unified_read_pool_thread_count, 4);
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,

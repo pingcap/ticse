@@ -129,6 +129,9 @@ impl SplitConfig {
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );
         }
+        if self.sample_num == 0 {
+            return Err("sample_num must be greater than 0 for load-base-split.".into());
+        }
         if self.grpc_thread_cpu_overload_threshold_ratio > 1.0
             || self.grpc_thread_cpu_overload_threshold_ratio < 0.0
             || self.unified_read_pool_thread_cpu_overload_threshold_ratio > 1.0
@@ -213,5 +216,16 @@ mod tests {
         cfg_manager.dispatch(config_change).unwrap();
 
         assert_eq!(get_sample_num(), 50);
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_sample_num() {
+        let mut split_config = SplitConfig::default();
+        split_config.sample_num = 0;
+
+        assert_eq!(
+            split_config.validate().unwrap_err().to_string(),
+            "sample_num must be greater than 0 for load-base-split."
+        );
     }
 }

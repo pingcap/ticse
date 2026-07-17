@@ -1044,6 +1044,9 @@ Flow stats reporting.
 - Synchronous point gets collect query and flow data on the same execution TLS
   and report directly through `FlowStatsReporter`; they must not be merged into
   a read-pool TLS observation with a different reporting window.
+- Cloud reads report query samples immediately after their final async read,
+  next to flow accounting and without another yield, so both parts enter the
+  same read-pool TLS window.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and
@@ -1056,6 +1059,20 @@ Flow stats reporting.
   collector. Its region and hottest-range calculations use unified-read CPU
   time, and disabling or semantically reconfiguring detection discards queued
   samples and prior recorder history.
+- A load-split config or read-pool-size change drains queued observations and
+  skips that detection tick. The next tick starts from one configuration and
+  one CPU-rate interval.
+- Normal load-split candidates carry only the Region id and split key. The PD
+  worker refreshes the Region epoch, then routes the request through the
+  current local peer FSM; that peer revalidates leadership, epoch, key range,
+  and supplies its current peer identity before asking PD for split ids.
+- Candidate dispatch is store local. A hotspot observed only through follower
+  reads is rejected by the local leadership check; forwarding such candidates
+  to the Region leader is not implemented. Region refreshes are also performed
+  sequentially within one candidate batch, so one slow PD lookup delays later
+  candidates in that batch.
+- CPU-range half split is not executed by this path. It requires the load split
+  checker stack that consumes the recorded hottest key range.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

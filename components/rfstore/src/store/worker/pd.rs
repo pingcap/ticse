@@ -823,10 +823,15 @@ impl StoreStatsReporter for WrappedScheduler {
     }
 
     fn auto_split(&self, split_infos: Vec<SplitInfo>) {
-        let task = PdTask::AutoSplit { split_infos };
-        if let Err(e) = self.0.schedule(task) {
+        if split_infos.is_empty() {
+            return;
+        }
+        let candidate_count = split_infos.len() as u64;
+        if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
             warn!(
-                "failed to send split infos to pd worker";
+                "failed to send auto split candidates to pd worker";
+                "candidate_count" => candidate_count,
                 "err" => ?e,
             );
         }
@@ -854,8 +859,7 @@ where
     read_stats_sender: Option<SyncSender<ReadStats>>,
     cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
-    // The current staging PR drains inputs on this cadence; the follow-up PR
-    // adds split evaluation and execution.
+    // Load-based split evaluation cadence.
     load_base_split_check_interval: Duration,
     collect_tick_interval: Duration,
     inspect_raft_latency_interval: Duration, // for raft mount path
@@ -1503,9 +1507,11 @@ impl PdRunner {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         let master_key = kv.get_master_key();
@@ -2921,68 +2927,89 @@ impl Runnable for PdRunner {
                 right_derive,
                 callback,
                 reason,
-            } => Self::handle_ask_batch_split(
-                self.peer_tag(&region),
-                self.router.clone(),
-                self.scheduler.clone(),
-                self.pd_client.clone(),
-                self.split_validator.clone(),
-                region,
-                split_keys,
-                peer,
-                right_derive,
-                callback,
-                String::from("batch_split"),
-                reason,
-                self.remote.clone(),
-                self.kv.clone(),
-            ),
+            } => {
+                let task = if reason == SplitReason::Load {
+                    "auto_split"
+                } else {
+                    "batch_split"
+                };
+                Self::handle_ask_batch_split(
+                    self.peer_tag(&region),
+                    self.router.clone(),
+                    self.scheduler.clone(),
+                    self.pd_client.clone(),
+                    self.split_validator.clone(),
+                    region,
+                    split_keys,
+                    peer,
+                    right_derive,
+                    callback,
+                    task.to_owned(),
+                    reason,
+                    self.remote.clone(),
+                    self.kv.clone(),
+                )
+            }
 
             PdTask::AutoSplit { split_infos } => {
                 let pd_client = self.pd_client.clone();
                 let router = self.router.clone();
-                let scheduler = self.scheduler.clone();
-                let remote = self.remote.clone();
-                let split_validator = self.split_validator.clone();
-                let kv = self.kv.clone();
-                let store_id = self.store_id;
 
                 let f = async move {
                     for split_info in split_infos {
-                        let Ok(Some(region)) = pd_client
-                            .get_region_by_id(split_info.region_id.into())
-                            .await
-                        else {
+                        let SplitInfo {
+                            region_id,
+                            split_key,
+                            key_range,
+                        } = split_info;
+                        let region_id = region_id.into();
+                        let Some(split_key) = split_key else {
+                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                            warn!(
+                                "CPU-range load split requires the split-checker stack";
+                                "region_id" => region_id,
+                                "start_key" => log_wrappers::Value::key(
+                                    key_range
+                                        .as_ref()
+                                        .map(|range| range.get_start_key())
+                                        .unwrap_or_default(),
+                                ),
+                                "end_key" => log_wrappers::Value::key(
+                                    key_range
+                                        .as_ref()
+                                        .map(|range| range.get_end_key())
+                                        .unwrap_or_default(),
+                                ),
+                            );
                             continue;
                         };
-                        // Try to split the region with the given split key.
-                        if let Some(split_key) = split_info.split_key {
-                            Self::handle_ask_batch_split(
-                                PeerTag::new(store_id, RegionIdVer::from_region(&region)),
-                                router.clone(),
-                                scheduler.clone(),
-                                pd_client.clone(),
-                                split_validator.clone(),
-                                region,
-                                vec![split_key.into_encoded()],
-                                split_info.peer,
-                                true,
-                                Callback::write(Box::new(move |resp| {
-                                    if resp.response.get_header().has_error() {
-                                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                                    } else {
-                                        LOAD_BASE_SPLIT_EVENT.split_success.inc();
-                                    }
-                                })),
-                                String::from("auto_split"),
-                                SplitReason::Load,
-                                remote.clone(),
-                                kv.clone(),
-                            );
+                        let region = match pd_client.get_region_by_id(region_id).await {
+                            Ok(Some(region)) => region,
+                            Ok(None) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "region disappeared before auto split dispatch";
+                                    "region_id" => region_id,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "failed to load region before auto split dispatch";
+                                    "region_id" => region_id,
+                                    "err" => ?e,
+                                );
+                                continue;
+                            }
+                        };
+                        if !router.ask_load_split(
+                            region_id,
+                            region.get_region_epoch().clone(),
+                            split_key,
+                        ) {
+                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
                         }
-                        // Todo: Try to split the region on half within the
-                        // given key range if there is no `split_key` been
-                        // given.
                     }
                 };
 
