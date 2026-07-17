@@ -796,6 +796,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
                 let mut req_snaps = vec![];
+                // `remaining_responses == 0` indicates that the request currently being handled
+                // is the last one in the batch. When handling the last request, perform cleanup
+                // such as stopping pool-metrics tracking.
                 let mut remaining_responses = requests.len();
 
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
@@ -842,6 +845,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
+                            // Snapshot preparation failed, so publish this
+                            // request's error response immediately.
                             remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
@@ -865,6 +870,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ));
                 }
                 for req_snap in req_snaps {
+                    remaining_responses -= 1;
                     let (
                         snap,
                         key,
@@ -907,7 +913,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 // not this child's exclusive resource usage. Work for earlier
                                 // children delays this response and is intentionally included.
                                 set_tls_tracker_token(tracker);
-                                remaining_responses -= 1;
                                 sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                                 consumer.consume(
                                     id,
@@ -920,7 +925,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             }
                         }
                         Err(e) => {
-                            remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
