@@ -2485,7 +2485,7 @@ mod tests {
         iter::Iterator,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc::{Sender, channel},
         },
         time::Duration,
@@ -2493,6 +2493,7 @@ mod tests {
 
     use api_version::ApiV2;
     use collections::HashMap;
+    use cpu_time::ThreadTime;
     use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
@@ -2503,9 +2504,17 @@ mod tests {
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
-    use tikv_util::config::ReadableSize;
+    use tikv_util::{
+        config::ReadableSize,
+        yatp_pool::{
+            DefaultTicker, FairAdmitOutcome, FairCpuAdmissionMetadata, FairCpuBudgetAction,
+            FairCpuPermit, FairQueueAdmissionController, FairQueueAdmissionResult, TaskMetadata,
+            YatpPoolBuilder, set_task_meta,
+        },
+    };
     use tracker::INVALID_TRACKER_TOKEN;
     use txn_types::{Mutation, PessimisticLock, WriteType};
+    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::{
         mvcc::tests::{must_unlocked, must_written},
@@ -3299,6 +3308,67 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct BatchGetFairCpuTestState {
+        pending: AtomicBool,
+        yielded: AtomicBool,
+        pending_prechecks: AtomicUsize,
+        admissions: AtomicUsize,
+    }
+
+    struct BatchGetFairCpuTestPermit {
+        state: Arc<BatchGetFairCpuTestState>,
+    }
+
+    impl FairCpuPermit for BatchGetFairCpuTestPermit {
+        fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+            if cpu_delta_us == 0 || self.state.yielded.swap(true, Ordering::SeqCst) {
+                return FairCpuBudgetAction::Continue;
+            }
+            self.state.pending.store(true, Ordering::SeqCst);
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    struct BatchGetFairCpuTestController {
+        state: Arc<BatchGetFairCpuTestState>,
+    }
+
+    impl FairQueueAdmissionController for BatchGetFairCpuTestController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            if self.state.pending.load(Ordering::SeqCst) {
+                self.state.pending_prechecks.fetch_add(1, Ordering::SeqCst);
+                return FairQueueAdmissionResult::Pending {
+                    retry_at: std::time::Instant::now() + Duration::from_millis(1),
+                };
+            }
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            self.state.admissions.fetch_add(1, Ordering::SeqCst);
+            FairAdmitOutcome::Admitted(Box::new(BatchGetFairCpuTestPermit {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    fn wait_for_batch_get_fair_cpu_state(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for batch-get fair CPU state"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
         let snap_store = FixtureStore::new(
@@ -3335,6 +3405,83 @@ mod tests {
             };
             assert_eq!(result.as_ref().unwrap().as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
+        const KEYSPACE_ID: u32 = 42;
+        const TASK_ID: u64 = 1;
+        const KEY_COUNT: usize = BATCH_GET_FAIR_CPU_CHECKPOINT_KEYS + 1;
+
+        let state = Arc::new(BatchGetFairCpuTestState::default());
+        let controller = Arc::new(BatchGetFairCpuTestController {
+            state: state.clone(),
+        });
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("batch-get-fair-cpu-test")
+            .thread_count(1, 1, 1);
+        let (pool, _) = builder.build_keyspace_fair_pool(Some(controller));
+
+        let snap_store = FixtureStore::new(
+            vec![(Key::from_raw(b"a"), Ok(b"aa".to_vec()))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
+        let (result_tx, result_rx) = channel();
+        let mut extras = Extras::new_multilevel(TASK_ID, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: KEYSPACE_ID,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: FairCpuTaskType::KvBatchGet as u8,
+                    deadline: None,
+                }),
+            },
+        );
+
+        // Start a batch with one key left after the first checkpoint.
+        pool.spawn(TaskCell::new(
+            async move {
+                // Keep the checkpoint delta above the thread CPU timer resolution.
+                {
+                    let timer = ThreadTime::now();
+                    while timer.elapsed() < Duration::from_micros(20) {
+                        std::hint::black_box(());
+                    }
+                }
+                let mut statistics = Vec::new();
+                let results =
+                    batch_get_with_fair_cpu_checkpoints(&snap_store, &keys, &mut statistics).await;
+                result_tx.send((results, statistics)).unwrap();
+            },
+            extras,
+        ));
+
+        // Debt must return the task to the fair queue before the remaining key
+        // can run. Releasing the controller then requires a second admission.
+        wait_for_batch_get_fair_cpu_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        assert!(state.yielded.load(Ordering::SeqCst));
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        state.pending.store(false, Ordering::SeqCst);
+        let (results, statistics) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let results = results.unwrap();
+
+        assert_eq!(results.len(), KEY_COUNT);
+        assert_eq!(statistics.len(), KEY_COUNT);
+        assert!(
+            results
+                .iter()
+                .all(|result| { result.as_ref().unwrap().as_deref() == Some(b"aa".as_slice()) })
+        );
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
     #[test]
