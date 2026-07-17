@@ -164,10 +164,6 @@ impl IndexLayout {
         &self.fields[0]
     }
 
-    pub fn first_bm25_field(&self) -> Option<&SingleFieldLayout> {
-        self.fields.iter().find(|field| field.enable_bm25())
-    }
-
     pub fn field_by_name(&self, field_name: &str) -> Option<SingleFieldLayout> {
         self.fields
             .iter()
