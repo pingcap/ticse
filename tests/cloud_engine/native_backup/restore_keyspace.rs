@@ -15,7 +15,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use fail::FailScenario;
 use kvengine::{
-    KvEnginePerKeyspaceConfig, WRITE_CF,
+    ENCRYPTION_KEY, KvEnginePerKeyspaceConfig, WRITE_CF,
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     table::{
         columnar::{new_int_handle_column_info, new_version_column_info},
@@ -2849,12 +2849,13 @@ fn test_restore_packed_backup(
 }
 
 #[rstest]
-fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
+fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: TestDfs) {
     const SELECTED_KEYSPACES: [u32; 2] = [1, 2];
     const UNSELECTED_KEYSPACE: u32 = 3;
 
     let runtime_guard = runtime.enter();
-    let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let security_config = new_security_config();
+    let pd = PdWrapper::new_test(1, &security_config, None);
     let mut source_cluster =
         ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
             conf.dfs = dfs.cfg.clone();
@@ -2862,6 +2863,7 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
             conf.raft_store.enable_inner_key_offset = true;
+            conf.security = security_config.clone();
         })
         .pd(pd)
         .build();
@@ -2876,6 +2878,13 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
         .chain(std::iter::once(UNSELECTED_KEYSPACE))
     {
         create_keyspace_meta(&source_cluster, keyspace_id, &runtime);
+        source_cluster
+            .get_pd_client()
+            .set_keyspace_encryption(
+                keyspace_id,
+                TestEncryptionMode::Legacy.keyspace_encryption_config(),
+            )
+            .unwrap();
     }
     let mut source_client = source_cluster.new_client();
     for keyspace_id in SELECTED_KEYSPACES
@@ -2924,6 +2933,7 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
             backup_name: backup_name.clone(),
             keyspace_name_like: Some(r"^ks[12]$".to_owned()),
             offline: true,
+            security: security_config.clone(),
             ..Default::default()
         },
     )
@@ -2969,6 +2979,17 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
             .iter()
             .any(|object| object.key.starts_with(&batch_new_tables_object_prefix))
     );
+    for meta in &packed {
+        assert!(meta.packed_content.get_shards().iter().any(|shard| {
+            shard.has_snapshot()
+                && shard
+                    .get_snapshot()
+                    .get_properties()
+                    .get_keys()
+                    .iter()
+                    .any(|key| key == ENCRYPTION_KEY)
+        }));
+    }
 
     // Restore each manifest in an independent cluster and DFS prefix so neither
     // manifest can rely on files or state left by the other one.
@@ -2977,7 +2998,7 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
         let keyspace_id = packed_meta.packed_content.get_keyspace_id();
         let restore_prefix = format!("/batch-pack-restore-{keyspace_id}");
         let restore_dfs = Arc::new(dfs.prefixed_s3fs(&restore_prefix));
-        let restore_pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+        let restore_pd = PdWrapper::new_test(1, &security_config, None);
         let mut restore_cluster =
             ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
                 conf.dfs = dfs.cfg.clone();
@@ -2986,6 +3007,7 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
                 conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
                 conf.rfengine.lightweight_backup = true;
                 conf.raft_store.enable_inner_key_offset = true;
+                conf.security = security_config.clone();
             })
             .pd(restore_pd)
             .build();
@@ -3033,6 +3055,7 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
                 tolerate_err: 0,
                 timeout_restore_snapshot: ReadableDuration::secs(20),
                 restore_packed_backup: true,
+                security: security_config.clone(),
                 ..Default::default()
             },
             restore_cluster.get_pd_client(),

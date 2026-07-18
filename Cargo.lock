@@ -2863,6 +2863,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "serial_test",
  "slog",
  "slog-global",
  "slog-term",

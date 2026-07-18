@@ -706,6 +706,11 @@ are placed below `meta/`, while newly flushed engine files are placed below
 creation-time order, then list `meta/` to enumerate the independently
 restorable keyspaces in one pack.
 
+Online selection accepts legacy encrypted keyspaces when the process security
+configuration can resolve their global master key. Metadata/CMEK encryption
+remains rejected on this entry point. Offline selection has no live PD config
+to classify and relies on the same configured master key while loading shards.
+
 The selected keyspaces share the restored RfEngine baseline:
 - Stores are selected by the union of their keyspace-size metadata.
 - Each store restores snapshot rlogs for all selected keyspaces. WAL replay is

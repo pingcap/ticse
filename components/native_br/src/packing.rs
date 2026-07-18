@@ -10,7 +10,7 @@ use std::{
 };
 
 use chrono::Utc;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey};
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -365,6 +365,25 @@ async fn list_keyspaces(pd_control: &PdControl) -> Result<Vec<KeyspaceMeta>> {
     Ok(keyspaces)
 }
 
+fn verify_packable_encryption(
+    keyspace: &KeyspaceMeta,
+    encryption: &KeyspaceEncryptionConfig,
+) -> Result<()> {
+    let method = encryption.intended_encryption_method().map_err(|err| {
+        Error::Incompatible(format!(
+            "invalid encryption config for keyspace {}: {}",
+            keyspace.name, err
+        ))
+    })?;
+    if method == Some(EncryptionMethod::Metadata) {
+        return Err(Error::Incompatible(format!(
+            "Keyspace {} uses metadata encryption hence cannot be packed for now.",
+            keyspace.name
+        )));
+    }
+    Ok(())
+}
+
 impl PackContext {
     pub fn overlay_fs(&self) -> &OverlaidFs {
         &self.dfs
@@ -446,12 +465,7 @@ impl PackContext {
             if !config.offline {
                 for keyspace_meta in &keyspace_metas {
                     let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
-                    if enc.enabled {
-                        return Err(Error::Incompatible(format!(
-                            "Keyspace {} was encrypted hence cannot be packed for now.",
-                            keyspace_meta.name
-                        )));
-                    }
+                    verify_packable_encryption(keyspace_meta, &enc)?;
                 }
             }
             Result::Ok((dfs, backup_meta, archive_reader, pd_client, keyspace_metas))
@@ -1805,6 +1819,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no keyspace matches selector"), "{err:?}");
+    }
+
+    #[test]
+    fn test_verify_packable_encryption() {
+        let keyspace = keyspace(1, "tenant-1");
+        let cases = [
+            (KeyspaceEncryptionConfig::default(), true),
+            (
+                KeyspaceEncryptionConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                KeyspaceEncryptionConfig {
+                    enabled: true,
+                    cmek_id: Some("cmek-1".to_owned()),
+                    vendor: Some("aws".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                KeyspaceEncryptionConfig {
+                    enabled: true,
+                    vendor: Some("aws".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ];
+
+        for (encryption, expected_ok) in cases {
+            assert_eq!(
+                verify_packable_encryption(&keyspace, &encryption).is_ok(),
+                expected_ok,
+                "{encryption:?}"
+            );
+        }
     }
 }
 

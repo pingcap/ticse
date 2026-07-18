@@ -96,33 +96,7 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
         crit!("Failed to verify arguments."; "err" => err);
     }
 
-    let mut config = PackConfig::default();
-    if args.config.exists() {
-        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
-        config = toml::from_slice(&data).unwrap();
-    }
-
-    // override from args and ENV
-    config.backup_name = args.backup_name.clone();
-    apply_keyspace_selector_override(&mut config, args.keyspace_name, args.keyspace_name_like);
-    config.offline = args.offline;
-    config.data_dir = args.data_dir;
-
-    if !args.pd.is_empty() {
-        config.pd_config.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
-    }
-    if args.cacert.exists() {
-        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
-    }
-    if args.cert.exists() {
-        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
-    }
-    if args.key.exists() {
-        config.security.key_path = args.key.to_str().unwrap().to_owned();
-    }
-
-    config.dfs.override_from_env();
-    config.security.override_from_env();
+    let config = load_pack_config(&args);
 
     let reporter = Arc::new(NoopReporter);
     match packing::pack_backups_with_cfg(reporter, config) {
@@ -147,9 +121,73 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
     }
 }
 
+fn load_pack_config(args: &PackBackupArgs) -> PackConfig {
+    let mut config = PackConfig::default();
+    if args.config.exists() {
+        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
+        config = toml::from_slice(&data).unwrap();
+    }
+
+    // override from args and ENV
+    config.backup_name = args.backup_name.clone();
+    apply_keyspace_selector_override(
+        &mut config,
+        args.keyspace_name.clone(),
+        args.keyspace_name_like.clone(),
+    );
+    config.offline = args.offline;
+    config.data_dir = args.data_dir.clone();
+
+    if !args.pd.is_empty() {
+        config.pd_config.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
+    }
+    if args.cacert.exists() {
+        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+    }
+    if args.cert.exists() {
+        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+    }
+    if args.key.exists() {
+        config.security.key_path = args.key.to_str().unwrap().to_owned();
+    }
+
+    config.dfs.override_from_env();
+    config.security.override_from_env();
+    config
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
+
+    struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+
+    impl EnvGuard {
+        fn clear(names: &[&'static str]) -> Self {
+            let values = names
+                .iter()
+                .map(|&name| {
+                    let old = std::env::var_os(name);
+                    std::env::remove_var(name);
+                    (name, old)
+                })
+                .collect();
+            Self(values)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_apply_keyspace_selector_override() {
@@ -181,5 +219,87 @@ mod tests {
             assert_eq!(config.keyspace_name, expected_name);
             assert_eq!(config.keyspace_name_like.as_deref(), expected_like);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_pack_config_merges_file_and_legacy_master_key_env() {
+        const MASTER_KEY_ENV: [&str; 4] = [
+            "CSE_MASTER_KEY_ID",
+            "CSE_MASTER_KEY_CIPHER_TEXT",
+            "CSE_MASTER_KEY_VENDOR",
+            "CSE_MASTER_KEY_ENDPOINT",
+        ];
+        let _env_guard = EnvGuard::clear(&MASTER_KEY_ENV);
+        let config_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config_file.path(),
+            r#"
+backup_name = "ignored-by-cli"
+offline = false
+
+[pd_config]
+
+[dfs]
+
+[security]
+
+[security.master-key]
+key-id = "config-key"
+cipher-text = "config-ciphertext"
+vendor = "test"
+region = "config-region"
+endpoint = "config-endpoint"
+encryption-context = { tenant = "config-tenant" }
+"#,
+        )
+        .unwrap();
+        let args = PackBackupArgs {
+            config: config_file.path().to_owned(),
+            backup_name: "backup.meta".to_owned(),
+            keyspace_name: Some("tenant-1".to_owned()),
+            keyspace_name_like: None,
+            offline: true,
+            pd: String::new(),
+            cacert: PathBuf::new(),
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+            data_dir: None,
+        };
+
+        let config = load_pack_config(&args);
+        assert_eq!(config.security.master_key.key_id, "config-key");
+        assert_eq!(config.security.master_key.vendor, "test");
+        assert_eq!(config.security.master_key.region, "config-region");
+        assert_eq!(
+            config
+                .security
+                .master_key
+                .encryption_context
+                .get("tenant")
+                .map(String::as_str),
+            Some("config-tenant")
+        );
+        assert!(
+            futures::executor::block_on(config.security.new_master_key())
+                .unwrap()
+                .is_valid()
+        );
+
+        std::env::set_var("CSE_MASTER_KEY_ID", "env-key");
+        std::env::set_var("CSE_MASTER_KEY_CIPHER_TEXT", "env-ciphertext");
+        std::env::set_var("CSE_MASTER_KEY_VENDOR", "test");
+        std::env::set_var("CSE_MASTER_KEY_ENDPOINT", "env-endpoint");
+        let config = load_pack_config(&args);
+        assert_eq!(config.security.master_key.key_id, "env-key");
+        assert_eq!(config.security.master_key.cipher_text, "env-ciphertext");
+        assert_eq!(config.security.master_key.vendor, "test");
+        assert_eq!(config.security.master_key.endpoint, "env-endpoint");
+        assert_eq!(config.security.master_key.region, "config-region");
+        assert!(
+            futures::executor::block_on(config.security.new_master_key())
+                .unwrap()
+                .is_valid()
+        );
     }
 }
