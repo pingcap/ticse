@@ -9,10 +9,7 @@
 use std::{
     collections::HashMap,
     io,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -22,7 +19,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
 use kvengine::{
-    ENCRYPTION_KEY, ENCRYPTION_META_KEY, ShardMeta, SnapAccess, WRITE_CF,
+    ShardMeta, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs, FileType, Options},
     table::{
@@ -32,16 +29,11 @@ use kvengine::{
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
-use kvenginepb::{ChangeSet, PackedBackup};
-use tikv_util::{debug, info, time::Instant, warn};
+use kvenginepb::PackedBackup;
+use tikv_util::time::Instant;
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
-
-const SLOW_PACKED_SHARD_THRESHOLD: Duration = Duration::from_secs(10);
-const SLOW_PACKED_CONTENT_READ_THRESHOLD: Duration = Duration::from_secs(10);
-const MAX_SLOW_SHARD_LOGS: usize = 3;
-const MAX_SLOW_CONTENT_READ_LOGS: u64 = 3;
 
 /// A read-only view of the snapshot described by one packed backup manifest.
 #[derive(Clone)]
@@ -53,224 +45,11 @@ pub struct PackedBackupReader {
     shard_metas: Vec<ShardMeta>,
 }
 
-/// Aggregate work performed by one serial packed-backup range scan.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PackedScanStats {
-    pub shards_scanned: usize,
-    pub slow_shards: usize,
-    pub rows: u64,
-    pub key_bytes: u64,
-    pub value_bytes: u64,
-    pub l0_candidates: usize,
-    pub l0_retained: usize,
-    pub ln_candidates: usize,
-    pub ln_retained: usize,
-    pub missing_sst_bounds: usize,
-    pub sst_candidate_bytes_hint: u64,
-    pub sst_retained_bytes_hint: u64,
-    pub content_read_attempts: u64,
-    pub content_reads: u64,
-    pub content_read_failures: u64,
-    pub slow_content_reads: u64,
-    pub content_bytes: u64,
-    pub content_read_duration: Duration,
-    pub max_content_read_duration: Duration,
-    pub first_row_latency: Option<Duration>,
-    pub range_filter_duration: Duration,
-    pub max_range_filter_duration: Duration,
-    pub snapshot_load_duration: Duration,
-    pub max_snapshot_load_duration: Duration,
-    pub iterator_init_duration: Duration,
-    pub max_iterator_init_duration: Duration,
-    pub iterate_emit_duration: Duration,
-    pub max_iterate_emit_duration: Duration,
-    pub plaintext_shards: usize,
-    pub legacy_shards: usize,
-    pub cmek_shards: usize,
-    pub mixed_encryption_shards: usize,
-    pub plaintext_snapshot_load_duration: Duration,
-    pub legacy_snapshot_load_duration: Duration,
-    pub cmek_snapshot_load_duration: Duration,
-    pub mixed_encryption_snapshot_load_duration: Duration,
-}
+#[path = "packed_reader_observability.rs"]
+mod observability;
 
-/// Current operation inside one packed-backup shard scan.
-///
-/// Offline callers can use this to expose a bounded live stage without
-/// logging every shard or object read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PackedScanStage {
-    RangeFilter,
-    LoadSnapshot,
-    InitIterator,
-    IterateEmit,
-}
-
-impl PackedScanStage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RangeFilter => "range_filter",
-            Self::LoadSnapshot => "load_snapshot",
-            Self::InitIterator => "init_iterator",
-            Self::IterateEmit => "iterate_emit",
-        }
-    }
-}
-
-/// Packed-export statistics derived from the existing unfiltered and
-/// range-filtered change sets, keeping the generic kvengine API unchanged.
-#[derive(Clone, Copy, Debug, Default)]
-struct PackedSstRangeHintStats {
-    l0_candidates: usize,
-    l0_retained: usize,
-    ln_candidates: usize,
-    ln_retained: usize,
-    missing_bounds: usize,
-    candidate_bytes_hint: u64,
-    retained_bytes_hint: u64,
-}
-
-impl PackedSstRangeHintStats {
-    fn from_change_sets(candidates: &ChangeSet, retained: &ChangeSet) -> Self {
-        let mut stats = Self::default();
-        stats.record_candidates(candidates);
-        stats.record_retained(retained);
-        stats
-    }
-
-    fn record_candidates(&mut self, change_set: &ChangeSet) {
-        if change_set.has_snapshot() {
-            let snapshot = change_set.get_snapshot();
-            for file in snapshot.get_l0_creates() {
-                self.l0_candidates += 1;
-                self.missing_bounds +=
-                    usize::from(file.get_smallest().is_empty() || file.get_biggest().is_empty());
-                self.candidate_bytes_hint += u64::from(file.size);
-            }
-            for file in snapshot.get_table_creates() {
-                self.ln_candidates += 1;
-                self.missing_bounds +=
-                    usize::from(file.get_smallest().is_empty() || file.get_biggest().is_empty());
-                self.candidate_bytes_hint += u64::from(file.meta_offset);
-            }
-        }
-        if change_set.has_parent() {
-            self.record_candidates(change_set.get_parent());
-        }
-    }
-
-    fn record_retained(&mut self, change_set: &ChangeSet) {
-        if change_set.has_snapshot() {
-            let snapshot = change_set.get_snapshot();
-            self.l0_retained += snapshot.get_l0_creates().len();
-            self.retained_bytes_hint += snapshot
-                .get_l0_creates()
-                .iter()
-                .map(|file| u64::from(file.size))
-                .sum::<u64>();
-            self.ln_retained += snapshot.get_table_creates().len();
-            self.retained_bytes_hint += snapshot
-                .get_table_creates()
-                .iter()
-                .map(|file| u64::from(file.meta_offset))
-                .sum::<u64>();
-        }
-        if change_set.has_parent() {
-            self.record_retained(change_set.get_parent());
-        }
-    }
-
-    fn retained(self) -> usize {
-        self.l0_retained + self.ln_retained
-    }
-}
-
-impl PackedScanStats {
-    fn add_range_hint_stats(&mut self, stats: PackedSstRangeHintStats) {
-        self.l0_candidates += stats.l0_candidates;
-        self.l0_retained += stats.l0_retained;
-        self.ln_candidates += stats.ln_candidates;
-        self.ln_retained += stats.ln_retained;
-        self.missing_sst_bounds += stats.missing_bounds;
-        self.sst_candidate_bytes_hint += stats.candidate_bytes_hint;
-        self.sst_retained_bytes_hint += stats.retained_bytes_hint;
-    }
-
-    pub fn sst_candidates(self) -> usize {
-        self.l0_candidates + self.ln_candidates
-    }
-
-    pub fn sst_retained(self) -> usize {
-        self.l0_retained + self.ln_retained
-    }
-
-    pub fn sst_pruned(self) -> usize {
-        self.sst_candidates() - self.sst_retained()
-    }
-
-    pub fn raw_kv_bytes(self) -> u64 {
-        self.key_bytes + self.value_bytes
-    }
-
-    fn record_encryption_snapshot(&mut self, mode: PackedShardEncryptionMode, duration: Duration) {
-        match mode {
-            PackedShardEncryptionMode::Plaintext => {
-                self.plaintext_shards += 1;
-                self.plaintext_snapshot_load_duration += duration;
-            }
-            PackedShardEncryptionMode::Legacy => {
-                self.legacy_shards += 1;
-                self.legacy_snapshot_load_duration += duration;
-            }
-            PackedShardEncryptionMode::Cmek => {
-                self.cmek_shards += 1;
-                self.cmek_snapshot_load_duration += duration;
-            }
-            PackedShardEncryptionMode::Mixed => {
-                self.mixed_encryption_shards += 1;
-                self.mixed_encryption_snapshot_load_duration += duration;
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_shard_attempt(
-        &mut self,
-        range_hint_stats: PackedSstRangeHintStats,
-        range_filter_duration: Duration,
-        snapshot_load_duration: Duration,
-        iterator_init_duration: Duration,
-        iterate_emit_duration: Duration,
-        shard_duration: Duration,
-        rows: u64,
-        key_bytes: u64,
-        value_bytes: u64,
-        encryption_mode: PackedShardEncryptionMode,
-        completed: bool,
-    ) {
-        self.rows += rows;
-        self.key_bytes += key_bytes;
-        self.value_bytes += value_bytes;
-        self.add_range_hint_stats(range_hint_stats);
-        self.range_filter_duration += range_filter_duration;
-        self.max_range_filter_duration = self.max_range_filter_duration.max(range_filter_duration);
-        self.snapshot_load_duration += snapshot_load_duration;
-        self.max_snapshot_load_duration =
-            self.max_snapshot_load_duration.max(snapshot_load_duration);
-        self.iterator_init_duration += iterator_init_duration;
-        self.max_iterator_init_duration =
-            self.max_iterator_init_duration.max(iterator_init_duration);
-        self.iterate_emit_duration += iterate_emit_duration;
-        self.max_iterate_emit_duration = self.max_iterate_emit_duration.max(iterate_emit_duration);
-        if shard_duration >= SLOW_PACKED_SHARD_THRESHOLD {
-            self.slow_shards += 1;
-        }
-        if completed {
-            self.shards_scanned += 1;
-            self.record_encryption_snapshot(encryption_mode, snapshot_load_duration);
-        }
-    }
-}
+use observability::{PackedContentReadObservation, PackedContentReadStats, PackedShardObservation};
+pub use observability::{PackedScanStage, PackedScanStats};
 
 impl PackedBackupReader {
     /// Construct a reader from an already decoded manifest and the object
@@ -426,14 +205,7 @@ impl PackedBackupReader {
             )
             .await;
         let content_reads_after = self.io.content_read_stats();
-        let content_reads = content_reads_after.since(content_reads_before);
-        stats.content_read_attempts = content_reads.attempts;
-        stats.content_reads = content_reads.reads;
-        stats.content_read_failures = content_reads.failures;
-        stats.slow_content_reads = content_reads.slow_reads;
-        stats.content_bytes = content_reads.bytes;
-        stats.content_read_duration = content_reads.duration();
-        stats.max_content_read_duration = Duration::from_nanos(content_reads.max_duration_nanos);
+        stats.record_content_reads(content_reads_before, content_reads_after);
         result
     }
 
@@ -471,19 +243,18 @@ impl PackedBackupReader {
             let range_end = end.min(shard_end);
 
             {
-                let shard_scan_started = Instant::now();
-                let encryption_mode = packed_shard_encryption_mode(meta);
+                let mut shard_observation =
+                    PackedShardObservation::new(meta, self.io.content_read_stats());
+
                 observe(PackedScanStage::RangeFilter, meta.id, meta.ver);
-                let range_filter_started = Instant::now();
+                shard_observation.start_stage();
                 let candidate_change_set = meta.to_change_set();
                 let change_set = meta.to_change_set_with_sst_range_hint(&covered_until, range_end);
-                let range_hint_stats =
-                    PackedSstRangeHintStats::from_change_sets(&candidate_change_set, &change_set);
-                let range_filter_duration = range_filter_started.saturating_elapsed();
-                let content_reads_before = self.io.content_read_stats();
+                shard_observation.finish_range_filter(&candidate_change_set, &change_set);
+
                 let tag = format!("packed_dumper_{}", meta.tag());
                 observe(PackedScanStage::LoadSnapshot, meta.id, meta.ver);
-                let snapshot_load_started = Instant::now();
+                shard_observation.start_stage();
                 let snap_result = SnapAccess::from_change_set(
                     &tag,
                     &self.io.snapshot_context(),
@@ -491,54 +262,23 @@ impl PackedBackupReader {
                     true,
                 )
                 .await;
-                let snapshot_load_duration = snapshot_load_started.saturating_elapsed();
+                shard_observation.finish_snapshot_load();
                 let snap = match snap_result {
                     Ok(snap) => snap,
                     Err(source) => {
                         let err = invalid_data(format!("load packed shard {}: {source}", meta.id));
-                        let content_reads =
-                            self.io.content_read_stats().since(content_reads_before);
-                        let shard_scan_duration = shard_scan_started.saturating_elapsed();
-                        stats.record_shard_attempt(
-                            range_hint_stats,
-                            range_filter_duration,
-                            snapshot_load_duration,
-                            Duration::ZERO,
-                            Duration::ZERO,
-                            shard_scan_duration,
-                            0,
-                            0,
-                            0,
-                            encryption_mode,
-                            false,
-                        );
-                        warn!(
-                            "packed backup shard scan failed";
-                            "stage" => "load_snapshot",
-                            "shard_id" => meta.id,
-                            "shard_ver" => meta.ver,
-                            "encryption_mode" => encryption_mode.as_str(),
-                            "l0_candidates" => range_hint_stats.l0_candidates,
-                            "l0_retained" => range_hint_stats.l0_retained,
-                            "ln_candidates" => range_hint_stats.ln_candidates,
-                            "ln_retained" => range_hint_stats.ln_retained,
-                            "sst_candidate_bytes_hint" => range_hint_stats.candidate_bytes_hint,
-                            "sst_retained_bytes_hint" => range_hint_stats.retained_bytes_hint,
-                            "content_read_attempts" => content_reads.attempts,
-                            "content_reads" => content_reads.reads,
-                            "content_read_failures" => content_reads.failures,
-                            "content_bytes" => content_reads.bytes,
-                            "cumulative_content_read_duration" => ?content_reads.duration(),
-                            "range_filter_duration" => ?range_filter_duration,
-                            "snapshot_load_duration" => ?snapshot_load_duration,
-                            "duration" => ?shard_scan_duration,
-                            "error" => ?err,
+                        shard_observation.fail(
+                            stats,
+                            "load_snapshot",
+                            self.io.content_read_stats(),
+                            &err,
                         );
                         return Err(err);
                     }
                 };
+
                 observe(PackedScanStage::InitIterator, meta.id, meta.ver);
-                let iterator_init_started = Instant::now();
+                shard_observation.start_stage();
                 let mut iter = snap
                     .new_iterator_async(
                         WRITE_CF,
@@ -548,13 +288,11 @@ impl PackedBackupReader {
                         false,
                     )
                     .await;
-                let iterator_init_duration = iterator_init_started.saturating_elapsed();
+                shard_observation.finish_iterator_init();
+
                 let mut key_buffer = Vec::new();
-                let mut shard_rows = 0u64;
-                let mut shard_key_bytes = 0u64;
-                let mut shard_value_bytes = 0u64;
                 observe(PackedScanStage::IterateEmit, meta.id, meta.ver);
-                let iterate_emit_started = Instant::now();
+                shard_observation.start_stage();
                 iter.seek_async(&covered_until).await;
                 while iter.valid() && iter.key() < range_end {
                     key_buffer.clear();
@@ -563,126 +301,26 @@ impl PackedBackupReader {
                     if !value.is_empty() {
                         if let Err(source) = emit(&key_buffer, value) {
                             let err = Error::Other(Box::new(source));
-                            let content_reads =
-                                self.io.content_read_stats().since(content_reads_before);
-                            let iterate_emit_duration = iterate_emit_started.saturating_elapsed();
-                            let shard_scan_duration = shard_scan_started.saturating_elapsed();
-                            stats.record_shard_attempt(
-                                range_hint_stats,
-                                range_filter_duration,
-                                snapshot_load_duration,
-                                iterator_init_duration,
-                                iterate_emit_duration,
-                                shard_scan_duration,
-                                shard_rows,
-                                shard_key_bytes,
-                                shard_value_bytes,
-                                encryption_mode,
-                                false,
-                            );
-                            warn!(
-                                "packed backup shard scan failed";
-                                "stage" => "emit",
-                                "shard_id" => meta.id,
-                                "shard_ver" => meta.ver,
-                                "encryption_mode" => encryption_mode.as_str(),
-                                "rows" => shard_rows,
-                                "raw_kv_bytes" => shard_key_bytes + shard_value_bytes,
-                                "content_read_attempts" => content_reads.attempts,
-                                "content_reads" => content_reads.reads,
-                                "content_read_failures" => content_reads.failures,
-                                "content_bytes" => content_reads.bytes,
-                                "cumulative_content_read_duration" => ?content_reads.duration(),
-                                "range_filter_duration" => ?range_filter_duration,
-                                "snapshot_load_duration" => ?snapshot_load_duration,
-                                "iterator_init_duration" => ?iterator_init_duration,
-                                "iterate_emit_duration" => ?iterate_emit_duration,
-                                "duration" => ?shard_scan_duration,
-                                "error" => ?err,
+                            shard_observation.finish_iterate_emit();
+                            shard_observation.fail(
+                                stats,
+                                "emit",
+                                self.io.content_read_stats(),
+                                &err,
                             );
                             return Err(err);
                         }
-                        if stats.first_row_latency.is_none() {
-                            stats.first_row_latency = Some(scan_started.saturating_elapsed());
-                        }
-                        shard_rows += 1;
-                        shard_key_bytes +=
-                            key_buffer.len().saturating_sub(self.keyspace_prefix.len()) as u64;
-                        shard_value_bytes += value.len() as u64;
+                        shard_observation.record_row(
+                            stats,
+                            &scan_started,
+                            key_buffer.len().saturating_sub(self.keyspace_prefix.len()),
+                            value.len(),
+                        );
                     }
                     iter.next_async().await;
                 }
-                let iterate_emit_duration = iterate_emit_started.saturating_elapsed();
-                let content_reads = self.io.content_read_stats().since(content_reads_before);
-                let shard_scan_duration = shard_scan_started.saturating_elapsed();
-                let slow_shard_index = if shard_scan_duration >= SLOW_PACKED_SHARD_THRESHOLD {
-                    stats.slow_shards + 1
-                } else {
-                    0
-                };
-
-                if slow_shard_index > 0 && slow_shard_index <= MAX_SLOW_SHARD_LOGS {
-                    info!(
-                        "slow packed backup shard scan finished";
-                        "shard_id" => meta.id,
-                        "shard_ver" => meta.ver,
-                        "encryption_mode" => encryption_mode.as_str(),
-                        "sst_retained" => range_hint_stats.retained(),
-                        "sst_retained_bytes_hint" => range_hint_stats.retained_bytes_hint,
-                        "content_reads" => content_reads.reads,
-                        "content_bytes" => content_reads.bytes,
-                        "cumulative_content_read_duration" => ?content_reads.duration(),
-                        "rows" => shard_rows,
-                        "raw_kv_bytes" => shard_key_bytes + shard_value_bytes,
-                        "snapshot_load_duration" => ?snapshot_load_duration,
-                        "iterator_init_duration" => ?iterator_init_duration,
-                        "iterate_emit_duration" => ?iterate_emit_duration,
-                        "duration" => ?shard_scan_duration,
-                        "slow_shard_index" => slow_shard_index,
-                    );
-                } else {
-                    debug!(
-                        "packed backup shard scan finished";
-                        "shard_id" => meta.id,
-                        "shard_ver" => meta.ver,
-                        "encryption_mode" => encryption_mode.as_str(),
-                        "l0_candidates" => range_hint_stats.l0_candidates,
-                        "l0_retained" => range_hint_stats.l0_retained,
-                        "ln_candidates" => range_hint_stats.ln_candidates,
-                        "ln_retained" => range_hint_stats.ln_retained,
-                        "missing_sst_bounds" => range_hint_stats.missing_bounds,
-                        "sst_candidate_bytes_hint" => range_hint_stats.candidate_bytes_hint,
-                        "sst_retained_bytes_hint" => range_hint_stats.retained_bytes_hint,
-                        "content_read_attempts" => content_reads.attempts,
-                        "content_reads" => content_reads.reads,
-                        "content_read_failures" => content_reads.failures,
-                        "slow_content_reads" => content_reads.slow_reads,
-                        "content_bytes" => content_reads.bytes,
-                        "cumulative_content_read_duration" => ?content_reads.duration(),
-                        "rows" => shard_rows,
-                        "raw_kv_bytes" => shard_key_bytes + shard_value_bytes,
-                        "range_filter_duration" => ?range_filter_duration,
-                        "snapshot_load_duration" => ?snapshot_load_duration,
-                        "iterator_init_duration" => ?iterator_init_duration,
-                        "iterate_emit_duration" => ?iterate_emit_duration,
-                        "duration" => ?shard_scan_duration,
-                        "slow_shard_index" => slow_shard_index,
-                    );
-                }
-
-                stats.record_shard_attempt(
-                    range_hint_stats,
-                    range_filter_duration,
-                    snapshot_load_duration,
-                    iterator_init_duration,
-                    iterate_emit_duration,
-                    shard_scan_duration,
-                    shard_rows,
-                    shard_key_bytes,
-                    shard_value_bytes,
-                    encryption_mode,
-                    true,
-                );
+                shard_observation.finish_iterate_emit();
+                shard_observation.finish(stats, self.io.content_read_stats());
                 covered_until.clear();
                 covered_until.extend_from_slice(range_end);
             }
@@ -703,78 +341,7 @@ struct PackedContentDfs {
     txn_chunk_manager: OnceLock<TxnChunkManager>,
     legacy_master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
-    content_read_attempts: AtomicU64,
-    content_reads: AtomicU64,
-    content_read_failures: AtomicU64,
-    slow_content_reads: AtomicU64,
-    slow_content_read_logs: AtomicU64,
-    content_bytes: AtomicU64,
-    content_read_duration_nanos: AtomicU64,
-    max_content_read_duration_nanos: AtomicU64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct PackedContentReadStats {
-    attempts: u64,
-    reads: u64,
-    failures: u64,
-    slow_reads: u64,
-    bytes: u64,
-    duration_nanos: u64,
-    max_duration_nanos: u64,
-}
-
-impl PackedContentReadStats {
-    fn since(self, earlier: Self) -> Self {
-        Self {
-            attempts: self.attempts.saturating_sub(earlier.attempts),
-            reads: self.reads.saturating_sub(earlier.reads),
-            failures: self.failures.saturating_sub(earlier.failures),
-            slow_reads: self.slow_reads.saturating_sub(earlier.slow_reads),
-            bytes: self.bytes.saturating_sub(earlier.bytes),
-            duration_nanos: self.duration_nanos.saturating_sub(earlier.duration_nanos),
-            max_duration_nanos: if self.max_duration_nanos > earlier.max_duration_nanos {
-                self.max_duration_nanos
-            } else {
-                0
-            },
-        }
-    }
-
-    fn duration(self) -> Duration {
-        Duration::from_nanos(self.duration_nanos)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PackedShardEncryptionMode {
-    Plaintext,
-    Legacy,
-    Cmek,
-    Mixed,
-}
-
-impl PackedShardEncryptionMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Plaintext => "plaintext",
-            Self::Legacy => "legacy",
-            Self::Cmek => "cmek",
-            Self::Mixed => "mixed",
-        }
-    }
-}
-
-fn packed_shard_encryption_mode(meta: &ShardMeta) -> PackedShardEncryptionMode {
-    match (
-        meta.get_property(ENCRYPTION_KEY).is_some(),
-        meta.get_property(ENCRYPTION_META_KEY).is_some(),
-    ) {
-        (false, false) => PackedShardEncryptionMode::Plaintext,
-        (true, false) => PackedShardEncryptionMode::Legacy,
-        (false, true) => PackedShardEncryptionMode::Cmek,
-        (true, true) => PackedShardEncryptionMode::Mixed,
-    }
+    observation: PackedContentReadObservation,
 }
 
 impl PackedContentDfs {
@@ -789,27 +356,12 @@ impl PackedContentDfs {
             txn_chunk_manager: OnceLock::new(),
             legacy_master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
-            content_read_attempts: AtomicU64::new(0),
-            content_reads: AtomicU64::new(0),
-            content_read_failures: AtomicU64::new(0),
-            slow_content_reads: AtomicU64::new(0),
-            slow_content_read_logs: AtomicU64::new(0),
-            content_bytes: AtomicU64::new(0),
-            content_read_duration_nanos: AtomicU64::new(0),
-            max_content_read_duration_nanos: AtomicU64::new(0),
+            observation: PackedContentReadObservation::new(),
         }
     }
 
     fn content_read_stats(&self) -> PackedContentReadStats {
-        PackedContentReadStats {
-            attempts: self.content_read_attempts.load(Ordering::Relaxed),
-            reads: self.content_reads.load(Ordering::Relaxed),
-            failures: self.content_read_failures.load(Ordering::Relaxed),
-            slow_reads: self.slow_content_reads.load(Ordering::Relaxed),
-            bytes: self.content_bytes.load(Ordering::Relaxed),
-            duration_nanos: self.content_read_duration_nanos.load(Ordering::Relaxed),
-            max_duration_nanos: self.max_content_read_duration_nanos.load(Ordering::Relaxed),
-        }
+        self.observation.snapshot()
     }
 
     fn object_key(&self, file_id: u64, file_type: FileType) -> dfs::Result<&str> {
@@ -876,88 +428,10 @@ impl Dfs for PackedContentDfs {
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         let file_type = opts.file_type;
         let key = self.object_key(file_id, file_type)?.to_owned();
-        self.content_read_attempts.fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
         let read = self
             .object_dfs
             .get_object(key.clone(), key, GetObjectOptions::default());
-        tokio::pin!(read);
-        let slow_timer = tokio::time::sleep(SLOW_PACKED_CONTENT_READ_THRESHOLD);
-        tokio::pin!(slow_timer);
-        let mut slow_log_index = None;
-        let result = tokio::select! {
-            result = &mut read => result,
-            _ = &mut slow_timer => {
-                let index =
-                    self.slow_content_read_logs.fetch_add(1, Ordering::Relaxed) + 1;
-                slow_log_index = Some(index);
-                if index <= MAX_SLOW_CONTENT_READ_LOGS {
-                    info!(
-                        "slow packed backup content read still running";
-                        "file_id" => file_id,
-                        "file_type" => file_type as u32,
-                        "elapsed" => ?started.saturating_elapsed(),
-                        "slow_log_index" => index,
-                    );
-                }
-                read.await
-            }
-        };
-        let elapsed = started.saturating_elapsed();
-        let elapsed_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        self.content_read_duration_nanos
-            .fetch_add(elapsed_nanos, Ordering::Relaxed);
-        self.max_content_read_duration_nanos
-            .fetch_max(elapsed_nanos, Ordering::Relaxed);
-        if elapsed >= SLOW_PACKED_CONTENT_READ_THRESHOLD {
-            self.slow_content_reads.fetch_add(1, Ordering::Relaxed);
-            if slow_log_index.is_none() {
-                let index = self.slow_content_read_logs.fetch_add(1, Ordering::Relaxed) + 1;
-                slow_log_index = Some(index);
-            }
-            if let Some(index) = slow_log_index.filter(|index| *index <= MAX_SLOW_CONTENT_READ_LOGS)
-            {
-                match &result {
-                    Ok(data) => info!(
-                        "slow packed backup content read finished";
-                        "file_id" => file_id,
-                        "file_type" => file_type as u32,
-                        "bytes" => data.len(),
-                        "duration" => ?elapsed,
-                        "result" => "success",
-                        "slow_log_index" => index,
-                    ),
-                    Err(err) => info!(
-                        "slow packed backup content read finished";
-                        "file_id" => file_id,
-                        "file_type" => file_type as u32,
-                        "duration" => ?elapsed,
-                        "result" => "failed",
-                        "error" => ?err,
-                        "slow_log_index" => index,
-                    ),
-                }
-            }
-        }
-        match result {
-            Ok(data) => {
-                self.content_reads.fetch_add(1, Ordering::Relaxed);
-                self.content_bytes
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-                Ok(data)
-            }
-            Err(err) => {
-                self.content_read_failures.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    "packed backup content read failed";
-                    "file_id" => file_id,
-                    "file_type" => file_type as u32,
-                    "duration" => ?elapsed,
-                    "error" => ?err,
-                );
-                Err(err)
-            }
-        }
+        self.observation.read(file_id, file_type, read).await
     }
 
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> dfs::Result<()> {
