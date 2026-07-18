@@ -156,9 +156,11 @@ CMEK shards continue to resolve their KMS and data-key metadata through
 The scan must preserve three invariants. Packed shards must cover the entire
 requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
 through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
-visibility stay in kvengine. Finally, each shard snapshot stays in a local
-scope and is dropped before the next shard is loaded; this bounds live packed
-file memory for scans spanning many shards.
+visibility stay in kvengine. Snapshot construction receives the current
+shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
+missing bounds are retained conservatively. Finally, each shard snapshot stays
+in a local scope and is dropped before the next shard is loaded; this bounds
+live packed file memory for scans spanning many shards.
 
 ## Lightweight backup: correctness and operational behavior
 

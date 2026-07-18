@@ -190,13 +190,14 @@ impl PackedBackupReader {
                     covered_until, shard_start
                 )));
             }
+            let range_end = end.min(shard_end);
 
             {
                 let tag = format!("packed_dumper_{}", meta.tag());
                 let snap = SnapAccess::from_change_set(
                     &tag,
                     &self.io.snapshot_context(),
-                    meta.to_change_set(),
+                    meta.to_change_set_with_sst_range_hint(&covered_until, range_end),
                     true,
                 )
                 .await
@@ -211,7 +212,6 @@ impl PackedBackupReader {
                     )
                     .await;
                 let mut key_buffer = Vec::new();
-                let range_end = end.min(shard_end);
                 iter.seek_async(&covered_until).await;
                 while iter.valid() && iter.key() < range_end {
                     key_buffer.clear();
@@ -554,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_range_releases_each_shard_before_loading_next() {
+    fn scan_range_loads_only_overlapping_files_and_releases_each_shard() {
         let keyspace_id = 2;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let master_key = MasterKey::new(&[7; 32]);
@@ -608,6 +608,78 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
+
+        let (mut shard, target_ref, target_key, target_data) = packed_shard(
+            3,
+            201,
+            keyspace_prefix.len(),
+            outer_range(&keyspace_prefix, b"a", b"c"),
+            &[(b"b1", b"one"), (b"b2", b"two")],
+            None,
+        );
+        let (left_file, mut left_ref, _, left_data) = packed_shard(
+            3,
+            202,
+            keyspace_prefix.len(),
+            outer_range(&keyspace_prefix, b"a", b"c"),
+            &[(b"a1", b"one")],
+            None,
+        );
+        left_ref.file_abs_path = "left-l0".to_owned();
+        let left_key = left_ref.file_abs_path.clone();
+        shard
+            .mut_snapshot()
+            .mut_l0_creates()
+            .push(left_file.get_snapshot().get_l0_creates()[0].clone());
+        shard
+            .mut_snapshot()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 203,
+                level: 3,
+                smallest: b"c".to_vec(),
+                biggest: b"c9".to_vec(),
+                ..Default::default()
+            });
+        let right_table_ref = FileRef {
+            file_id: 203,
+            file_type: FileType::Sst as u32,
+            file_abs_path: "right-table".to_owned(),
+            ..Default::default()
+        };
+        let mut packed = PackedBackup::default();
+        packed.keyspace_id = keyspace_id;
+        packed.backup_ts = 10;
+        packed.shards.push(shard);
+        packed.content_file_refs = vec![target_ref, left_ref, right_table_ref].into();
+
+        let tracker = Arc::new(FileLoadTracker::default());
+        let object_dfs = Arc::new(TrackingObjectDfs {
+            runtime: InMemFs::new(),
+            objects: HashMap::from([(target_key, target_data), (left_key, left_data)]),
+            tracker: tracker.clone(),
+        });
+        let reader =
+            PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[])).unwrap();
+        let mut rows = Vec::new();
+        object_dfs
+            .get_runtime()
+            .block_on(reader.scan_range(b"b", b"c", |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            }))
+            .unwrap();
+
+        assert_eq!(tracker.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            rows,
+            vec![
+                (b"b1".to_vec(), b"one".to_vec()),
+                (b"b2".to_vec(), b"two".to_vec()),
+            ]
+        );
     }
 
     #[test]
