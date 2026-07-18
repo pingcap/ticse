@@ -706,6 +706,13 @@ are placed below `meta/`, while newly flushed engine files are placed below
 creation-time order, then list `meta/` to enumerate the independently
 restorable keyspaces in one pack.
 
+`cse-ctl pack-backup --use-id <pack-id>` resumes that batch. Initialization
+lists only the reused batch's `meta/` prefix, follows list pagination, and
+compares object keys without downloading manifest bodies. Selected keyspaces
+with an exact manifest object are filtered before the shared RfEngine baseline
+is built. If all selected keyspaces are complete, packing returns a successful
+no-op.
+
 Online selection accepts legacy encrypted keyspaces when the process security
 configuration can resolve their global master key. Metadata/CMEK encryption
 remains rejected on this entry point. Offline selection has no live PD config

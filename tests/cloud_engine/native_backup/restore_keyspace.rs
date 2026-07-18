@@ -2852,6 +2852,7 @@ fn test_restore_packed_backup(
 fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: TestDfs) {
     const SELECTED_KEYSPACES: [u32; 2] = [1, 2];
     const UNSELECTED_KEYSPACE: u32 = 3;
+    const PACK_ID: &str = "20260718T123045.123456789Z-000000000000002a";
 
     let runtime_guard = runtime.enter();
     let security_config = new_security_config();
@@ -2925,21 +2926,21 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
 
     // Exercise the same config-driven regexp entrypoint used by cse-ctl.
     let pack_work_dir = TempDir::new().unwrap();
-    let packed = pack_backups_with_cfg(
-        Arc::new(NoopReporter),
-        PackConfig {
-            dfs: dfs.cfg.clone(),
-            data_dir: Some(pack_work_dir.path().to_owned()),
-            backup_name: backup_name.clone(),
-            keyspace_name_like: Some(r"^ks[12]$".to_owned()),
-            offline: true,
-            security: security_config.clone(),
-            ..Default::default()
-        },
-    )
-    .expect("batch pack selected keyspaces");
+    let pack_config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        data_dir: Some(pack_work_dir.path().to_owned()),
+        backup_name: backup_name.clone(),
+        keyspace_name_like: Some(r"^ks[12]$".to_owned()),
+        offline: true,
+        security: security_config.clone(),
+        use_id: Some(PACK_ID.to_owned()),
+        ..Default::default()
+    };
+    let packed = pack_backups_with_cfg(Arc::new(NoopReporter), pack_config.clone())
+        .expect("batch pack selected keyspaces");
+    assert!(packed.skipped_keyspaces.is_empty());
     let batch_prefix = packed.batch_prefix;
-    let packed = packed.keyspaces;
+    let mut packed = packed.keyspaces;
     assert_eq!(
         packed
             .iter()
@@ -2962,6 +2963,41 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     let batch_object_prefix = batch_prefix.strip_prefix(&storage_prefix).unwrap();
     let dfs_prefix = format!("{}/", dfs.cfg.prefix.trim_matches('/'));
     let batch_relative_prefix = batch_object_prefix.strip_prefix(&dfs_prefix).unwrap();
+
+    // Remove one real manifest and add a similarly named object outside
+    // `meta/`. Resume must skip ks1, ignore the decoy, and repack only ks2.
+    let s3fs = dfs.s3fs();
+    let missing_meta_key = packed[1]
+        .copyable_path
+        .strip_prefix(&storage_prefix)
+        .unwrap()
+        .to_owned();
+    s3fs.get_runtime()
+        .block_on(s3fs.delete_object(missing_meta_key.clone(), missing_meta_key))
+        .unwrap();
+    let decoy_key = format!("{batch_object_prefix}new_tables/ks2.packed.meta");
+    s3fs.get_runtime()
+        .block_on(s3fs.put_object(decoy_key.clone(), Bytes::new(), decoy_key))
+        .unwrap();
+
+    let resume_work_dir = TempDir::new().unwrap();
+    let mut resume_config = pack_config.clone();
+    resume_config.data_dir = Some(resume_work_dir.path().to_owned());
+    let resumed = pack_backups_with_cfg(Arc::new(NoopReporter), resume_config.clone())
+        .expect("resume partially completed batch pack");
+    assert_eq!(resumed.batch_prefix, batch_prefix);
+    assert_eq!(resumed.skipped_keyspaces, vec!["ks1"]);
+    assert_eq!(resumed.keyspaces.len(), 1);
+    assert_eq!(resumed.keyspaces[0].packed_content.get_keyspace_id(), 2);
+    assert_eq!(resumed.keyspaces[0].copyable_path, packed[1].copyable_path);
+    packed[1] = resumed.keyspaces.into_iter().next().unwrap();
+
+    let completed = pack_backups_with_cfg(Arc::new(NoopReporter), resume_config)
+        .expect("resume fully completed batch pack");
+    assert_eq!(completed.batch_prefix, batch_prefix);
+    assert!(completed.keyspaces.is_empty());
+    assert_eq!(completed.skipped_keyspaces, vec!["ks1", "ks2"]);
+
     let batch_objects = Dfs::list_objects(&dfs.s3fs(), "", Some(batch_relative_prefix), None)
         .unwrap()
         .0;

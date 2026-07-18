@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     mem,
     path::{Path, PathBuf},
@@ -78,8 +78,79 @@ fn new_pack_id() -> String {
     format_pack_id(Utc::now(), rand::random())
 }
 
+fn resolve_pack_id(use_id: Option<&str>) -> Result<(String, bool)> {
+    let Some(pack_id) = use_id else {
+        return Ok((new_pack_id(), false));
+    };
+    if pack_id.is_empty()
+        || !pack_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Incompatible(format!(
+            "invalid pack ID {pack_id:?}: expected one non-empty object-key segment"
+        )));
+    }
+    Ok((pack_id.to_owned(), true))
+}
+
 fn packed_batch_path(prefix: &str, backup_name: &str, pack_id: &str) -> String {
     packed_backup_prefixed(prefix, &format!("native/{backup_name}/{pack_id}"))
+}
+
+fn packed_meta_prefix(prefix: &str, backup_name: &str, pack_id: &str) -> String {
+    format!("{}/meta/", packed_batch_path(prefix, backup_name, pack_id))
+}
+
+fn packed_meta_path(prefix: &str, backup_name: &str, pack_id: &str, keyspace: &str) -> String {
+    format!(
+        "{}{keyspace}.packed.meta",
+        packed_meta_prefix(prefix, backup_name, pack_id)
+    )
+}
+
+fn list_completed_meta_paths(
+    dfs: &dyn Dfs,
+    backup_name: &str,
+    pack_id: &str,
+) -> Result<HashSet<String>> {
+    // `Dfs::list_objects` prepends its configured DFS prefix. Supplying only
+    // the path below that prefix keeps the listing scoped to this pack's
+    // manifests and excludes both `new_tables/` and other pack IDs.
+    let meta_prefix = packed_meta_prefix("", backup_name, pack_id)
+        .trim_start_matches('/')
+        .to_owned();
+    let mut start_after = String::new();
+    let mut completed = HashSet::new();
+    loop {
+        let (objects, next_start_after) = dfs
+            .list_objects(&start_after, Some(&meta_prefix), None)
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "list checkpoint manifests under {} failed: {}",
+                    meta_prefix,
+                    err
+                ))
+            })?;
+        completed.extend(objects.into_iter().map(|object| object.key));
+        let Some(next_start_after) = next_start_after else {
+            break;
+        };
+        if next_start_after == start_after {
+            return Err(Error::Other(box_err!(
+                "list checkpoint manifests under {} did not advance",
+                meta_prefix
+            )));
+        }
+        start_after = next_start_after;
+    }
+    info!("pack backup checkpoint listed";
+        "pack_id" => pack_id,
+        "backup_name" => backup_name,
+        "meta_prefix" => meta_prefix,
+        "completed_meta_count" => completed.len(),
+    );
+    Ok(completed)
 }
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
@@ -145,6 +216,12 @@ pub struct PackContext {
     _temp_dir: Option<TempDir>,
 }
 
+struct PackContextBuild {
+    context: Option<PackContext>,
+    batch_prefix: String,
+    skipped_keyspaces: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub pd_config: pd_client::Config,
@@ -159,6 +236,11 @@ pub struct PackConfig {
     #[serde(default)]
     pub keyspace_name_like: Option<String>,
     pub offline: bool,
+
+    /// An existing pack ID whose published manifests should be treated as
+    /// checkpoints by `pack_backups_with_cfg`.
+    #[serde(skip)]
+    pub use_id: Option<String>,
 }
 
 enum PackKeyspaceSelector {
@@ -213,13 +295,15 @@ pub struct PackedBackupMeta {
     pub packed_content: PackedBackup,
 }
 
-/// The independently restorable manifests produced by one batch pack.
+/// The result of one new or resumed batch pack invocation.
 pub struct PackedBackupBatch {
     /// Storage-qualified prefix containing this batch's `meta/` and
     /// `new_tables/` objects.
     pub batch_prefix: String,
-    /// Per-keyspace manifests in selector order.
+    /// Manifests published by this invocation, in selector order.
     pub keyspaces: Vec<PackedBackupMeta>,
+    /// Selected keyspaces skipped because their manifests already existed.
+    pub skipped_keyspaces: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -238,12 +322,14 @@ pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
 
 impl ReportPackBackupStepTrait for NoopReporter {}
 
-/// Packs every keyspace selected by the exact-name or regexp selector.
+/// Packs selected keyspaces, skipping published manifests when `use_id` is
+/// configured. The returned `keyspaces` contains only manifests published by
+/// this invocation.
 pub fn pack_backups_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,
 ) -> Result<PackedBackupBatch> {
-    let pack_id = new_pack_id();
+    let (pack_id, use_checkpoint) = resolve_pack_id(cfg.use_id.as_deref())?;
     let pack_start = Instant::now();
     let (selector_type, selector) = match cfg.keyspace_name_like.as_deref() {
         Some(pattern) => ("regexp", pattern),
@@ -266,13 +352,14 @@ pub fn pack_backups_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = match PackContext::create_from_config_with_reporter(
+    let build = match PackContext::create_from_config_impl(
         &cfg,
         reporter,
         pack_id.clone(),
         pack_start,
+        use_checkpoint,
     ) {
-        Ok(ctx) => ctx,
+        Ok(build) => build,
         Err(err) => {
             error!("pack backup finished";
                 "pack_id" => pack_id.as_str(),
@@ -286,22 +373,36 @@ pub fn pack_backups_with_cfg(
         }
     };
 
-    let batch_prefix = format!(
-        "{}/{}/",
-        ctx.dfs.base_fs().get_storage_name(),
-        ctx.batch_path(&cfg.backup_name)
-    );
-    let keyspaces = runtime
-        .block_on(ctx.execute_batch(&cfg.backup_name))?
-        .into_iter()
-        .map(|(copyable_path, packed_content)| PackedBackupMeta {
-            copyable_path,
-            packed_content,
-        })
-        .collect();
+    let PackContextBuild {
+        context,
+        batch_prefix,
+        skipped_keyspaces,
+    } = build;
+    let keyspaces = match context {
+        Some(mut ctx) => runtime
+            .block_on(ctx.execute_batch(&cfg.backup_name))?
+            .into_iter()
+            .map(|(copyable_path, packed_content)| PackedBackupMeta {
+                copyable_path,
+                packed_content,
+            })
+            .collect(),
+        None => {
+            info!("pack backup finished";
+                "pack_id" => pack_id.as_str(),
+                "backup_name" => cfg.backup_name.as_str(),
+                "status" => "success",
+                "completed_keyspaces" => 0,
+                "skipped_keyspaces" => skipped_keyspaces.len(),
+                "total_elapsed_ms" => elapsed_ms(&pack_start),
+            );
+            Vec::new()
+        }
+    };
     Ok(PackedBackupBatch {
         batch_prefix,
         keyspaces,
+        skipped_keyspaces,
     })
 }
 
@@ -389,33 +490,35 @@ impl PackContext {
         &self.dfs
     }
 
-    fn batch_path(&self, backup_name: &str) -> String {
-        packed_batch_path(&self.dfs.base_fs().get_prefix(), backup_name, &self.pack_id)
-    }
-
     fn packed_backup_path(&self, backup_name: &str, keyspace_meta: &KeyspaceMeta) -> String {
-        format!(
-            "{}/meta/{}.packed.meta",
-            self.batch_path(backup_name),
-            keyspace_meta.name
+        packed_meta_path(
+            &self.dfs.base_fs().get_prefix(),
+            backup_name,
+            &self.pack_id,
+            &keyspace_meta.name,
         )
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
-        Self::create_from_config_with_reporter(
+        let build = Self::create_from_config_impl(
             config,
             Arc::new(NoopReporter),
             new_pack_id(),
             Instant::now(),
-        )
+            false,
+        )?;
+        build.context.ok_or_else(|| {
+            Error::Incompatible("pack context has no unprocessed keyspaces".to_owned())
+        })
     }
 
-    fn create_from_config_with_reporter(
+    fn create_from_config_impl(
         config: &PackConfig,
         reporter: Arc<dyn ReportPackBackupStepTrait>,
         pack_id: String,
         pack_start: Instant,
-    ) -> Result<Self> {
+        use_checkpoint: bool,
+    ) -> Result<PackContextBuild> {
         let phase_start = Instant::now();
         info!("pack backup phase started";
             "pack_id" => pack_id.as_str(),
@@ -426,10 +529,15 @@ impl PackContext {
             let selector = PackKeyspaceSelector::from_config(config)?;
             let dfs = new_dfs_from_config(config.dfs.clone());
             let hnd = dfs.get_runtime().handle();
+            let completed_meta_paths = if use_checkpoint {
+                list_completed_meta_paths(dfs.as_ref(), &config.backup_name, &pack_id)?
+            } else {
+                HashSet::new()
+            };
 
             let (backup_meta, archive_reader) =
                 load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
-            let (pd_client, keyspace_metas) = if config.offline {
+            let (pd_client, mut keyspace_metas) = if config.offline {
                 let pd_client = hnd.block_on(OfflinePd::new(
                     backup_meta.cluster_id,
                     backup_meta.keyspace_meta.clone(),
@@ -462,36 +570,74 @@ impl PackContext {
                 (pd_client, keyspace_metas)
             };
 
+            let dfs_prefix = dfs.get_prefix();
+            let mut skipped_keyspaces = Vec::new();
+            keyspace_metas.retain(|keyspace_meta| {
+                let completed = completed_meta_paths.contains(&packed_meta_path(
+                    &dfs_prefix,
+                    &config.backup_name,
+                    &pack_id,
+                    &keyspace_meta.name,
+                ));
+                if completed {
+                    skipped_keyspaces.push(keyspace_meta.name.clone());
+                }
+                !completed
+            });
+
             if !config.offline {
                 for keyspace_meta in &keyspace_metas {
                     let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
                     verify_packable_encryption(keyspace_meta, &enc)?;
                 }
             }
-            Result::Ok((dfs, backup_meta, archive_reader, pd_client, keyspace_metas))
+            Result::Ok((
+                dfs,
+                backup_meta,
+                archive_reader,
+                pd_client,
+                keyspace_metas,
+                skipped_keyspaces,
+            ))
         })();
-        let (dfs, backup_meta, archive_reader, pd_client, keyspace_metas) = match selection {
-            Ok(selected) => selected,
-            Err(err) => {
-                error!("pack backup phase finished";
-                    "pack_id" => pack_id.as_str(),
-                    "backup_name" => config.backup_name.as_str(),
-                    "phase" => PHASE_SELECT_KEYSPACES,
-                    "status" => "error",
-                    "elapsed_ms" => elapsed_ms(&phase_start),
-                    "error" => %err,
-                );
-                return Err(err);
-            }
-        };
+        let (dfs, backup_meta, archive_reader, pd_client, keyspace_metas, skipped_keyspaces) =
+            match selection {
+                Ok(selected) => selected,
+                Err(err) => {
+                    error!("pack backup phase finished";
+                        "pack_id" => pack_id.as_str(),
+                        "backup_name" => config.backup_name.as_str(),
+                        "phase" => PHASE_SELECT_KEYSPACES,
+                        "status" => "error",
+                        "elapsed_ms" => elapsed_ms(&phase_start),
+                        "error" => %err,
+                    );
+                    return Err(err);
+                }
+            };
         info!("pack backup phase finished";
             "pack_id" => pack_id.as_str(),
             "backup_name" => config.backup_name.as_str(),
             "phase" => PHASE_SELECT_KEYSPACES,
             "status" => "success",
             "elapsed_ms" => elapsed_ms(&phase_start),
-            "keyspace_total" => keyspace_metas.len(),
+            "keyspace_total" => keyspace_metas.len() + skipped_keyspaces.len(),
+            "remaining_keyspaces" => keyspace_metas.len(),
+            "skipped_keyspaces" => skipped_keyspaces.len(),
         );
+
+        let batch_prefix = format!(
+            "{}/{}/",
+            dfs.get_storage_name(),
+            packed_batch_path(&dfs.get_prefix(), &config.backup_name, &pack_id)
+        );
+        if keyspace_metas.is_empty() {
+            return Ok(PackContextBuild {
+                context: None,
+                batch_prefix,
+                skipped_keyspaces,
+            });
+        }
 
         let (work_path, _temp_dir) = match &config.data_dir {
             Some(path) => (path.clone(), None),
@@ -522,7 +668,7 @@ impl PackContext {
             restore_conf,
             reporter,
         };
-        Self::create_from_env_for_keyspaces_with_context(
+        let context = Self::create_from_env_for_keyspaces_with_context(
             env,
             backup_meta,
             archive_reader,
@@ -530,7 +676,12 @@ impl PackContext {
             pack_id,
             config.backup_name.clone(),
             pack_start,
-        )
+        )?;
+        Ok(PackContextBuild {
+            context: Some(context),
+            batch_prefix,
+            skipped_keyspaces,
+        })
     }
 
     pub fn create_from_env(
@@ -1745,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_id_is_lexically_sortable_by_time() {
+    fn test_pack_id_is_sortable_and_safe_for_checkpoint_prefix() {
         let earlier = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:45.123456789Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1758,6 +1909,13 @@ mod tests {
         assert_eq!(earlier_id, "20260718T123045.123456789Z-000000000000002a");
         assert!(earlier_id < later_id);
         assert_eq!(earlier_id.len(), later_id.len());
+        assert_eq!(
+            resolve_pack_id(Some(&earlier_id)).unwrap(),
+            (earlier_id, true)
+        );
+        for invalid in ["", "../pack", "pack/meta", "pack id"] {
+            assert!(resolve_pack_id(Some(invalid)).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
