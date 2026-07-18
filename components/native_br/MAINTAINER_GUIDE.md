@@ -698,6 +698,14 @@ Why use a conservative safe_ts?
 Batch pack accepts either one exact keyspace name or a regular expression.
 Both selectors resolve to one ordered keyspace list before execution.
 
+Each config-driven pack gets one lexically sortable ID composed of a fixed-width
+UTC timestamp and a random suffix. All objects created by that pack share the
+prefix `<dfs-prefix>/packed_backup/native/<backup-name>/<pack-id>/`: manifests
+are placed below `meta/`, while newly flushed engine files are placed below
+`new_tables/`. Consumers can list the backup prefix to enumerate packs in
+creation-time order, then list `meta/` to enumerate the independently
+restorable keyspaces in one pack.
+
 The selected keyspaces share the restored RfEngine baseline:
 - Stores are selected by the union of their keyspace-size metadata.
 - Each store restores snapshot rlogs for all selected keyspaces. WAL replay is

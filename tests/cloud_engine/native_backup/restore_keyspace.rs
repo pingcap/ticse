@@ -2928,6 +2928,8 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
         },
     )
     .expect("batch pack selected keyspaces");
+    let batch_prefix = packed.batch_prefix;
+    let packed = packed.keyspaces;
     assert_eq!(
         packed
             .iter()
@@ -2938,11 +2940,34 @@ fn test_batch_pack_backup_e2e(runtime: Runtime, mut dfs: TestDfs) {
             .collect::<Vec<_>>(),
         vec![(1, "ks1"), (2, "ks2")]
     );
-    assert_ne!(packed[0].copyable_path, packed[1].copyable_path);
-    assert!(
-        packed
+    assert!(batch_prefix.ends_with('/'));
+    let batch_meta_prefix = format!("{batch_prefix}meta/");
+    for (meta, keyspace_id) in packed.iter().zip(SELECTED_KEYSPACES) {
+        assert_eq!(
+            meta.copyable_path,
+            format!("{batch_meta_prefix}ks{keyspace_id}.packed.meta")
+        );
+    }
+    let storage_prefix = format!("{}/", dfs.cfg.s3_bucket);
+    let batch_object_prefix = batch_prefix.strip_prefix(&storage_prefix).unwrap();
+    let dfs_prefix = format!("{}/", dfs.cfg.prefix.trim_matches('/'));
+    let batch_relative_prefix = batch_object_prefix.strip_prefix(&dfs_prefix).unwrap();
+    let batch_objects = Dfs::list_objects(&dfs.s3fs(), "", Some(batch_relative_prefix), None)
+        .unwrap()
+        .0;
+    let batch_meta_object_prefix = format!("{batch_object_prefix}meta/");
+    assert_eq!(
+        batch_objects
             .iter()
-            .all(|meta| !meta.copyable_path.contains("ks3"))
+            .filter(|object| object.key.starts_with(&batch_meta_object_prefix))
+            .count(),
+        SELECTED_KEYSPACES.len()
+    );
+    let batch_new_tables_object_prefix = format!("{batch_object_prefix}new_tables/");
+    assert!(
+        batch_objects
+            .iter()
+            .any(|object| object.key.starts_with(&batch_new_tables_object_prefix))
     );
 
     // Restore each manifest in an independent cluster and DFS prefix so neither

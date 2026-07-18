@@ -126,13 +126,14 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
 
     let reporter = Arc::new(NoopReporter);
     match packing::pack_backups_with_cfg(reporter, config) {
-        Ok(metas) => {
+        Ok(packed) => {
             info!(
                 "Successfully packed {} keyspaces from backup: {}",
-                metas.len(),
+                packed.keyspaces.len(),
                 args.backup_name
             );
-            for meta in metas {
+            info!("Packed batch prefix: {}", packed.batch_prefix);
+            for meta in packed.keyspaces {
                 info!(
                     "Packed keyspace {}: {}",
                     meta.packed_content.get_keyspace_name(),

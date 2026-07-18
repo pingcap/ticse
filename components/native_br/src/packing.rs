@@ -38,7 +38,7 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::{PACKED_META_NAME_FORMAT, create_pd_client},
+    common::create_pd_client,
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
@@ -60,6 +60,7 @@ const PHASE_BUILD_MANIFEST: &str = "build_manifest";
 const PHASE_PUBLISH_MANIFEST: &str = "publish_manifest";
 
 const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
+const PACK_ID_TIME_FORMAT: &str = "%Y%m%dT%H%M%S%.9fZ";
 
 fn elapsed_ms(start: &Instant) -> u64 {
     start
@@ -67,6 +68,18 @@ fn elapsed_ms(start: &Instant) -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn format_pack_id(now: chrono::DateTime<Utc>, random: u64) -> String {
+    format!("{}-{random:016x}", now.format(PACK_ID_TIME_FORMAT))
+}
+
+fn new_pack_id() -> String {
+    format_pack_id(Utc::now(), rand::random())
+}
+
+fn packed_batch_path(prefix: &str, backup_name: &str, pack_id: &str) -> String {
+    packed_backup_prefixed(prefix, &format!("native/{backup_name}/{pack_id}"))
 }
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
@@ -200,6 +213,15 @@ pub struct PackedBackupMeta {
     pub packed_content: PackedBackup,
 }
 
+/// The independently restorable manifests produced by one batch pack.
+pub struct PackedBackupBatch {
+    /// Storage-qualified prefix containing this batch's `meta/` and
+    /// `new_tables/` objects.
+    pub batch_prefix: String,
+    /// Per-keyspace manifests in selector order.
+    pub keyspaces: Vec<PackedBackupMeta>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum PackBackupStep {
     CreateAdHocKvEngine,
@@ -220,8 +242,8 @@ impl ReportPackBackupStepTrait for NoopReporter {}
 pub fn pack_backups_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,
-) -> Result<Vec<PackedBackupMeta>> {
-    let pack_id = Uuid::new_v4().to_string();
+) -> Result<PackedBackupBatch> {
+    let pack_id = new_pack_id();
     let pack_start = Instant::now();
     let (selector_type, selector) = match cfg.keyspace_name_like.as_deref() {
         Some(pattern) => ("regexp", pattern),
@@ -264,14 +286,23 @@ pub fn pack_backups_with_cfg(
         }
     };
 
-    let packed = runtime.block_on(ctx.execute_batch(&cfg.backup_name))?;
-    Ok(packed
+    let batch_prefix = format!(
+        "{}/{}/",
+        ctx.dfs.base_fs().get_storage_name(),
+        ctx.batch_path(&cfg.backup_name)
+    );
+    let keyspaces = runtime
+        .block_on(ctx.execute_batch(&cfg.backup_name))?
         .into_iter()
         .map(|(copyable_path, packed_content)| PackedBackupMeta {
             copyable_path,
             packed_content,
         })
-        .collect())
+        .collect();
+    Ok(PackedBackupBatch {
+        batch_prefix,
+        keyspaces,
+    })
 }
 
 pub struct PackEnv {
@@ -339,16 +370,15 @@ impl PackContext {
         &self.dfs
     }
 
+    fn batch_path(&self, backup_name: &str) -> String {
+        packed_batch_path(&self.dfs.base_fs().get_prefix(), backup_name, &self.pack_id)
+    }
+
     fn packed_backup_path(&self, backup_name: &str, keyspace_meta: &KeyspaceMeta) -> String {
-        let now = Utc::now();
-        packed_backup_prefixed(
-            &self.dfs.base_fs().get_prefix(),
-            &format!(
-                "native/{}/{}/{}.packed.meta",
-                backup_name,
-                keyspace_meta.name,
-                now.format(PACKED_META_NAME_FORMAT)
-            ),
+        format!(
+            "{}/meta/{}.packed.meta",
+            self.batch_path(backup_name),
+            keyspace_meta.name
         )
     }
 
@@ -356,7 +386,7 @@ impl PackContext {
         Self::create_from_config_with_reporter(
             config,
             Arc::new(NoopReporter),
-            Uuid::new_v4().to_string(),
+            new_pack_id(),
             Instant::now(),
         )
     }
@@ -462,9 +492,9 @@ impl PackContext {
         };
 
         let mut tmpfs_config = config.dfs.clone();
-        tmpfs_config.prefix = packed_backup_prefixed(
-            &tmpfs_config.prefix,
-            &format!("native/{}/new_tables", config.backup_name),
+        tmpfs_config.prefix = format!(
+            "{}/new_tables",
+            packed_batch_path(&tmpfs_config.prefix, &config.backup_name, &pack_id)
         );
         let tmpfs = new_dfs_from_config(tmpfs_config);
 
@@ -511,7 +541,7 @@ impl PackContext {
             backup_meta,
             archive_reader,
             keyspace_metas,
-            Uuid::new_v4().to_string(),
+            new_pack_id(),
             String::new(),
             Instant::now(),
         )
@@ -1698,6 +1728,22 @@ mod tests {
             name: name.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_pack_id_is_lexically_sortable_by_time() {
+        let earlier = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:45.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let later = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:45.123456790Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let earlier_id = format_pack_id(earlier, 42);
+        let later_id = format_pack_id(later, 0);
+        assert_eq!(earlier_id, "20260718T123045.123456789Z-000000000000002a");
+        assert!(earlier_id < later_id);
+        assert_eq!(earlier_id.len(), later_id.len());
     }
 
     #[test]
