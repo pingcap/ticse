@@ -162,23 +162,11 @@ missing bounds are retained conservatively. Finally, each shard snapshot stays
 in a local scope and is dropped before the next shard is loaded; this bounds
 live packed file memory for scans spanning many shards.
 
-Each scan reports aggregate statistics for shard and SST selection, object
-reads, emitted rows and bytes, first-row latency, and its major phases. The
-SST selection counts are derived inside the packed reader from the existing
-unfiltered and range-filtered change sets; generic kvengine metadata code has
-no packed-export statistics or observation hook. The
-observed API updates the caller-provided statistics after every shard attempt
-and after the content-read snapshot, including failure paths. It records both
-cumulative and maximum range-filter, snapshot-load, iterator-init,
-iterate-and-emit, and content-read latency. A caller can observe the current
-coarse stage without enabling successful per-shard logs. `cse-ctl dumper` emits
-one `info` summary per range and keeps the routine per-shard breakdown at
-`debug`. Normal object reads and individual rows are not logged; failures are
-warnings, and detailed slow-shard and slow-object records are each limited to
-three samples per range process. This boundary keeps normal Dumpling output
-bounded while still allowing a slow range to be separated into manifest
-loading, snapshot loading, iterator initialization, object reads, iteration,
-and blocked stdout time.
+Each scan returns packed-reader statistics for SST selection, object reads,
+emitted KV and the major scan phases. `cse-ctl dumper` writes three compact
+`CSE packed perf` lines to stderr for setup, scan and stdout timing. These
+observations stay inside the packed reader and dumper command; generic
+kvengine metadata and writer paths have no packed-export hooks.
 
 ## Lightweight backup: correctness and operational behavior
 

@@ -30,7 +30,6 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::PackedBackup;
-use tikv_util::time::Instant;
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
@@ -43,13 +42,16 @@ pub struct PackedBackupReader {
     keyspace_prefix: Vec<u8>,
     io: Arc<PackedContentDfs>,
     shard_metas: Vec<ShardMeta>,
+    observation: PackedReaderObservation,
 }
 
 #[path = "packed_reader_observability.rs"]
 mod observability;
 
-use observability::{PackedContentReadObservation, PackedContentReadStats, PackedShardObservation};
-pub use observability::{PackedScanStage, PackedScanStats};
+pub use observability::PackedScanStats;
+use observability::{
+    PackedContentReadObservation, PackedContentReadStats, PackedReaderObservation,
+};
 
 impl PackedBackupReader {
     /// Construct a reader from an already decoded manifest and the object
@@ -127,6 +129,7 @@ impl PackedBackupReader {
                 legacy_master_key,
             )),
             shard_metas,
+            observation: PackedReaderObservation::new(packed),
         })
     }
 
@@ -142,32 +145,10 @@ impl PackedBackupReader {
         &self,
         start_inner: &[u8],
         end_inner: &[u8],
-        emit: F,
+        mut emit: F,
     ) -> Result<PackedScanStats>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
-    {
-        let mut stats = PackedScanStats::default();
-        self.scan_range_observed(start_inner, end_inner, &mut stats, emit, |_, _, _| {})
-            .await?;
-        Ok(stats)
-    }
-
-    /// Stream a range and report coarse shard-local stages to `observe`.
-    /// `stats` is updated on both success and failure so callers can retain
-    /// partial work without parsing human-readable diagnostics. Successful
-    /// per-shard operations remain unlogged by this reader.
-    pub async fn scan_range_observed<F, O>(
-        &self,
-        start_inner: &[u8],
-        end_inner: &[u8],
-        stats: &mut PackedScanStats,
-        mut emit: F,
-        mut observe: O,
-    ) -> Result<()>
-    where
-        F: FnMut(&[u8], &[u8]) -> io::Result<()>,
-        O: FnMut(PackedScanStage, u64, u64),
     {
         if start_inner.is_empty() || end_inner.is_empty() {
             return Err(invalid_data("packed scan range keys must not be empty"));
@@ -182,6 +163,7 @@ impl PackedBackupReader {
         let mut end = self.keyspace_prefix.clone();
         end.extend_from_slice(end_inner);
         let content_reads_before = self.io.content_read_stats();
+        let mut stats = PackedScanStats::default();
         let result = self
             .for_each_visible_kv(
                 &start,
@@ -200,28 +182,25 @@ impl PackedBackupReader {
                         })?;
                     emit(inner_key, value)
                 },
-                stats,
-                &mut observe,
+                &mut stats,
             )
             .await;
         let content_reads_after = self.io.content_read_stats();
-        stats.record_content_reads(content_reads_before, content_reads_after);
-        result
+        stats.record_object_reads(content_reads_before, content_reads_after);
+        result?;
+        Ok(stats)
     }
 
-    async fn for_each_visible_kv<F, O>(
+    async fn for_each_visible_kv<F>(
         &self,
         start: &[u8],
         end: &[u8],
         mut emit: F,
         stats: &mut PackedScanStats,
-        observe: &mut O,
     ) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> io::Result<()>,
-        O: FnMut(PackedScanStage, u64, u64),
     {
-        let scan_started = Instant::now();
         let mut covered_until = start.to_vec();
         // Keep each snapshot in this scope so one shard's files are dropped
         // before the next shard is loaded.
@@ -243,42 +222,27 @@ impl PackedBackupReader {
             let range_end = end.min(shard_end);
 
             {
-                let mut shard_observation =
-                    PackedShardObservation::new(meta, self.io.content_read_stats());
+                let mut shard_observation = self.observation.start_shard(meta);
 
-                observe(PackedScanStage::RangeFilter, meta.id, meta.ver);
-                shard_observation.start_stage();
-                let candidate_change_set = meta.to_change_set();
+                shard_observation.start_phase();
                 let change_set = meta.to_change_set_with_sst_range_hint(&covered_until, range_end);
-                shard_observation.finish_range_filter(&candidate_change_set, &change_set);
+                shard_observation.finish_filter(&change_set);
 
                 let tag = format!("packed_dumper_{}", meta.tag());
-                observe(PackedScanStage::LoadSnapshot, meta.id, meta.ver);
-                shard_observation.start_stage();
-                let snap_result = SnapAccess::from_change_set(
+                shard_observation.start_phase();
+                let snap = SnapAccess::from_change_set(
                     &tag,
                     &self.io.snapshot_context(),
                     change_set,
                     true,
                 )
-                .await;
-                shard_observation.finish_snapshot_load();
-                let snap = match snap_result {
-                    Ok(snap) => snap,
-                    Err(source) => {
-                        let err = invalid_data(format!("load packed shard {}: {source}", meta.id));
-                        shard_observation.fail(
-                            stats,
-                            "load_snapshot",
-                            self.io.content_read_stats(),
-                            &err,
-                        );
-                        return Err(err);
-                    }
-                };
+                .await
+                .map_err(|source| {
+                    invalid_data(format!("load packed shard {}: {source}", meta.id))
+                })?;
+                shard_observation.finish_snapshot();
 
-                observe(PackedScanStage::InitIterator, meta.id, meta.ver);
-                shard_observation.start_stage();
+                shard_observation.start_phase();
                 let mut iter = snap
                     .new_iterator_async(
                         WRITE_CF,
@@ -291,36 +255,24 @@ impl PackedBackupReader {
                 shard_observation.finish_iterator_init();
 
                 let mut key_buffer = Vec::new();
-                observe(PackedScanStage::IterateEmit, meta.id, meta.ver);
-                shard_observation.start_stage();
+                shard_observation.start_phase();
                 iter.seek_async(&covered_until).await;
                 while iter.valid() && iter.key() < range_end {
                     key_buffer.clear();
                     key_buffer.extend_from_slice(iter.key());
                     let value = iter.val();
                     if !value.is_empty() {
-                        if let Err(source) = emit(&key_buffer, value) {
-                            let err = Error::Other(Box::new(source));
-                            shard_observation.finish_iterate_emit();
-                            shard_observation.fail(
-                                stats,
-                                "emit",
-                                self.io.content_read_stats(),
-                                &err,
-                            );
-                            return Err(err);
-                        }
-                        shard_observation.record_row(
-                            stats,
-                            &scan_started,
+                        emit(&key_buffer, value)
+                            .map_err(|source| Error::Other(Box::new(source)))?;
+                        shard_observation.record_kv(
                             key_buffer.len().saturating_sub(self.keyspace_prefix.len()),
                             value.len(),
                         );
                     }
                     iter.next_async().await;
                 }
-                shard_observation.finish_iterate_emit();
-                shard_observation.finish(stats, self.io.content_read_stats());
+                shard_observation.finish_iterate();
+                shard_observation.record(stats);
                 covered_until.clear();
                 covered_until.extend_from_slice(range_end);
             }
@@ -431,7 +383,7 @@ impl Dfs for PackedContentDfs {
         let read = self
             .object_dfs
             .get_object(key.clone(), key, GetObjectOptions::default());
-        self.observation.read(file_id, file_type, read).await
+        self.observation.read(read).await
     }
 
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> dfs::Result<()> {
@@ -696,20 +648,12 @@ mod tests {
         });
         let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
         let mut rows = Vec::new();
-        let mut stages = Vec::new();
-        let mut stats = PackedScanStats::default();
-        object_dfs
+        let stats = object_dfs
             .get_runtime()
-            .block_on(reader.scan_range_observed(
-                b"a",
-                b"d",
-                &mut stats,
-                |key, value| {
-                    rows.push((key.to_vec(), value.to_vec()));
-                    Ok(())
-                },
-                |stage, shard_id, _| stages.push((stage, shard_id)),
-            ))
+            .block_on(reader.scan_range(b"a", b"d", |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            }))
             .unwrap();
 
         assert_eq!(
@@ -723,34 +667,15 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
-        assert_eq!(stats.shards_scanned, 2);
-        assert_eq!(stats.rows, 3);
-        assert_eq!(stats.raw_kv_bytes(), 17);
-        assert_eq!(stats.l0_candidates, 2);
-        assert_eq!(stats.l0_retained, 2);
-        assert_eq!(
-            stats.sst_candidate_bytes_hint,
-            stats.sst_retained_bytes_hint
-        );
-        assert!(stats.sst_retained_bytes_hint > 0);
-        assert_eq!(stats.content_read_attempts, 2);
-        assert_eq!(stats.content_reads, 2);
-        assert_eq!(stats.content_read_failures, 0);
-        assert_eq!(stats.slow_content_reads, 0);
-        assert!(stats.first_row_latency.is_some());
-        assert_eq!(
-            stages,
-            vec![
-                (PackedScanStage::RangeFilter, 1),
-                (PackedScanStage::LoadSnapshot, 1),
-                (PackedScanStage::InitIterator, 1),
-                (PackedScanStage::IterateEmit, 1),
-                (PackedScanStage::RangeFilter, 2),
-                (PackedScanStage::LoadSnapshot, 2),
-                (PackedScanStage::InitIterator, 2),
-                (PackedScanStage::IterateEmit, 2),
-            ]
-        );
+        assert_eq!(stats.shards, 2);
+        assert_eq!(stats.kv, 3);
+        assert_eq!(stats.kv_bytes(), 17);
+        assert_eq!(stats.sst_candidates, 2);
+        assert_eq!(stats.sst_retained, 2);
+        assert_eq!(stats.sst_candidate_bytes, stats.sst_retained_bytes);
+        assert!(stats.sst_retained_bytes > 0);
+        assert_eq!(stats.object_reads, 2);
+        assert!(stats.object_bytes > 0);
 
         let (mut shard, target_ref, target_key, target_data) = packed_shard(
             3,
@@ -816,18 +741,14 @@ mod tests {
         assert_eq!(tracker.reads.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.max_live.load(Ordering::SeqCst), 1);
         assert_eq!(tracker.live.load(Ordering::SeqCst), 0);
-        assert_eq!(stats.shards_scanned, 1);
-        assert_eq!(stats.rows, 2);
-        assert_eq!(stats.raw_kv_bytes(), 10);
-        assert_eq!(stats.l0_candidates, 2);
-        assert_eq!(stats.l0_retained, 1);
-        assert_eq!(stats.ln_candidates, 1);
-        assert_eq!(stats.ln_retained, 0);
-        assert_eq!(stats.sst_pruned(), 2);
-        assert!(stats.sst_candidate_bytes_hint > stats.sst_retained_bytes_hint);
-        assert_eq!(stats.content_read_attempts, 1);
-        assert_eq!(stats.content_reads, 1);
-        assert_eq!(stats.content_read_failures, 0);
+        assert_eq!(stats.shards, 1);
+        assert_eq!(stats.kv, 2);
+        assert_eq!(stats.kv_bytes(), 10);
+        assert_eq!(stats.sst_candidates, 3);
+        assert_eq!(stats.sst_retained, 1);
+        assert!(stats.sst_candidate_bytes > stats.sst_retained_bytes);
+        assert_eq!(stats.object_reads, 1);
+        assert!(stats.object_bytes > 0);
         assert_eq!(
             rows,
             vec![

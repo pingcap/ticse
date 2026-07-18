@@ -3,7 +3,6 @@
 use std::{
     error::Error,
     io::{self, BufWriter, Write},
-    time::Instant,
 };
 
 use clap::Args;
@@ -11,15 +10,14 @@ use cloud_encryption::{MasterKey, MasterKeyConfig};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
-use native_br::packed_reader::{PackedBackupReader, PackedScanStats};
+use native_br::packed_reader::PackedBackupReader;
 use protobuf::Message;
-use tikv_util::info;
 use url::Url;
 
 #[path = "dumper_observability.rs"]
 mod observability;
 
-use observability::{DumperObservedWriter, DumperRunObservation, emit_dumper_scan_stage};
+use observability::{DumperObservedWriter, DumperPerfContext, DumperPerfStep};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -56,134 +54,55 @@ struct PackedSource {
 /// `(u32_le key_len, u32_le value_len, key, value)` frames. Clean process EOF
 /// terminates the stream.
 pub fn execute_dumper(args: DumperArgs) -> Result<()> {
-    let total_started = Instant::now();
-    let mut observation = DumperRunObservation::new(total_started);
-    let result = execute_dumper_inner(&args, total_started, &mut observation);
-    observation.finish(&args, result.as_ref().err().map(|err| format!("{err:?}")));
+    let mut perf = DumperPerfContext::new();
+    let result = execute_dumper_inner(&args, &mut perf);
+    perf.emit(result.is_ok());
     result
 }
 
-fn execute_dumper_inner(
-    args: &DumperArgs,
-    total_started: Instant,
-    observation: &mut DumperRunObservation,
-) -> Result<()> {
+fn execute_dumper_inner(args: &DumperArgs, perf: &mut DumperPerfContext) -> Result<()> {
     let (start_key, end_key) = decode_range(&args.start_key_hex, &args.end_key_hex)?;
-    observation.range_start = format_log_key(&start_key);
-    observation.range_end = format_log_key(&end_key);
-    observation.set_stage("parse_source");
     let source = parse_source(&args.metadata_url)?;
-    observation.metadata_key.clone_from(&source.metadata_key);
-    info!(
-        "starting packed dumper scan";
-        "metadata_key" => source.metadata_key.clone(),
-        "range_start" => observation.range_start.clone(),
-        "range_end" => observation.range_end.clone(),
-        "legacy_encryption" => args.legacy_encryption,
-    );
 
     let metadata_dfs = new_dfs_from_config(source.config.clone());
-    observation.set_stage("load_manifest");
-    let manifest_load_started = Instant::now();
-    let manifest_result = load_manifest(metadata_dfs.as_ref(), &source.metadata_key);
-    observation.manifest_load_duration = manifest_load_started.elapsed();
-    let (packed, manifest_bytes) = manifest_result?;
-    observation.record_manifest(&packed, manifest_bytes);
+    let (packed, manifest_bytes) = perf.measure(DumperPerfStep::Manifest, || {
+        load_manifest(metadata_dfs.as_ref(), &source.metadata_key)
+    })?;
+    perf.record_manifest(manifest_bytes);
 
-    observation.set_stage("load_legacy_key");
-    let legacy_key_load_started = Instant::now();
-    let legacy_key_result = load_legacy_master_key(metadata_dfs.as_ref(), args.legacy_encryption);
-    observation.legacy_key_load_duration = legacy_key_load_started.elapsed();
-    let legacy_master_key = legacy_key_result?;
+    let legacy_master_key = perf.measure(DumperPerfStep::LegacyKey, || {
+        load_legacy_master_key(metadata_dfs.as_ref(), args.legacy_encryption)
+    })?;
 
     let mut content_config = source.config;
     if !packed.content_bucket.is_empty() {
         content_config.s3_bucket.clone_from(&packed.content_bucket);
     }
     let content_dfs = new_dfs_from_config(content_config);
-    observation.set_stage("init_reader");
-    let reader_init_started = Instant::now();
-    let reader_result = PackedBackupReader::new(&packed, content_dfs, legacy_master_key);
-    observation.reader_init_duration = reader_init_started.elapsed();
-    let reader = reader_result?;
+    let reader = perf.measure(DumperPerfStep::Reader, || {
+        PackedBackupReader::new(&packed, content_dfs, legacy_master_key)
+    })?;
 
     let stdout = io::stdout();
     let mut output = BufWriter::with_capacity(
         256 * 1024,
-        DumperObservedWriter::new(stdout.lock(), total_started),
+        DumperObservedWriter::new(stdout.lock(), perf.started()),
     );
-    observation.set_stage("scan");
-    let scan_started = Instant::now();
-    let mut first_row_produced_latency = None;
-    let mut scan_first_row_latency = None;
-    let mut emitted_rows = 0u64;
-    let mut emitted_key_bytes = 0u64;
-    let mut emitted_value_bytes = 0u64;
-    let mut scan_stage = "";
-    let mut scan_shard_id = 0u64;
-    let mut scan_shard_ver = 0u64;
-    let mut scan_stats = PackedScanStats::default();
-    let scan_result = metadata_dfs
-        .get_runtime()
-        .block_on(reader.scan_range_observed(
+    let scan_result = perf.measure(DumperPerfStep::Scan, || {
+        metadata_dfs.get_runtime().block_on(reader.scan_range(
             &start_key,
             &end_key,
-            &mut scan_stats,
-            |key, value| {
-                write_row(&mut output, key, value)?;
-                if first_row_produced_latency.is_none() {
-                    first_row_produced_latency = Some(total_started.elapsed());
-                    scan_first_row_latency = Some(scan_started.elapsed());
-                }
-                emitted_rows += 1;
-                emitted_key_bytes += key.len() as u64;
-                emitted_value_bytes += value.len() as u64;
-                Ok(())
-            },
-            |stage, shard_id, shard_ver| {
-                scan_stage = stage.as_str();
-                scan_shard_id = shard_id;
-                scan_shard_ver = shard_ver;
-                emit_dumper_scan_stage(stage, shard_id, shard_ver);
-            },
-        ));
-    observation.scan_duration = scan_started.elapsed();
-    observation.first_row_produced_latency = first_row_produced_latency;
-    observation.scan_stage = scan_stage;
-    observation.scan_shard_id = scan_shard_id;
-    observation.scan_shard_ver = scan_shard_ver;
-    observation.record_writer(output.get_ref());
-    observation.scan = scan_stats;
-    if let Err(err) = scan_result {
-        observation.scan.rows = observation.scan.rows.max(emitted_rows);
-        observation.scan.key_bytes = observation.scan.key_bytes.max(emitted_key_bytes);
-        observation.scan.value_bytes = observation.scan.value_bytes.max(emitted_value_bytes);
-        observation.scan.first_row_latency = observation
-            .scan
-            .first_row_latency
-            .or(scan_first_row_latency);
-        return Err(err.into());
-    }
-    observation.scan_completed = true;
-    observation.set_stage("flush_stdout");
-    let flush_started = Instant::now();
-    let flush_result = output.flush();
-    observation.flush_duration = flush_started.elapsed();
-    observation.record_writer(output.get_ref());
-    flush_result?;
-    observation.set_stage("complete");
-    Ok(())
-}
+            |key, value| write_row(&mut output, key, value),
+        ))
+    });
+    perf.record_output(output.get_ref());
+    let scan_stats = scan_result?;
+    perf.record_scan(scan_stats);
 
-fn format_log_key(key: &[u8]) -> String {
-    const MAX_LOG_KEY_BYTES: usize = 32;
-    let prefix_len = key.len().min(MAX_LOG_KEY_BYTES);
-    let prefix = hex::encode(&key[..prefix_len]);
-    if key.len() > MAX_LOG_KEY_BYTES {
-        format!("{prefix}...({} bytes)", key.len())
-    } else {
-        prefix
-    }
+    let flush_result = output.flush();
+    perf.record_output(output.get_ref());
+    flush_result?;
+    Ok(())
 }
 
 fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
