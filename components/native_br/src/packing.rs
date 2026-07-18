@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Display,
+    mem,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -22,11 +23,12 @@ use pd_client::{
     pd_control::{KeyspaceMeta, PdControl},
 };
 use protobuf::Message;
+use regex::Regex;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
 use tempfile::{Builder as TempDirBuilder, TempDir};
-use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
+use tikv_util::{box_err, box_try, config::ReadableSize, error, info, time::Instant, warn};
 use tokio::runtime::RuntimeFlavor;
 use txn_types::TimeStamp;
 use uuid::Uuid;
@@ -49,7 +51,23 @@ use crate::{
 
 const WORKING_PATH_PREFIX: &str = "pack";
 
+const PHASE_SELECT_KEYSPACES: &str = "select_keyspaces";
+const PHASE_BUILD_SHARED_BASELINE: &str = "build_shared_baseline";
+const PHASE_RESET_KEYSPACE: &str = "reset_keyspace";
+const PHASE_RESOLVE_LOCKS: &str = "resolve_locks";
+const PHASE_FLUSH_SHARDS: &str = "flush_shards";
+const PHASE_BUILD_MANIFEST: &str = "build_manifest";
+const PHASE_PUBLISH_MANIFEST: &str = "publish_manifest";
+
 const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
+
+fn elapsed_ms(start: &Instant) -> u64 {
+    start
+        .saturating_elapsed()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     let mut sizes = HashMap::new();
@@ -103,9 +121,12 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
 
+    pack_id: String,
+    backup_name: String,
+    pack_start: Instant,
     cluster_backup: ClusterBackupMeta,
     cluster: BackupCluster,
-    keyspace_meta: KeyspaceMeta,
+    keyspace_metas: Vec<KeyspaceMeta>,
     reporter: Arc<dyn ReportPackBackupStepTrait>,
 
     _temp_dir: Option<TempDir>,
@@ -120,8 +141,58 @@ pub struct PackConfig {
     pub data_dir: Option<PathBuf>,
     pub backup_name: String,
 
+    #[serde(default)]
     pub keyspace_name: String,
+    #[serde(default)]
+    pub keyspace_name_like: Option<String>,
     pub offline: bool,
+}
+
+enum PackKeyspaceSelector {
+    Exact(String),
+    Like { pattern: String, regex: Regex },
+}
+
+impl PackKeyspaceSelector {
+    fn from_config(config: &PackConfig) -> Result<Self> {
+        match (
+            config.keyspace_name.is_empty(),
+            config.keyspace_name_like.as_deref(),
+        ) {
+            (false, None) => Ok(Self::Exact(config.keyspace_name.clone())),
+            (true, Some(pattern)) if !pattern.is_empty() => Ok(Self::Like {
+                pattern: pattern.to_owned(),
+                regex: Regex::new(pattern).map_err(|err| {
+                    Error::Incompatible(format!(
+                        "invalid keyspace-name-like regexp {pattern:?}: {err}"
+                    ))
+                })?,
+            }),
+            (true, Some(_)) => Err(Error::Incompatible(
+                "keyspace-name-like must not be empty".to_owned(),
+            )),
+            (false, Some(_)) => Err(Error::Incompatible(
+                "keyspace-name and keyspace-name-like are mutually exclusive".to_owned(),
+            )),
+            (true, None) => Err(Error::Incompatible(
+                "one of keyspace-name and keyspace-name-like is required".to_owned(),
+            )),
+        }
+    }
+
+    fn matches(&self, keyspace: &KeyspaceMeta) -> bool {
+        match self {
+            Self::Exact(name) => keyspace.name == *name,
+            Self::Like { regex, .. } => regex.is_match(&keyspace.name),
+        }
+    }
+
+    fn description(&self) -> &str {
+        match self {
+            Self::Exact(name) => name,
+            Self::Like { pattern, .. } => pattern,
+        }
+    }
 }
 
 pub struct PackedBackupMeta {
@@ -145,11 +216,27 @@ pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
 
 impl ReportPackBackupStepTrait for NoopReporter {}
 
-pub fn pack_backup_with_cfg(
+/// Packs every keyspace selected by the exact-name or regexp selector.
+pub fn pack_backups_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
     cfg: PackConfig,
-) -> Result<PackedBackupMeta> {
-    info!("Welcome to pack backup."; "cfg" => ?cfg);
+) -> Result<Vec<PackedBackupMeta>> {
+    let pack_id = Uuid::new_v4().to_string();
+    let pack_start = Instant::now();
+    let (selector_type, selector) = match cfg.keyspace_name_like.as_deref() {
+        Some(pattern) => ("regexp", pattern),
+        None => ("exact", cfg.keyspace_name.as_str()),
+    };
+    info!("pack backup started";
+        "pack_id" => pack_id.as_str(),
+        "backup_name" => cfg.backup_name.as_str(),
+        "selector_type" => selector_type,
+        "selector" => selector,
+        "offline" => cfg.offline,
+        "dfs_backend" => cfg.dfs.backend.as_str(),
+        "dfs_bucket" => cfg.dfs.s3_bucket.as_str(),
+        "dfs_prefix" => cfg.dfs.prefix.as_str(),
+    );
     // `ctx.execute` contains `load_tables_by_id` which is blocking.
     // If execute it in the dfs runtime, it may block the whole dfs runtime
     // which finally sticks the whole procedure.
@@ -157,14 +244,34 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
-    ctx.set_reporter(reporter);
+    let mut ctx = match PackContext::create_from_config_with_reporter(
+        &cfg,
+        reporter,
+        pack_id.clone(),
+        pack_start,
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            error!("pack backup finished";
+                "pack_id" => pack_id.as_str(),
+                "backup_name" => cfg.backup_name.as_str(),
+                "status" => "error",
+                "completed_keyspaces" => 0,
+                "total_elapsed_ms" => elapsed_ms(&pack_start),
+                "error" => %err,
+            );
+            return Err(err);
+        }
+    };
 
-    let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
-    Ok(PackedBackupMeta {
-        copyable_path: path,
-        packed_content: content,
-    })
+    let packed = runtime.block_on(ctx.execute_batch(&cfg.backup_name))?;
+    Ok(packed
+        .into_iter()
+        .map(|(copyable_path, packed_content)| PackedBackupMeta {
+            copyable_path,
+            packed_content,
+        })
+        .collect())
 }
 
 pub struct PackEnv {
@@ -189,57 +296,158 @@ pub fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+fn select_keyspaces(
+    selector: &PackKeyspaceSelector,
+    candidates: impl IntoIterator<Item = KeyspaceMeta>,
+) -> Result<Vec<KeyspaceMeta>> {
+    let mut selected = candidates
+        .into_iter()
+        .filter(|keyspace| selector.matches(keyspace))
+        .collect::<Vec<_>>();
+    selected.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
+    selected.dedup_by_key(|keyspace| keyspace.id);
+    if selected.is_empty() {
+        return Err(Error::Incompatible(format!(
+            "no keyspace matches selector {:?}",
+            selector.description()
+        )));
+    }
+    Ok(selected)
+}
+
+async fn list_keyspaces(pd_control: &PdControl) -> Result<Vec<KeyspaceMeta>> {
+    const PAGE_SIZE: usize = 1000;
+
+    let mut keyspaces = Vec::new();
+    let mut next_page_token = None;
+    loop {
+        let page = pd_control
+            .list_keyspaces(Some(PAGE_SIZE), next_page_token.take())
+            .await?;
+        let next = page.next_page_token;
+        keyspaces.extend(page.keyspaces);
+        if next.is_empty() {
+            break;
+        }
+        next_page_token = Some(next);
+    }
+    Ok(keyspaces)
+}
+
 impl PackContext {
     pub fn overlay_fs(&self) -> &OverlaidFs {
         &self.dfs
     }
 
-    fn packed_backup_path(&self, backup_name: &str) -> String {
+    fn packed_backup_path(&self, backup_name: &str, keyspace_meta: &KeyspaceMeta) -> String {
         let now = Utc::now();
         packed_backup_prefixed(
             &self.dfs.base_fs().get_prefix(),
             &format!(
                 "native/{}/{}/{}.packed.meta",
                 backup_name,
-                self.keyspace_meta.name,
+                keyspace_meta.name,
                 now.format(PACKED_META_NAME_FORMAT)
             ),
         )
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
-        let dfs = new_dfs_from_config(config.dfs.clone());
-        let hnd = dfs.get_runtime().handle();
+        Self::create_from_config_with_reporter(
+            config,
+            Arc::new(NoopReporter),
+            Uuid::new_v4().to_string(),
+            Instant::now(),
+        )
+    }
 
-        let (backup_meta, archive_reader) =
-            load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
-        let (pd_client, keyspace_meta) = if config.offline {
-            let pd_client = hnd.block_on(OfflinePd::new(
-                backup_meta.cluster_id,
-                backup_meta.keyspace_meta.clone(),
-            ))?;
-            let keysapce_id = pd_client.keyspace_id(&config.keyspace_name)?;
-            let mut meta = KeyspaceMeta::default();
-            meta.name = config.keyspace_name.clone();
-            meta.id = keysapce_id;
-            (Arc::new(pd_client) as Arc<dyn PdClient>, meta)
-        } else {
-            let pd_client = Arc::new(create_pd_client(&config.security, &config.pd_config))
-                as Arc<dyn PdClient>;
-            let pd_ctl = PdControl::new(config.pd_config.clone(), pd_client.get_security_mgr())?;
-            let keyspace_meta = hnd.block_on(pd_ctl.get_keyspace_by_name(&config.keyspace_name))?;
-            (pd_client, keyspace_meta)
-        };
+    fn create_from_config_with_reporter(
+        config: &PackConfig,
+        reporter: Arc<dyn ReportPackBackupStepTrait>,
+        pack_id: String,
+        pack_start: Instant,
+    ) -> Result<Self> {
+        let phase_start = Instant::now();
+        info!("pack backup phase started";
+            "pack_id" => pack_id.as_str(),
+            "backup_name" => config.backup_name.as_str(),
+            "phase" => PHASE_SELECT_KEYSPACES,
+        );
+        let selection = (|| {
+            let selector = PackKeyspaceSelector::from_config(config)?;
+            let dfs = new_dfs_from_config(config.dfs.clone());
+            let hnd = dfs.get_runtime().handle();
 
-        if !config.offline {
-            let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
-            if enc.enabled {
-                return Err(Error::Incompatible(format!(
-                    "Keyspace {} was encrypted hence cannot be packed for now.",
-                    keyspace_meta.name
-                )));
+            let (backup_meta, archive_reader) =
+                load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
+            let (pd_client, keyspace_metas) = if config.offline {
+                let pd_client = hnd.block_on(OfflinePd::new(
+                    backup_meta.cluster_id,
+                    backup_meta.keyspace_meta.clone(),
+                ))?;
+                let keyspaces = match &selector {
+                    PackKeyspaceSelector::Exact(name) => {
+                        let mut meta = KeyspaceMeta::default();
+                        meta.name = name.clone();
+                        meta.id = pd_client.keyspace_id(name)?;
+                        vec![meta]
+                    }
+                    PackKeyspaceSelector::Like { .. } => {
+                        pd_client.get_all_keyspaces()?.into_values().collect()
+                    }
+                };
+                let keyspace_metas = select_keyspaces(&selector, keyspaces)?;
+                (Arc::new(pd_client) as Arc<dyn PdClient>, keyspace_metas)
+            } else {
+                let pd_client = Arc::new(create_pd_client(&config.security, &config.pd_config))
+                    as Arc<dyn PdClient>;
+                let pd_ctl =
+                    PdControl::new(config.pd_config.clone(), pd_client.get_security_mgr())?;
+                let keyspaces = match &selector {
+                    PackKeyspaceSelector::Exact(name) => {
+                        vec![hnd.block_on(pd_ctl.get_keyspace_by_name(name))?]
+                    }
+                    PackKeyspaceSelector::Like { .. } => hnd.block_on(list_keyspaces(&pd_ctl))?,
+                };
+                let keyspace_metas = select_keyspaces(&selector, keyspaces)?;
+                (pd_client, keyspace_metas)
+            };
+
+            if !config.offline {
+                for keyspace_meta in &keyspace_metas {
+                    let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
+                    if enc.enabled {
+                        return Err(Error::Incompatible(format!(
+                            "Keyspace {} was encrypted hence cannot be packed for now.",
+                            keyspace_meta.name
+                        )));
+                    }
+                }
             }
-        }
+            Result::Ok((dfs, backup_meta, archive_reader, pd_client, keyspace_metas))
+        })();
+        let (dfs, backup_meta, archive_reader, pd_client, keyspace_metas) = match selection {
+            Ok(selected) => selected,
+            Err(err) => {
+                error!("pack backup phase finished";
+                    "pack_id" => pack_id.as_str(),
+                    "backup_name" => config.backup_name.as_str(),
+                    "phase" => PHASE_SELECT_KEYSPACES,
+                    "status" => "error",
+                    "elapsed_ms" => elapsed_ms(&phase_start),
+                    "error" => %err,
+                );
+                return Err(err);
+            }
+        };
+        info!("pack backup phase finished";
+            "pack_id" => pack_id.as_str(),
+            "backup_name" => config.backup_name.as_str(),
+            "phase" => PHASE_SELECT_KEYSPACES,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_total" => keyspace_metas.len(),
+        );
 
         let (work_path, _temp_dir) = match &config.data_dir {
             Some(path) => (path.clone(), None),
@@ -268,9 +476,17 @@ impl PackContext {
             offline: config.offline,
             _temp_dir,
             restore_conf,
-            reporter: Arc::new(NoopReporter),
+            reporter,
         };
-        Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
+        Self::create_from_env_for_keyspaces_with_context(
+            env,
+            backup_meta,
+            archive_reader,
+            keyspace_metas,
+            pack_id,
+            config.backup_name.clone(),
+            pack_start,
+        )
     }
 
     pub fn create_from_env(
@@ -279,20 +495,88 @@ impl PackContext {
         archive_reader: Option<ArchiveReader>,
         keyspace_meta: KeyspaceMeta,
     ) -> Result<Self> {
+        Self::create_from_env_for_keyspaces(env, backup_meta, archive_reader, vec![keyspace_meta])
+    }
+
+    /// Creates one pack context that restores the shared rfengine baseline for
+    /// all selected keyspaces and processes their mutable KV state serially.
+    pub fn create_from_env_for_keyspaces(
+        env: PackEnv,
+        backup_meta: ClusterBackupMeta,
+        archive_reader: Option<ArchiveReader>,
+        keyspace_metas: Vec<KeyspaceMeta>,
+    ) -> Result<Self> {
+        Self::create_from_env_for_keyspaces_with_context(
+            env,
+            backup_meta,
+            archive_reader,
+            keyspace_metas,
+            Uuid::new_v4().to_string(),
+            String::new(),
+            Instant::now(),
+        )
+    }
+
+    fn create_from_env_for_keyspaces_with_context(
+        env: PackEnv,
+        backup_meta: ClusterBackupMeta,
+        archive_reader: Option<ArchiveReader>,
+        mut keyspace_metas: Vec<KeyspaceMeta>,
+        pack_id: String,
+        backup_name: String,
+        pack_start: Instant,
+    ) -> Result<Self> {
+        keyspace_metas.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
+        keyspace_metas.dedup_by_key(|keyspace| keyspace.id);
+        let Some(first_keyspace) = keyspace_metas.first() else {
+            return Err(Error::Incompatible(
+                "batch pack requires at least one keyspace".to_owned(),
+            ));
+        };
         env.reporter
             .report_step(PackBackupStep::CreateAdHocKvEngine);
-        let cluster_id = env.pd_client.get_cluster_id()?;
+        let phase_start = Instant::now();
+        info!("pack backup phase started";
+            "pack_id" => pack_id.as_str(),
+            "backup_name" => backup_name.as_str(),
+            "phase" => PHASE_BUILD_SHARED_BASELINE,
+            "keyspace_total" => keyspace_metas.len(),
+        );
+        let cluster_id = match env.pd_client.get_cluster_id() {
+            Ok(cluster_id) => cluster_id,
+            Err(err) => {
+                error!("pack backup phase finished";
+                    "pack_id" => pack_id.as_str(),
+                    "backup_name" => backup_name.as_str(),
+                    "phase" => PHASE_BUILD_SHARED_BASELINE,
+                    "status" => "error",
+                    "elapsed_ms" => elapsed_ms(&phase_start),
+                    "error" => %err,
+                );
+                return Err(err.into());
+            }
+        };
         if !env.offline && backup_meta.cluster_id != cluster_id {
-            return Err(Error::Incompatible(format!(
+            let err = Error::Incompatible(format!(
                 "cluster ID not match, backup meta: {}, current pd: {}",
                 backup_meta.cluster_id, cluster_id
-            )));
+            ));
+            error!("pack backup phase finished";
+                "pack_id" => pack_id.as_str(),
+                "backup_name" => backup_name.as_str(),
+                "phase" => PHASE_BUILD_SHARED_BASELINE,
+                "status" => "error",
+                "elapsed_ms" => elapsed_ms(&phase_start),
+                "error" => %err,
+            );
+            return Err(err);
         }
 
         let overlay_fs = Arc::new(OverlaidFs::new(
             Arc::clone(&env.dfs),
             Arc::clone(&env.tmpfs),
         ));
+        let rfengine_keyspace_ids = keyspace_metas.iter().map(|keyspace| keyspace.id).collect();
 
         let opt = BackupClusterOptions {
             cluster_meta: backup_meta.clone(),
@@ -304,8 +588,8 @@ impl PackContext {
             restore_conf: env.restore_conf,
             object_cache: None,
             rfengine_cache: None,
-            keyspace_id: keyspace_meta.id,
-            target_keyspace_id: keyspace_meta.id,
+            keyspace_id: first_keyspace.id,
+            target_keyspace_id: first_keyspace.id,
             truncate_ts: backup_meta.backup_ts,
             archiving: false,
             archive_reader,
@@ -314,13 +598,39 @@ impl PackContext {
             offline_packing: env.offline,
             master_key: None,
         };
-        let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
+        let cluster = match maybe_block_in_place(|| {
+            BackupCluster::new_opt_for_keyspaces(opt, rfengine_keyspace_ids)
+        }) {
+            Ok(cluster) => cluster,
+            Err(err) => {
+                error!("pack backup phase finished";
+                    "pack_id" => pack_id.as_str(),
+                    "backup_name" => backup_name.as_str(),
+                    "phase" => PHASE_BUILD_SHARED_BASELINE,
+                    "status" => "error",
+                    "elapsed_ms" => elapsed_ms(&phase_start),
+                    "error" => %err,
+                );
+                return Err(err);
+            }
+        };
+        info!("pack backup phase finished";
+            "pack_id" => pack_id.as_str(),
+            "backup_name" => backup_name.as_str(),
+            "phase" => PHASE_BUILD_SHARED_BASELINE,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_total" => keyspace_metas.len(),
+        );
 
         Ok(Self {
             dfs: overlay_fs,
+            pack_id,
+            backup_name,
+            pack_start,
             cluster_backup: backup_meta,
             cluster,
-            keyspace_meta,
+            keyspace_metas,
             reporter: env.reporter,
             _temp_dir: env._temp_dir,
         })
@@ -330,8 +640,94 @@ impl PackContext {
         self.reporter = reporter;
     }
 
-    async fn create_pack(&mut self) -> Result<PackedBackup> {
+    fn log_keyspace_phase_started(
+        &self,
+        phase: &'static str,
+        keyspace_meta: &KeyspaceMeta,
+        keyspace_index: usize,
+        keyspace_total: usize,
+    ) {
+        info!("pack backup phase started";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => phase,
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+        );
+    }
+
+    fn log_keyspace_phase_failed(
+        &self,
+        phase: &'static str,
+        keyspace_meta: &KeyspaceMeta,
+        keyspace_index: usize,
+        keyspace_total: usize,
+        phase_start: &Instant,
+        err: &Error,
+    ) {
+        error!("pack backup phase finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => phase,
+            "status" => "error",
+            "elapsed_ms" => elapsed_ms(phase_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "error" => %err,
+        );
+    }
+
+    fn log_keyspace_failed(
+        &self,
+        keyspace_meta: &KeyspaceMeta,
+        keyspace_index: usize,
+        keyspace_total: usize,
+        keyspace_start: &Instant,
+        err: &Error,
+    ) {
+        error!("pack backup keyspace finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "status" => "error",
+            "elapsed_ms" => elapsed_ms(keyspace_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "error" => %err,
+        );
+    }
+
+    fn log_pack_failed(&self, completed: usize, total: usize, err: &Error) {
+        error!("pack backup finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "status" => "error",
+            "completed_keyspaces" => completed,
+            "keyspace_total" => total,
+            "total_elapsed_ms" => elapsed_ms(&self.pack_start),
+            "error" => %err,
+        );
+    }
+
+    async fn create_pack(
+        &mut self,
+        keyspace_meta: &KeyspaceMeta,
+        keyspace_index: usize,
+        keyspace_total: usize,
+    ) -> Result<PackedBackup> {
         self.reporter.report_step(PackBackupStep::ResolveLock);
+        let phase_start = Instant::now();
+        self.log_keyspace_phase_started(
+            PHASE_RESOLVE_LOCKS,
+            keyspace_meta,
+            keyspace_index,
+            keyspace_total,
+        );
         let lock_resolver = LockResolver::new(
             self.cluster.tag(),
             self.cluster.get_kvengine(),
@@ -339,27 +735,94 @@ impl PackContext {
             1024,
             self.cluster.get_shard_meta_getter(),
         );
-        let resolved_locks = lock_resolver.resolve_locks().await?;
+        let resolved_locks = match lock_resolver.resolve_locks().await {
+            Ok(resolved_locks) => resolved_locks,
+            Err(err) => {
+                self.log_keyspace_phase_failed(
+                    PHASE_RESOLVE_LOCKS,
+                    keyspace_meta,
+                    keyspace_index,
+                    keyspace_total,
+                    &phase_start,
+                    &err,
+                );
+                return Err(err);
+            }
+        };
+        info!("pack backup phase finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => PHASE_RESOLVE_LOCKS,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "resolved_normal_locks" => resolved_locks.total_normal_locks_cnt,
+            "resolved_txn_files" => resolved_locks.total_lock_txn_files_cnt,
+            "resolved_shards" => resolved_locks.resolved_shards.len(),
+        );
         self.cluster
             .add_shards_need_flush(&resolved_locks.resolved_shards);
 
         self.reporter.report_step(PackBackupStep::FlushShard);
-        self.cluster.flush_shards(Duration::MAX)?;
+        let phase_start = Instant::now();
+        self.log_keyspace_phase_started(
+            PHASE_FLUSH_SHARDS,
+            keyspace_meta,
+            keyspace_index,
+            keyspace_total,
+        );
+        let flushed_shards = match self.cluster.flush_shards(Duration::MAX) {
+            Ok(flushed_shards) => flushed_shards,
+            Err(err) => {
+                self.log_keyspace_phase_failed(
+                    PHASE_FLUSH_SHARDS,
+                    keyspace_meta,
+                    keyspace_index,
+                    keyspace_total,
+                    &phase_start,
+                    &err,
+                );
+                return Err(err);
+            }
+        };
+        info!("pack backup phase finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => PHASE_FLUSH_SHARDS,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "flushed_shards" => flushed_shards,
+        );
 
         self.reporter.report_step(PackBackupStep::CreateMeta);
+        let phase_start = Instant::now();
+        self.log_keyspace_phase_started(
+            PHASE_BUILD_MANIFEST,
+            keyspace_meta,
+            keyspace_index,
+            keyspace_total,
+        );
         let vers = self.cluster.get_kvengine().get_all_shard_id_vers();
+        let shard_count = vers.len();
         let mut packed = PackedBackup::new();
         packed.set_backup_ts(self.cluster_backup.backup_ts);
         packed.set_cluster_id(self.cluster_backup.cluster_id);
         packed.set_safe_ts(self.cluster_backup.safe_ts);
-        packed.set_keyspace_id(self.keyspace_meta.id);
-        packed.set_keyspace_name(self.keyspace_meta.name.clone());
+        packed.set_keyspace_id(keyspace_meta.id);
+        packed.set_keyspace_name(keyspace_meta.name.clone());
         packed.set_keyspace_size({
             let mut size = 0;
             for shard in self.cluster_backup.stores.iter() {
                 size += shard
                     .keyspace_size
-                    .get(&self.keyspace_meta.id)
+                    .get(&keyspace_meta.id)
                     .unwrap_or_default()
                     .size;
             }
@@ -379,7 +842,23 @@ impl PackContext {
             let shard = self.cluster.get_shard(ver.id).unwrap();
             packed.mut_shards().push(shard.meta.to_change_set());
         }
-        packed.set_content_file_refs(self.engine_files().into());
+        let content_file_refs = self.engine_files();
+        let content_file_count = content_file_refs.len();
+        packed.set_content_file_refs(content_file_refs.into());
+        info!("pack backup phase finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => PHASE_BUILD_MANIFEST,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "shards" => shard_count,
+            "content_files" => content_file_count,
+            "engine_size" => packed.engine_size,
+        );
         Ok(packed)
     }
 
@@ -417,27 +896,195 @@ impl PackContext {
         table_files.chain(schema_files).collect()
     }
 
-    /// execute the pack procedure and save the packed backup with the specified
-    /// name.
-    ///
-    /// # Returns
-    ///
-    /// A tuple contains the full path (`<bucket>/<key>`) to the saved backup
-    /// meta and the content of backup meta.
-    pub async fn execute(&mut self, save_to: &str) -> Result<(String, PackedBackup)> {
-        let manifest = self.create_pack().await?;
-        let output_path = self.packed_backup_path(save_to);
+    async fn execute_keyspace(
+        &mut self,
+        save_to: &str,
+        keyspace_meta: &KeyspaceMeta,
+        keyspace_index: usize,
+        keyspace_total: usize,
+    ) -> Result<(String, PackedBackup)> {
+        let manifest = self
+            .create_pack(keyspace_meta, keyspace_index, keyspace_total)
+            .await?;
+        let phase_start = Instant::now();
+        self.log_keyspace_phase_started(
+            PHASE_PUBLISH_MANIFEST,
+            keyspace_meta,
+            keyspace_index,
+            keyspace_total,
+        );
+        let output_path = self.packed_backup_path(save_to, keyspace_meta);
         let json_content = protobuf::Message::write_to_bytes(&manifest).unwrap();
-        self.dfs
+        if let Err(err) = self
+            .dfs
             .base_fs()
             .put_object(
                 output_path.clone(),
                 json_content.into(),
                 output_path.clone(),
             )
-            .await?;
+            .await
+        {
+            let err = Error::DfsError(err);
+            self.log_keyspace_phase_failed(
+                PHASE_PUBLISH_MANIFEST,
+                keyspace_meta,
+                keyspace_index,
+                keyspace_total,
+                &phase_start,
+                &err,
+            );
+            return Err(err);
+        }
         let abs_output_path = format!("{}/{}", self.dfs.base_fs().get_storage_name(), output_path);
+        info!("pack backup phase finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "phase" => PHASE_PUBLISH_MANIFEST,
+            "status" => "success",
+            "elapsed_ms" => elapsed_ms(&phase_start),
+            "keyspace_id" => keyspace_meta.id,
+            "keyspace_name" => keyspace_meta.name.as_str(),
+            "keyspace_index" => keyspace_index,
+            "keyspace_total" => keyspace_total,
+            "output_path" => abs_output_path.as_str(),
+        );
         Ok((abs_output_path, manifest))
+    }
+
+    /// Executes all selected keyspaces serially and saves one independent
+    /// packed-backup manifest per keyspace.
+    pub async fn execute_batch(&mut self, save_to: &str) -> Result<Vec<(String, PackedBackup)>> {
+        let keyspace_metas = mem::take(&mut self.keyspace_metas);
+        if keyspace_metas.is_empty() {
+            let err = Error::Incompatible("pack context has no unprocessed keyspaces".to_owned());
+            self.log_pack_failed(0, 0, &err);
+            return Err(err);
+        }
+
+        if self.backup_name.is_empty() {
+            self.backup_name = save_to.to_owned();
+        }
+        let keyspace_total = keyspace_metas.len();
+        info!("pack backup execution started";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "keyspace_total" => keyspace_total,
+        );
+        let mut packed = Vec::with_capacity(keyspace_total);
+        for (index, keyspace_meta) in keyspace_metas.into_iter().enumerate() {
+            let keyspace_index = index + 1;
+            let keyspace_start = Instant::now();
+            info!("pack backup keyspace started";
+                "pack_id" => self.pack_id.as_str(),
+                "backup_name" => self.backup_name.as_str(),
+                "keyspace_id" => keyspace_meta.id,
+                "keyspace_name" => keyspace_meta.name.as_str(),
+                "keyspace_index" => keyspace_index,
+                "keyspace_total" => keyspace_total,
+                "completed_keyspaces" => packed.len(),
+            );
+            if index > 0 {
+                self.reporter
+                    .report_step(PackBackupStep::CreateAdHocKvEngine);
+                let phase_start = Instant::now();
+                self.log_keyspace_phase_started(
+                    PHASE_RESET_KEYSPACE,
+                    &keyspace_meta,
+                    keyspace_index,
+                    keyspace_total,
+                );
+                let reset_result = maybe_block_in_place(|| {
+                    self.cluster
+                        .reset_keyspace(keyspace_meta.id, keyspace_meta.id)
+                });
+                if let Err(err) = reset_result {
+                    self.log_keyspace_phase_failed(
+                        PHASE_RESET_KEYSPACE,
+                        &keyspace_meta,
+                        keyspace_index,
+                        keyspace_total,
+                        &phase_start,
+                        &err,
+                    );
+                    self.log_keyspace_failed(
+                        &keyspace_meta,
+                        keyspace_index,
+                        keyspace_total,
+                        &keyspace_start,
+                        &err,
+                    );
+                    self.log_pack_failed(packed.len(), keyspace_total, &err);
+                    return Err(err);
+                }
+                info!("pack backup phase finished";
+                    "pack_id" => self.pack_id.as_str(),
+                    "backup_name" => self.backup_name.as_str(),
+                    "phase" => PHASE_RESET_KEYSPACE,
+                    "status" => "success",
+                    "elapsed_ms" => elapsed_ms(&phase_start),
+                    "keyspace_id" => keyspace_meta.id,
+                    "keyspace_name" => keyspace_meta.name.as_str(),
+                    "keyspace_index" => keyspace_index,
+                    "keyspace_total" => keyspace_total,
+                );
+            }
+            let packed_keyspace = match self
+                .execute_keyspace(save_to, &keyspace_meta, keyspace_index, keyspace_total)
+                .await
+            {
+                Ok(packed_keyspace) => packed_keyspace,
+                Err(err) => {
+                    self.log_keyspace_failed(
+                        &keyspace_meta,
+                        keyspace_index,
+                        keyspace_total,
+                        &keyspace_start,
+                        &err,
+                    );
+                    self.log_pack_failed(packed.len(), keyspace_total, &err);
+                    return Err(err);
+                }
+            };
+            info!("pack backup keyspace finished";
+                "pack_id" => self.pack_id.as_str(),
+                "backup_name" => self.backup_name.as_str(),
+                "status" => "success",
+                "elapsed_ms" => elapsed_ms(&keyspace_start),
+                "keyspace_id" => keyspace_meta.id,
+                "keyspace_name" => keyspace_meta.name.as_str(),
+                "keyspace_index" => keyspace_index,
+                "keyspace_total" => keyspace_total,
+                "completed_keyspaces" => packed.len() + 1,
+                "output_path" => packed_keyspace.0.as_str(),
+            );
+            packed.push(packed_keyspace);
+        }
+        info!("pack backup finished";
+            "pack_id" => self.pack_id.as_str(),
+            "backup_name" => self.backup_name.as_str(),
+            "status" => "success",
+            "completed_keyspaces" => packed.len(),
+            "keyspace_total" => keyspace_total,
+            "total_elapsed_ms" => elapsed_ms(&self.pack_start),
+        );
+        Ok(packed)
+    }
+
+    /// Executes a context created for exactly one keyspace.
+    ///
+    /// # Returns
+    ///
+    /// A tuple contains the full path (`<bucket>/<key>`) to the saved backup
+    /// meta and the content of backup meta.
+    pub async fn execute(&mut self, save_to: &str) -> Result<(String, PackedBackup)> {
+        if self.keyspace_metas.len() != 1 {
+            return Err(Error::Incompatible(format!(
+                "single-keyspace execute selected {} keyspaces",
+                self.keyspace_metas.len()
+            )));
+        }
+        Ok(self.execute_batch(save_to).await?.pop().unwrap())
     }
 }
 
@@ -1038,6 +1685,80 @@ impl UnpackRun {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyspace(id: u32, name: &str) -> KeyspaceMeta {
+        KeyspaceMeta {
+            id,
+            name: name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_pack_keyspace_selector_validation_and_matching() {
+        let candidates = vec![
+            keyspace(20, "tenant-20"),
+            keyspace(7, "system"),
+            keyspace(3, "tenant-03"),
+        ];
+
+        let mut config = PackConfig {
+            keyspace_name: "tenant-20".to_owned(),
+            ..Default::default()
+        };
+        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+        let exact = select_keyspaces(&selector, candidates.clone()).unwrap();
+        assert_eq!(
+            exact
+                .iter()
+                .map(|keyspace| (keyspace.id, keyspace.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(20, "tenant-20")]
+        );
+
+        config.keyspace_name.clear();
+        config.keyspace_name_like = Some(r"^tenant-\d+$".to_owned());
+        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+        let matched = select_keyspaces(&selector, candidates.clone()).unwrap();
+        assert_eq!(
+            matched
+                .iter()
+                .map(|keyspace| (keyspace.id, keyspace.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(3, "tenant-03"), (20, "tenant-20")]
+        );
+
+        let invalid = [
+            ("", None, "one of keyspace-name"),
+            ("tenant-03", Some("tenant"), "mutually exclusive"),
+            ("", Some(""), "must not be empty"),
+            ("", Some("["), "invalid keyspace-name-like"),
+        ];
+        for (name, name_like, expected) in invalid {
+            let config = PackConfig {
+                keyspace_name: name.to_owned(),
+                keyspace_name_like: name_like.map(str::to_owned),
+                ..Default::default()
+            };
+            let err = PackKeyspaceSelector::from_config(&config)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(expected), "{err:?}");
+        }
+
+        config.keyspace_name_like = Some("missing".to_owned());
+        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+        let err = select_keyspaces(&selector, candidates)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no keyspace matches selector"), "{err:?}");
     }
 }
 

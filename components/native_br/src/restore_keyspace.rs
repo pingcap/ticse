@@ -912,28 +912,75 @@ impl BackupCluster {
         object_cache: Option<ObjectCache>,
         rfengine_cache: Option<RfEngineCache>,
     ) -> Result<BackupCluster> {
-        Self::new_opt(BackupClusterOptions {
-            cluster_meta: cluster_meta.clone(),
+        Self::new_for_keyspaces(
+            cluster_meta,
             path,
             pd_client,
-            pd_control: None,
             dfs,
             restore_conf,
-            object_cache,
-            rfengine_cache,
             keyspace_id,
+            vec![keyspace_id],
             target_keyspace_id,
             truncate_ts,
             archiving,
             archive_reader,
             load_all_tables,
-            override_dfs: None,
-            offline_packing: false,
-            master_key: None,
-        })
+            object_cache,
+            rfengine_cache,
+        )
+    }
+
+    /// Creates a cluster whose rfengine baseline retains every supplied
+    /// keyspace while `keyspace_id` is the initially active keyspace.
+    pub fn new_for_keyspaces(
+        cluster_meta: &ClusterBackupMeta,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        keyspace_id: u32,
+        rfengine_keyspace_ids: Vec<u32>,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        archiving: bool,
+        archive_reader: Option<ArchiveReader>,
+        load_all_tables: bool,
+        object_cache: Option<ObjectCache>,
+        rfengine_cache: Option<RfEngineCache>,
+    ) -> Result<BackupCluster> {
+        Self::new_opt_for_keyspaces(
+            BackupClusterOptions {
+                cluster_meta: cluster_meta.clone(),
+                path,
+                pd_client,
+                pd_control: None,
+                dfs,
+                restore_conf,
+                object_cache,
+                rfengine_cache,
+                keyspace_id,
+                target_keyspace_id,
+                truncate_ts,
+                archiving,
+                archive_reader,
+                load_all_tables,
+                override_dfs: None,
+                offline_packing: false,
+                master_key: None,
+            },
+            rfengine_keyspace_ids,
+        )
     }
 
     pub fn new_opt(options: BackupClusterOptions) -> Result<BackupCluster> {
+        let keyspace_id = options.keyspace_id;
+        Self::new_opt_for_keyspaces(options, vec![keyspace_id])
+    }
+
+    pub(crate) fn new_opt_for_keyspaces(
+        options: BackupClusterOptions,
+        mut rfengine_keyspace_ids: Vec<u32>,
+    ) -> Result<BackupCluster> {
         let BackupClusterOptions {
             cluster_meta,
             path,
@@ -953,6 +1000,16 @@ impl BackupCluster {
             offline_packing,
             master_key: injected_master_key,
         } = options;
+
+        rfengine_keyspace_ids.sort_unstable();
+        rfengine_keyspace_ids.dedup();
+        if rfengine_keyspace_ids.is_empty() || !rfengine_keyspace_ids.contains(&keyspace_id) {
+            return Err(box_err!(
+                "rfengine keyspaces {:?} do not contain active keyspace {}",
+                rfengine_keyspace_ids,
+                keyspace_id
+            ));
+        }
 
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
@@ -1049,12 +1106,13 @@ impl BackupCluster {
             let store_id = store.get_store_id();
             if !archiving
                 && !store.keyspace_size.is_empty()
-                && !store.keyspace_size.contains_key(&keyspace_id)
+                && !rfengine_keyspace_ids
+                    .iter()
+                    .any(|keyspace_id| store.keyspace_size.contains_key(keyspace_id))
             {
                 info!(
-                    "Keyspace {} skip store {} which has no data",
-                    cluster.tag(),
-                    store_id
+                    "Keyspaces {:?} skip store {} which has no data",
+                    rfengine_keyspace_ids, store_id
                 );
                 continue;
             }
@@ -1075,11 +1133,12 @@ impl BackupCluster {
             let restore_conf_cp = restore_conf.clone();
             let object_cache = object_cache.clone();
             let rfengine_cache = rfengine_cache.clone();
+            let rfengine_keyspace_ids = rfengine_keyspace_ids.clone();
             std::thread::spawn(move || {
-                let res = BackupCluster::setup_raft_engine(
+                let res = BackupCluster::setup_raft_engine_for_keyspaces(
                     &tag,
                     store_id,
-                    keyspace_id,
+                    rfengine_keyspace_ids,
                     &cluster_backup_meta,
                     &store_config,
                     pd_client,
@@ -1356,6 +1415,40 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
         archiving: bool,
+        archive_store_meta: Option<(String, StoreMeta)>,
+        restore_conf: &RestoreConfig,
+        object_cache: Option<ObjectCache>,
+        rfengine_cache: Option<RfEngineCache>,
+        truncate_ts: u64,
+        offline_packing: bool,
+    ) -> Result<RfEngine> {
+        Self::setup_raft_engine_for_keyspaces(
+            tag,
+            store_id,
+            vec![keyspace_id],
+            cluster_backup,
+            conf,
+            pd_client,
+            dfs,
+            archiving,
+            archive_store_meta,
+            restore_conf,
+            object_cache,
+            rfengine_cache,
+            truncate_ts,
+            offline_packing,
+        )
+    }
+
+    fn setup_raft_engine_for_keyspaces(
+        tag: &str,
+        store_id: u64,
+        keyspace_ids: Vec<u32>,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
@@ -1363,10 +1456,14 @@ impl BackupCluster {
         truncate_ts: u64,
         offline_packing: bool,
     ) -> Result<RfEngine> {
-        if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
+        if let ([keyspace_id], Some(cache), None) = (
+            keyspace_ids.as_slice(),
+            &rfengine_cache,
+            &archive_store_meta,
+        ) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
             if let Some(cached_engine) =
-                cache.get_for_keyspace(store_id, keyspace_id, truncate_ts, raft_db_path)
+                cache.get_for_keyspace(store_id, *keyspace_id, truncate_ts, raft_db_path)
             {
                 info!(
                     "Keyspace {} use cached raft engine for store {}",
@@ -1383,7 +1480,7 @@ impl BackupCluster {
         Self::setup_raft_engine_for_lightweight(
             tag,
             store_id,
-            vec![keyspace_id],
+            keyspace_ids,
             cluster_backup,
             conf,
             pd_client,

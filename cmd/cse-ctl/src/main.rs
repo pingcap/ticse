@@ -320,7 +320,7 @@ fn execute_show(args: ShowArgs) {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{Parser, error::ErrorKind};
 
     use super::{Cli, Commands};
 
@@ -384,5 +384,70 @@ mod tests {
         assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
         assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
         assert!(matches!(cli.command, Commands::Encryption(_)));
+    }
+
+    #[test]
+    fn test_pack_backup_keyspace_selector_args() {
+        let cases = [
+            (
+                vec![
+                    "cse-ctl",
+                    "pack-backup",
+                    "--backup-name",
+                    "backup.meta",
+                    "--keyspace-name",
+                    "tenant-1",
+                ],
+                Some("tenant-1"),
+                None,
+            ),
+            (
+                vec![
+                    "cse-ctl",
+                    "pack-backup",
+                    "--backup-name",
+                    "backup.meta",
+                    "--keyspace-name-like",
+                    "^tenant-[0-9]+$",
+                ],
+                None,
+                Some("^tenant-[0-9]+$"),
+            ),
+            (
+                vec![
+                    "cse-ctl",
+                    "pack-backup",
+                    "--backup-name",
+                    "backup.meta",
+                    "--config",
+                    "pack.toml",
+                ],
+                None,
+                None,
+            ),
+        ];
+
+        for (argv, expected_name, expected_like) in cases {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Commands::PackBackup(args) = cli.command else {
+                panic!("expected pack-backup command");
+            };
+            assert_eq!(args.keyspace_name.as_deref(), expected_name);
+            assert_eq!(args.keyspace_name_like.as_deref(), expected_like);
+        }
+
+        let err = Cli::try_parse_from([
+            "cse-ctl",
+            "pack-backup",
+            "--backup-name",
+            "backup.meta",
+            "--keyspace-name",
+            "tenant-1",
+            "--keyspace-name-like",
+            "^tenant-",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 }

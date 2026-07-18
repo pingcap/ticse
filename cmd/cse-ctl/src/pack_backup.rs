@@ -1,13 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
-use native_br::packing::{self, PackBackupStep, PackConfig, ReportPackBackupStepTrait};
-use tikv_util::{crit, info, time::Instant};
+use native_br::packing::{self, NoopReporter, PackConfig};
+use tikv_util::{crit, info};
 
 #[derive(Args)]
 /// Arguments for the pack backup command
@@ -21,8 +18,12 @@ pub struct PackBackupArgs {
     pub backup_name: String,
 
     /// The name of the keyspace
-    #[clap(long)]
-    pub keyspace_name: String,
+    #[clap(long, conflicts_with = "keyspace-name-like")]
+    pub keyspace_name: Option<String>,
+
+    /// A regular expression selecting keyspace names
+    #[clap(long, conflicts_with = "keyspace-name")]
+    pub keyspace_name_like: Option<String>,
 
     /// Use offline PD mode, which is unsafe but allows packing backups
     /// without connecting to a PD instance. When this were set,
@@ -60,37 +61,33 @@ impl PackBackupArgs {
                 self.offline, self.pd
             ));
         }
+        if self.keyspace_name.is_some() && self.keyspace_name_like.is_some() {
+            return Err(
+                "you specified both `--keyspace-name` and `--keyspace-name-like`; remove one"
+                    .to_owned(),
+            );
+        }
 
         Ok(())
     }
 }
 
-pub struct CliReportPackBackupStep {
-    last_step_start_time: Mutex<Instant>,
-}
-
-impl ReportPackBackupStepTrait for CliReportPackBackupStep {
-    fn report_step(&self, step: PackBackupStep) {
-        let mut last_step_time = self.last_step_start_time.lock().unwrap();
-        let elapsed = last_step_time.saturating_elapsed();
-        *last_step_time = Instant::now();
-        info!("Starting a new step."; "step" => ?step, "last_step_takes" => ?elapsed);
-    }
-}
-
-impl Default for CliReportPackBackupStep {
-    fn default() -> Self {
-        Self {
-            last_step_start_time: Mutex::new(Instant::now()),
+fn apply_keyspace_selector_override(
+    config: &mut PackConfig,
+    keyspace_name: Option<String>,
+    keyspace_name_like: Option<String>,
+) {
+    match (keyspace_name, keyspace_name_like) {
+        (Some(keyspace_name), None) => {
+            config.keyspace_name = keyspace_name;
+            config.keyspace_name_like = None;
         }
-    }
-}
-
-impl Drop for CliReportPackBackupStep {
-    fn drop(&mut self) {
-        let last_step_time = self.last_step_start_time.get_mut().unwrap();
-        let elapsed = last_step_time.saturating_elapsed();
-        info!("Finishing pack backup."; "takes" => ?elapsed);
+        (None, Some(keyspace_name_like)) => {
+            config.keyspace_name.clear();
+            config.keyspace_name_like = Some(keyspace_name_like);
+        }
+        (None, None) => {}
+        (Some(_), Some(_)) => unreachable!("keyspace selectors were verified as exclusive"),
     }
 }
 
@@ -107,7 +104,7 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
 
     // override from args and ENV
     config.backup_name = args.backup_name.clone();
-    config.keyspace_name = args.keyspace_name;
+    apply_keyspace_selector_override(&mut config, args.keyspace_name, args.keyspace_name_like);
     config.offline = args.offline;
     config.data_dir = args.data_dir;
 
@@ -127,16 +124,61 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
     config.dfs.override_from_env();
     config.security.override_from_env();
 
-    info!("Begin packing backup with config {:?}", config);
-
-    let reporter = Arc::new(CliReportPackBackupStep::default());
-    match packing::pack_backup_with_cfg(reporter, config) {
-        Ok(meta) => {
-            info!("Successfully packed backup: {}", args.backup_name);
-            info!("Copyable path: {}", meta.copyable_path);
+    let reporter = Arc::new(NoopReporter);
+    match packing::pack_backups_with_cfg(reporter, config) {
+        Ok(metas) => {
+            info!(
+                "Successfully packed {} keyspaces from backup: {}",
+                metas.len(),
+                args.backup_name
+            );
+            for meta in metas {
+                info!(
+                    "Packed keyspace {}: {}",
+                    meta.packed_content.get_keyspace_name(),
+                    meta.copyable_path
+                );
+            }
         }
         Err(e) => {
             panic!("Failed to pack backup: {:?}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_keyspace_selector_override() {
+        let cases = [
+            ("config-exact", None, None, None, "config-exact", None),
+            ("", Some("^config-"), None, None, "", Some("^config-")),
+            (
+                "",
+                Some("^config-"),
+                Some("cli-exact"),
+                None,
+                "cli-exact",
+                None,
+            ),
+            ("config-exact", None, None, Some("^cli-"), "", Some("^cli-")),
+        ];
+
+        for (config_name, config_like, cli_name, cli_like, expected_name, expected_like) in cases {
+            let mut config = PackConfig {
+                keyspace_name: config_name.to_owned(),
+                keyspace_name_like: config_like.map(str::to_owned),
+                ..Default::default()
+            };
+            apply_keyspace_selector_override(
+                &mut config,
+                cli_name.map(str::to_owned),
+                cli_like.map(str::to_owned),
+            );
+            assert_eq!(config.keyspace_name, expected_name);
+            assert_eq!(config.keyspace_name_like.as_deref(), expected_like);
         }
     }
 }

@@ -693,6 +693,32 @@ Why use a conservative safe_ts?
 - Using `backup_ts - 8min` (and the recorded safe_ts if larger)
   reduces the risk of replaying data that has been GC'ed.
 
+## Batch pack
+
+Batch pack accepts either one exact keyspace name or a regular expression.
+Both selectors resolve to one ordered keyspace list before execution.
+
+The selected keyspaces share the restored RfEngine baseline:
+- Stores are selected by the union of their keyspace-size metadata.
+- Each store restores snapshot rlogs for all selected keyspaces. WAL replay is
+  not keyspace-filtered, but runs only once for the shared store baseline.
+- Keyspaces are then processed serially with `BackupCluster::reset_keyspace`.
+
+Reset closes and rebuilds KVEngine and all per-keyspace derived state. Lock
+resolution, flush, and manifest creation therefore remain independent for each
+keyspace. Batch execution resets through the same ordered keyspace list used to
+construct the shared RfEngine baseline.
+
+Batch publication is fail-fast and is not atomic across keyspaces. A failure
+stops later items, while manifests uploaded for earlier keyspaces remain valid.
+
+Batch pack emits structured lifecycle logs from the execution layer. One
+`pack_id` correlates selector resolution, shared-baseline construction, every
+keyspace and phase, and the final result. Phase completion logs contain
+`elapsed_ms`; keyspace and final logs contain progress counts and total elapsed
+time. Keep configuration logging field-based because `DFSConfig` contains
+credentials and must not be logged through its `Debug` representation.
+
 ## Throughput limiter and store file cache
 
 Throttling is optional but useful for large restores.

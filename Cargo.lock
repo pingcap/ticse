@@ -6486,6 +6486,7 @@ dependencies = [
  "cloud_server",
  "collections",
  "concurrency_manager",
+ "criterion 0.3.6",
  "dashmap 5.5.3",
  "engine_traits",
  "etcd-client",

@@ -126,13 +126,14 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         security: config.security.clone(),
         ..Default::default()
     };
-    let mut cluster = BackupCluster::new(
+    let mut cluster = BackupCluster::new_for_keyspaces(
         &cluster_backup,
         PathBuf::from(&config.data_dir),
         pd_client,
         dfs.clone(),
         restore_conf,
         keyspace_id,
+        keyspace_ids.clone(),
         keyspace_id,
         cluster_backup.backup_ts,
         false,
