@@ -51,6 +51,10 @@ pub struct PackBackupArgs {
     /// The directory to store temporary data
     #[clap(long)]
     pub data_dir: Option<PathBuf>,
+
+    /// Resume the pack with this ID and skip already published manifests
+    #[clap(long, value_name = "PACK_ID")]
+    pub use_id: Option<String>,
 }
 
 impl PackBackupArgs {
@@ -102,9 +106,10 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
     match packing::pack_backups_with_cfg(reporter, config) {
         Ok(packed) => {
             info!(
-                "Successfully packed {} keyspaces from backup: {}",
+                "Successfully packed {} keyspaces from backup: {}; skipped {} completed keyspaces",
                 packed.keyspaces.len(),
-                args.backup_name
+                args.backup_name,
+                packed.skipped_keyspaces.len()
             );
             info!("Packed batch prefix: {}", packed.batch_prefix);
             for meta in packed.keyspaces {
@@ -137,6 +142,7 @@ fn load_pack_config(args: &PackBackupArgs) -> PackConfig {
     );
     config.offline = args.offline;
     config.data_dir = args.data_dir.clone();
+    config.use_id.clone_from(&args.use_id);
 
     if !args.pd.is_empty() {
         config.pd_config.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
@@ -265,9 +271,14 @@ encryption-context = { tenant = "config-tenant" }
             cert: PathBuf::new(),
             key: PathBuf::new(),
             data_dir: None,
+            use_id: Some("20260718T123045.123456789Z-000000000000002a".to_owned()),
         };
 
         let config = load_pack_config(&args);
+        assert_eq!(
+            config.use_id.as_deref(),
+            Some("20260718T123045.123456789Z-000000000000002a")
+        );
         assert_eq!(config.security.master_key.key_id, "config-key");
         assert_eq!(config.security.master_key.vendor, "test");
         assert_eq!(config.security.master_key.region, "config-region");

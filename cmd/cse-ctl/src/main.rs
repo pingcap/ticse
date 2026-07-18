@@ -400,6 +400,7 @@ mod tests {
                 ],
                 Some("tenant-1"),
                 None,
+                None,
             ),
             (
                 vec![
@@ -412,6 +413,7 @@ mod tests {
                 ],
                 None,
                 Some("^tenant-[0-9]+$"),
+                None,
             ),
             (
                 vec![
@@ -421,19 +423,23 @@ mod tests {
                     "backup.meta",
                     "--config",
                     "pack.toml",
+                    "--use-id",
+                    "20260718T123045.123456789Z-000000000000002a",
                 ],
                 None,
                 None,
+                Some("20260718T123045.123456789Z-000000000000002a"),
             ),
         ];
 
-        for (argv, expected_name, expected_like) in cases {
+        for (argv, expected_name, expected_like, expected_use_id) in cases {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Commands::PackBackup(args) = cli.command else {
                 panic!("expected pack-backup command");
             };
             assert_eq!(args.keyspace_name.as_deref(), expected_name);
             assert_eq!(args.keyspace_name_like.as_deref(), expected_like);
+            assert_eq!(args.use_id.as_deref(), expected_use_id);
         }
 
         let err = Cli::try_parse_from([
