@@ -25,15 +25,31 @@ pub(crate) async fn append_batch_get_results<S: Store + Sync>(
     }
 }
 
+/// Runs the canonical BatchGet loop without async fairness checkpoints.
+pub(crate) fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    _checkpoint_keys: usize,
+) -> Result<Vec<Result<Option<Value>>>> {
+    let mut results = Vec::with_capacity(keys.len());
+    append_batch_get_results(store, keys, statistics, &mut results);
+    Ok(results)
+}
+
 /// Runs the canonical BatchGet loop in chunks and yields between chunks when
 /// the current fair-CPU permit is exhausted.
-pub(crate) async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
+pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
     store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
     checkpoint_keys: usize,
 ) -> Result<Vec<Result<Option<Value>>>> {
-    debug_assert!(checkpoint_keys > 0);
+    let checkpoint_keys = if checkpoint_keys == 0 {
+        keys.len().max(1)
+    } else {
+        checkpoint_keys
+    };
     let mut results = Vec::with_capacity(keys.len());
     let is_sync = store.is_sync();
     for key_chunk in keys.chunks(checkpoint_keys) {
@@ -94,6 +110,7 @@ pub trait Store: Send {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
+        checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>>;
 
     /// Retrieve a scanner over the bounds.
@@ -477,6 +494,7 @@ impl Store for FixtureStore {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
+        _checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Vec<u8>>>>> {
         Ok(keys
             .iter()
@@ -978,7 +996,7 @@ mod benches {
         b.iter(|| {
             let store = test::black_box(&store);
             let mut statistics = Vec::default();
-            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics);
+            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics, None);
             test::black_box(value.unwrap());
         })
     }

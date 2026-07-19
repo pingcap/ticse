@@ -187,6 +187,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
+    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -216,6 +217,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             read_pool: self.read_pool.clone(),
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
+            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -302,6 +304,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
+            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
+                config.batch_get_fairness_checkpoint_keys,
+            )),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -320,6 +325,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
     pub fn get_concurrency_manager(&self) -> ConcurrencyManager {
         self.concurrency_manager.clone()
+    }
+
+    /// Returns the online BatchGet fairness checkpoint setting.
+    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
+        self.batch_get_fairness_checkpoint_keys.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -1001,7 +1011,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let api_version = self.api_version;
         // Capture the online value once so one request keeps a stable
         // checkpoint interval while it is running.
-        let batch_get_checkpoint_keys = self.read_pool.batch_get_checkpoint_keys();
+        let batch_get_checkpoint_keys = self
+            .batch_get_fairness_checkpoint_keys
+            .load(Ordering::Relaxed);
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1060,10 +1072,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         );
                         let mut stats = Statistics::default();
                         let res = snap_store
-                            .batch_get_with_fair_cpu_checkpoints(
+                            .batch_get_async(
                                 &keys,
                                 &mut statistics,
-                                batch_get_checkpoint_keys,
+                                Some(batch_get_checkpoint_keys),
                             )
                             .await;
                         let result = res.map_err(Error::from).map(|v| {
@@ -1158,7 +1170,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             thread_rng().next_u64(),
-            ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
 
         async move {
@@ -2494,7 +2507,7 @@ mod tests {
         iter::Iterator,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             mpsc::{Sender, channel},
         },
         time::Duration,
@@ -2513,17 +2526,16 @@ mod tests {
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
+    use prometheus::IntGauge;
     use tikv_util::{
         config::ReadableSize,
         yatp_pool::{
-            DefaultTicker, FairAdmitOutcome, FairCpuAdmissionMetadata, FairCpuBudgetAction,
-            FairCpuPermit, FairQueueAdmissionController, FairQueueAdmissionResult, TaskMetadata,
-            YatpPoolBuilder, set_task_meta,
+            DefaultTicker, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit,
+            FairQueueAdmissionController, FairQueueAdmissionResult, YatpPoolBuilder,
         },
     };
     use tracker::INVALID_TRACKER_TOKEN;
     use txn_types::{Mutation, PessimisticLock, WriteType};
-    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::{
         mvcc::tests::{must_unlocked, must_written},
@@ -3448,25 +3460,26 @@ mod tests {
                 _ => Key::from_raw(b"a"),
             })
             .collect();
-        let mut statistics = Vec::new();
+        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
+            let mut statistics = Vec::new();
+            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
+                &snap_store,
+                &keys,
+                &mut statistics,
+                checkpoint_keys,
+            ))
+            .unwrap();
 
-        let results = block_on(txn::batch_get_with_fair_cpu_checkpoints(
-            &snap_store,
-            &keys,
-            &mut statistics,
-            CHECKPOINT_KEYS,
-        ))
-        .unwrap();
-
-        assert_eq!(results.len(), keys.len());
-        assert_eq!(statistics.len(), keys.len());
-        for (index, result) in results.iter().enumerate() {
-            let expected = match index % 3 {
-                0 => Some(b"bb".as_slice()),
-                1 => None,
-                _ => Some(b"aa".as_slice()),
-            };
-            assert_eq!(result.as_ref().unwrap().as_deref(), expected);
+            assert_eq!(results.len(), keys.len());
+            assert_eq!(statistics.len(), keys.len());
+            for (index, result) in results.iter().enumerate() {
+                let expected = match index % 3 {
+                    0 => Some(b"bb".as_slice()),
+                    1 => None,
+                    _ => Some(b"aa".as_slice()),
+                };
+                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
+            }
         }
     }
 
@@ -3485,7 +3498,28 @@ mod tests {
         builder
             .name_prefix("batch-get-fair-cpu-test")
             .thread_count(1, 1, 1);
-        let (pool, _) = builder.build_keyspace_fair_pool(Some(controller));
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "batch_get_fair_cpu_test_running_tasks",
+                "BatchGet fair CPU test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "batch_get_fair_cpu_test_running_threads",
+                "BatchGet fair CPU test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
 
         let snap_store = FixtureStore::new(
             vec![(Key::from_raw(b"a"), Ok(b"aa".to_vec()))]
@@ -3494,20 +3528,9 @@ mod tests {
         );
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
-        let mut extras = Extras::new_multilevel(TASK_ID, None);
-        set_task_meta(
-            &mut extras,
-            &TaskMetadata {
-                keyspace_id: KEYSPACE_ID,
-                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
-                    task_type: FairCpuTaskType::KvBatchGet as u8,
-                    deadline: None,
-                }),
-            },
-        );
 
         // Start a batch with one key left after the first checkpoint.
-        pool.spawn(TaskCell::new(
+        let spawned = read_pool.spawn_handle_with_options(
             async move {
                 // Keep the checkpoint delta above the thread CPU timer resolution.
                 {
@@ -3517,7 +3540,7 @@ mod tests {
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = txn::batch_get_with_fair_cpu_checkpoints(
+                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
                     &snap_store,
                     &keys,
                     &mut statistics,
@@ -3526,8 +3549,12 @@ mod tests {
                 .await;
                 result_tx.send((results, statistics)).unwrap();
             },
-            extras,
-        ));
+            CommandPri::Normal,
+            KEYSPACE_ID,
+            TASK_ID,
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
+        );
 
         // Debt must return the task to the fair queue before the remaining key
         // can run. Releasing the controller then requires a second admission.
@@ -3540,6 +3567,7 @@ mod tests {
         ));
 
         state.pending.store(false, Ordering::SeqCst);
+        block_on(spawned).unwrap();
         let (results, statistics) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let results = results.unwrap();
 

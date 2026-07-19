@@ -133,10 +133,16 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
+        checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
-        let mut res_vec = Vec::with_capacity(keys.len());
-        super::store::append_batch_get_results(self, keys, statistics, &mut res_vec).await;
+        let res_vec = super::store::batch_get_with_fair_cpu_checkpoints(
+            self,
+            keys,
+            statistics,
+            checkpoint_keys.unwrap_or(0),
+        )
+        .await?;
         self.trace_batch_get_result(keys, &res_vec);
         Ok(res_vec)
     }
@@ -221,26 +227,6 @@ impl<S: Snapshot> CloudStore<S> {
                 }
             }).collect::<Vec<_>>()
         );
-    }
-
-    /// Runs BatchGet through the canonical CloudStore path with fair-CPU
-    /// checkpoints while preserving the batch-level trace events.
-    pub(crate) async fn batch_get_with_fair_cpu_checkpoints(
-        &self,
-        keys: &[Key],
-        statistics: &mut Vec<Statistics>,
-        checkpoint_keys: usize,
-    ) -> Result<Vec<Result<Option<Value>>>> {
-        self.trace_batch_get_entry(keys);
-        let results = super::store::batch_get_with_fair_cpu_checkpoints(
-            self,
-            keys,
-            statistics,
-            checkpoint_keys,
-        )
-        .await?;
-        self.trace_batch_get_result(keys, &results);
-        Ok(results)
     }
 
     #[maybe_async::both]

@@ -12,10 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use prometheus::IntGauge;
 use resource_control::{CpuThrottleConfig, CpuThrottleManager, ReadLimiter};
-use tikv::{
-    config::FairnessConfig,
-    read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle},
-};
+use tikv::read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle};
 use tikv_util::yatp_pool::{
     DefaultTicker, FairQueueAdmissionController, KeyspaceMetrics, YatpPoolBuilder,
 };
@@ -76,9 +73,6 @@ impl SimulatorReadPool {
             )),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(
                 config.keyspace_fairness.slice_precharge_us,
-            )),
-            batch_get_checkpoint_keys: Arc::new(AtomicUsize::new(
-                FairnessConfig::default().batch_get_checkpoint_keys,
             )),
             keyspace_metrics: Some(keyspace_metrics),
             running_tasks,
