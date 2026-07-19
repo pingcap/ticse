@@ -20,16 +20,47 @@ pub fn multilingual_v1() -> TextAnalyzer {
     MultiLingualTokenizer::new().into()
 }
 
+/// Selects how [`MultiLingualTokenizer`] maps charabia word tokens into Tantivy
+/// tokens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MultiLingualTokenizerMode {
+    /// Public `MULTILINGUAL_V1` analyzer: charabia's default normalization
+    /// (including lossy normalization) is enabled, token text is the
+    /// normalized lemma, and positions are zero-based sequential word
+    /// indexes (0, 1, 2, ...).
+    MultilingualV1,
+    /// Inner tokenizer for `NGRAM_V1` word granularity: lossy normalization is
+    /// disabled, token text is the original input slice at charabia word
+    /// boundaries, and positions are character-base indexes into the field
+    /// (for example `"hello world"` -> 0, 6).
+    NgramWord,
+}
+
 #[derive(Clone)]
 pub struct MultiLingualTokenizer {
     tokenizer: Arc<charabia::Tokenizer<'static>>,
+    mode: MultiLingualTokenizerMode,
 }
 
 impl MultiLingualTokenizer {
     pub fn new() -> Self {
-        let tokenizer = charabia::TokenizerBuilder::default().into_tokenizer();
+        Self::with_mode(MultiLingualTokenizerMode::MultilingualV1)
+    }
+
+    /// Creates the word-boundary tokenizer used before Ngram expansion.
+    /// It emits original input slices at character-base positions.
+    pub(crate) fn new_for_ngram() -> Self {
+        Self::with_mode(MultiLingualTokenizerMode::NgramWord)
+    }
+
+    fn with_mode(mode: MultiLingualTokenizerMode) -> Self {
+        let mut builder = charabia::TokenizerBuilder::default();
+        if mode == MultiLingualTokenizerMode::NgramWord {
+            builder.lossy_normalization(false);
+        }
         Self {
-            tokenizer: Arc::new(tokenizer),
+            tokenizer: Arc::new(builder.into_tokenizer()),
+            mode,
         }
     }
 }
@@ -46,14 +77,21 @@ impl tantivy::tokenizer::Tokenizer for MultiLingualTokenizer {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         let tokens_iter = self.tokenizer.tokenize(text);
         MultiLingualTokenStream {
+            original: text,
             iter: tokens_iter,
+            mode: self.mode,
+            next_position: 0,
             token: tantivy::tokenizer::Token::default(),
         }
     }
 }
 
 pub struct MultiLingualTokenStream<'a> {
+    original: &'a str,
     iter: charabia::normalizer::NormalizedTokenIter<'a, 'a, 'a, 'a>,
+    mode: MultiLingualTokenizerMode,
+    /// Character-base position cursor used by `NgramWord` mode only.
+    next_position: usize,
     token: tantivy::tokenizer::Token,
 }
 
@@ -78,8 +116,20 @@ impl<'a> tantivy::tokenizer::TokenStream for MultiLingualTokenStream<'a> {
 
             self.token.offset_from = raw_token.byte_start;
             self.token.offset_to = raw_token.byte_end;
-            self.token.position = self.token.position.wrapping_add(1);
-            self.token.text = raw_token.lemma.into_owned();
+            match self.mode {
+                MultiLingualTokenizerMode::MultilingualV1 => {
+                    self.token.position = self.token.position.wrapping_add(1);
+                    self.token.text = raw_token.lemma.into_owned();
+                }
+                MultiLingualTokenizerMode::NgramWord => {
+                    let original_word = &self.original[raw_token.byte_start..raw_token.byte_end];
+                    self.token.position = self.next_position;
+                    self.next_position += original_word.chars().count() + 1;
+                    // Disabling lossy normalization does not make charabia's lemma
+                    // byte-identical to the input because non-lossy normalizers still run.
+                    original_word.clone_into(&mut self.token.text);
+                }
+            }
             return true;
         }
     }
@@ -99,8 +149,21 @@ impl<'a> tantivy::tokenizer::TokenStream for MultiLingualTokenStream<'a> {
 
 #[cfg(test)]
 mod tests {
+    use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
+
     use super::*;
     use crate::tokenizer::tests::DebugTokenize;
+
+    fn original_text_tokenizer() -> MultiLingualTokenizer {
+        MultiLingualTokenizer::new_for_ngram()
+    }
+
+    fn tokens(mut tokenizer: MultiLingualTokenizer, text: &str) -> Vec<Token> {
+        let mut stream = tokenizer.token_stream(text);
+        let mut tokens = Vec::new();
+        stream.process(&mut |token| tokens.push(token.clone()));
+        tokens
+    }
 
     #[test]
     fn test_tokenizer() {
@@ -124,6 +187,94 @@ mod tests {
         assert_eq!(
             t.debug_tokenize("ミャンマー大地震 死者2700人超 軍トップ“3000人超に増える”"),
             "みゃんまあ/大/地震/死者/2700/人/超/軍/とっふ\u{309a}/3/0/0/0/人/超/に/増える",
+        );
+    }
+
+    #[test]
+    fn test_default_tokenizer_preserves_zero_based_word_positions() {
+        let tokens = tokens(MultiLingualTokenizer::new(), "The Thé");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("the", 0), ("the", 1)]
+        );
+    }
+
+    #[test]
+    fn test_original_text_uses_character_base_positions() {
+        let tokens = tokens(original_text_tokenizer(), "hello world");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("hello", 0), ("world", 6)]
+        );
+    }
+
+    #[test]
+    fn test_original_text_preserves_case_accents_and_compatibility_characters() {
+        let tokens = tokens(original_text_tokenizer(), "Thé ṩ");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("Thé", 0), ("ṩ", 4)]
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.offset_from, token.offset_to))
+                .collect::<Vec<_>>(),
+            [(0, 4), (5, 8)]
+        );
+    }
+
+    #[test]
+    fn test_character_base_collapses_word_separators() {
+        for text in [
+            "hello world",
+            "hello    world",
+            "hello, world",
+            "hello-world",
+        ] {
+            let tokens = tokens(original_text_tokenizer(), text);
+            assert_eq!(tokens[1].text, "world", "input: {text:?}");
+            assert_eq!(tokens[1].position, 6, "input: {text:?}");
+        }
+    }
+
+    #[test]
+    fn test_character_base_includes_short_words() {
+        let tokens = tokens(original_text_tokenizer(), "a hello");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("a", 0), ("hello", 2)]
+        );
+    }
+
+    #[test]
+    fn test_original_text_preserves_mixed_utf8_offsets() {
+        let tokens = tokens(original_text_tokenizer(), "éclair 世界");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("éclair", 0), ("世界", 7)]
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.offset_from, token.offset_to))
+                .collect::<Vec<_>>(),
+            [(0, 7), (8, 14)]
         );
     }
 }
