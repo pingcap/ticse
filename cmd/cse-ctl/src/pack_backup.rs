@@ -3,8 +3,59 @@
 use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
-use native_br::packing::{self, NoopReporter, PackConfig};
+use native_br::packing::{self, NoopReporter, PackConfig, PackKeyspaceSelectorConfig};
 use tikv_util::{crit, info};
+
+/// Optional CLI overrides for the composite keyspace selector.
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackKeyspaceSelectArgs {
+    /// Regular expression matched against serverless_tenant_id
+    #[clap(long = "keyspace-select.tenant_id_like", value_name = "REGEXP")]
+    pub tenant_id_like: Option<String>,
+
+    /// Regular expression matched against serverless_project_id
+    #[clap(long = "keyspace-select.project_id_like", value_name = "REGEXP")]
+    pub project_id_like: Option<String>,
+
+    /// Regular expression matched against serverless_cluster_id
+    #[clap(long = "keyspace-select.cluster_id_like", value_name = "REGEXP")]
+    pub cluster_id_like: Option<String>,
+
+    /// Regular expression matched against the keyspace name
+    #[clap(long = "keyspace-select.name_like", value_name = "REGEXP")]
+    pub name_like: Option<String>,
+
+    /// Select keyspaces whose ID modulo shard-total equals this number
+    #[clap(long = "keyspace-select.shard-number", value_name = "NUMBER")]
+    pub shard_number: Option<u32>,
+
+    /// Modulus paired with shard-number
+    #[clap(long = "keyspace-select.shard-total", value_name = "TOTAL")]
+    pub shard_total: Option<u32>,
+}
+
+impl PackKeyspaceSelectArgs {
+    fn apply_to(&self, select: &mut PackKeyspaceSelectorConfig) {
+        if let Some(value) = &self.tenant_id_like {
+            select.tenant_id_like = Some(value.clone());
+        }
+        if let Some(value) = &self.project_id_like {
+            select.project_id_like = Some(value.clone());
+        }
+        if let Some(value) = &self.cluster_id_like {
+            select.cluster_id_like = Some(value.clone());
+        }
+        if let Some(value) = &self.name_like {
+            select.name_like = Some(value.clone());
+        }
+        if let Some(value) = self.shard_number {
+            select.shard_number = Some(value);
+        }
+        if let Some(value) = self.shard_total {
+            select.shard_total = Some(value);
+        }
+    }
+}
 
 #[derive(Args)]
 /// Arguments for the pack backup command
@@ -17,13 +68,8 @@ pub struct PackBackupArgs {
     #[clap(long)]
     pub backup_name: String,
 
-    /// The name of the keyspace
-    #[clap(long, conflicts_with = "keyspace-name-like")]
-    pub keyspace_name: Option<String>,
-
-    /// A regular expression selecting keyspace names
-    #[clap(long, conflicts_with = "keyspace-name")]
-    pub keyspace_name_like: Option<String>,
+    #[clap(flatten)]
+    pub keyspace_select: PackKeyspaceSelectArgs,
 
     /// Use offline PD mode, which is unsafe but allows packing backups
     /// without connecting to a PD instance. When this were set,
@@ -65,33 +111,7 @@ impl PackBackupArgs {
                 self.offline, self.pd
             ));
         }
-        if self.keyspace_name.is_some() && self.keyspace_name_like.is_some() {
-            return Err(
-                "you specified both `--keyspace-name` and `--keyspace-name-like`; remove one"
-                    .to_owned(),
-            );
-        }
-
         Ok(())
-    }
-}
-
-fn apply_keyspace_selector_override(
-    config: &mut PackConfig,
-    keyspace_name: Option<String>,
-    keyspace_name_like: Option<String>,
-) {
-    match (keyspace_name, keyspace_name_like) {
-        (Some(keyspace_name), None) => {
-            config.keyspace_name = keyspace_name;
-            config.keyspace_name_like = None;
-        }
-        (None, Some(keyspace_name_like)) => {
-            config.keyspace_name.clear();
-            config.keyspace_name_like = Some(keyspace_name_like);
-        }
-        (None, None) => {}
-        (Some(_), Some(_)) => unreachable!("keyspace selectors were verified as exclusive"),
     }
 }
 
@@ -139,11 +159,7 @@ fn load_pack_config(args: &PackBackupArgs) -> PackConfig {
 
     // override from args and ENV
     config.backup_name = args.backup_name.clone();
-    apply_keyspace_selector_override(
-        &mut config,
-        args.keyspace_name.clone(),
-        args.keyspace_name_like.clone(),
-    );
+    args.keyspace_select.apply_to(&mut config.keyspace_select);
     config.offline = args.offline;
     config.data_dir = args.data_dir.clone();
     config.use_id.clone_from(&args.use_id);
@@ -200,38 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_keyspace_selector_override() {
-        let cases = [
-            ("config-exact", None, None, None, "config-exact", None),
-            ("", Some("^config-"), None, None, "", Some("^config-")),
-            (
-                "",
-                Some("^config-"),
-                Some("cli-exact"),
-                None,
-                "cli-exact",
-                None,
-            ),
-            ("config-exact", None, None, Some("^cli-"), "", Some("^cli-")),
-        ];
-
-        for (config_name, config_like, cli_name, cli_like, expected_name, expected_like) in cases {
-            let mut config = PackConfig {
-                keyspace_name: config_name.to_owned(),
-                keyspace_name_like: config_like.map(str::to_owned),
-                ..Default::default()
-            };
-            apply_keyspace_selector_override(
-                &mut config,
-                cli_name.map(str::to_owned),
-                cli_like.map(str::to_owned),
-            );
-            assert_eq!(config.keyspace_name, expected_name);
-            assert_eq!(config.keyspace_name_like.as_deref(), expected_like);
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
     fn test_load_pack_config_merges_file_and_legacy_master_key_env() {
         const MASTER_KEY_ENV: [&str; 4] = [
@@ -247,6 +231,14 @@ mod tests {
             r#"
 backup_name = "ignored-by-cli"
 offline = false
+
+[keyspace_select]
+tenant_id_like = "^config-tenant$"
+project_id_like = "^config-project$"
+cluster_id_like = "^config-cluster$"
+name_like = "^config-name$"
+shard_number = 1
+shard_total = 8
 
 [pd_config]
 
@@ -267,8 +259,12 @@ encryption-context = { tenant = "config-tenant" }
         let args = PackBackupArgs {
             config: config_file.path().to_owned(),
             backup_name: "backup.meta".to_owned(),
-            keyspace_name: Some("tenant-1".to_owned()),
-            keyspace_name_like: None,
+            keyspace_select: PackKeyspaceSelectArgs {
+                tenant_id_like: Some("^cli-tenant$".to_owned()),
+                name_like: Some("^cli-name$".to_owned()),
+                shard_number: Some(3),
+                ..Default::default()
+            },
             offline: true,
             pd: String::new(),
             cacert: PathBuf::new(),
@@ -282,6 +278,17 @@ encryption-context = { tenant = "config-tenant" }
         assert_eq!(
             config.use_id.as_deref(),
             Some("20260718T123045.123456789Z-000000000000002a")
+        );
+        assert_eq!(
+            config.keyspace_select,
+            PackKeyspaceSelectorConfig {
+                tenant_id_like: Some("^cli-tenant$".to_owned()),
+                project_id_like: Some("^config-project$".to_owned()),
+                cluster_id_like: Some("^config-cluster$".to_owned()),
+                name_like: Some("^cli-name$".to_owned()),
+                shard_number: Some(3),
+                shard_total: Some(8),
+            }
         );
         assert_eq!(config.security.master_key.key_id, "config-key");
         assert_eq!(config.security.master_key.vendor, "test");

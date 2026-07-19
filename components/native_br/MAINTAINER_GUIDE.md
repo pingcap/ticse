@@ -695,16 +695,24 @@ Why use a conservative safe_ts?
 
 ## Batch pack
 
-Batch pack accepts either one exact keyspace name or a regular expression.
-Both selectors resolve to one ordered keyspace list before execution.
+Batch pack uses a composite selector with optional regular expressions for the
+keyspace name and the `serverless_tenant_id`, `serverless_project_id`, and
+`serverless_cluster_id` config values. It can also select one shard with
+`keyspace_id % shard_total == shard_number`. Every configured filter is ANDed,
+at least one filter is required, and the two shard fields must be specified
+together with `0 <= shard_number < shard_total`. Selection resolves to one
+ID-ordered list before execution.
 
 Each config-driven pack gets one lexically sortable ID composed of a fixed-width
 UTC timestamp and a random suffix. All objects created by that pack share the
 prefix `<dfs-prefix>/packed_backup/native/<backup-name>/<pack-id>/`: manifests
-are placed below `meta/`, while newly flushed engine files are placed below
-`new_tables/`. Consumers can list the backup prefix to enumerate packs in
-creation-time order, then list `meta/` to enumerate the independently
-restorable keyspaces in one pack.
+are placed below `meta/` as
+`<serverless-cluster-id-16-digit-lowercase-hex>_<keyspace-name>.meta`, while
+newly flushed engine files are placed below `new_tables/`. The cluster ID is
+parsed from the decimal `serverless_cluster_id` config value; a missing or
+invalid value emits a warning and uses zero. Consumers can list the backup
+prefix to enumerate packs in creation-time order, then list `meta/` to
+enumerate the independently restorable keyspaces in one pack.
 
 `cse-ctl pack-backup --use-id <pack-id>` resumes that batch. Initialization
 lists only the reused batch's `meta/` prefix, follows list pagination, and
@@ -717,10 +725,9 @@ Online selection accepts legacy encrypted keyspaces when the process security
 configuration can resolve their global master key. Metadata/CMEK encryption
 remains rejected on this entry point. Offline selection has no live PD config
 to classify and relies on the same configured master key while loading shards.
-Both exact and regular-expression selectors admit only `ENABLED` keyspaces.
-Offline selection decodes the protobuf values under `keyspaces/meta/`; the
-`keyspaces/id/` entries are used only to resolve an exact name to its ID.
-Backups without the state-bearing metadata have no eligible offline keyspaces.
+All selector forms admit only `ENABLED` keyspaces. Offline selection decodes
+the protobuf values under `keyspaces/meta/`; backups without the state-bearing
+metadata have no eligible offline keyspaces.
 
 The selected keyspaces share the restored RfEngine baseline:
 - Stores are selected by the union of their keyspace-size metadata.

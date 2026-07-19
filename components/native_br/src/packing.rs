@@ -62,6 +62,9 @@ const PHASE_PUBLISH_MANIFEST: &str = "publish_manifest";
 const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
 const PACK_ID_TIME_FORMAT: &str = "%Y%m%dT%H%M%S%.9fZ";
 const ENABLED_KEYSPACE_STATE: &str = "ENABLED";
+const SERVERLESS_TENANT_ID: &str = "serverless_tenant_id";
+const SERVERLESS_PROJECT_ID: &str = "serverless_project_id";
+const SERVERLESS_CLUSTER_ID: &str = "serverless_cluster_id";
 
 fn elapsed_ms(start: &Instant) -> u64 {
     start
@@ -249,10 +252,17 @@ fn packed_meta_prefix(prefix: &str, backup_name: &str, pack_id: &str) -> String 
     format!("{}/meta/", packed_batch_path(prefix, backup_name, pack_id))
 }
 
-fn packed_meta_path(prefix: &str, backup_name: &str, pack_id: &str, keyspace: &str) -> String {
+fn packed_meta_path(
+    prefix: &str,
+    backup_name: &str,
+    pack_id: &str,
+    keyspace: &PackKeyspace,
+) -> String {
     format!(
-        "{}{keyspace}.packed.meta",
-        packed_meta_prefix(prefix, backup_name, pack_id)
+        "{}{:016x}_{}.meta",
+        packed_meta_prefix(prefix, backup_name, pack_id),
+        keyspace.serverless_cluster_id,
+        keyspace.meta.name,
     )
 }
 
@@ -352,7 +362,7 @@ pub struct PackContext {
     log_context: PackLogContext,
     cluster_backup: ClusterBackupMeta,
     cluster: BackupCluster,
-    keyspace_metas: Vec<KeyspaceMeta>,
+    keyspaces: Vec<PackKeyspace>,
     empty_keyspaces: Vec<String>,
     reporter: Arc<dyn ReportPackBackupStepTrait>,
 
@@ -365,6 +375,39 @@ struct PackContextBuild {
     skipped_keyspaces: Vec<String>,
 }
 
+#[derive(Clone)]
+struct PackKeyspace {
+    meta: KeyspaceMeta,
+    serverless_cluster_id: u64,
+}
+
+impl PackKeyspace {
+    fn new(meta: KeyspaceMeta) -> Self {
+        let serverless_cluster_id = match meta.config.get(SERVERLESS_CLUSTER_ID) {
+            Some(value) => value.parse::<u64>().unwrap_or_else(|err| {
+                warn!("invalid serverless cluster ID in keyspace metadata; using zero";
+                    "keyspace_id" => meta.id,
+                    "keyspace_name" => meta.name.as_str(),
+                    "serverless_cluster_id" => value.as_str(),
+                    "error" => %err,
+                );
+                0
+            }),
+            None => {
+                warn!("serverless cluster ID is missing from keyspace metadata; using zero";
+                    "keyspace_id" => meta.id,
+                    "keyspace_name" => meta.name.as_str(),
+                );
+                0
+            }
+        };
+        Self {
+            meta,
+            serverless_cluster_id,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub pd_config: pd_client::Config,
@@ -375,9 +418,7 @@ pub struct PackConfig {
     pub backup_name: String,
 
     #[serde(default)]
-    pub keyspace_name: String,
-    #[serde(default)]
-    pub keyspace_name_like: Option<String>,
+    pub keyspace_select: PackKeyspaceSelectorConfig,
     pub offline: bool,
 
     /// An existing pack ID whose published manifests should be treated as
@@ -386,51 +427,135 @@ pub struct PackConfig {
     pub use_id: Option<String>,
 }
 
-enum PackKeyspaceSelector {
-    Exact(String),
-    Like { pattern: String, regex: Regex },
+/// Composable keyspace filters for batch packing.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PackKeyspaceSelectorConfig {
+    /// Regular expression matched against `serverless_tenant_id`.
+    pub tenant_id_like: Option<String>,
+    /// Regular expression matched against `serverless_project_id`.
+    pub project_id_like: Option<String>,
+    /// Regular expression matched against `serverless_cluster_id`.
+    pub cluster_id_like: Option<String>,
+    /// Regular expression matched against the keyspace name.
+    pub name_like: Option<String>,
+    /// Selected remainder of `keyspace_id % shard_total`.
+    pub shard_number: Option<u32>,
+    /// Modulus used with `shard_number`.
+    pub shard_total: Option<u32>,
+}
+
+impl PackKeyspaceSelectorConfig {
+    /// Selects one exact keyspace name through the regular-expression filter.
+    pub fn for_name(name: &str) -> Self {
+        Self {
+            name_like: Some(format!("^{}$", regex::escape(name))),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PackKeyspaceSelector {
+    tenant_id_like: Option<Regex>,
+    project_id_like: Option<Regex>,
+    cluster_id_like: Option<Regex>,
+    name_like: Option<Regex>,
+    shard: Option<(u32, u32)>,
+    description: String,
 }
 
 impl PackKeyspaceSelector {
     fn from_config(config: &PackConfig) -> Result<Self> {
-        match (
-            config.keyspace_name.is_empty(),
-            config.keyspace_name_like.as_deref(),
-        ) {
-            (false, None) => Ok(Self::Exact(config.keyspace_name.clone())),
-            (true, Some(pattern)) if !pattern.is_empty() => Ok(Self::Like {
-                pattern: pattern.to_owned(),
-                regex: Regex::new(pattern).map_err(|err| {
-                    Error::Incompatible(format!(
-                        "invalid keyspace-name-like regexp {pattern:?}: {err}"
-                    ))
-                })?,
-            }),
-            (true, Some(_)) => Err(Error::Incompatible(
-                "keyspace-name-like must not be empty".to_owned(),
-            )),
-            (false, Some(_)) => Err(Error::Incompatible(
-                "keyspace-name and keyspace-name-like are mutually exclusive".to_owned(),
-            )),
-            (true, None) => Err(Error::Incompatible(
-                "one of keyspace-name and keyspace-name-like is required".to_owned(),
-            )),
+        let select = &config.keyspace_select;
+        let tenant_id_like = compile_selector_regexp("tenant_id_like", &select.tenant_id_like)?;
+        let project_id_like = compile_selector_regexp("project_id_like", &select.project_id_like)?;
+        let cluster_id_like = compile_selector_regexp("cluster_id_like", &select.cluster_id_like)?;
+        let name_like = compile_selector_regexp("name_like", &select.name_like)?;
+        let shard = match (select.shard_number, select.shard_total) {
+            (None, None) => None,
+            (Some(_), Some(total)) if total == 0 => {
+                return Err(Error::Incompatible(format!(
+                    "keyspace-select.shard-total must be greater than zero; got {total}"
+                )));
+            }
+            (Some(number), Some(total)) if number >= total => {
+                return Err(Error::Incompatible(format!(
+                    "keyspace-select.shard-number must be less than shard-total; got {number} >= {total}"
+                )));
+            }
+            (Some(number), Some(total)) => Some((number, total)),
+            _ => {
+                return Err(Error::Incompatible(
+                    "keyspace-select.shard-number and shard-total must be specified together"
+                        .to_owned(),
+                ));
+            }
+        };
+        if tenant_id_like.is_none()
+            && project_id_like.is_none()
+            && cluster_id_like.is_none()
+            && name_like.is_none()
+            && shard.is_none()
+        {
+            return Err(Error::Incompatible(
+                "at least one keyspace-select filter is required".to_owned(),
+            ));
         }
+        Ok(Self {
+            tenant_id_like,
+            project_id_like,
+            cluster_id_like,
+            name_like,
+            shard,
+            description: format!("{:?}", select),
+        })
     }
 
     fn matches(&self, keyspace: &KeyspaceMeta) -> bool {
-        match self {
-            Self::Exact(name) => keyspace.name == *name,
-            Self::Like { regex, .. } => regex.is_match(&keyspace.name),
-        }
+        matches_optional_config(
+            &self.tenant_id_like,
+            keyspace.config.get(SERVERLESS_TENANT_ID),
+        ) && matches_optional_config(
+            &self.project_id_like,
+            keyspace.config.get(SERVERLESS_PROJECT_ID),
+        ) && matches_optional_config(
+            &self.cluster_id_like,
+            keyspace.config.get(SERVERLESS_CLUSTER_ID),
+        ) && self
+            .name_like
+            .as_ref()
+            .is_none_or(|regex| regex.is_match(&keyspace.name))
+            && self
+                .shard
+                .is_none_or(|(number, total)| keyspace.id % total == number)
     }
 
     fn description(&self) -> &str {
-        match self {
-            Self::Exact(name) => name,
-            Self::Like { pattern, .. } => pattern,
-        }
+        &self.description
     }
+}
+
+fn compile_selector_regexp(field: &str, pattern: &Option<String>) -> Result<Option<Regex>> {
+    let Some(pattern) = pattern else {
+        return Ok(None);
+    };
+    if pattern.is_empty() {
+        return Err(Error::Incompatible(format!(
+            "keyspace-select.{field} must not be empty"
+        )));
+    }
+    Regex::new(pattern).map(Some).map_err(|err| {
+        Error::Incompatible(format!(
+            "invalid keyspace-select.{field} regexp {pattern:?}: {err}"
+        ))
+    })
+}
+
+fn matches_optional_config(regex: &Option<Regex>, value: Option<&String>) -> bool {
+    regex
+        .as_ref()
+        .is_none_or(|regex| value.is_some_and(|value| regex.is_match(value)))
 }
 
 pub struct PackedBackupMeta {
@@ -477,13 +602,8 @@ pub fn pack_backups_with_cfg(
 ) -> Result<PackedBackupBatch> {
     let (pack_id, use_checkpoint) = resolve_pack_id(cfg.use_id.as_deref())?;
     let log_context = PackLogContext::new(pack_id, cfg.backup_name.clone(), Instant::now());
-    let (selector_type, selector) = match cfg.keyspace_name_like.as_deref() {
-        Some(pattern) => ("regexp", pattern),
-        None => ("exact", cfg.keyspace_name.as_str()),
-    };
     slog::info!(log_context.logger, "pack backup started";
-        "selector_type" => selector_type,
-        "selector" => selector,
+        "keyspace_select" => ?cfg.keyspace_select,
         "offline" => cfg.offline,
         "dfs_backend" => cfg.dfs.backend.as_str(),
         "dfs_bucket" => cfg.dfs.s3_bucket.as_str(),
@@ -575,7 +695,7 @@ fn select_keyspaces(
     selected.dedup_by_key(|keyspace| keyspace.id);
     if selected.is_empty() {
         return Err(Error::Incompatible(format!(
-            "no keyspace matches selector {:?}",
+            "no keyspace matches selector {}",
             selector.description()
         )));
     }
@@ -625,12 +745,12 @@ impl PackContext {
         &self.dfs
     }
 
-    fn packed_backup_path(&self, backup_name: &str, keyspace_meta: &KeyspaceMeta) -> String {
+    fn packed_backup_path(&self, backup_name: &str, keyspace: &PackKeyspace) -> String {
         packed_meta_path(
             &self.dfs.base_fs().get_prefix(),
             backup_name,
             self.log_context.pack_id(),
-            &keyspace_meta.name,
+            keyspace,
         )
     }
 
@@ -664,19 +784,12 @@ impl PackContext {
 
             let (backup_meta, archive_reader) =
                 load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
-            let (pd_client, mut keyspace_metas) = if config.offline {
+            let (pd_client, keyspace_metas) = if config.offline {
                 let pd_client = hnd.block_on(OfflinePd::new(
                     backup_meta.cluster_id,
                     backup_meta.keyspace_meta.clone(),
                 ))?;
-                let keyspaces = match &selector {
-                    PackKeyspaceSelector::Exact(name) => {
-                        vec![pd_client.get_keyspace_by_name(name)?]
-                    }
-                    PackKeyspaceSelector::Like { .. } => {
-                        pd_client.get_all_keyspaces()?.into_values().collect()
-                    }
-                };
+                let keyspaces = pd_client.get_all_keyspaces()?.into_values();
                 let keyspace_metas = select_keyspaces(&selector, keyspaces)?;
                 (Arc::new(pd_client) as Arc<dyn PdClient>, keyspace_metas)
             } else {
@@ -684,35 +797,34 @@ impl PackContext {
                     as Arc<dyn PdClient>;
                 let pd_ctl =
                     PdControl::new(config.pd_config.clone(), pd_client.get_security_mgr())?;
-                let keyspaces = match &selector {
-                    PackKeyspaceSelector::Exact(name) => {
-                        vec![hnd.block_on(pd_ctl.get_keyspace_by_name(name))?]
-                    }
-                    PackKeyspaceSelector::Like { .. } => hnd.block_on(list_keyspaces(&pd_ctl))?,
-                };
+                let keyspaces = hnd.block_on(list_keyspaces(&pd_ctl))?;
                 let keyspace_metas = select_keyspaces(&selector, keyspaces)?;
                 (pd_client, keyspace_metas)
             };
+            let mut keyspaces = keyspace_metas
+                .into_iter()
+                .map(PackKeyspace::new)
+                .collect::<Vec<_>>();
 
             let dfs_prefix = dfs.get_prefix();
             let mut skipped_keyspaces = Vec::new();
-            keyspace_metas.retain(|keyspace_meta| {
+            keyspaces.retain(|keyspace| {
                 let completed = completed_meta_paths.contains(&packed_meta_path(
                     &dfs_prefix,
                     &config.backup_name,
                     log_context.pack_id(),
-                    &keyspace_meta.name,
+                    keyspace,
                 ));
                 if completed {
-                    skipped_keyspaces.push(keyspace_meta.name.clone());
+                    skipped_keyspaces.push(keyspace.meta.name.clone());
                 }
                 !completed
             });
 
             if !config.offline {
-                for keyspace_meta in &keyspace_metas {
-                    let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
-                    verify_packable_encryption(keyspace_meta, &enc)?;
+                for keyspace in &keyspaces {
+                    let enc = pd_client.get_keyspace_encryption(keyspace.meta.id)?;
+                    verify_packable_encryption(&keyspace.meta, &enc)?;
                 }
             }
             Result::Ok((
@@ -720,11 +832,11 @@ impl PackContext {
                 backup_meta,
                 archive_reader,
                 pd_client,
-                keyspace_metas,
+                keyspaces,
                 skipped_keyspaces,
             ))
         })();
-        let (dfs, backup_meta, archive_reader, pd_client, keyspace_metas, skipped_keyspaces) =
+        let (dfs, backup_meta, archive_reader, pd_client, keyspaces, skipped_keyspaces) =
             match selection {
                 Ok(selected) => selected,
                 Err(err) => {
@@ -735,8 +847,8 @@ impl PackContext {
                 }
             };
         slog::info!(phase_log.finished_logger("success"), "pack backup phase finished";
-            "keyspace_total" => keyspace_metas.len() + skipped_keyspaces.len(),
-            "remaining_keyspaces" => keyspace_metas.len(),
+            "keyspace_total" => keyspaces.len() + skipped_keyspaces.len(),
+            "remaining_keyspaces" => keyspaces.len(),
             "skipped_keyspaces" => skipped_keyspaces.len(),
         );
 
@@ -749,7 +861,7 @@ impl PackContext {
                 log_context.pack_id()
             )
         );
-        if keyspace_metas.is_empty() {
+        if keyspaces.is_empty() {
             return Ok(PackContextBuild {
                 context: None,
                 batch_prefix,
@@ -794,7 +906,7 @@ impl PackContext {
             env,
             backup_meta,
             archive_reader,
-            keyspace_metas,
+            keyspaces,
             log_context.clone(),
         )?;
         Ok(PackContextBuild {
@@ -826,7 +938,7 @@ impl PackContext {
             env,
             backup_meta,
             archive_reader,
-            keyspace_metas,
+            keyspace_metas.into_iter().map(PackKeyspace::new).collect(),
             log_context,
         )
     }
@@ -835,12 +947,17 @@ impl PackContext {
         env: PackEnv,
         backup_meta: ClusterBackupMeta,
         archive_reader: Option<ArchiveReader>,
-        mut keyspace_metas: Vec<KeyspaceMeta>,
+        mut keyspaces: Vec<PackKeyspace>,
         log_context: PackLogContext,
     ) -> Result<Self> {
-        keyspace_metas.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
-        keyspace_metas.dedup_by_key(|keyspace| keyspace.id);
-        let Some(first_keyspace) = keyspace_metas.first() else {
+        keyspaces.sort_by(|a, b| {
+            a.meta
+                .id
+                .cmp(&b.meta.id)
+                .then_with(|| a.meta.name.cmp(&b.meta.name))
+        });
+        keyspaces.dedup_by_key(|keyspace| keyspace.meta.id);
+        let Some(first_keyspace) = keyspaces.first() else {
             return Err(Error::Incompatible(
                 "batch pack requires at least one keyspace".to_owned(),
             ));
@@ -848,7 +965,7 @@ impl PackContext {
         let phase_log = log_context.phase_with(
             PHASE_BUILD_SHARED_BASELINE,
             slog::o!(
-                "keyspace_total" => keyspace_metas.len(),
+                "keyspace_total" => keyspaces.len(),
             ),
         );
         slog::info!(phase_log.logger, "pack backup phase started");
@@ -876,7 +993,7 @@ impl PackContext {
             Arc::clone(&env.dfs),
             Arc::clone(&env.tmpfs),
         ));
-        let rfengine_keyspace_ids = keyspace_metas.iter().map(|keyspace| keyspace.id).collect();
+        let rfengine_keyspace_ids = keyspaces.iter().map(|keyspace| keyspace.meta.id).collect();
 
         let opt = BackupClusterOptions {
             cluster_meta: backup_meta.clone(),
@@ -888,8 +1005,8 @@ impl PackContext {
             restore_conf: env.restore_conf,
             object_cache: None,
             rfengine_cache: None,
-            keyspace_id: first_keyspace.id,
-            target_keyspace_id: first_keyspace.id,
+            keyspace_id: first_keyspace.meta.id,
+            target_keyspace_id: first_keyspace.meta.id,
             truncate_ts: backup_meta.backup_ts,
             archiving: false,
             archive_reader,
@@ -919,7 +1036,7 @@ impl PackContext {
             log_context,
             cluster_backup: backup_meta,
             cluster,
-            keyspace_metas,
+            keyspaces,
             empty_keyspaces: Vec::new(),
             reporter: env.reporter,
             _temp_dir: env._temp_dir,
@@ -1062,13 +1179,13 @@ impl PackContext {
     async fn execute_keyspace(
         &mut self,
         save_to: &str,
-        keyspace_meta: &KeyspaceMeta,
+        keyspace: &PackKeyspace,
         log_context: &KeyspaceLogContext,
     ) -> Result<(String, PackedBackup)> {
-        let manifest = self.create_pack(keyspace_meta, log_context).await?;
+        let manifest = self.create_pack(&keyspace.meta, log_context).await?;
         let phase_log = log_context.phase(PHASE_PUBLISH_MANIFEST);
         slog::info!(phase_log.logger, "pack backup phase started");
-        let output_path = self.packed_backup_path(save_to, keyspace_meta);
+        let output_path = self.packed_backup_path(save_to, keyspace);
         let json_content = protobuf::Message::write_to_bytes(&manifest).unwrap();
         if let Err(err) = self
             .dfs
@@ -1096,8 +1213,8 @@ impl PackContext {
     /// Executes all selected keyspaces serially and saves one independent
     /// packed-backup manifest per keyspace.
     pub async fn execute_batch(&mut self, save_to: &str) -> Result<Vec<(String, PackedBackup)>> {
-        let keyspace_metas = mem::take(&mut self.keyspace_metas);
-        if keyspace_metas.is_empty() {
+        let keyspaces = mem::take(&mut self.keyspaces);
+        if keyspaces.is_empty() {
             let err = Error::Incompatible("pack context has no unprocessed keyspaces".to_owned());
             slog::error!(self.log_context.finished_logger("error"), "pack backup finished";
                 "completed_keyspaces" => 0,
@@ -1110,15 +1227,15 @@ impl PackContext {
         if self.log_context.backup_name().is_empty() {
             self.log_context.set_backup_name(save_to);
         }
-        let keyspace_total = keyspace_metas.len();
+        let keyspace_total = keyspaces.len();
         slog::info!(self.log_context.logger, "pack backup execution started";
             "keyspace_total" => keyspace_total,
         );
         let mut packed = Vec::with_capacity(keyspace_total);
-        for (index, keyspace_meta) in keyspace_metas.into_iter().enumerate() {
+        for (index, keyspace) in keyspaces.into_iter().enumerate() {
             let keyspace_index = index + 1;
             let keyspace_log = self.log_context.keyspace(
-                &keyspace_meta,
+                &keyspace.meta,
                 keyspace_index,
                 keyspace_total,
                 packed.len(),
@@ -1132,7 +1249,7 @@ impl PackContext {
             slog::info!(phase_log.logger, "pack backup phase started");
             let reset_result = maybe_block_in_place(|| {
                 self.cluster
-                    .reset_keyspace(keyspace_meta.id, keyspace_meta.id)
+                    .reset_keyspace(keyspace.meta.id, keyspace.meta.id)
             });
             match reset_result {
                 Ok(()) => {
@@ -1148,7 +1265,7 @@ impl PackContext {
                     slog::warn!(keyspace_log.finished_logger("skipped"), "pack backup keyspace finished";
                         "reason" => "empty_backup",
                     );
-                    self.empty_keyspaces.push(keyspace_meta.name.clone());
+                    self.empty_keyspaces.push(keyspace.meta.name.clone());
                     continue;
                 }
                 Err(err) => {
@@ -1165,7 +1282,7 @@ impl PackContext {
                 }
             }
             let packed_keyspace = match self
-                .execute_keyspace(save_to, &keyspace_meta, &keyspace_log)
+                .execute_keyspace(save_to, &keyspace, &keyspace_log)
                 .await
             {
                 Ok(packed_keyspace) => packed_keyspace,
@@ -1200,13 +1317,13 @@ impl PackContext {
     /// A tuple contains the full path (`<bucket>/<key>`) to the saved backup
     /// meta and the content of backup meta.
     pub async fn execute(&mut self, save_to: &str) -> Result<(String, PackedBackup)> {
-        if self.keyspace_metas.len() != 1 {
+        if self.keyspaces.len() != 1 {
             return Err(Error::Incompatible(format!(
                 "single-keyspace execute selected {} keyspaces",
-                self.keyspace_metas.len()
+                self.keyspaces.len()
             )));
         }
-        let keyspace_id = self.keyspace_metas[0].id;
+        let keyspace_id = self.keyspaces[0].meta.id;
         self.execute_batch(save_to)
             .await?
             .pop()
@@ -1827,6 +1944,16 @@ mod tests {
         }
     }
 
+    fn keyspace_with_config(id: u32, name: &str, config: &[(&str, &str)]) -> KeyspaceMeta {
+        KeyspaceMeta {
+            config: config
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            ..keyspace(id, name)
+        }
+    }
+
     #[test]
     fn test_pack_id_is_sortable_and_safe_for_checkpoint_prefix() {
         let earlier = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:45.123456789Z")
@@ -1848,66 +1975,219 @@ mod tests {
         for invalid in ["", "../pack", "pack/meta", "pack id"] {
             assert!(resolve_pack_id(Some(invalid)).is_err(), "{invalid:?}");
         }
+
+        let meta_paths = [
+            (
+                keyspace_with_config(1, "tenant-1", &[(SERVERLESS_CLUSTER_ID, "4660")]),
+                "root/packed_backup/native/backup/pack/meta/0000000000001234_tenant-1.meta",
+            ),
+            (
+                keyspace(2, "tenant-2"),
+                "root/packed_backup/native/backup/pack/meta/0000000000000000_tenant-2.meta",
+            ),
+            (
+                keyspace_with_config(3, "tenant-3", &[(SERVERLESS_CLUSTER_ID, "invalid")]),
+                "root/packed_backup/native/backup/pack/meta/0000000000000000_tenant-3.meta",
+            ),
+        ];
+        for (keyspace, expected) in meta_paths {
+            assert_eq!(
+                packed_meta_path("root", "backup", "pack", &PackKeyspace::new(keyspace)),
+                expected
+            );
+        }
     }
 
     #[test]
     fn test_pack_keyspace_selector_validation_and_matching() {
         let candidates = vec![
-            keyspace(20, "tenant-20"),
-            keyspace(7, "system"),
-            keyspace(3, "tenant-03"),
+            keyspace_with_config(
+                3,
+                "tenant-03",
+                &[
+                    (SERVERLESS_TENANT_ID, "alpha"),
+                    (SERVERLESS_PROJECT_ID, "project-1"),
+                    (SERVERLESS_CLUSTER_ID, "101"),
+                ],
+            ),
+            keyspace_with_config(
+                4,
+                "tenant-04",
+                &[
+                    (SERVERLESS_TENANT_ID, "alpha"),
+                    (SERVERLESS_PROJECT_ID, "project-2"),
+                    (SERVERLESS_CLUSTER_ID, "101"),
+                ],
+            ),
+            keyspace_with_config(
+                7,
+                "system",
+                &[
+                    (SERVERLESS_TENANT_ID, "beta"),
+                    (SERVERLESS_PROJECT_ID, "project-1"),
+                    (SERVERLESS_CLUSTER_ID, "202"),
+                ],
+            ),
+            keyspace(11, "literal.+"),
             KeyspaceMeta {
                 state: "TOMBSTONE".to_owned(),
-                ..keyspace(9, "tenant-09")
+                ..keyspace_with_config(
+                    15,
+                    "tenant-15",
+                    &[
+                        (SERVERLESS_TENANT_ID, "alpha"),
+                        (SERVERLESS_PROJECT_ID, "project-1"),
+                        (SERVERLESS_CLUSTER_ID, "101"),
+                    ],
+                )
             },
         ];
 
-        let mut config = PackConfig {
-            keyspace_name: "tenant-20".to_owned(),
-            ..Default::default()
-        };
-        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
-        let exact = select_keyspaces(&selector, candidates.clone()).unwrap();
-        assert_eq!(
-            exact
-                .iter()
-                .map(|keyspace| (keyspace.id, keyspace.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(20, "tenant-20")]
-        );
-
-        config.keyspace_name.clear();
-        config.keyspace_name_like = Some(r"^tenant-\d+$".to_owned());
-        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
-        let matched = select_keyspaces(&selector, candidates.clone()).unwrap();
-        assert_eq!(
-            matched
-                .iter()
-                .map(|keyspace| (keyspace.id, keyspace.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(3, "tenant-03"), (20, "tenant-20")]
-        );
+        let cases = [
+            (
+                PackKeyspaceSelectorConfig {
+                    tenant_id_like: Some("^alpha$".to_owned()),
+                    ..Default::default()
+                },
+                vec![3, 4],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    project_id_like: Some("^project-1$".to_owned()),
+                    ..Default::default()
+                },
+                vec![3, 7],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    cluster_id_like: Some("^101$".to_owned()),
+                    ..Default::default()
+                },
+                vec![3, 4],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    name_like: Some(r"^tenant-\d+$".to_owned()),
+                    ..Default::default()
+                },
+                vec![3, 4],
+            ),
+            (PackKeyspaceSelectorConfig::for_name("literal.+"), vec![11]),
+            (
+                PackKeyspaceSelectorConfig {
+                    shard_number: Some(3),
+                    shard_total: Some(4),
+                    ..Default::default()
+                },
+                vec![3, 7, 11],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    tenant_id_like: Some("^alpha$".to_owned()),
+                    project_id_like: Some("^project-1$".to_owned()),
+                    cluster_id_like: Some("^101$".to_owned()),
+                    name_like: Some(r"^tenant-\d+$".to_owned()),
+                    shard_number: Some(3),
+                    shard_total: Some(4),
+                },
+                vec![3],
+            ),
+        ];
+        for (keyspace_select, expected) in cases {
+            let config = PackConfig {
+                keyspace_select,
+                ..Default::default()
+            };
+            let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+            let selected = select_keyspaces(&selector, candidates.clone()).unwrap();
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|keyspace| keyspace.id)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
 
         let invalid = [
-            ("", None, "one of keyspace-name"),
-            ("tenant-03", Some("tenant"), "mutually exclusive"),
-            ("", Some(""), "must not be empty"),
-            ("", Some("["), "invalid keyspace-name-like"),
+            (PackKeyspaceSelectorConfig::default(), "at least one"),
+            (
+                PackKeyspaceSelectorConfig {
+                    tenant_id_like: Some(String::new()),
+                    ..Default::default()
+                },
+                "tenant_id_like must not be empty",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    project_id_like: Some("[".to_owned()),
+                    ..Default::default()
+                },
+                "invalid keyspace-select.project_id_like",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    cluster_id_like: Some(String::new()),
+                    ..Default::default()
+                },
+                "cluster_id_like must not be empty",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    name_like: Some("[".to_owned()),
+                    ..Default::default()
+                },
+                "invalid keyspace-select.name_like",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    shard_number: Some(0),
+                    ..Default::default()
+                },
+                "must be specified together",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    shard_total: Some(1),
+                    ..Default::default()
+                },
+                "must be specified together",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    shard_number: Some(0),
+                    shard_total: Some(0),
+                    ..Default::default()
+                },
+                "must be greater than zero",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    shard_number: Some(3),
+                    shard_total: Some(3),
+                    ..Default::default()
+                },
+                "must be less than shard-total",
+            ),
         ];
-        for (name, name_like, expected) in invalid {
+        for (keyspace_select, expected) in invalid {
             let config = PackConfig {
-                keyspace_name: name.to_owned(),
-                keyspace_name_like: name_like.map(str::to_owned),
+                keyspace_select,
                 ..Default::default()
             };
             let err = PackKeyspaceSelector::from_config(&config)
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .to_string();
             assert!(err.contains(expected), "{err:?}");
         }
 
-        config.keyspace_name_like = Some("missing".to_owned());
+        let config = PackConfig {
+            keyspace_select: PackKeyspaceSelectorConfig {
+                name_like: Some("missing".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let selector = PackKeyspaceSelector::from_config(&config).unwrap();
         let err = select_keyspaces(&selector, candidates)
             .unwrap_err()

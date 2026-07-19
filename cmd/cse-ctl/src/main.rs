@@ -320,9 +320,9 @@ fn execute_show(args: ShowArgs) {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Parser, error::ErrorKind};
+    use clap::Parser;
 
-    use super::{Cli, Commands};
+    use super::{Cli, Commands, pack_backup::PackKeyspaceSelectArgs};
 
     #[test]
     fn test_cli_parses_global_tls_args() {
@@ -388,72 +388,44 @@ mod tests {
 
     #[test]
     fn test_pack_backup_keyspace_selector_args() {
-        let cases = [
-            (
-                vec![
-                    "cse-ctl",
-                    "pack-backup",
-                    "--backup-name",
-                    "backup.meta",
-                    "--keyspace-name",
-                    "tenant-1",
-                ],
-                Some("tenant-1"),
-                None,
-                None,
-            ),
-            (
-                vec![
-                    "cse-ctl",
-                    "pack-backup",
-                    "--backup-name",
-                    "backup.meta",
-                    "--keyspace-name-like",
-                    "^tenant-[0-9]+$",
-                ],
-                None,
-                Some("^tenant-[0-9]+$"),
-                None,
-            ),
-            (
-                vec![
-                    "cse-ctl",
-                    "pack-backup",
-                    "--backup-name",
-                    "backup.meta",
-                    "--config",
-                    "pack.toml",
-                    "--use-id",
-                    "20260718T123045.123456789Z-000000000000002a",
-                ],
-                None,
-                None,
-                Some("20260718T123045.123456789Z-000000000000002a"),
-            ),
-        ];
-
-        for (argv, expected_name, expected_like, expected_use_id) in cases {
-            let cli = Cli::try_parse_from(argv).unwrap();
-            let Commands::PackBackup(args) = cli.command else {
-                panic!("expected pack-backup command");
-            };
-            assert_eq!(args.keyspace_name.as_deref(), expected_name);
-            assert_eq!(args.keyspace_name_like.as_deref(), expected_like);
-            assert_eq!(args.use_id.as_deref(), expected_use_id);
-        }
-
-        let err = Cli::try_parse_from([
+        let cli = Cli::try_parse_from([
             "cse-ctl",
             "pack-backup",
             "--backup-name",
             "backup.meta",
-            "--keyspace-name",
-            "tenant-1",
-            "--keyspace-name-like",
-            "^tenant-",
+            "--keyspace-select.tenant_id_like",
+            "^tenant-[0-9]+$",
+            "--keyspace-select.project_id_like",
+            "^project-[0-9]+$",
+            "--keyspace-select.cluster_id_like",
+            "^cluster-[0-9]+$",
+            "--keyspace-select.name_like",
+            "^keyspace-[0-9]+$",
+            "--keyspace-select.shard-number",
+            "3",
+            "--keyspace-select.shard-total",
+            "16",
+            "--use-id",
+            "20260718T123045.123456789Z-000000000000002a",
         ])
-        .err()
         .unwrap();
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        let Commands::PackBackup(args) = cli.command else {
+            panic!("expected pack-backup command");
+        };
+        assert_eq!(
+            args.keyspace_select,
+            PackKeyspaceSelectArgs {
+                tenant_id_like: Some("^tenant-[0-9]+$".to_owned()),
+                project_id_like: Some("^project-[0-9]+$".to_owned()),
+                cluster_id_like: Some("^cluster-[0-9]+$".to_owned()),
+                name_like: Some("^keyspace-[0-9]+$".to_owned()),
+                shard_number: Some(3),
+                shard_total: Some(16),
+            }
+        );
+        assert_eq!(
+            args.use_id.as_deref(),
+            Some("20260718T123045.123456789Z-000000000000002a")
+        );
     }
 }

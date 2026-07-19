@@ -35,8 +35,8 @@ use native_br::{
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     },
     packing::{
-        CopyPackedRun, MigratePackEnv, NoopReporter, PackConfig, PackContext, PackEnv, UnpackRun,
-        offline_pd::OfflinePd, pack_backups_with_cfg,
+        CopyPackedRun, MigratePackEnv, NoopReporter, PackConfig, PackContext, PackEnv,
+        PackKeyspaceSelectorConfig, UnpackRun, offline_pd::OfflinePd, pack_backups_with_cfg,
     },
     pd_meta::{PdMetaProvider, PdMetaSnapshot},
     restore::RestoreConfig,
@@ -107,21 +107,22 @@ const TEST_CMEK_VENDOR: &str = "test";
 
 struct BatchPackPdMetaProvider {
     cluster_id: u64,
-    keyspaces: Vec<(u32, KeyspaceState)>,
+    keyspaces: Vec<(u32, KeyspaceState, HashMap<String, String>)>,
 }
 
 impl PdMetaProvider for BatchPackPdMetaProvider {
     fn snapshot(&self, _: Duration) -> native_br::Result<PdMetaSnapshot> {
         let mut kvs = HashMap::new();
-        for &(keyspace_id, state) in &self.keyspaces {
+        for (keyspace_id, state, config) in &self.keyspaces {
             kvs.insert(
                 format!("/pd/{}/keyspaces/id/ks{}", self.cluster_id, keyspace_id).into_bytes(),
                 keyspace_id.to_string().into_bytes(),
             );
             let mut meta = ProtoKeyspaceMeta::default();
-            meta.set_id(keyspace_id);
+            meta.set_id(*keyspace_id);
             meta.set_name(format!("ks{keyspace_id}"));
-            meta.set_state(state);
+            meta.set_state(*state);
+            meta.set_config(config.clone());
             kvs.insert(
                 format!("/pd/{}/keyspaces/meta/{:08}", self.cluster_id, keyspace_id).into_bytes(),
                 meta.write_to_bytes().unwrap(),
@@ -129,6 +130,21 @@ impl PdMetaProvider for BatchPackPdMetaProvider {
         }
         Ok(PdMetaSnapshot { revision: 1, kvs })
     }
+}
+
+fn batch_pack_keyspace_config(
+    tenant_id: &str,
+    project_id: &str,
+    cluster_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut config = HashMap::from([
+        ("serverless_tenant_id".to_owned(), tenant_id.to_owned()),
+        ("serverless_project_id".to_owned(), project_id.to_owned()),
+    ]);
+    if let Some(cluster_id) = cluster_id {
+        config.insert("serverless_cluster_id".to_owned(), cluster_id.to_owned());
+    }
+    config
 }
 
 fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
@@ -2921,11 +2937,31 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     let pd_meta_provider = BatchPackPdMetaProvider {
         cluster_id: source_cluster.get_pd_client().get_cluster_id().unwrap(),
         keyspaces: vec![
-            (1, KeyspaceState::Enabled),
-            (EMPTY_KEYSPACE, KeyspaceState::Enabled),
-            (TOMBSTONE_KEYSPACE, KeyspaceState::Tombstone),
-            (4, KeyspaceState::Enabled),
-            (UNSELECTED_KEYSPACE, KeyspaceState::Enabled),
+            (
+                1,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4660")),
+            ),
+            (
+                EMPTY_KEYSPACE,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4661")),
+            ),
+            (
+                TOMBSTONE_KEYSPACE,
+                KeyspaceState::Tombstone,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4662")),
+            ),
+            (
+                4,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", None),
+            ),
+            (
+                UNSELECTED_KEYSPACE,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-b", "project-a", Some("4663")),
+            ),
         ],
     };
     let backup_config = backup::BackupConfig {
@@ -2951,7 +2987,12 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         dfs: dfs.cfg.clone(),
         data_dir: Some(pack_work_dir.path().to_owned()),
         backup_name: backup_name.clone(),
-        keyspace_name_like: Some(r"^ks[1246]$".to_owned()),
+        keyspace_select: PackKeyspaceSelectorConfig {
+            tenant_id_like: Some("^tenant-a$".to_owned()),
+            project_id_like: Some("^project-a$".to_owned()),
+            name_like: Some(r"^ks[12456]$".to_owned()),
+            ..Default::default()
+        },
         offline: true,
         security: security_config.clone(),
         use_id: Some(PACK_ID.to_owned()),
@@ -2975,19 +3016,23 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     );
     assert!(batch_prefix.ends_with('/'));
     let batch_meta_prefix = format!("{batch_prefix}meta/");
-    for (meta, keyspace_id) in packed.iter().zip(SELECTED_KEYSPACES) {
-        assert_eq!(
-            meta.copyable_path,
-            format!("{batch_meta_prefix}ks{keyspace_id}.packed.meta")
-        );
-    }
+    assert_eq!(
+        packed
+            .iter()
+            .map(|meta| meta.copyable_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{batch_meta_prefix}0000000000001234_ks1.meta"),
+            format!("{batch_meta_prefix}0000000000000000_ks4.meta"),
+        ]
+    );
     let storage_prefix = format!("{}/", dfs.cfg.s3_bucket);
     let batch_object_prefix = batch_prefix.strip_prefix(&storage_prefix).unwrap();
     let dfs_prefix = format!("{}/", dfs.cfg.prefix.trim_matches('/'));
     let batch_relative_prefix = batch_object_prefix.strip_prefix(&dfs_prefix).unwrap();
 
     // Remove one real manifest and add a similarly named object outside
-    // `meta/`. Resume must skip ks1, ignore the decoy, and repack only ks2.
+    // `meta/`. Resume must skip ks1, ignore the decoy, and repack only ks4.
     let s3fs = dfs.s3fs();
     let missing_meta_key = packed[1]
         .copyable_path
@@ -2997,7 +3042,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     s3fs.get_runtime()
         .block_on(s3fs.delete_object(missing_meta_key.clone(), missing_meta_key))
         .unwrap();
-    let decoy_key = format!("{batch_object_prefix}new_tables/ks2.packed.meta");
+    let decoy_key = format!("{batch_object_prefix}new_tables/0000000000000000_ks4.meta");
     s3fs.get_runtime()
         .block_on(s3fs.put_object(decoy_key.clone(), Bytes::new(), decoy_key))
         .unwrap();

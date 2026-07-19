@@ -1669,8 +1669,8 @@ pub mod v1x {
         error::Error as NativeBrError,
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
-            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
-            UnpackStep, offline_pd::OfflinePd,
+            PackKeyspaceSelectorConfig, ReportCopyStepTrait, ReportPackBackupStepTrait,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -2248,7 +2248,7 @@ pub mod v1x {
             pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
             pcfg.backup_name = req.backup_name;
-            pcfg.keyspace_name = req.keyspace;
+            pcfg.keyspace_select = PackKeyspaceSelectorConfig::for_name(&req.keyspace);
             pcfg.data_dir = Some(Path::new(&cfg.data_dir).to_owned());
             req.s3_override.apply_as_local_override(&mut pcfg.dfs);
             let reporter = ApiV1xReporter {
