@@ -2850,8 +2850,9 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: TestDfs) {
-    const SELECTED_KEYSPACES: [u32; 2] = [1, 2];
-    const UNSELECTED_KEYSPACE: u32 = 3;
+    const SELECTED_KEYSPACES: [u32; 2] = [1, 4];
+    const EMPTY_KEYSPACE: u32 = 2;
+    const UNSELECTED_KEYSPACE: u32 = 5;
     const PACK_ID: &str = "20260718T123045.123456789Z-000000000000002a";
 
     let runtime_guard = runtime.enter();
@@ -2876,6 +2877,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     for keyspace_id in SELECTED_KEYSPACES
         .iter()
         .copied()
+        .chain(std::iter::once(EMPTY_KEYSPACE))
         .chain(std::iter::once(UNSELECTED_KEYSPACE))
     {
         create_keyspace_meta(&source_cluster, keyspace_id, &runtime);
@@ -2895,8 +2897,8 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     {
         source_client.split_keyspace(keyspace_id);
     }
-    write_batch_keyspace_data(&source_cluster, 1, BASIC_DATA_LEN);
-    write_batch_keyspace_data(&source_cluster, 2, IMPORT_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[0], BASIC_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[1], IMPORT_DATA_LEN);
     write_batch_keyspace_data(&source_cluster, UNSELECTED_KEYSPACE, PRE_BACKUP_DATA_LEN);
     let expected_data = source_client.dump_ref_store();
 
@@ -2905,7 +2907,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     let backup_name = generate_backup_name();
     let pd_meta_provider = BatchPackPdMetaProvider {
         cluster_id: source_cluster.get_pd_client().get_cluster_id().unwrap(),
-        keyspace_ids: vec![1, 2, UNSELECTED_KEYSPACE],
+        keyspace_ids: vec![1, EMPTY_KEYSPACE, 4, UNSELECTED_KEYSPACE],
     };
     let backup_config = backup::BackupConfig {
         dfs: dfs.cfg.clone(),
@@ -2930,7 +2932,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         dfs: dfs.cfg.clone(),
         data_dir: Some(pack_work_dir.path().to_owned()),
         backup_name: backup_name.clone(),
-        keyspace_name_like: Some(r"^ks[12]$".to_owned()),
+        keyspace_name_like: Some(r"^ks[124]$".to_owned()),
         offline: true,
         security: security_config.clone(),
         use_id: Some(PACK_ID.to_owned()),
@@ -2939,6 +2941,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     let packed = pack_backups_with_cfg(Arc::new(NoopReporter), pack_config.clone())
         .expect("batch pack selected keyspaces");
     assert!(packed.skipped_keyspaces.is_empty());
+    assert_eq!(packed.empty_keyspaces, vec!["ks2"]);
     let batch_prefix = packed.batch_prefix;
     let mut packed = packed.keyspaces;
     assert_eq!(
@@ -2949,7 +2952,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
                 meta.packed_content.get_keyspace_name()
             ))
             .collect::<Vec<_>>(),
-        vec![(1, "ks1"), (2, "ks2")]
+        vec![(1, "ks1"), (4, "ks4")]
     );
     assert!(batch_prefix.ends_with('/'));
     let batch_meta_prefix = format!("{batch_prefix}meta/");
@@ -2987,8 +2990,9 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         .expect("resume partially completed batch pack");
     assert_eq!(resumed.batch_prefix, batch_prefix);
     assert_eq!(resumed.skipped_keyspaces, vec!["ks1"]);
+    assert_eq!(resumed.empty_keyspaces, vec!["ks2"]);
     assert_eq!(resumed.keyspaces.len(), 1);
-    assert_eq!(resumed.keyspaces[0].packed_content.get_keyspace_id(), 2);
+    assert_eq!(resumed.keyspaces[0].packed_content.get_keyspace_id(), 4);
     assert_eq!(resumed.keyspaces[0].copyable_path, packed[1].copyable_path);
     packed[1] = resumed.keyspaces.into_iter().next().unwrap();
 
@@ -2996,7 +3000,8 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         .expect("resume fully completed batch pack");
     assert_eq!(completed.batch_prefix, batch_prefix);
     assert!(completed.keyspaces.is_empty());
-    assert_eq!(completed.skipped_keyspaces, vec!["ks1", "ks2"]);
+    assert_eq!(completed.skipped_keyspaces, vec!["ks1", "ks4"]);
+    assert_eq!(completed.empty_keyspaces, vec!["ks2"]);
 
     let batch_objects = Dfs::list_objects(&dfs.s3fs(), "", Some(batch_relative_prefix), None)
         .unwrap()

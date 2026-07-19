@@ -860,6 +860,8 @@ fn resolve_master_key(
 }
 
 impl BackupCluster {
+    /// Activates one keyspace, closing and replacing any active KVEngine.
+    /// This also initializes a baseline-only cluster whose KVEngine is absent.
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
@@ -868,9 +870,10 @@ impl BackupCluster {
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
 
-        let kv_engine = self.kv_engine.take().unwrap();
-        kv_engine.close();
-        drop(kv_engine);
+        if let Some(kv_engine) = self.kv_engine.take() {
+            kv_engine.close();
+            drop(kv_engine);
+        }
 
         if let Some(sender) = self.meta_sender.take() {
             sender.send(StoreMsg::Stop).unwrap();
@@ -978,6 +981,28 @@ impl BackupCluster {
     }
 
     pub(crate) fn new_opt_for_keyspaces(
+        options: BackupClusterOptions,
+        rfengine_keyspace_ids: Vec<u32>,
+    ) -> Result<BackupCluster> {
+        let archiving = options.archiving;
+        let mut cluster = Self::new_baseline_opt_for_keyspaces(options, rfengine_keyspace_ids)?;
+        cluster.load_shards()?;
+        cluster.collect_txn_chunks_in_wal()?;
+
+        if archiving {
+            return Ok(cluster);
+        }
+        cluster.check_all_shard_files()?;
+
+        for store_id in cluster.get_all_stores_id() {
+            cluster.setup_kv_engine(store_id)?;
+        }
+        Ok(cluster)
+    }
+
+    /// Restores the shared RfEngine baseline without activating a keyspace.
+    /// The caller must call `reset_keyspace` before accessing KVEngine state.
+    pub(crate) fn new_baseline_opt_for_keyspaces(
         options: BackupClusterOptions,
         mut rfengine_keyspace_ids: Vec<u32>,
     ) -> Result<BackupCluster> {
@@ -1191,17 +1216,6 @@ impl BackupCluster {
         cluster.raft_engines = raft_engines;
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
-        cluster.load_shards()?;
-        cluster.collect_txn_chunks_in_wal()?;
-
-        if archiving {
-            return Ok(cluster);
-        }
-        cluster.check_all_shard_files()?;
-
-        for store_id in cluster.get_all_stores_id() {
-            cluster.setup_kv_engine(store_id)?;
-        }
         Ok(cluster)
     }
 

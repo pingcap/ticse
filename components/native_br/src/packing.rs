@@ -352,6 +352,7 @@ pub struct PackContext {
     cluster_backup: ClusterBackupMeta,
     cluster: BackupCluster,
     keyspace_metas: Vec<KeyspaceMeta>,
+    empty_keyspaces: Vec<String>,
     reporter: Arc<dyn ReportPackBackupStepTrait>,
 
     _temp_dir: Option<TempDir>,
@@ -445,6 +446,9 @@ pub struct PackedBackupBatch {
     pub keyspaces: Vec<PackedBackupMeta>,
     /// Selected keyspaces skipped because their manifests already existed.
     pub skipped_keyspaces: Vec<String>,
+    /// Selected keyspaces skipped because the backup contained no shard for
+    /// them.
+    pub empty_keyspaces: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -508,27 +512,31 @@ pub fn pack_backups_with_cfg(
         batch_prefix,
         skipped_keyspaces,
     } = build;
-    let keyspaces = match context {
-        Some(mut ctx) => runtime
-            .block_on(ctx.execute_batch(&cfg.backup_name))?
-            .into_iter()
-            .map(|(copyable_path, packed_content)| PackedBackupMeta {
-                copyable_path,
-                packed_content,
-            })
-            .collect(),
+    let (keyspaces, empty_keyspaces) = match context {
+        Some(mut ctx) => {
+            let keyspaces = runtime
+                .block_on(ctx.execute_batch(&cfg.backup_name))?
+                .into_iter()
+                .map(|(copyable_path, packed_content)| PackedBackupMeta {
+                    copyable_path,
+                    packed_content,
+                })
+                .collect();
+            (keyspaces, mem::take(&mut ctx.empty_keyspaces))
+        }
         None => {
             slog::info!(log_context.finished_logger("success"), "pack backup finished";
                 "completed_keyspaces" => 0,
                 "skipped_keyspaces" => skipped_keyspaces.len(),
             );
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
     Ok(PackedBackupBatch {
         batch_prefix,
         keyspaces,
         skipped_keyspaces,
+        empty_keyspaces,
     })
 }
 
@@ -839,8 +847,6 @@ impl PackContext {
                 "batch pack requires at least one keyspace".to_owned(),
             ));
         };
-        env.reporter
-            .report_step(PackBackupStep::CreateAdHocKvEngine);
         let phase_log = log_context.phase_with(
             PHASE_BUILD_SHARED_BASELINE,
             slog::o!(
@@ -895,7 +901,7 @@ impl PackContext {
             master_key: None,
         };
         let cluster = match maybe_block_in_place(|| {
-            BackupCluster::new_opt_for_keyspaces(opt, rfengine_keyspace_ids)
+            BackupCluster::new_baseline_opt_for_keyspaces(opt, rfengine_keyspace_ids)
         }) {
             Ok(cluster) => cluster,
             Err(err) => {
@@ -916,6 +922,7 @@ impl PackContext {
             cluster_backup: backup_meta,
             cluster,
             keyspace_metas,
+            empty_keyspaces: Vec::new(),
             reporter: env.reporter,
             _temp_dir: env._temp_dir,
         })
@@ -1121,16 +1128,32 @@ impl PackContext {
             slog::info!(keyspace_log.logger, "pack backup keyspace started";
                 "completed_keyspaces" => keyspace_log.completed_keyspaces,
             );
-            if index > 0 {
-                self.reporter
-                    .report_step(PackBackupStep::CreateAdHocKvEngine);
-                let phase_log = keyspace_log.phase(PHASE_RESET_KEYSPACE);
-                slog::info!(phase_log.logger, "pack backup phase started");
-                let reset_result = maybe_block_in_place(|| {
-                    self.cluster
-                        .reset_keyspace(keyspace_meta.id, keyspace_meta.id)
-                });
-                if let Err(err) = reset_result {
+            self.reporter
+                .report_step(PackBackupStep::CreateAdHocKvEngine);
+            let phase_log = keyspace_log.phase(PHASE_RESET_KEYSPACE);
+            slog::info!(phase_log.logger, "pack backup phase started");
+            let reset_result = maybe_block_in_place(|| {
+                self.cluster
+                    .reset_keyspace(keyspace_meta.id, keyspace_meta.id)
+            });
+            match reset_result {
+                Ok(()) => {
+                    slog::info!(
+                        phase_log.finished_logger("success"),
+                        "pack backup phase finished"
+                    );
+                }
+                Err(Error::BackupEmptyForKeyspace(_)) => {
+                    slog::warn!(phase_log.finished_logger("skipped"), "pack backup phase finished";
+                        "reason" => "empty_backup",
+                    );
+                    slog::warn!(keyspace_log.finished_logger("skipped"), "pack backup keyspace finished";
+                        "reason" => "empty_backup",
+                    );
+                    self.empty_keyspaces.push(keyspace_meta.name.clone());
+                    continue;
+                }
+                Err(err) => {
                     slog::error!(phase_log.finished_logger("error"), "pack backup phase finished";
                         "error" => %err,
                     );
@@ -1142,10 +1165,6 @@ impl PackContext {
                     );
                     return Err(err);
                 }
-                slog::info!(
-                    phase_log.finished_logger("success"),
-                    "pack backup phase finished"
-                );
             }
             let packed_keyspace = match self
                 .execute_keyspace(save_to, &keyspace_meta, &keyspace_log)
@@ -1170,6 +1189,7 @@ impl PackContext {
         }
         slog::info!(self.log_context.finished_logger("success"), "pack backup finished";
             "completed_keyspaces" => packed.len(),
+            "empty_keyspaces" => self.empty_keyspaces.len(),
             "keyspace_total" => keyspace_total,
         );
         Ok(packed)
@@ -1188,7 +1208,11 @@ impl PackContext {
                 self.keyspace_metas.len()
             )));
         }
-        Ok(self.execute_batch(save_to).await?.pop().unwrap())
+        let keyspace_id = self.keyspace_metas[0].id;
+        self.execute_batch(save_to)
+            .await?
+            .pop()
+            .ok_or(Error::BackupEmptyForKeyspace(keyspace_id))
     }
 }
 

@@ -722,12 +722,19 @@ The selected keyspaces share the restored RfEngine baseline:
 - Stores are selected by the union of their keyspace-size metadata.
 - Each store restores snapshot rlogs for all selected keyspaces. WAL replay is
   not keyspace-filtered, but runs only once for the shared store baseline.
-- Keyspaces are then processed serially with `BackupCluster::reset_keyspace`.
+- Keyspaces, including the first one, are then processed serially with
+  `BackupCluster::reset_keyspace`.
 
 Reset closes and rebuilds KVEngine and all per-keyspace derived state. Lock
 resolution, flush, and manifest creation therefore remain independent for each
 keyspace. Batch execution resets through the same ordered keyspace list used to
 construct the shared RfEngine baseline.
+
+If the restored RfEngine baseline contains no shard for a selected keyspace,
+batch execution records it in `empty_keyspaces` and continues without publishing
+a manifest. Other reset and packing errors remain fail-fast. A baseline-only
+cluster permits the same reset path to handle the first keyspace, later
+keyspaces, and the keyspace following an empty one.
 
 Batch publication is fail-fast and is not atomic across keyspaces. A failure
 stops later items, while manifests uploaded for earlier keyspaces remain valid.

@@ -106,10 +106,11 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
     match packing::pack_backups_with_cfg(reporter, config) {
         Ok(packed) => {
             info!(
-                "Successfully packed {} keyspaces from backup: {}; skipped {} completed keyspaces",
+                "Successfully packed {} keyspaces from backup: {}; skipped {} completed keyspaces and {} empty keyspaces",
                 packed.keyspaces.len(),
                 args.backup_name,
-                packed.skipped_keyspaces.len()
+                packed.skipped_keyspaces.len(),
+                packed.empty_keyspaces.len()
             );
             info!("Packed batch prefix: {}", packed.batch_prefix);
             for meta in packed.keyspaces {
@@ -118,6 +119,9 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
                     meta.packed_content.get_keyspace_name(),
                     meta.copyable_path
                 );
+            }
+            for keyspace_name in packed.empty_keyspaces {
+                info!("Skipped empty keyspace: {}", keyspace_name);
             }
         }
         Err(e) => {
