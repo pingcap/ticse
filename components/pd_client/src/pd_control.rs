@@ -199,6 +199,7 @@ impl PdControl {
             Ok(KeyspaceMeta {
                 id,
                 name: keyspace_name.to_string(),
+                state: "ENABLED".to_owned(),
                 ..Default::default()
             })
         });

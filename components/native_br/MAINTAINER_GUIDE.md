@@ -717,6 +717,10 @@ Online selection accepts legacy encrypted keyspaces when the process security
 configuration can resolve their global master key. Metadata/CMEK encryption
 remains rejected on this entry point. Offline selection has no live PD config
 to classify and relies on the same configured master key while loading shards.
+Both exact and regular-expression selectors admit only `ENABLED` keyspaces.
+Offline selection decodes the protobuf values under `keyspaces/meta/`; the
+`keyspaces/id/` entries are used only to resolve an exact name to its ID.
+Backups without the state-bearing metadata have no eligible offline keyspaces.
 
 The selected keyspaces share the restored RfEngine baseline:
 - Stores are selected by the union of their keyspace-size metadata.

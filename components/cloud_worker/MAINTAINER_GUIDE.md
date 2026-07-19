@@ -723,6 +723,10 @@ It runs inside the worker process and handles:
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
 
+When backup listing requests details, keyspace names and states are decoded
+from the backed-up `keyspaces/meta/` protobuf values. Size details include only
+keyspaces whose backed-up state is `ENABLED`.
+
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 

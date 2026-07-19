@@ -22,7 +22,10 @@ use kvengine::{
         schema_file::{SchemaBuf, build_schema_file},
     },
 };
-use kvproto::metapb;
+use kvproto::{
+    keyspacepb::{KeyspaceMeta as ProtoKeyspaceMeta, KeyspaceState},
+    metapb,
+};
 use native_br::{
     archive,
     backup::{self, BackupType},
@@ -42,6 +45,7 @@ use native_br::{
     step,
 };
 use pd_client::{PdClient, pd_control::KeyspaceMeta};
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::{fixture, rstest};
 use schema::schema::StorageClassSpec;
@@ -103,21 +107,26 @@ const TEST_CMEK_VENDOR: &str = "test";
 
 struct BatchPackPdMetaProvider {
     cluster_id: u64,
-    keyspace_ids: Vec<u32>,
+    keyspaces: Vec<(u32, KeyspaceState)>,
 }
 
 impl PdMetaProvider for BatchPackPdMetaProvider {
     fn snapshot(&self, _: Duration) -> native_br::Result<PdMetaSnapshot> {
-        let kvs = self
-            .keyspace_ids
-            .iter()
-            .map(|keyspace_id| {
-                (
-                    format!("/pd/{}/keyspaces/id/ks{}", self.cluster_id, keyspace_id).into_bytes(),
-                    keyspace_id.to_string().into_bytes(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let mut kvs = HashMap::new();
+        for &(keyspace_id, state) in &self.keyspaces {
+            kvs.insert(
+                format!("/pd/{}/keyspaces/id/ks{}", self.cluster_id, keyspace_id).into_bytes(),
+                keyspace_id.to_string().into_bytes(),
+            );
+            let mut meta = ProtoKeyspaceMeta::default();
+            meta.set_id(keyspace_id);
+            meta.set_name(format!("ks{keyspace_id}"));
+            meta.set_state(state);
+            kvs.insert(
+                format!("/pd/{}/keyspaces/meta/{:08}", self.cluster_id, keyspace_id).into_bytes(),
+                meta.write_to_bytes().unwrap(),
+            );
+        }
         Ok(PdMetaSnapshot { revision: 1, kvs })
     }
 }
@@ -2852,6 +2861,7 @@ fn test_restore_packed_backup(
 fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: TestDfs) {
     const SELECTED_KEYSPACES: [u32; 2] = [1, 4];
     const EMPTY_KEYSPACE: u32 = 2;
+    const TOMBSTONE_KEYSPACE: u32 = 6;
     const UNSELECTED_KEYSPACE: u32 = 5;
     const PACK_ID: &str = "20260718T123045.123456789Z-000000000000002a";
 
@@ -2878,6 +2888,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         .iter()
         .copied()
         .chain(std::iter::once(EMPTY_KEYSPACE))
+        .chain(std::iter::once(TOMBSTONE_KEYSPACE))
         .chain(std::iter::once(UNSELECTED_KEYSPACE))
     {
         create_keyspace_meta(&source_cluster, keyspace_id, &runtime);
@@ -2893,12 +2904,14 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     for keyspace_id in SELECTED_KEYSPACES
         .iter()
         .copied()
+        .chain(std::iter::once(TOMBSTONE_KEYSPACE))
         .chain(std::iter::once(UNSELECTED_KEYSPACE))
     {
         source_client.split_keyspace(keyspace_id);
     }
     write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[0], BASIC_DATA_LEN);
     write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[1], IMPORT_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, TOMBSTONE_KEYSPACE, LONG_DATA_LEN);
     write_batch_keyspace_data(&source_cluster, UNSELECTED_KEYSPACE, PRE_BACKUP_DATA_LEN);
     let expected_data = source_client.dump_ref_store();
 
@@ -2907,7 +2920,13 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     let backup_name = generate_backup_name();
     let pd_meta_provider = BatchPackPdMetaProvider {
         cluster_id: source_cluster.get_pd_client().get_cluster_id().unwrap(),
-        keyspace_ids: vec![1, EMPTY_KEYSPACE, 4, UNSELECTED_KEYSPACE],
+        keyspaces: vec![
+            (1, KeyspaceState::Enabled),
+            (EMPTY_KEYSPACE, KeyspaceState::Enabled),
+            (TOMBSTONE_KEYSPACE, KeyspaceState::Tombstone),
+            (4, KeyspaceState::Enabled),
+            (UNSELECTED_KEYSPACE, KeyspaceState::Enabled),
+        ],
     };
     let backup_config = backup::BackupConfig {
         dfs: dfs.cfg.clone(),
@@ -2932,7 +2951,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         dfs: dfs.cfg.clone(),
         data_dir: Some(pack_work_dir.path().to_owned()),
         backup_name: backup_name.clone(),
-        keyspace_name_like: Some(r"^ks[124]$".to_owned()),
+        keyspace_name_like: Some(r"^ks[1246]$".to_owned()),
         offline: true,
         security: security_config.clone(),
         use_id: Some(PACK_ID.to_owned()),
@@ -3056,6 +3075,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         for candidate_id in SELECTED_KEYSPACES
             .iter()
             .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
             .chain(std::iter::once(UNSELECTED_KEYSPACE))
         {
             create_keyspace_meta(&restore_cluster, candidate_id, &runtime);
@@ -3064,6 +3084,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         for candidate_id in SELECTED_KEYSPACES
             .iter()
             .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
             .chain(std::iter::once(UNSELECTED_KEYSPACE))
         {
             restore_client.split_keyspace(candidate_id);
@@ -3116,6 +3137,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
         for candidate_id in SELECTED_KEYSPACES
             .iter()
             .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
             .chain(std::iter::once(UNSELECTED_KEYSPACE))
         {
             let (start, end) = ApiV2::get_keyspace_range_by_id(candidate_id);
