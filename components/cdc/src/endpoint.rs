@@ -7,7 +7,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -61,7 +61,10 @@ use crate::{
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
-    scan_scheduler::{DispatchedScanJob, ScanJob, ScanPriority, ScanScheduler, ScanSlotKind},
+    scan_scheduler::{
+        DispatchedScanTask, ScanAdmissionPermit, ScanPermit, ScanPriority, ScanScheduler,
+        ScanSchedulerStats, ScanSlotKind,
+    },
     service::{Conn, ConnId, RequestId},
 };
 
@@ -173,71 +176,76 @@ impl fmt::Debug for Deregister {
 
 type InitCallback = Box<dyn FnOnce() + Send>;
 
-struct ScanTaskCounterGuard {
-    counter: Option<Arc<AtomicIsize>>,
-}
-
-struct ScanTaskCompletionGuard {
-    scheduler: Scheduler<Task>,
-    scan_task_counter: Arc<AtomicIsize>,
-    slot_kind: ScanSlotKind,
+/// Completion event sent from a scan worker back to the CDC endpoint.
+pub struct ScanCompletion {
+    permit: ScanPermit,
     region_id: u64,
     request_id: u64,
 }
 
-impl ScanTaskCounterGuard {
-    fn new(counter: Arc<AtomicIsize>) -> ScanTaskCounterGuard {
-        ScanTaskCounterGuard {
-            counter: Some(counter),
+impl ScanCompletion {
+    fn new(permit: ScanPermit, region_id: u64, request_id: u64) -> Self {
+        Self {
+            permit,
+            region_id,
+            request_id,
         }
     }
 
-    fn disarm(&mut self) {
-        self.counter = None;
+    fn slot_kind(&self) -> &'static str {
+        self.permit.slot_kind()
+    }
+
+    fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    fn into_permit(self) -> ScanPermit {
+        self.permit
     }
 }
 
-impl Drop for ScanTaskCounterGuard {
-    fn drop(&mut self) {
-        if let Some(counter) = self.counter.take() {
-            counter.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
+struct ScanTaskCompletionGuard {
+    scheduler: Scheduler<Task>,
+    completion: Option<ScanCompletion>,
+    admission: Option<ScanAdmissionPermit>,
 }
 
 impl ScanTaskCompletionGuard {
     fn new(
         scheduler: Scheduler<Task>,
-        scan_task_counter: Arc<AtomicIsize>,
-        slot_kind: ScanSlotKind,
-        region_id: u64,
-        request_id: u64,
-    ) -> ScanTaskCompletionGuard {
-        ScanTaskCompletionGuard {
+        completion: ScanCompletion,
+        admission: ScanAdmissionPermit,
+    ) -> Self {
+        Self {
             scheduler,
-            scan_task_counter,
-            slot_kind,
-            region_id,
-            request_id,
+            completion: Some(completion),
+            admission: Some(admission),
         }
     }
 }
 
 impl Drop for ScanTaskCompletionGuard {
     fn drop(&mut self) {
-        self.scan_task_counter.fetch_sub(1, Ordering::Relaxed);
         // The endpoint must observe completion to release the scheduler slot,
         // even when normal endpoint tasks already fill the pending queue or the
         // scan worker unwinds before returning.
-        if let Err(e) = self.scheduler.schedule_force(Task::ScanFinished {
-            slot_kind: self.slot_kind,
-            region_id: self.region_id,
-            request_id: self.request_id,
-        }) {
+        drop(self.admission.take());
+        let completion = self.completion.take().unwrap();
+        let region_id = completion.region_id();
+        let request_id = completion.request_id();
+        if let Err(e) = self
+            .scheduler
+            .schedule_force(Task::ScanFinished(completion))
+        {
             warn!("cdc schedule scan finished failed";
                 "error" => ?e,
-                "region_id" => self.region_id,
-                "request_id" => self.request_id);
+                "region_id" => region_id,
+                "request_id" => request_id);
         }
     }
 }
@@ -304,11 +312,7 @@ pub enum Task {
     TxnExtra(TxnExtra),
     Validate(Validate),
     ChangeConfig(ConfigChange),
-    ScanFinished {
-        slot_kind: ScanSlotKind,
-        region_id: u64,
-        request_id: u64,
-    },
+    ScanFinished(ScanCompletion),
 }
 
 impl_display_as_debug!(Task);
@@ -382,15 +386,11 @@ impl fmt::Debug for Task {
                 .field("type", &"change_config")
                 .field("change", change)
                 .finish(),
-            Task::ScanFinished {
-                ref slot_kind,
-                ref region_id,
-                ref request_id,
-            } => de
+            Task::ScanFinished(ref completion) => de
                 .field("type", &"scan_finished")
-                .field("slot_kind", &slot_kind.as_str())
-                .field("region_id", region_id)
-                .field("request_id", request_id)
+                .field("slot_kind", &completion.slot_kind())
+                .field("region_id", &completion.region_id())
+                .field("request_id", &completion.request_id())
                 .finish(),
         }
     }
@@ -542,7 +542,6 @@ pub struct Endpoint<T, S> {
 
     // Incremental scan stuffs.
     workers: Runtime,
-    scan_task_counter: Arc<AtomicIsize>,
     scan_scheduler: ScanScheduler<Initializer>,
     scan_speed_limiter: Limiter,
     fetch_speed_limiter: Limiter,
@@ -598,6 +597,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let scan_scheduler = ScanScheduler::new(
             config.incremental_scan_concurrency,
             config.emergency_high_slots,
+            config.incremental_scan_concurrency_limit,
         );
         let old_value_cache = OldValueCache::new(config.old_value_cache_memory_quota);
         let scan_speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
@@ -647,7 +647,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             api_version,
 
             workers,
-            scan_task_counter: Arc::default(),
             scan_scheduler,
             scan_speed_limiter,
             fetch_speed_limiter,
@@ -700,13 +699,15 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         // Maybe the limit will be exceeded for a while after concurrency becomes
         // smaller, but it is acceptable.
         if change.contains_key("incremental_scan_concurrency")
+            || change.contains_key("incremental_scan_concurrency_limit")
             || change.contains_key("emergency_high_slots")
         {
-            self.scan_scheduler.update_limits(
+            let tasks = self.scan_scheduler.reconfigure(
                 self.config.incremental_scan_concurrency,
                 self.config.emergency_high_slots,
+                self.config.incremental_scan_concurrency_limit,
             );
-            self.dispatch_scan_jobs();
+            self.dispatch_scan_tasks(tasks);
         }
 
         if change.contains_key("sink_memory_quota") {
@@ -736,78 +737,72 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     }
 
     fn flush_scan_scheduler_metrics(&self) {
+        let ScanSchedulerStats {
+            low_queued,
+            high_queued,
+            normal_running,
+            emergency_high_running,
+            ..
+        } = self.scan_scheduler.stats();
         CDC_SCAN_SCHEDULER_QUEUE_LENGTH
             .with_label_values(&[ScanPriority::Low.as_str()])
-            .set(self.scan_scheduler.queued_len(ScanPriority::Low) as i64);
+            .set(low_queued as i64);
         CDC_SCAN_SCHEDULER_QUEUE_LENGTH
             .with_label_values(&[ScanPriority::High.as_str()])
-            .set(self.scan_scheduler.queued_len(ScanPriority::High) as i64);
+            .set(high_queued as i64);
         CDC_SCAN_SCHEDULER_RUNNING
             .with_label_values(&[ScanSlotKind::Normal.as_str()])
-            .set(self.scan_scheduler.running(ScanSlotKind::Normal) as i64);
-        let emergency_running = self.scan_scheduler.running(ScanSlotKind::EmergencyHigh);
+            .set(normal_running as i64);
         CDC_SCAN_SCHEDULER_RUNNING
             .with_label_values(&[ScanSlotKind::EmergencyHigh.as_str()])
-            .set(emergency_running as i64);
+            .set(emergency_high_running as i64);
     }
 
-    fn dispatch_scan_jobs(&mut self) {
-        loop {
-            let mut skipped = false;
-            let jobs = self.scan_scheduler.dispatch_ready();
-            if jobs.is_empty() {
-                break;
-            }
-            for job in jobs {
-                if self.dispatch_scan_job(job) {
-                    skipped = true;
+    fn dispatch_scan_tasks(&mut self, mut tasks: Vec<DispatchedScanTask<Initializer>>) {
+        while !tasks.is_empty() {
+            let mut stopped_permits = Vec::new();
+            for task in tasks {
+                if task.payload.downstream_state.load() == DownstreamState::Stopped {
+                    info!("cdc skip stopped queued scan task";
+                        "region_id" => task.payload.region_id,
+                        "request_id" => task.payload.request_id.0,
+                        "priority" => task.priority.as_str(),
+                        "slot_kind" => task.permit.slot_kind());
+                    stopped_permits.push(task.permit);
+                } else {
+                    self.spawn_scan_task(task);
                 }
             }
-            if !skipped {
+            if stopped_permits.is_empty() {
                 break;
             }
+            tasks = self.scan_scheduler.complete_batch(stopped_permits);
         }
         self.flush_scan_scheduler_metrics();
     }
 
-    fn dispatch_scan_job(&mut self, dispatched: DispatchedScanJob<Initializer>) -> bool {
-        if dispatched.job.payload.downstream_state.load() == DownstreamState::Stopped {
-            let slot_kind = dispatched.slot_kind;
-            let job = dispatched.job;
-            // This job never reaches the worker path, so release the admission
-            // counter here before dropping the payload.
-            self.scan_task_counter.fetch_sub(1, Ordering::Relaxed);
-            self.scan_scheduler.finish(slot_kind);
-            info!("cdc skip stopped queued scan job";
-                "region_id" => job.region_id,
-                "request_id" => job.request_id,
-                "priority" => job.priority.as_str(),
-                "slot_kind" => slot_kind.as_str());
-            return true;
-        }
-        self.spawn_scan_job(dispatched);
-        false
-    }
-
-    fn spawn_scan_job(&self, dispatched: DispatchedScanJob<Initializer>) {
-        let DispatchedScanJob { job, slot_kind } = dispatched;
-        let (priority, region_id, request_id, payload, dispatch_latency) = job.into_parts();
+    fn spawn_scan_task(&self, task: DispatchedScanTask<Initializer>) {
+        let DispatchedScanTask {
+            payload,
+            priority,
+            queue_time,
+            permit,
+            admission,
+        } = task;
+        let region_id = payload.region_id;
+        let request_id = payload.request_id.0;
+        let slot_kind = permit.slot_kind();
         CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM
-            .with_label_values(&[priority.as_str(), slot_kind.as_str()])
-            .observe(dispatch_latency.as_secs_f64());
+            .with_label_values(&[priority.as_str(), slot_kind])
+            .observe(queue_time.as_secs_f64());
 
         let scheduler = self.scheduler.clone();
         let cdc_handle = self.cdc_handle.clone();
-        let scan_task_counter = self.scan_task_counter.clone();
+        let completion = ScanCompletion::new(permit, region_id, request_id);
+        let completion_guard = ScanTaskCompletionGuard::new(scheduler, completion, admission);
         self.workers.spawn(async move {
             let mut init = payload;
-            let _completion_guard = ScanTaskCompletionGuard::new(
-                scheduler,
-                scan_task_counter,
-                slot_kind,
-                region_id,
-                request_id,
-            );
+            let _completion_guard = completion_guard;
             CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
             match init.initialize(cdc_handle).await {
                 Ok(()) => {
@@ -823,32 +818,30 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         });
     }
 
-    fn on_scan_finished(&mut self, slot_kind: ScanSlotKind, region_id: u64, request_id: u64) {
-        self.scan_scheduler.finish(slot_kind);
-        self.dispatch_scan_jobs();
+    fn on_scan_finished(&mut self, completion: ScanCompletion) {
+        let slot_kind = completion.slot_kind();
+        let region_id = completion.region_id();
+        let request_id = completion.request_id();
+        let tasks = self.scan_scheduler.complete(completion.into_permit());
+        self.dispatch_scan_tasks(tasks);
         debug!("cdc scan finished";
-            "slot_kind" => slot_kind.as_str(),
+            "slot_kind" => slot_kind,
             "region_id" => region_id,
             "request_id" => request_id);
     }
 
-    fn release_stopped_queued_scan_jobs(&mut self) {
+    fn release_stopped_queued_scan_tasks(&mut self) {
         // Deregistration marks downstreams stopped before their queued scans
-        // run, so release those admitted jobs without waiting for a scan slot.
-        let stopped_jobs = self
+        // run, so release those admitted tasks without waiting for a scan slot.
+        let stopped_task_count = self
             .scan_scheduler
-            .remove_queued(|job| job.payload.downstream_state.load() == DownstreamState::Stopped);
-        if stopped_jobs.is_empty() {
+            .cancel_queued(|task| task.downstream_state.load() == DownstreamState::Stopped);
+        if stopped_task_count == 0 {
             return;
         }
 
-        for job in stopped_jobs {
-            self.scan_task_counter.fetch_sub(1, Ordering::Relaxed);
-            info!("cdc remove stopped queued scan job";
-                "region_id" => job.region_id,
-                "request_id" => job.request_id,
-                "priority" => job.priority.as_str());
-        }
+        info!("cdc remove stopped queued scan tasks";
+            "count" => stopped_task_count);
         self.flush_scan_scheduler_metrics();
     }
 
@@ -963,7 +956,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 self.deregister_observe(region_id, delegate.handle.id);
             }
         }
-        self.release_stopped_queued_scan_jobs();
+        self.release_stopped_queued_scan_tasks();
     }
 
     pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
@@ -1005,19 +998,9 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         }
 
         let scan_priority = scan_priority_from_request(&request);
-        // High-priority scans can occupy emergency slots even when the normal
-        // admission budget is already used by running or queued scans.
-        let scan_task_limit = self
-            .config
-            .incremental_scan_concurrency_limit
-            .saturating_add(match scan_priority {
-                ScanPriority::High => self.config.emergency_high_slots,
-                ScanPriority::Low => 0,
-            });
-        let scan_task_counter = self.scan_task_counter.clone();
-        let scan_task_count = scan_task_counter.fetch_add(1, Ordering::Relaxed);
-        let mut scan_task_counter_guard = ScanTaskCounterGuard::new(scan_task_counter);
-        if scan_task_count >= scan_task_limit as isize {
+        if !self.scan_scheduler.can_admit(scan_priority) {
+            let scan_task_count = self.scan_scheduler.stats().admitted();
+            let scan_task_limit = self.scan_scheduler.admission_limit(scan_priority);
             debug!("cdc rejects registration, too many scan tasks";
                 "region_id" => region_id,
                 "conn_id" => ?conn_id,
@@ -1133,14 +1116,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             filter_loop,
         };
 
-        scan_task_counter_guard.disarm();
-        self.scan_scheduler.submit(ScanJob::new(
-            scan_priority,
-            region_id,
-            request.request_id,
-            init,
-        ));
-        self.dispatch_scan_jobs();
+        let tasks = self.scan_scheduler.enqueue(scan_priority, init);
+        self.dispatch_scan_tasks(tasks);
         info!("cdc register region"; "priority" => scan_priority.as_str(),
             "downstream_id" => ?downstream_id, "region_id" => region_id,
             "request_id" => ?request_id, "conn_id" => ?conn_id);
@@ -1438,11 +1415,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 }
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
-            Task::ScanFinished {
-                slot_kind,
-                region_id,
-                request_id,
-            } => self.on_scan_finished(slot_kind, region_id, request_id),
+            Task::ScanFinished(completion) => self.on_scan_finished(completion),
         }
     }
 }
@@ -1630,7 +1603,7 @@ pub mod tests {
         fn recv_task_draining_scan_finished(&mut self, timeout: Duration) -> Task {
             loop {
                 let task = self.task_rx.recv_timeout(timeout).unwrap().unwrap();
-                if matches!(task, Task::ScanFinished { .. }) {
+                if matches!(task, Task::ScanFinished(_)) {
                     // Tests drive the endpoint manually while scan workers still
                     // enqueue cleanup tasks through the scheduler.
                     self.run(task);
@@ -1734,33 +1707,30 @@ pub mod tests {
     }
 
     #[test]
-    fn test_scan_task_completion_guard_releases_counter_and_slot() {
+    fn test_scan_task_completion_guard_returns_permit() {
         let (scheduler, mut task_rx) = dummy_scheduler();
-        let scan_task_counter = Arc::new(AtomicIsize::new(1));
+        let mut scan_scheduler = ScanScheduler::new(1, 0, 1);
+        let mut tasks = scan_scheduler.enqueue(ScanPriority::Low, ());
+        let DispatchedScanTask {
+            permit, admission, ..
+        } = tasks.pop().unwrap();
 
-        let guard = ScanTaskCompletionGuard::new(
-            scheduler,
-            scan_task_counter.clone(),
-            ScanSlotKind::EmergencyHigh,
-            11,
-            22,
-        );
+        let guard =
+            ScanTaskCompletionGuard::new(scheduler, ScanCompletion::new(permit, 11, 22), admission);
         drop(guard);
+        assert_eq!(scan_scheduler.stats().admitted(), 0);
 
-        assert_eq!(scan_task_counter.load(Ordering::Relaxed), 0);
         match task_rx
             .recv_timeout(Duration::from_millis(100))
             .unwrap()
             .unwrap()
         {
-            Task::ScanFinished {
-                slot_kind,
-                region_id,
-                request_id,
-            } => {
-                assert_eq!(slot_kind, ScanSlotKind::EmergencyHigh);
-                assert_eq!(region_id, 11);
-                assert_eq!(request_id, 22);
+            Task::ScanFinished(completion) => {
+                assert_eq!(completion.slot_kind(), "normal");
+                assert_eq!(completion.region_id(), 11);
+                assert_eq!(completion.request_id(), 22);
+                assert!(scan_scheduler.complete(completion.into_permit()).is_empty());
+                assert_eq!(scan_scheduler.stats().normal_running, 0);
             }
             other => panic!("unexpected task {:?}", other),
         }
@@ -1842,8 +1812,8 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 4);
-            assert_eq!(ep.scan_scheduler.normal_slots(), 4);
-            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 1);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 4);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 1);
 
             {
                 // Correct update.
@@ -1852,8 +1822,8 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 8);
-            assert_eq!(ep.scan_scheduler.normal_slots(), 8);
-            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 1);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 8);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 1);
 
             {
                 // Disable the emergency slot without changing normal scan slots.
@@ -1863,8 +1833,8 @@ pub mod tests {
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 8);
             assert_eq!(ep.config.emergency_high_slots, 0);
-            assert_eq!(ep.scan_scheduler.normal_slots(), 8);
-            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 0);
+            assert_eq!(ep.scan_scheduler.stats().normal_slots, 8);
+            assert_eq!(ep.scan_scheduler.stats().emergency_high_slots, 0);
         }
 
         // Modify sink_memory_quota.
@@ -2222,7 +2192,7 @@ pub mod tests {
         };
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
 
-        // Pause scan workers so admitted jobs stay running from the scheduler's view.
+        // Pause scan workers so admitted tasks stay running from the scheduler's view.
         suite.endpoint.workers = Builder::new_multi_thread()
             .worker_threads(1)
             .build()
@@ -2257,10 +2227,7 @@ pub mod tests {
             request: low_req,
             downstream,
         });
-        assert_eq!(
-            suite.endpoint.scan_scheduler.running(ScanSlotKind::Normal),
-            1
-        );
+        assert_eq!(suite.endpoint.scan_scheduler.stats().normal_running, 1);
 
         let mut high_req = ChangeDataRequest::default();
         high_req.set_region_id(1);
@@ -2279,12 +2246,9 @@ pub mod tests {
             downstream,
         });
 
-        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
         assert_eq!(
-            suite
-                .endpoint
-                .scan_scheduler
-                .running(ScanSlotKind::EmergencyHigh),
+            suite.endpoint.scan_scheduler.stats().emergency_high_running,
             1
         );
         channel::recv_timeout(&mut rx, Duration::from_millis(100)).unwrap_err();
@@ -2293,7 +2257,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_stopped_queued_scan_releases_scan_task_counter() {
+    fn test_stopped_queued_scan_releases_admission() {
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(Duration::from_secs(60)),
             incremental_scan_concurrency: 1,
@@ -2339,18 +2303,15 @@ pub mod tests {
                 downstream,
             });
         }
-        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
 
         suite.run(Task::Deregister(Deregister::Region {
             conn_id,
             request_id: RequestId(2),
             region_id: 1,
         }));
-        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            suite.endpoint.scan_scheduler.queued_len(ScanPriority::Low),
-            0
-        );
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 1);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 0);
 
         let mut req = ChangeDataRequest::default();
         req.set_region_id(1);
@@ -2367,15 +2328,9 @@ pub mod tests {
             request: req,
             downstream,
         });
-        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            suite.endpoint.scan_scheduler.running(ScanSlotKind::Normal),
-            1
-        );
-        assert_eq!(
-            suite.endpoint.scan_scheduler.queued_len(ScanPriority::Low),
-            1
-        );
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().normal_running, 1);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
 
         drop(pause_tx);
     }

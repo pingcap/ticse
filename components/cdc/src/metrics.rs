@@ -118,13 +118,13 @@ lazy_static! {
     ).unwrap();
     pub static ref CDC_SCAN_SCHEDULER_QUEUE_LENGTH: IntGaugeVec = register_int_gauge_vec!(
         "tikv_cdc_scan_scheduler_queue_length",
-        "Queued CDC incremental scan jobs by priority",
+        "Queued CDC incremental scan tasks by priority",
         &["priority"]
     )
     .unwrap();
     pub static ref CDC_SCAN_SCHEDULER_RUNNING: IntGaugeVec = register_int_gauge_vec!(
         "tikv_cdc_scan_scheduler_running",
-        "Running CDC incremental scan jobs by slot kind",
+        "Running CDC incremental scan tasks by slot kind",
         &["slot"]
     )
     .unwrap();

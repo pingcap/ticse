@@ -2280,12 +2280,20 @@ pub struct CdcConfig {
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
-    // The number of scan tasks that is allowed to run concurrently.
+    /// Number of normal slots shared by low- and high-priority incremental
+    /// scans.
     pub incremental_scan_concurrency: usize,
-    // The base number of scan tasks that is allowed to be created. High-priority
-    // scans may use the extra admission budget from `emergency_high_slots`.
+    /// Base admission limit for queued and running incremental scans.
+    ///
+    /// High-priority scans may use the additional admission capacity provided
+    /// by `emergency_high_slots`.
     pub incremental_scan_concurrency_limit: usize,
-    // Extra slots reserved for high-priority CDC scans when normal scan slots are full.
+    /// Additional slots reserved for high-priority scans after normal slots are
+    /// full.
+    ///
+    /// The scheduler gives high-priority scans strict priority for normal
+    /// slots. Its maximum running concurrency is
+    /// `incremental_scan_concurrency` plus `emergency_high_slots`.
     pub emergency_high_slots: usize,
     /// Limit scan speed based on disk I/O traffic.
     pub incremental_scan_speed_limit: ReadableSize,
