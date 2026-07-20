@@ -670,6 +670,7 @@ fn test_serde_custom_tikv_config() {
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,
+        batch_get_fairness_checkpoint_keys: 128,
         scheduler_concurrency: 123,
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
