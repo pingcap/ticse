@@ -1085,6 +1085,12 @@ Why.
   memory throttling level. Including existing reservations closes the RSS
   sampling window and is intentionally conservative near this last-resort
   threshold.
+- Explicit normal-file ranges are charged directly from `end_off - start_off`
+  without a separate path metadata lookup. Full-file reads and txn chunks still
+  query their complete size before admission. A range that reaches past EOF is
+  translated back to the existing bad-request response by the local read path;
+  the admission-rejection slow path queries size so an invalid range is not
+  misreported as HTTP 503.
 - Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
   can fall back to their inner DFS without an unbounded wait queue.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.

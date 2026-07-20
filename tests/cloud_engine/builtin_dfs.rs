@@ -223,6 +223,29 @@ fn test_builtin_dfs_streamed_full_and_range_read() {
         .expect("Failed to read file range via BuiltinDfs");
     assert_eq!(range_data.as_ref(), &file_data[start_off..end_off]);
 
+    // Explicit ranges are admitted from their requested length without a
+    // separate size lookup, while a range past EOF remains a bad request.
+    let invalid_range_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off=0&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + 1,
+    );
+    let response = ctx.http_get(&invalid_range_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let empty_range_past_eof_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off={}&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + 1,
+        file_data.len() + 1,
+    );
+    let response = ctx.http_get(&empty_range_past_eof_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
     ctx.stop();
 }
 
@@ -267,6 +290,19 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
     );
     let response = ctx.http_get(&txn_range_url);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // An invalid range remains a bad request even when its requested length
+    // exceeds the byte budget. The rejection slow path validates EOF before
+    // returning an admission response.
+    let invalid_range_url = format!(
+        "http://{}/dfs/{}?file_type={}&start_off=0&end_off={}",
+        ctx.status_addr,
+        file_id,
+        FileType::Sst.suffix(),
+        file_data.len() + byte_limit,
+    );
+    let response = ctx.http_get(&invalid_range_url);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     ctx.stop();
 }

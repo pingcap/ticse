@@ -2393,19 +2393,14 @@ impl StatusServer {
 
     const DFS_FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
 
-    fn calculate_dfs_file_read_range(
-        file_size: u64,
+    fn calculate_dfs_file_read_bytes(
         start_off: u64,
-        end_off: Option<u64>,
-    ) -> std::result::Result<(u64, u64), DfsFileReadRangeError> {
-        let effective_end = end_off.unwrap_or(file_size);
-        if start_off > effective_end {
+        end_off: u64,
+    ) -> std::result::Result<u64, DfsFileReadRangeError> {
+        if start_off > end_off {
             return Err(DfsFileReadRangeError::StartAfterEnd);
         }
-        if effective_end > file_size {
-            return Err(DfsFileReadRangeError::EndAfterFile);
-        }
-        Ok((effective_end - start_off, effective_end))
+        Ok(end_off - start_off)
     }
 
     fn spawn_blocking_with_dfs_read_permit<T, F>(
@@ -2515,15 +2510,15 @@ impl StatusServer {
                             }
                         }
                         _ => {
-                            let file_size = match engine.local_file_size(id, file_type) {
-                                Ok(file_size) => file_size,
-                                Err(err) => return DfsFileReadTaskResult::SizeError(err),
+                            let read_end_off = match end_off {
+                                Some(end_off) => end_off,
+                                None => match engine.local_file_size(id, file_type) {
+                                    Ok(file_size) => file_size,
+                                    Err(err) => return DfsFileReadTaskResult::SizeError(err),
+                                },
                             };
-                            match Self::calculate_dfs_file_read_range(file_size, start_off, end_off)
-                            {
-                                Ok((requested_bytes, effective_end)) => {
-                                    (requested_bytes, Some(effective_end))
-                                }
+                            match Self::calculate_dfs_file_read_bytes(start_off, read_end_off) {
+                                Ok(requested_bytes) => (requested_bytes, Some(read_end_off)),
                                 Err(err) => return DfsFileReadTaskResult::InvalidRange(err),
                             }
                         }
@@ -2535,6 +2530,21 @@ impl StatusServer {
                     match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
                         Ok(guard) => guard,
                         Err(rejection) => {
+                            if file_type != FileType::TxnChunk {
+                                if let Some(end_off) = end_off {
+                                    let file_size = match engine.local_file_size(id, file_type) {
+                                        Ok(file_size) => file_size,
+                                        Err(err) => {
+                                            return DfsFileReadTaskResult::SizeError(err);
+                                        }
+                                    };
+                                    if end_off > file_size {
+                                        return DfsFileReadTaskResult::InvalidRange(
+                                            DfsFileReadRangeError::EndAfterFile,
+                                        );
+                                    }
+                                }
+                            }
                             return DfsFileReadTaskResult::Rejected(rejection.into());
                         }
                     };
@@ -2558,6 +2568,13 @@ impl StatusServer {
                 };
                 let data = match read_res {
                     Ok(data) => data,
+                    Err(kvengine::Error::TableError(kvengine::table::Error::InvalidFileSize))
+                        if file_type != FileType::TxnChunk && end_off.is_some() =>
+                    {
+                        return DfsFileReadTaskResult::InvalidRange(
+                            DfsFileReadRangeError::EndAfterFile,
+                        );
+                    }
                     Err(err) => return DfsFileReadTaskResult::ReadError(err),
                 };
                 let actual_bytes = data.len() as u64;
@@ -4792,21 +4809,11 @@ mod tests {
 
     #[test]
     fn test_dfs_file_read_range_is_charged_by_requested_bytes() {
+        assert_eq!(StatusServer::calculate_dfs_file_read_bytes(0, 100), Ok(100));
+        assert_eq!(StatusServer::calculate_dfs_file_read_bytes(10, 40), Ok(30));
         assert_eq!(
-            StatusServer::calculate_dfs_file_read_range(100, 0, None),
-            Ok((100, 100))
-        );
-        assert_eq!(
-            StatusServer::calculate_dfs_file_read_range(100, 10, Some(40)),
-            Ok((30, 40))
-        );
-        assert_eq!(
-            StatusServer::calculate_dfs_file_read_range(100, 40, Some(10)),
+            StatusServer::calculate_dfs_file_read_bytes(40, 10),
             Err(DfsFileReadRangeError::StartAfterEnd)
-        );
-        assert_eq!(
-            StatusServer::calculate_dfs_file_read_range(100, 10, Some(101)),
-            Err(DfsFileReadRangeError::EndAfterFile)
         );
     }
 

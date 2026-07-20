@@ -1203,6 +1203,10 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+- Bounded local reads validate the end offset from opened-file metadata before
+  allocating and report an out-of-file range as `InvalidFileSize`. The status
+  server relies on this typed result to validate explicit ranges after byte
+  admission, avoiding a separate path metadata lookup and lock cycle.
 
 Why:
 

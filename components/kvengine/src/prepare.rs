@@ -978,6 +978,13 @@ impl EngineCore {
         }
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
         if let Some(end_off) = end_off {
+            let file_size = f
+                .metadata()
+                .table_ctx(id, "read_local_file.range.metadata")?
+                .size();
+            if end_off > file_size {
+                return Err(table::Error::InvalidFileSize.into());
+            }
             let mut buf = vec![0; (end_off - start_off) as usize];
             f.read_exact_at(&mut buf, start_off).dfs_ctx(id, "read")?;
             Ok(buf.into())
