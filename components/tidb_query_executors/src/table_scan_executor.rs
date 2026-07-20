@@ -17,7 +17,8 @@ use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
-        row, table,
+        row,
+        table::{self, EXTRA_COMMIT_TS_COL_ID},
     },
     expr::{EvalConfig, EvalContext},
 };
@@ -51,9 +52,15 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         snap: Option<SnapAccess>,
         allow_columnar_scanner: bool,
     ) -> Result<Self> {
+        let load_commit_ts = table_scan
+            .get_columns()
+            .iter()
+            .any(|column| column.get_column_id() == EXTRA_COMMIT_TS_COL_ID);
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.
-        let columnar_scanner = if allow_columnar_scanner {
+        // The row-store scanner is also required when the virtual commit-ts
+        // column is projected because columnar files don't expose it here.
+        let columnar_scanner = if allow_columnar_scanner && !load_commit_ts {
             build_columnar_scanner(
                 snap.as_ref(),
                 &key_ranges,
@@ -123,6 +130,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
+                load_commit_ts,
             },
             columnar_scanner,
         )?;
@@ -329,6 +337,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
             .column_id_index
             .get(&table::EXTRA_PHYSICAL_TABLE_ID_COL_ID)
             .copied();
+        let commit_ts_column_idx = self.column_id_index.get(&EXTRA_COMMIT_TS_COL_ID).copied();
         let mut last_index = 0usize;
         for handle_index in &self.handle_indices {
             // `handle_indices` is expected to be sorted.
@@ -336,7 +345,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
 
             // Fill last `handle_index - 1` columns.
             for i in last_index..*handle_index {
-                if Some(i) == physical_table_id_column_idx {
+                if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
                     columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
                         scan_rows,
                         EvalType::Int,
@@ -361,7 +370,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         // on 0..columns_len. For the example above, this loop will push:
         // [non-pk, non-pk]
         for i in last_index..columns_len {
-            if Some(i) == physical_table_id_column_idx {
+            if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
                 columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
                     scan_rows,
                     EvalType::Int,
@@ -380,6 +389,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<u64>,
     ) -> Result<()> {
         use tidb_query_datatype::codec::datum;
 
@@ -439,6 +449,14 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
             self.is_column_filled[*idx] = true;
         }
 
+        if let Some(idx) = self.column_id_index.get(&EXTRA_COMMIT_TS_COL_ID) {
+            let commit_ts = commit_ts.ok_or_else(|| {
+                other_err!("Query asks for _tidb_commit_ts, but the data is missing")
+            })?;
+            columns[*idx].mut_decoded().push_int(Some(commit_ts as i64));
+            self.is_column_filled[*idx] = true;
+        }
+
         // Some fields may be missing in the row, we push corresponding default value to
         // make all columns in same length.
         for i in 0..columns_len {
@@ -486,7 +504,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, sync::Arc};
+    use std::{collections::BTreeMap, iter, sync::Arc};
 
     use api_version::ApiV1;
     use futures::executor::block_on;
@@ -788,6 +806,60 @@ mod tests {
             // we should get expect_rows in this case.
             helper.expect_table_values(col_idxs, start_row, expect_rows, result.physical_columns);
             start_row += expect_rows;
+        }
+    }
+
+    #[test]
+    fn test_commit_ts_column_for_interval_and_point_ranges() {
+        let helper = TableScanTestHelper::new();
+        let commit_ts_by_key = helper
+            .data
+            .iter()
+            .map(|(handle, ..)| {
+                (
+                    table::encode_row_key(helper.table_id, *handle),
+                    100 + *handle as u64,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let expected_commit_ts = helper
+            .data
+            .iter()
+            .map(|(handle, ..)| Some(100 + *handle))
+            .collect::<Vec<_>>();
+
+        let mut commit_ts_column = ColumnInfo::default();
+        commit_ts_column
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        commit_ts_column.set_column_id(EXTRA_COMMIT_TS_COL_ID);
+
+        for (commit_ts_index, ranges) in [
+            (0, vec![helper.whole_table_range()]),
+            (helper.columns_info.len(), helper.point_ranges()),
+        ] {
+            let mut columns_info = helper.columns_info.clone();
+            columns_info.insert(commit_ts_index, commit_ts_column.clone());
+            let store = helper.store().with_commit_ts(commit_ts_by_key.clone());
+            let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+                store,
+                Arc::new(EvalConfig::default()),
+                new_table_scan(columns_info),
+                ranges,
+                None,
+                true,
+            )
+            .unwrap();
+
+            let result = block_on(executor.next_batch(10));
+            assert!(result.is_drained.as_ref().unwrap().stop());
+            assert_eq!(result.physical_columns.rows_len(), helper.data.len());
+            assert_eq!(
+                result.physical_columns[commit_ts_index]
+                    .decoded()
+                    .to_int_vec(),
+                expected_commit_ts
+            );
         }
     }
 

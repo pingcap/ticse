@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use tidb_query_common::storage::{
-    IntervalRange, OwnedKvPair, PointRange, Result as QeResult, Storage,
+    IntervalRange, OwnedKvPair, OwnedKvPairEntry, PointRange, Result as QeResult, Storage,
 };
 use txn_types::Key;
 
@@ -47,6 +47,7 @@ impl<S: Store> Storage for TikvStorage<S> {
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
+        load_commit_ts: bool,
         range: IntervalRange,
     ) -> QeResult<()> {
         let lower = Some(Key::from_raw(&range.lower_inclusive));
@@ -71,6 +72,7 @@ impl<S: Store> Storage for TikvStorage<S> {
                     is_backward_scan,
                     is_key_only,
                     self.met_newer_ts_data_backlog == NewerTsCheckState::NotMetYet,
+                    load_commit_ts,
                     lower,
                     upper,
                 )
@@ -80,6 +82,23 @@ impl<S: Store> Storage for TikvStorage<S> {
             // so an intermediate error is needed.
         );
         Ok(())
+    }
+
+    #[maybe_async]
+    async fn scan_next_entry(&mut self) -> QeResult<Option<OwnedKvPairEntry>> {
+        // Unwrap is fine because `begin_scan` always initializes the scanner.
+        let entry = self
+            .scanner
+            .as_mut()
+            .unwrap()
+            .next_entry()
+            .await
+            .map_err(Error::from)?;
+        Ok(entry.map(|(key, entry)| OwnedKvPairEntry {
+            key: key.into_raw().unwrap(),
+            value: entry.value,
+            commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
+        }))
     }
 
     #[maybe_async]
@@ -109,6 +128,26 @@ impl<S: Store> Storage for TikvStorage<S> {
             );
         }
         Ok(kv)
+    }
+
+    #[maybe_async]
+    async fn get_entry(
+        &mut self,
+        _is_key_only: bool,
+        load_commit_ts: bool,
+        range: PointRange,
+    ) -> QeResult<Option<OwnedKvPairEntry>> {
+        let key = range.0;
+        let entry = self
+            .store
+            .incremental_get_entry(&Key::from_raw(&key), load_commit_ts)
+            .await
+            .map_err(Error::from)?;
+        Ok(entry.map(move |entry| OwnedKvPairEntry {
+            key,
+            value: entry.value,
+            commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
+        }))
     }
 
     #[maybe_async]

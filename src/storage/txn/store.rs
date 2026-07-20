@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, WriteRef};
+use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, ValueEntry, WriteRef};
 
 use super::{Error, ErrorInner, Result};
 use crate::storage::{
@@ -91,6 +91,15 @@ pub trait Store: Send {
     #[maybe_async]
     fn incremental_get(&mut self, key: &Key) -> Result<Option<Value>>;
 
+    /// Re-use the last cursor to fetch a value and optionally its commit
+    /// timestamp.
+    #[maybe_async]
+    fn incremental_get_entry(
+        &mut self,
+        key: &Key,
+        load_commit_ts: bool,
+    ) -> Result<Option<ValueEntry>>;
+
     /// Take the statistics. Currently only available for `incremental_get`.
     fn incremental_get_take_statistics(&mut self) -> Statistics;
 
@@ -120,6 +129,7 @@ pub trait Store: Send {
         desc: bool,
         key_only: bool,
         check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner>;
@@ -146,6 +156,10 @@ pub trait Scanner: Send {
     /// Get the next [`KvPair`](KvPair) if it exists.
     #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
+
+    /// Get the next key-value pair with optional MVCC metadata.
+    #[maybe_async]
+    fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>>;
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
@@ -471,6 +485,15 @@ impl Store for FixtureStore {
     }
 
     #[inline]
+    fn incremental_get_entry(
+        &mut self,
+        key: &Key,
+        _load_commit_ts: bool,
+    ) -> Result<Option<ValueEntry>> {
+        Ok(self.incremental_get(key)?.map(ValueEntry::from_value))
+    }
+
+    #[inline]
     fn incremental_get_take_statistics(&mut self) -> Statistics {
         Statistics::default()
     }
@@ -510,6 +533,7 @@ impl Store for FixtureStore {
         &mut self,
         desc: bool,
         key_only: bool,
+        _: bool,
         _: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
@@ -576,6 +600,13 @@ impl Scanner for FixtureStoreScanner {
             Some((k, Ok(v))) => Ok(Some((k, v))),
             Some((_k, Err(e))) => Err(e),
         }
+    }
+
+    #[inline]
+    fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
+        Ok(self
+            .next()?
+            .map(|(key, value)| (key, ValueEntry::from_value(value))))
     }
 
     #[inline]
@@ -697,7 +728,9 @@ mod tests {
     fn test_fixture_scanner() {
         let mut store = gen_fixture_store();
 
-        let mut scanner = store.scanner(false, false, false, None, None).unwrap();
+        let mut scanner = store
+            .scanner(false, false, false, false, None, None)
+            .unwrap();
         assert_eq!(
             scanner.next().unwrap(),
             Some((Key::from_raw(b"ab"), b"bar".to_vec()))
@@ -732,7 +765,9 @@ mod tests {
         // error
         assert_eq!(scanner.next().unwrap(), None);
 
-        let mut scanner = store.scanner(true, false, false, None, None).unwrap();
+        let mut scanner = store
+            .scanner(true, false, false, false, None, None)
+            .unwrap();
         scanner.next().unwrap_err();
         // note: mvcc impl does not guarantee to work any more after meeting a non lock
         // error
@@ -767,7 +802,9 @@ mod tests {
         );
         assert_eq!(scanner.next().unwrap(), None);
 
-        let mut scanner = store.scanner(false, true, false, None, None).unwrap();
+        let mut scanner = store
+            .scanner(false, true, false, false, None, None)
+            .unwrap();
         assert_eq!(
             scanner.next().unwrap(),
             Some((Key::from_raw(b"ab"), vec![]))
@@ -801,6 +838,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 Some(Key::from_raw(b"abc")),
                 Some(Key::from_raw(b"abcd")),
             )
@@ -815,6 +853,7 @@ mod tests {
             .scanner(
                 false,
                 true,
+                false,
                 false,
                 Some(Key::from_raw(b"abc")),
                 Some(Key::from_raw(b"bba")),
@@ -840,6 +879,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 Some(Key::from_raw(b"b")),
                 Some(Key::from_raw(b"c")),
             )
@@ -857,6 +897,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 Some(Key::from_raw(b"b")),
                 Some(Key::from_raw(b"b")),
             )
@@ -867,6 +908,7 @@ mod tests {
             .scanner(
                 true,
                 true,
+                false,
                 false,
                 Some(Key::from_raw(b"abc")),
                 Some(Key::from_raw(b"abcd")),
@@ -882,6 +924,7 @@ mod tests {
             .scanner(
                 true,
                 true,
+                false,
                 false,
                 Some(Key::from_raw(b"abc")),
                 Some(Key::from_raw(b"bba")),
@@ -1016,6 +1059,7 @@ mod benches {
                     test::black_box(true),
                     test::black_box(false),
                     test::black_box(false),
+                    test::black_box(false),
                     test::black_box(None),
                     test::black_box(None),
                 )
@@ -1037,6 +1081,7 @@ mod benches {
             let mut scanner = store
                 .scanner(
                     test::black_box(true),
+                    test::black_box(false),
                     test::black_box(false),
                     test::black_box(false),
                     test::black_box(None),
@@ -1063,6 +1108,7 @@ mod benches {
             let mut scanner = store
                 .scanner(
                     test::black_box(true),
+                    test::black_box(false),
                     test::black_box(false),
                     test::black_box(false),
                     test::black_box(None),

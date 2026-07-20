@@ -17,9 +17,11 @@ pub type FixtureValue = std::result::Result<Vec<u8>, ErrorBuilder>;
 #[derive(Clone)]
 pub struct FixtureStorage {
     data: Arc<BTreeMap<Vec<u8>, FixtureValue>>,
+    commit_ts: Arc<BTreeMap<Vec<u8>, u64>>,
     data_view_unsafe: Option<btree_map::Range<'static, Vec<u8>, FixtureValue>>,
     is_backward_scan: bool,
     is_key_only: bool,
+    load_commit_ts: bool,
     scanned_bytes: usize,
 }
 
@@ -27,11 +29,20 @@ impl FixtureStorage {
     pub fn new(data: BTreeMap<Vec<u8>, FixtureValue>) -> Self {
         Self {
             data: Arc::new(data),
+            commit_ts: Arc::new(BTreeMap::new()),
             data_view_unsafe: None,
             is_backward_scan: false,
             is_key_only: false,
+            load_commit_ts: false,
             scanned_bytes: 0,
         }
+    }
+
+    /// Attaches commit timestamps to fixture keys for tests that request MVCC
+    /// metadata.
+    pub fn with_commit_ts(mut self, commit_ts: BTreeMap<Vec<u8>, u64>) -> Self {
+        self.commit_ts = Arc::new(commit_ts);
+        self
     }
 }
 
@@ -59,6 +70,7 @@ impl super::Storage for FixtureStorage {
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
+        load_commit_ts: bool,
         range: IntervalRange,
     ) -> Result<()> {
         let data_view = self
@@ -73,10 +85,11 @@ impl super::Storage for FixtureStorage {
         };
         self.is_backward_scan = is_backward_scan;
         self.is_key_only = is_key_only;
+        self.load_commit_ts = load_commit_ts;
         Ok(())
     }
 
-    fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
+    fn scan_next_entry(&mut self) -> Result<Option<super::OwnedKvPairEntry>> {
         let value = if !self.is_backward_scan {
             // During the call of this function, `data` must be valid and we are only
             // returning data clones to outside, so this access is safe.
@@ -93,23 +106,49 @@ impl super::Storage for FixtureStorage {
                     Vec::new()
                 };
                 self.scanned_bytes += k.len() + value.len();
-                Ok(Some((k.clone(), value)))
+                Ok(Some(super::OwnedKvPairEntry {
+                    key: k.clone(),
+                    value,
+                    commit_ts: self
+                        .load_commit_ts
+                        .then(|| self.commit_ts.get(k).copied())
+                        .flatten(),
+                }))
             }
             Some((_k, Err(err_producer))) => Err(err_producer()),
         }
     }
 
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<super::OwnedKvPair>> {
+    fn scan_next(&mut self) -> Result<Option<super::OwnedKvPair>> {
+        Ok(self.scan_next_entry()?.map(Into::into))
+    }
+
+    fn get_entry(
+        &mut self,
+        is_key_only: bool,
+        load_commit_ts: bool,
+        range: PointRange,
+    ) -> Result<Option<super::OwnedKvPairEntry>> {
         let r = self.data.get(&range.0);
         match r {
             None => Ok(None),
             Some(Ok(v)) => {
                 let value = if !is_key_only { v.clone() } else { Vec::new() };
                 self.scanned_bytes += range.0.len() + value.len();
-                Ok(Some((range.0, value)))
+                Ok(Some(super::OwnedKvPairEntry {
+                    commit_ts: load_commit_ts
+                        .then(|| self.commit_ts.get(&range.0).copied())
+                        .flatten(),
+                    key: range.0,
+                    value,
+                }))
             }
             Some(Err(err_producer)) => Err(err_producer()),
         }
+    }
+
+    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<super::OwnedKvPair>> {
+        Ok(self.get_entry(is_key_only, false, range)?.map(Into::into))
     }
 
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
@@ -155,7 +194,7 @@ mod tests {
 
         // Scan Backward = false, Key only = false
         storage
-            .begin_scan(false, false, IntervalRange::from(("foo", "foo_3")))
+            .begin_scan(false, false, false, IntervalRange::from(("foo", "foo_3")))
             .unwrap();
 
         assert_eq!(
@@ -181,7 +220,7 @@ mod tests {
 
         // Scan Backward = false, Key only = false
         storage
-            .begin_scan(false, false, IntervalRange::from(("bar", "bar_2")))
+            .begin_scan(false, false, false, IntervalRange::from(("bar", "bar_2")))
             .unwrap();
 
         assert_eq!(
@@ -192,7 +231,7 @@ mod tests {
 
         // Scan Backward = false, Key only = true
         storage
-            .begin_scan(false, true, IntervalRange::from(("bar", "foo_")))
+            .begin_scan(false, true, false, IntervalRange::from(("bar", "foo_")))
             .unwrap();
 
         assert_eq!(
@@ -211,7 +250,7 @@ mod tests {
 
         // Scan Backward = true, Key only = false
         storage
-            .begin_scan(true, false, IntervalRange::from(("foo", "foo_3")))
+            .begin_scan(true, false, false, IntervalRange::from(("foo", "foo_3")))
             .unwrap();
 
         assert_eq!(
@@ -227,12 +266,12 @@ mod tests {
 
         // Scan empty range
         storage
-            .begin_scan(false, false, IntervalRange::from(("faa", "fab")))
+            .begin_scan(false, false, false, IntervalRange::from(("faa", "fab")))
             .unwrap();
         assert_eq!(storage.scan_next().unwrap(), None);
 
         storage
-            .begin_scan(false, false, IntervalRange::from(("foo", "foo")))
+            .begin_scan(false, false, false, IntervalRange::from(("foo", "foo")))
             .unwrap();
         assert_eq!(storage.scan_next().unwrap(), None);
     }
