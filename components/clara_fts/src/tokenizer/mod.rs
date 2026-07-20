@@ -16,9 +16,11 @@ use lazy_static::lazy_static;
 use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenizerManager};
 
 mod multilingual_v1;
+mod path_hierarchy_v1;
 mod standard_v1;
 
 pub use multilingual_v1::*;
+pub use path_hierarchy_v1::*;
 pub use standard_v1::*;
 
 lazy_static! {
@@ -37,8 +39,13 @@ fn all_tokenizers() -> TokenizerManager {
     manager
 }
 
-pub fn supports_tokenizer(tokenizer_name: &str) -> bool {
-    TOKENIZERS.get(tokenizer_name).is_some()
+/// Creates the base manager for one physical index.
+///
+/// Writers extend this manager with field-specific analyzers such as path
+/// hierarchy tokenizers. Keeping the manager per index allows configurable
+/// analyzer parameters without global tokenizer-name collisions.
+pub(crate) fn index_tokenizers() -> TokenizerManager {
+    all_tokenizers()
 }
 
 #[cfg(test)]

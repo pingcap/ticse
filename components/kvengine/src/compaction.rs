@@ -8864,7 +8864,9 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef, FullTextIndexFieldDef};
+    use kvenginepb::fts::{
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+    };
     use protobuf::Message;
     use tidb_query_datatype::FieldTypeTp;
 
@@ -8883,6 +8885,10 @@ mod tests {
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
+        field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        field.mut_index_field_option().set_enable_bm25(true);
         field
     }
 

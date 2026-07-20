@@ -55,7 +55,10 @@ impl Iterator for ResultIter {
 
 impl IndexReader {
     /// Create an IndexReader from any Tantivy Directory.
-    /// Tokenizers are wired automatically to match the writer side.
+    ///
+    /// Static full-text query tokenizers are wired here. Configurable
+    /// index-only tokenizers such as path hierarchy are intentionally absent:
+    /// filter queries address their already-expanded terms directly.
     pub fn new(directory: impl tantivy::Directory + Clone) -> Result<Self> {
         let mut index = tantivy::Index::open(directory)?;
         index.set_tokenizers(crate::tokenizer::TOKENIZERS.clone());

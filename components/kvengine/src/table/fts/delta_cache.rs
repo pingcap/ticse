@@ -430,8 +430,9 @@ async fn build_delta_index(
         any_rows = true;
 
         // Tantivy docs align with doc_id in the packed LP.
-        let mut doc_fields = Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
+        let mut text_fields = Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
+            text_fields.clear();
             for (&col_pos, field_layout) in resolved_col_positions
                 .iter()
                 .zip(tracked_index_layout.index_layout.fields().iter())
@@ -439,22 +440,23 @@ async fn build_delta_index(
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
+                // Filter analyzers use decoded UTF-8 search semantics. SQL
+                // collation keys are deliberately outside this write path.
                 let text = match (stringifiers[col_pos])(raw) {
                     Ok(text) if !text.is_empty() => text,
                     _ => continue,
                 };
-                doc_fields.push((field_layout.field(), text));
+                text_fields.push((field_layout.field(), text));
             }
-            if doc_fields.is_empty() {
+            if text_fields.is_empty() {
                 index_writer.add_null()?;
             } else {
                 index_writer.add_document_fields(
-                    doc_fields
+                    text_fields
                         .iter()
                         .map(|(field, text)| (*field, text.as_ref())),
                 )?;
             }
-            doc_fields.truncate(0);
         }
 
         if is_int_handle {

@@ -10,7 +10,11 @@ use tipb::ColumnInfo;
 
 use crate::table::{Error, Result};
 
-/// Converts raw column bytes into UTF-8 text for FTS.
+/// Converts raw column bytes into UTF-8 text for FTS analyzers.
+///
+/// The column collation selects its character-set decoder only. This path does
+/// not generate TiDB collation keys or promise SQL equality/LIKE semantics;
+/// exact and hierarchy fields follow their configured search analyzers.
 ///
 /// Callers may choose to treat decoding errors as "non-searchable" content by
 /// falling back to an empty string, but this function itself does not hide

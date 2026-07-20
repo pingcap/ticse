@@ -43,10 +43,24 @@ fn tracked_field_with_analyzer(
     col_id: i64,
     analyzer_type: FullTextAnalyzerType,
 ) -> FullTextIndexFieldDef {
+    tracked_field_with_option(col_id, analyzer_type, true, None)
+}
+
+fn tracked_field_with_option(
+    col_id: i64,
+    analyzer_type: FullTextAnalyzerType,
+    enable_bm25: bool,
+    delimiter: Option<&str>,
+) -> FullTextIndexFieldDef {
     let mut field = tracked_field(col_id);
-    field
-        .mut_index_field_option()
-        .set_analyzer_type(analyzer_type);
+    let option = field.mut_index_field_option();
+    option.set_analyzer_type(analyzer_type);
+    option.set_enable_bm25(enable_bm25);
+    if let Some(delimiter) = delimiter {
+        option
+            .mut_path_hierarchy()
+            .set_delimiter(delimiter.to_string());
+    }
     field
 }
 
@@ -384,6 +398,112 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
     results.clear();
     reader.search(&query, &mut results)?;
     assert_eq!(results.len(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
+    let table_id = 33;
+    let index_id = 4;
+    let index_fields = vec![
+        tracked_field_with_option(7, FullTextAnalyzerType::FtsAnalyzerStandardV1, true, None),
+        tracked_field_with_option(
+            8,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        ),
+        tracked_field_with_option(
+            8,
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            false,
+            Some("/"),
+        ),
+    ];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("target");
+                datum("/src/pkg/main.go");
+            });
+            row(1, 990, false, |datum| {
+                datum("target");
+                datum("/test/main.go");
+            });
+            row(2, 980, false, |datum| {
+                datum("other");
+                datum("/src/lib.rs");
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts = ordinal_index_layouts(&[((table_id, index_id), index_fields)]);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let searcher = reader.tantivy_reader().searcher();
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+
+    let exact_field = layout.index_layout.fields()[1].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
+            exact_field,
+            "/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(exact_field, "/src/"))?,
+        0
+    );
+
+    let prefix_field = layout.index_layout.fields()[2].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src"))?,
+        2
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/pkg"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
+            prefix_field,
+            "/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/"))?,
+        0
+    );
 
     Ok(())
 }

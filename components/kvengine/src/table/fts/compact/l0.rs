@@ -390,30 +390,33 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
-        let mut doc_fields = vec![];
+        let mut text_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                doc_fields.truncate(0);
-                doc_fields.reserve(index.resolved_col_positions.len());
+                text_fields.truncate(0);
+                text_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
+                    let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
+                    // Filter analyzers intentionally share the same UTF-8
+                    // decoding path as full-text analyzers. This is search
+                    // analyzer semantics, not TiDB collation semantics.
                     let text = match (stringifiers[index_i][field_i])(value_ref) {
                         Ok(text) if !text.is_empty() => text,
                         _ => continue,
                     };
-                    let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    doc_fields.push((field_layout.field(), text));
+                    text_fields.push((field_layout.field(), text));
                 }
-                if doc_fields.is_empty() {
+                if text_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
                     indexers[index_i].add_document_fields(
-                        doc_fields
+                        text_fields
                             .iter()
                             .map(|(field, text)| (*field, text.as_ref())),
                     )?;
