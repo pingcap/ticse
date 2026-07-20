@@ -2806,7 +2806,7 @@ impl<'a> DagTest<'a> {
                     let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
                         RegionSnapshot,
                     >(
-                        req, None, self.max_handle_duration, u64::MAX, snap
+                        req, None, self.max_handle_duration, u64::MAX, 50, snap
                     )
                     .await;
                     drop(mem_limiter_guard);

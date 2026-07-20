@@ -989,6 +989,10 @@ pub struct Config {
     pub cop_remote_dfs_cache_ttl: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    /// Percentage of remote coprocessor read bytes charged as RU. New clients
+    /// apply it from the response; legacy clients receive pre-discounted scan
+    /// sizes from the worker.
+    pub cop_ru_size_discount_percent: u32,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
     pub checksum_type: ChecksumType,
@@ -1093,6 +1097,7 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
             cop_max_resp_size: ReadableSize::mb(32),
+            cop_ru_size_discount_percent: 50,
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
@@ -1168,6 +1173,9 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !(1..=100).contains(&self.cop_ru_size_discount_percent) {
+            return Err("cop RU size discount percent must be between 1 and 100".into());
+        }
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
@@ -1241,6 +1249,33 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_cop_ru_size_discount_percent_validation() {
+        for percent in [1, 50, 100] {
+            let mut cfg = Config {
+                cop_ru_size_discount_percent: percent,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_ok(),
+                "percent {} should be valid",
+                percent
+            );
+        }
+
+        for percent in [0, 101] {
+            let mut cfg = Config {
+                cop_ru_size_discount_percent: percent,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "percent {} should be invalid",
+                percent
+            );
+        }
     }
 
     #[test]

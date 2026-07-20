@@ -724,6 +724,7 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
+            ctx.config.cop_ru_size_discount_percent,
             snap,
         )
         .await;

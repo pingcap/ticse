@@ -198,6 +198,10 @@ pub struct Statistics {
     /// key-value pairs the engine actually reads, including those skipped
     /// by internal iterator wrappers.
     pub total_size: usize,
+    /// Number of bytes in `processed_size` that were processed remotely.
+    pub remote_processed_size: usize,
+    /// Number of bytes in `total_size` that were processed remotely.
+    pub remote_total_size: usize,
 }
 
 impl Statistics {
@@ -223,6 +227,8 @@ impl Statistics {
         self.data.add(&other.data);
         self.processed_size += other.processed_size;
         self.total_size += other.total_size;
+        self.remote_processed_size += other.remote_processed_size;
+        self.remote_total_size += other.remote_total_size;
     }
 
     /// Deprecated
@@ -263,6 +269,8 @@ impl Statistics {
         detail_v2.set_total_versions(self.write.total_op_count() as u64);
         detail_v2.set_processed_versions_size(self.processed_size as u64);
         detail_v2.set_total_versions_size(self.total_size as u64);
+        detail_v2.set_remote_processed_versions_size(self.remote_processed_size as u64);
+        detail_v2.set_remote_total_versions_size(self.remote_total_size as u64);
     }
 }
 

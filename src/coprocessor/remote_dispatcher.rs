@@ -1134,16 +1134,7 @@ impl RequestHandler for RemoteDagDispatcher {
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next = scan_detail_v2.total_versions as usize;
-                dest.total_size = scan_detail_v2.total_versions_size as usize;
-            }
-        }
+        collect_remote_scan_statistics(self.exec_details.as_ref(), dest);
     }
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1160,6 +1151,19 @@ impl RequestHandler for RemoteDagDispatcher {
 
     fn collect_executor_iterations(&self) -> u64 {
         collect_remote_executor_iterations(self.exec_details.as_ref())
+    }
+}
+
+fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &mut Statistics) {
+    if let Some(scan_detail) = exec_details.and_then(|details| details.scan_detail_v2.as_ref()) {
+        dest.processed_size = scan_detail.processed_versions_size as usize;
+        dest.write.processed_keys = scan_detail.processed_versions as usize;
+        // TODO: we treat arbitrary versions as write, this is not totally accurate,
+        // but it should be enough here.
+        dest.write.next = scan_detail.total_versions as usize;
+        dest.total_size = scan_detail.total_versions_size as usize;
+        dest.remote_processed_size = scan_detail.remote_processed_versions_size as usize;
+        dest.remote_total_size = scan_detail.remote_total_versions_size as usize;
     }
 }
 
@@ -1450,6 +1454,23 @@ mod tests {
         }
     }
 
+    struct LocalStatisticsRequestHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for LocalStatisticsRequestHandler {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+        }
+
+        fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+            dest.processed_size = 101;
+            dest.total_size = 203;
+        }
+    }
+
     struct NoopRuntimeBudget;
 
     #[async_trait]
@@ -1505,7 +1526,7 @@ mod tests {
             let local_calls = local_calls.clone();
             Box::new(move || {
                 local_builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(OkRequestHandler { calls: local_calls }) as _)
+                Ok(Box::new(LocalStatisticsRequestHandler { calls: local_calls }) as _)
             })
         };
 
@@ -1520,6 +1541,13 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+
+        let mut statistics = Statistics::default();
+        handler.collect_scan_statistics(&mut statistics);
+        assert_eq!(statistics.processed_size, 101);
+        assert_eq!(statistics.total_size, 203);
+        assert_eq!(statistics.remote_processed_size, 0);
+        assert_eq!(statistics.remote_total_size, 0);
     }
 
     #[tokio::test]
@@ -1912,6 +1940,60 @@ mod tests {
             inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
             11
         );
+    }
+
+    #[test]
+    fn test_collect_remote_scan_statistics() {
+        let mut exec_details = ExecDetailsV2::default();
+        exec_details
+            .mut_scan_detail_v2()
+            .set_processed_versions_size(101);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_total_versions_size(203);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_remote_processed_versions_size(101);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_remote_total_versions_size(203);
+        exec_details.mut_scan_detail_v2().set_processed_versions(7);
+        exec_details.mut_scan_detail_v2().set_total_versions(11);
+
+        let mut statistics = Statistics::default();
+        collect_remote_scan_statistics(Some(&exec_details), &mut statistics);
+        assert_eq!(statistics.processed_size, 101);
+        assert_eq!(statistics.total_size, 203);
+        assert_eq!(statistics.remote_processed_size, 101);
+        assert_eq!(statistics.remote_total_size, 203);
+        assert_eq!(statistics.write.processed_keys, 7);
+        assert_eq!(statistics.write.next, 11);
+
+        let mut forwarded_scan_detail = kvproto::kvrpcpb::ScanDetailV2::default();
+        statistics.write_scan_detail(&mut forwarded_scan_detail);
+        assert_eq!(
+            forwarded_scan_detail.get_remote_processed_versions_size(),
+            101
+        );
+        assert_eq!(forwarded_scan_detail.get_remote_total_versions_size(), 203);
+    }
+
+    #[test]
+    fn test_collect_legacy_remote_scan_statistics_has_no_remote_subset() {
+        let mut exec_details = ExecDetailsV2::default();
+        exec_details
+            .mut_scan_detail_v2()
+            .set_processed_versions_size(50);
+        exec_details
+            .mut_scan_detail_v2()
+            .set_total_versions_size(101);
+
+        let mut statistics = Statistics::default();
+        collect_remote_scan_statistics(Some(&exec_details), &mut statistics);
+        assert_eq!(statistics.processed_size, 50);
+        assert_eq!(statistics.total_size, 101);
+        assert_eq!(statistics.remote_processed_size, 0);
+        assert_eq!(statistics.remote_total_size, 0);
     }
 
     #[test]

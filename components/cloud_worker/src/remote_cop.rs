@@ -150,6 +150,7 @@ impl Tikv for CopService {
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
+        let ru_size_discount_percent = self.ctx.config.cop_ru_size_discount_percent;
         let future = async move {
             let delegate_start = Instant::now_coarse();
             let mut resp = client
@@ -187,6 +188,7 @@ impl Tikv for CopService {
                     peer,
                     max_handle_duration,
                     max_resp_size,
+                    ru_size_discount_percent,
                     snapshot,
                 )
                 .await
