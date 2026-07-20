@@ -1080,8 +1080,11 @@ Why.
 - Byte admission happens before the source buffer is allocated.
 - Cache reads use non-blocking, opportunistic reservations from the shared DFS
   quota. Required engine loads retain priority and may wait for that quota.
-- A cache read is also rejected when its projected allocation would reach the
-  existing process memory high-water mark.
+- A cache read is also rejected when the latest process RSS plus existing
+  shared DFS reservations and the new allocation would reach the process
+  memory throttling level. Including existing reservations closes the RSS
+  sampling window and is intentionally conservative near this last-resort
+  threshold.
 - Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
   can fall back to their inner DFS without an unbounded wait queue.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.

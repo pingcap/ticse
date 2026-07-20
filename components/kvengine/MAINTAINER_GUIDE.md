@@ -1252,8 +1252,10 @@ Why:
   - Status-server remote-cache responses borrow unused quota without waiting
     and return HTTP 503 when it is unavailable.
   - Opportunistic cache reads yield while a required engine load is waiting and
-    are rejected when their projected allocation reaches the existing process
-    memory high-water mark.
+    are rejected when the latest process RSS plus current shared-quota
+    reservations and the new allocation reaches the existing memory throttling
+    level. Including current reservations closes the RSS sampling window,
+    conservatively double-counting buffers already reflected in RSS.
   - The cache response keeps the shared memory guard until its HTTP body
     completes or is dropped, so outgoing source buffers and incoming DFS loads
     cannot independently consume separate full quotas.

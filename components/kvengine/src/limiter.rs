@@ -12,7 +12,7 @@ use std::{
 use prometheus::{IntCounter, IntGauge};
 use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
-    sys::memory_usage_would_reach_high_water,
+    sys::memory_usage_would_reach_throttling_level,
     time::{Instant, Limiter},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -492,7 +492,7 @@ pub enum DfsLoadMemoryRejection {
     Oversized,
     /// The shared DFS load memory quota is currently exhausted.
     QuotaExhausted,
-    /// Process memory would reach the existing global high-water mark.
+    /// Process memory would reach the existing global throttling level.
     MemoryPressure,
     /// A blocking, higher-priority DFS load is already waiting for memory.
     HigherPriorityLoadWaiting,
@@ -567,8 +567,15 @@ impl DfsLoadLimiter {
             return Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting);
         }
 
+        // The process RSS snapshot is refreshed periodically, so it may not
+        // include buffers reserved by concurrent DFS loads yet. Include all
+        // existing shared-quota reservations to keep the projected check safe
+        // across that sampling window. This can double-count buffers already
+        // reflected in RSS, which is intentionally conservative near the
+        // last-resort throttling level.
+        let projected_dfs_bytes = self.memory_limiter.used().saturating_add(file_size);
         let mut memory_usage = 0;
-        if memory_usage_would_reach_high_water(file_size, &mut memory_usage) {
+        if memory_usage_would_reach_throttling_level(projected_dfs_bytes, &mut memory_usage) {
             return Err(DfsLoadMemoryRejection::MemoryPressure);
         }
 
@@ -1053,17 +1060,17 @@ mod tests {
     #[tokio::test]
     async fn test_opportunistic_dfs_memory_admission_yields_to_blocking_loads() {
         use tikv_util::sys::{
-            get_global_memory_usage, memory_usage_high_water, register_memory_usage_high_water,
-            set_memory_usage_for_test,
+            get_global_memory_usage, memory_usage_throttling_level,
+            register_memory_usage_throttling_level, set_memory_usage_for_test,
         };
 
         use crate::Options;
 
         let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
         let previous_usage = get_global_memory_usage();
-        let previous_high_water = memory_usage_high_water();
+        let previous_throttling_level = memory_usage_throttling_level();
         set_memory_usage_for_test(0);
-        register_memory_usage_high_water(u64::MAX);
+        register_memory_usage_throttling_level(u64::MAX);
 
         let config = KvEngineConfig {
             dfs_load_concurrency_per_core: 64,
@@ -1103,23 +1110,23 @@ mod tests {
         drop(cache_guard);
 
         set_memory_usage_for_test(previous_usage);
-        register_memory_usage_high_water(previous_high_water);
+        register_memory_usage_throttling_level(previous_throttling_level);
     }
 
     #[tokio::test]
-    async fn test_opportunistic_dfs_memory_admission_checks_global_pressure() {
+    async fn test_opportunistic_dfs_memory_admission_checks_throttling_level() {
         use tikv_util::sys::{
-            get_global_memory_usage, memory_usage_high_water, register_memory_usage_high_water,
-            set_memory_usage_for_test,
+            get_global_memory_usage, memory_usage_throttling_level,
+            register_memory_usage_throttling_level, set_memory_usage_for_test,
         };
 
         use crate::Options;
 
         let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
         let previous_usage = get_global_memory_usage();
-        let previous_high_water = memory_usage_high_water();
+        let previous_throttling_level = memory_usage_throttling_level();
         set_memory_usage_for_test(600 * 1024);
-        register_memory_usage_high_water(1024 * 1024);
+        register_memory_usage_throttling_level(1024 * 1024);
 
         let config = KvEngineConfig {
             dfs_load_concurrency_per_core: 64,
@@ -1137,9 +1144,15 @@ mod tests {
         let guard = limiter
             .try_acquire_memory_opportunistic(423 * 1024)
             .unwrap();
+        // The stale RSS snapshot does not include the first reservation. The
+        // next admission must still account for it.
+        assert!(matches!(
+            limiter.try_acquire_memory_opportunistic(1024),
+            Err(DfsLoadMemoryRejection::MemoryPressure)
+        ));
         drop(guard);
 
         set_memory_usage_for_test(previous_usage);
-        register_memory_usage_high_water(previous_high_water);
+        register_memory_usage_throttling_level(previous_throttling_level);
     }
 }
