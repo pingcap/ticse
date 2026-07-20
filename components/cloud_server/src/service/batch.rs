@@ -137,6 +137,7 @@ fn dispatch_get_batch<E: Engine, L: LockManager, F: KvFormat>(
     );
     future_batch_get_command(
         storage,
+        batch.keyspace_id,
         batch.ids,
         batch.gets,
         batch.trackers,
@@ -251,6 +252,7 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
 
 fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     storage: &Storage<E, L, F>,
+    keyspace_id: u32,
     requests: Vec<u64>,
     gets: Vec<GetRequest>,
     trackers: Vec<TrackerToken>,
@@ -266,6 +268,7 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         .map(|(id, req)| (*id, req.get_context().get_request_source().to_string()))
         .collect();
     let res = storage.batch_get_command(
+        keyspace_id,
         gets,
         requests,
         trackers.clone(),

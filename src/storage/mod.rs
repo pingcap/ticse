@@ -784,13 +784,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
-    /// Get values of a set of keys with separate context from a snapshot,
-    /// return a list of `Result`s.
+    /// Executes a batch of single-key Get requests from one keyspace.
     ///
-    /// Only writes that are committed before their respective `start_ts` are
-    /// visible.
+    /// Each request has its own context and `start_ts`. Only writes committed
+    /// before that request's `start_ts` are visible, and results are returned
+    /// through `consumer`.
     pub fn batch_get_command<P: 'static + ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)>>(
         &self,
+        keyspace_id: u32,
         requests: Vec<GetRequest>,
         ids: Vec<u64>,
         trackers: Vec<TrackerToken>,
@@ -800,8 +801,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
-        let keyspace_id = requests[0].get_context().get_keyspace_id();
-        debug_assert!(
+        assert!(
             requests
                 .iter()
                 .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
@@ -883,6 +883,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         Err(e) => {
                             // Snapshot preparation failed, so publish this
                             // request's error response immediately.
+                            // Successful requests checkpoint in the processing loop below.
                             remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
@@ -2799,6 +2800,7 @@ mod tests {
         );
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![create_get_request(b"c", 1), create_get_request(b"d", 1)],
             vec![1, 2],
             vec![INVALID_TRACKER_TOKEN; 2],
@@ -3671,6 +3673,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "batch_get_command requests must belong to one keyspace")]
+    fn test_batch_get_command_rejects_mismatched_keyspace() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let consumer = GetConsumer::new();
+
+        let _ = storage.batch_get_command(
+            1,
+            vec![create_get_request(b"key", 1)],
+            vec![1],
+            vec![INVALID_TRACKER_TOKEN],
+            consumer,
+            Instant::now(),
+        );
+    }
+
+    #[test]
     fn test_batch_get_command() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -3693,6 +3713,7 @@ mod tests {
         rx.recv().unwrap();
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![create_get_request(b"c", 2), create_get_request(b"d", 2)],
             vec![1, 2],
             vec![INVALID_TRACKER_TOKEN; 2],
@@ -3731,6 +3752,7 @@ mod tests {
         rx.recv().unwrap();
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![
                 create_get_request(b"c", 5),
                 create_get_request(b"x", 5),
@@ -6845,6 +6867,7 @@ mod tests {
         let batch_get_command = |req2| {
             let consumer = GetConsumer::new();
             block_on(storage.batch_get_command(
+                req1.get_context().get_keyspace_id(),
                 vec![req1.clone(), req2],
                 vec![1, 2],
                 vec![INVALID_TRACKER_TOKEN; 2],
@@ -6922,6 +6945,7 @@ mod tests {
         req.set_version(110);
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            ctx.get_keyspace_id(),
             vec![req],
             vec![1],
             vec![INVALID_TRACKER_TOKEN],
