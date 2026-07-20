@@ -3,6 +3,22 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
+)
+
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -35,21 +51,6 @@ from common import (
     template,
     yaxes,
     yaxis,
-)
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -3287,6 +3288,21 @@ def UnifiedReadPool() -> RowPanel:
                         legend_format="{{ instance }}",
                     ),
                 ],
+            ),
+        ]
+    )
+
+    # Row 4: EXTRA_CF scan iterations
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="EXTRA CF Scan Examined Entries",
+                description="Histogram of entries examined during EXTRA_CF conflict checks",
+                yaxes=yaxes(
+                    left_format=UNITS.NONE_FORMAT, right_format=UNITS.OPS_PER_SEC
+                ),
+                metric="tikv_storage_extra_cf_scan_examined_entries",
+                hide_p9999=True,
             ),
         ]
     )

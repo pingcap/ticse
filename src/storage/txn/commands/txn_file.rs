@@ -1559,8 +1559,8 @@ impl TxnFilePessimisticActionChecker {
         // try amend the lock
         if let Some(user_meta) = self.reader.find_extra_cf_conflict_record_with_raw_key(
             &self.current_raw_key,
-            Some(self.start_ts),
-            Some(self.start_ts),
+            self.start_ts,
+            self.start_ts,
         )? {
             if user_meta.is_rollback() {
                 warn!(

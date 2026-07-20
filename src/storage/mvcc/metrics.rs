@@ -121,10 +121,23 @@ lazy_static! {
         )
         .unwrap()
     };
-    pub static ref EXTRA_CF_SCAN_ITERATIONS: Histogram = register_histogram!(
-        "tikv_storage_extra_cf_scan_iterations",
-        "Histogram of iterations needed to scan EXTRA_CF for conflict detection",
+    pub static ref EXTRA_CF_SCAN_EXAMINED_ENTRIES: HistogramVec = register_histogram_vec!(
+        "tikv_storage_extra_cf_scan_examined_entries",
+        "Number of EXTRA_CF entries examined during conflict checks",
+        &["mode"],
         exponential_buckets(1.0, 2.0, 25).unwrap()
+    )
+    .unwrap();
+    pub static ref EXTRA_CF_CONFLICT_CHECK_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_extra_cf_conflict_check_total",
+        "Total EXTRA_CF conflict checks by scan mode, strategy and outcome",
+        &["mode", "strategy", "outcome"]
+    )
+    .unwrap();
+    pub static ref EXTRA_CF_PRUNING_DATASETS_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_extra_cf_pruning_datasets_total",
+        "Total EXTRA_CF datasets counted by pruning phase and source in pruned mode",
+        &["phase", "source"]
     )
     .unwrap();
     pub static ref MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC: MvccCommitRejectByBackupTsCounterVec = {
