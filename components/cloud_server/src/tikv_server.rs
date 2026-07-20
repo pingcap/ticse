@@ -963,6 +963,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
+                storage.get_batch_get_fairness_checkpoint_keys(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
@@ -1139,6 +1140,7 @@ impl TikvServer {
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
                 self.causal_ts_provider.clone(),
+                self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
             if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {

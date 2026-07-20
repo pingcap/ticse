@@ -265,6 +265,9 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
+## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
+# batch-get-fairness-checkpoint-keys = 128
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
@@ -1373,7 +1376,15 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# refill-interval = "100ms"
+# A shorter interval reduces token-wait latency while burst-window keeps the
+# maximum accumulated tokens independent of the refill cadence.
+# Restart required.
+# refill-interval = "10ms"
+
+## Maximum duration of CPU tokens retained by a bucket.
+## Must be greater than or equal to refill-interval.
+## Restart required.
+# burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
 ## Hot update supported.

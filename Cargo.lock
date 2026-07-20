@@ -11095,7 +11095,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -13018,6 +13017,7 @@ dependencies = [
  "clap 3.2.22",
  "cpu-time",
  "kvproto",
+ "libc",
  "prometheus",
  "rand 0.8.5",
  "resource_control",
