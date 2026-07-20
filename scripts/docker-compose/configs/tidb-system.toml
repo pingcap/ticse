@@ -1,0 +1,26 @@
+host = "0.0.0.0"
+advertise-address = "tidb-system"
+keyspace-name = "SYSTEM"
+path = "pd:2379"
+store = "tikv"
+tikv-worker-url = "http://tikv-worker:19000"
+tmp-storage-path = "/tmp/tidb_tmp"
+tmp-storage-quota = 21474836480
+initialize-sql-file = "/etc/tidb-bootstrap/bootstrap.sql"
+disaggregated-tiflash = true
+use-autoscaler = false
+
+[instance]
+tidb_service_scope = "dxf_service"
+
+[log]
+slow-query-file = "/var/log/tidb/slowlog"
+
+[log.file]
+filename = "/var/log/tidb/tidb.log"
+
+[status]
+record-db-label = true
+
+[tikv-client]
+max-server-connections = 2000

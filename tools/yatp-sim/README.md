@@ -557,7 +557,7 @@ The histogram meanings are specific:
 
 Task-poll CPU and wall time cover time inside `Future::poll()` only. They do not
 include time waiting in a queue. The whole-task latency starts immediately
-before a successful `ReadPoolHandle::spawn_with_observers()` and
+before a successful `ReadPoolHandle::spawn_with_options()` and
 ends when the task future exits, so it includes initial queueing, later
 requeueing, CPU work, synchronous blocking, and yield cycles. Cooperatively
 cancelled tasks increment `cancelled` but are excluded from the completed-task
@@ -699,7 +699,7 @@ implement its own scheduler.
 
 ```mermaid
 flowchart LR
-    G["Open/closed-loop generator"] --> S["ReadPoolHandle::spawn_with_observers"]
+    G["Open/closed-loop generator"] --> S["ReadPoolHandle::spawn_with_options"]
     S --> Q{"Fairness enabled?"}
     Q -->|yes| F["Keyspace-fair queue"]
     Q -->|no| M["Regular multilevel queue"]
@@ -728,15 +728,14 @@ When measured time is below the precharge, the production downward-correction
 path is used. With fairness disabled, the same generated futures run through
 the regular multilevel queue, so queue selection is the intended difference.
 
-The simulator submits tasks with `spawn_with_observers`. A YATP poll tracker
+The simulator submits tasks with `spawn_with_options`. A YATP poll tracker
 receives dispatch metadata before each poll and CPU/wall measurements afterward;
 it maintains task-runtime CPU, wall, queue-wait, and fair-queue wait-count
 metrics and emits completion after the final poll. When
 `slow-threshold` is non-zero, the same tracker retains the poll sequence until
 the task finishes, then discards it for a normal task or moves it into
-`slow_tasks` for a completed slow task. A separate poll CPU recorder is supplied
-only when fair-global CPU admission needs the request deadline and task type;
-its `finish()` callback is not part of simulator completion delivery.
+`slow_tasks` for a completed slow task. Fair-global CPU admission metadata and
+the poll tracker are attached directly through `ReadPoolTaskOptions`.
 In fair mode, the production keyspace inner queue records its current length in
 `KeyspaceMetrics` immediately before every task-slice push. Initial submissions
 and cooperative requeues from all task classes in the same keyspace therefore
