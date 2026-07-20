@@ -386,9 +386,7 @@ pre-clippy: unset-override
 
 clippy: pre-clippy
 	@./scripts/check-redact-log
-	# Disable check-dashboards temporarily.
-	# Enable it after fully merging dedicated branch into cloud-engine
-	# @./scripts/check-dashboards
+	@./scripts/check-dashboards
 	@./scripts/check-docker-build
 	@./scripts/check-license
 	@./scripts/check-workspace-hack
