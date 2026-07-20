@@ -95,6 +95,38 @@ impl Tracker {
     pub fn write_ru_v2(&self, ru_v2: &mut pb::Ruv2) {
         ru_v2.set_kv_engine_cache_miss(self.metrics.kv_engine_cache_miss);
     }
+
+    /// Returns read-pool task details when the request has collected at least
+    /// one poll sample.
+    pub fn read_pool_task_details(&self) -> Option<pb::PoolTaskDetails> {
+        let metrics = &self.metrics.read_pool;
+        if metrics.poll_count == 0 {
+            return None;
+        }
+
+        let mut details = pb::PoolTaskDetails::default();
+        details.set_poll_count(metrics.poll_count);
+        details.set_dispatch_count(metrics.dispatch_count);
+        details.set_total_wall_nanos(metrics.total_wall_nanos);
+        details.set_total_queue_wait_nanos(metrics.total_queue_wait_nanos);
+        details.set_max_queue_wait_nanos(metrics.max_queue_wait_nanos);
+        details.set_min_queue_wait_nanos(metrics.min_queue_wait_nanos);
+        details.set_total_wake_wait_nanos(metrics.total_wake_wait_nanos);
+        details.set_max_wake_wait_nanos(metrics.max_wake_wait_nanos);
+        details.set_min_wake_wait_nanos(metrics.min_wake_wait_nanos);
+        details.set_fair_queue_enabled(metrics.fair_queue_enabled);
+        details
+            .set_total_fair_queue_waited_task_slices(metrics.total_fair_queue_waited_task_slices);
+        details.set_max_fair_queue_waited_task_slices(metrics.max_fair_queue_waited_task_slices);
+        details.set_min_fair_queue_waited_task_slices(metrics.min_fair_queue_waited_task_slices);
+        details.set_poll_cpu_nanos(metrics.poll_cpu_nanos);
+        details.set_max_poll_cpu_nanos(metrics.max_poll_cpu_nanos);
+        details.set_min_poll_cpu_nanos(metrics.min_poll_cpu_nanos);
+        details.set_poll_wall_nanos(metrics.poll_wall_nanos);
+        details.set_min_poll_wall_nanos(metrics.min_poll_wall_nanos);
+        details.set_max_poll_wall_nanos(metrics.max_poll_wall_nanos);
+        Some(details)
+    }
 }
 
 #[derive(Debug, Default)]
