@@ -8,7 +8,7 @@ use kvengine::dfs::{Dfs, FileType, Options};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, ServerClusterBuilder, alloc_node_id_vec};
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info};
+use tikv_util::{info, sys::SysQuota};
 use tokio::runtime::Runtime;
 
 /// Test context for BuiltinDfs integration tests.
@@ -43,7 +43,8 @@ impl BuiltinDfsTestContext {
                 conf.server.dfs_file_read_max_concurrency = max_concurrency;
             }
             if let Some(max_in_flight_bytes) = max_in_flight_bytes {
-                conf.server.dfs_file_read_max_in_flight_bytes = ReadableSize(max_in_flight_bytes);
+                conf.kvengine.dfs_load_memory_ratio =
+                    max_in_flight_bytes as f64 / SysQuota::memory_limit_in_bytes().max(1) as f64;
             }
         })
         .pd_server_cnt(1)
@@ -230,7 +231,7 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
     let byte_limit = 1024 * 1024;
     let ctx = BuiltinDfsTestContext::new_with_read_byte_limit(Some(byte_limit as u64));
     let file_id = 12347u64;
-    let file_data = vec![42; byte_limit + 1];
+    let file_data = vec![42; byte_limit * 2];
     ctx.create_file(file_id, &file_data);
 
     // A full read larger than the complete byte budget is rejected before the
@@ -245,13 +246,13 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // A range from the same file is charged by its range length and succeeds.
-    let range_end = byte_limit as u64;
+    let range_end = (byte_limit / 2) as u64;
     let range_opts = ctx.opts.with_end_off(range_end);
     let range_data = ctx
         .runtime
         .block_on(ctx.builtin_dfs.read_file(file_id, range_opts))
         .expect("Failed to read admitted file range via BuiltinDfs");
-    assert_eq!(range_data.as_ref(), &file_data[..byte_limit]);
+    assert_eq!(range_data.as_ref(), &file_data[..byte_limit / 2]);
 
     // Txn chunk range parameters are ignored by the read path, so even a tiny
     // requested range must be charged by the complete chunk size.
@@ -298,13 +299,14 @@ fn test_builtin_dfs_request_admission_rejects_while_body_is_active() {
 
 #[test]
 fn test_builtin_dfs_byte_admission_rejects_while_body_is_active() {
-    let byte_limit = 3 * 1024 * 1024 + 37;
+    let byte_limit = 4 * 1024 * 1024;
     let ctx = BuiltinDfsTestContext::new_with_read_admission(Some(2), Some(byte_limit as u64));
     let active_file_id = 12350u64;
-    let active_file_data = vec![8; byte_limit];
+    let active_file_data = vec![8; 3 * 1024 * 1024 + 37];
     let second_file_id = 12351u64;
+    let second_file_data = vec![9; 2 * 1024 * 1024];
     ctx.create_file(active_file_id, &active_file_data);
-    ctx.create_file(second_file_id, b"small file");
+    ctx.create_file(second_file_id, &second_file_data);
 
     let active_url = format!(
         "http://{}/dfs/{}?file_type={}",

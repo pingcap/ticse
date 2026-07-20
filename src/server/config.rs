@@ -65,7 +65,6 @@ const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
 const DEFAULT_DFS_FILE_READ_MAX_CONCURRENCY: usize = 64;
-const DEFAULT_DFS_FILE_READ_MAX_IN_FLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -146,12 +145,7 @@ pub struct Config {
     pub status_thread_pool_size: usize,
 
     /// Maximum number of concurrent `/dfs/<file_id>` read responses.
-    #[online_config(skip)]
     pub dfs_file_read_max_concurrency: usize,
-
-    /// Maximum source bytes retained by active `/dfs/<file_id>` read responses.
-    #[online_config(skip)]
-    pub dfs_file_read_max_in_flight_bytes: ReadableSize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -318,9 +312,6 @@ impl Default for Config {
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
             dfs_file_read_max_concurrency: DEFAULT_DFS_FILE_READ_MAX_CONCURRENCY,
-            dfs_file_read_max_in_flight_bytes: ReadableSize(
-                DEFAULT_DFS_FILE_READ_MAX_IN_FLIGHT_BYTES,
-            ),
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -454,10 +445,6 @@ impl Config {
                 "dfs-file-read-max-concurrency",
                 self.dfs_file_read_max_concurrency,
             ),
-            (
-                "dfs-file-read-max-in-flight-bytes",
-                self.dfs_file_read_max_in_flight_bytes.0 as usize,
-            ),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {
@@ -470,13 +457,6 @@ impl Config {
                 Semaphore::MAX_PERMITS
             ));
         }
-        if self.dfs_file_read_max_in_flight_bytes.0 > i64::MAX as u64 {
-            return Err(box_err!(
-                "server.dfs-file-read-max-in-flight-bytes should not exceed {} bytes.",
-                i64::MAX
-            ));
-        }
-
         if self.end_point_recursion_limit < 100 {
             return Err(box_err!("server.end-point-recursion-limit is too small"));
         }
@@ -550,11 +530,18 @@ impl Config {
     }
 }
 
+/// Applies online updates to the active DFS file-read concurrency limiter.
+pub trait DfsFileReadConcurrencyManager: Send + Sync {
+    /// Updates the maximum number of active DFS file-read responses.
+    fn update_max_concurrency(&self, max_concurrency: usize);
+}
+
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
     // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
+    dfs_file_read_concurrency_manager: Box<dyn DfsFileReadConcurrencyManager>,
 }
 
 unsafe impl Send for ServerConfigManager {}
@@ -565,11 +552,13 @@ impl ServerConfigManager {
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
         copr_config_manager: Box<dyn ConfigManager>,
+        dfs_file_read_concurrency_manager: Box<dyn DfsFileReadConcurrencyManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
             copr_config_manager,
+            dfs_file_read_concurrency_manager,
         }
     }
 }
@@ -585,6 +574,10 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
+        }
+        if let Some(max_concurrency) = c.get("dfs_file_read_max_concurrency").map(usize::from) {
+            self.dfs_file_read_concurrency_manager
+                .update_max_concurrency(max_concurrency);
         }
 
         // Dispatch coprocessor config. Propagate errors so a failed online
@@ -666,15 +659,7 @@ mod tests {
         invalid_cfg.validate().unwrap_err();
 
         let mut invalid_cfg = cfg.clone();
-        invalid_cfg.dfs_file_read_max_in_flight_bytes = ReadableSize::mb(0);
-        invalid_cfg.validate().unwrap_err();
-
-        let mut invalid_cfg = cfg.clone();
         invalid_cfg.dfs_file_read_max_concurrency = Semaphore::MAX_PERMITS + 1;
-        invalid_cfg.validate().unwrap_err();
-
-        let mut invalid_cfg = cfg.clone();
-        invalid_cfg.dfs_file_read_max_in_flight_bytes = ReadableSize(i64::MAX as u64 + 1);
         invalid_cfg.validate().unwrap_err();
 
         let mut invalid_cfg = cfg.clone();

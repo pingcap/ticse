@@ -5,13 +5,14 @@ mod encryption_meta;
 mod encryption_meta_sync;
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     convert::{Infallible, TryInto},
     env::args,
     error::Error as StdError,
     net::SocketAddr,
     ops,
     str::{self, FromStr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -76,7 +77,9 @@ use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
-    server::status_server::profile::start_one_cpu_profile,
+    server::{
+        config::DfsFileReadConcurrencyManager, status_server::profile::start_one_cpu_profile,
+    },
     storage::CloudStore,
 };
 use tikv_util::{
@@ -87,7 +90,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
     logger::set_log_level,
-    memory::{MemoryLimiter, MemoryLimiterGuard},
+    memory::MemoryLimiterGuard,
     metrics::{dump, dump_to},
     shutdown_runtimes,
     store::find_peer,
@@ -137,29 +140,67 @@ const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
+/// Request-count admission shared by the DFS handler and online config
+/// manager. A decrease retires released permits instead of canceling active
+/// reads or response bodies.
 #[derive(Clone)]
-struct DfsFileReadAdmission {
+pub(crate) struct DfsFileReadAdmission {
     request_semaphore: Arc<Semaphore>,
-    byte_limiter: MemoryLimiter,
+    request_limit: Arc<Mutex<DfsFileReadRequestLimit>>,
+}
+
+struct DfsFileReadRequestLimit {
+    configured_concurrency: usize,
+    shrink_debt: usize,
 }
 
 struct DfsFileReadRequestPermit {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    admission: DfsFileReadAdmission,
 }
 
 impl Drop for DfsFileReadRequestPermit {
     fn drop(&mut self) {
         DFS_FILE_READ_ACTIVE.dec();
+
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let mut request_limit = self.admission.request_limit.lock().unwrap();
+        if request_limit.shrink_debt > 0 {
+            request_limit.shrink_debt -= 1;
+            permit.forget();
+            return;
+        }
+        // Return the permit while holding the same lock used by resize so a
+        // concurrent shrink cannot create debt immediately before this permit
+        // becomes available.
+        drop(permit);
     }
 }
 
 struct DfsFileReadAdmissionGuard {
     _request: DfsFileReadRequestPermit,
     _bytes: MemoryLimiterGuard,
+    charged_bytes: u64,
     response_started_at: Option<Instant>,
 }
 
 impl DfsFileReadAdmissionGuard {
+    fn new(
+        request: DfsFileReadRequestPermit,
+        bytes: MemoryLimiterGuard,
+        charged_bytes: u64,
+    ) -> Self {
+        DFS_FILE_READ_IN_FLIGHT_BYTES.add(charged_bytes as i64);
+        Self {
+            _request: request,
+            _bytes: bytes,
+            charged_bytes,
+            response_started_at: None,
+        }
+    }
+
     fn start_response(&mut self) {
         self.response_started_at = Some(Instant::now());
     }
@@ -167,6 +208,7 @@ impl DfsFileReadAdmissionGuard {
 
 impl Drop for DfsFileReadAdmissionGuard {
     fn drop(&mut self) {
+        DFS_FILE_READ_IN_FLIGHT_BYTES.sub(self.charged_bytes as i64);
         if let Some(started_at) = self.response_started_at {
             DFS_FILE_READ_RESPONSE_BODY_DURATION.observe(started_at.saturating_elapsed_secs());
         }
@@ -178,6 +220,8 @@ enum DfsFileReadRejection {
     RequestLimit,
     ByteLimit,
     Oversized,
+    MemoryPressure,
+    HigherPriorityLoadWaiting,
 }
 
 impl DfsFileReadRejection {
@@ -186,63 +230,92 @@ impl DfsFileReadRejection {
             Self::RequestLimit => "request_limit",
             Self::ByteLimit => "byte_limit",
             Self::Oversized => "oversized",
+            Self::MemoryPressure => "memory_pressure",
+            Self::HigherPriorityLoadWaiting => "higher_priority_load_waiting",
+        }
+    }
+}
+
+impl From<kvengine::limiter::DfsLoadMemoryRejection> for DfsFileReadRejection {
+    fn from(rejection: kvengine::limiter::DfsLoadMemoryRejection) -> Self {
+        match rejection {
+            kvengine::limiter::DfsLoadMemoryRejection::Oversized => Self::Oversized,
+            kvengine::limiter::DfsLoadMemoryRejection::QuotaExhausted => Self::ByteLimit,
+            kvengine::limiter::DfsLoadMemoryRejection::MemoryPressure => Self::MemoryPressure,
+            kvengine::limiter::DfsLoadMemoryRejection::HigherPriorityLoadWaiting => {
+                Self::HigherPriorityLoadWaiting
+            }
         }
     }
 }
 
 impl DfsFileReadAdmission {
-    fn new(max_concurrency: usize, max_in_flight_bytes: u64) -> Self {
+    pub(crate) fn new(max_concurrency: usize) -> Self {
+        assert!(
+            max_concurrency > 0,
+            "DFS file-read concurrency must be greater than zero"
+        );
         Self {
             request_semaphore: Arc::new(Semaphore::new(max_concurrency)),
-            byte_limiter: MemoryLimiter::new(
-                max_in_flight_bytes,
-                Some(DFS_FILE_READ_IN_FLIGHT_BYTES.clone()),
-            ),
+            request_limit: Arc::new(Mutex::new(DfsFileReadRequestLimit {
+                configured_concurrency: max_concurrency,
+                shrink_debt: 0,
+            })),
         }
     }
 
     fn try_acquire_request(
         &self,
     ) -> std::result::Result<DfsFileReadRequestPermit, DfsFileReadRejection> {
-        let permit = self
-            .request_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| DfsFileReadRejection::RequestLimit)?;
+        let permit = {
+            let _request_limit = self.request_limit.lock().unwrap();
+            self.request_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| DfsFileReadRejection::RequestLimit)?
+        };
         DFS_FILE_READ_ACTIVE.inc();
-        Ok(DfsFileReadRequestPermit { _permit: permit })
-    }
-
-    fn try_admit_bytes(
-        &self,
-        request: DfsFileReadRequestPermit,
-        requested_bytes: u64,
-    ) -> std::result::Result<DfsFileReadAdmissionGuard, DfsFileReadRejection> {
-        if requested_bytes > self.byte_limiter.capacity() {
-            return Err(DfsFileReadRejection::Oversized);
-        }
-        let bytes = self
-            .byte_limiter
-            .acquire(requested_bytes)
-            .map_err(|_| DfsFileReadRejection::ByteLimit)?;
-        Ok(DfsFileReadAdmissionGuard {
-            _request: request,
-            _bytes: bytes,
-            response_started_at: None,
+        Ok(DfsFileReadRequestPermit {
+            permit: Some(permit),
+            admission: self.clone(),
         })
     }
 
-    fn max_in_flight_bytes(&self) -> u64 {
-        self.byte_limiter.capacity()
-    }
-
-    fn admitted_bytes(&self) -> u64 {
-        self.byte_limiter.used()
+    fn update_max_concurrency(&self, max_concurrency: usize) {
+        assert!(
+            max_concurrency > 0,
+            "DFS file-read concurrency must be greater than zero"
+        );
+        let mut request_limit = self.request_limit.lock().unwrap();
+        match max_concurrency.cmp(&request_limit.configured_concurrency) {
+            Ordering::Greater => {
+                let mut delta = max_concurrency - request_limit.configured_concurrency;
+                let canceled_debt = delta.min(request_limit.shrink_debt);
+                request_limit.shrink_debt -= canceled_debt;
+                delta -= canceled_debt;
+                if delta > 0 {
+                    self.request_semaphore.add_permits(delta);
+                }
+            }
+            Ordering::Less => {
+                let delta = request_limit.configured_concurrency - max_concurrency;
+                let retired = self.request_semaphore.forget_permits(delta);
+                request_limit.shrink_debt += delta - retired;
+            }
+            Ordering::Equal => {}
+        }
+        request_limit.configured_concurrency = max_concurrency;
     }
 
     #[cfg(test)]
     fn available_request_permits(&self) -> usize {
         self.request_semaphore.available_permits()
+    }
+}
+
+impl DfsFileReadConcurrencyManager for DfsFileReadAdmission {
+    fn update_max_concurrency(&self, max_concurrency: usize) {
+        DfsFileReadAdmission::update_max_concurrency(self, max_concurrency);
     }
 }
 
@@ -381,7 +454,32 @@ impl StatusServer {
     pub fn new(
         status_thread_pool_size: usize,
         dfs_file_read_max_concurrency: usize,
-        dfs_file_read_max_in_flight_bytes: u64,
+        cfg_controller: ConfigController,
+        security_config: Arc<SecurityConfig>,
+        router: RaftRouter,
+        kvengine: kvengine::Engine,
+        rfengine: rfengine::RfEngine,
+        concurrency_manager: ConcurrencyManager,
+        pd_client: Arc<dyn PdClient>,
+        region_info_accessor: RegionInfoAccessor,
+    ) -> Result<Self> {
+        Self::new_with_dfs_file_read_admission(
+            status_thread_pool_size,
+            DfsFileReadAdmission::new(dfs_file_read_max_concurrency),
+            cfg_controller,
+            security_config,
+            router,
+            kvengine,
+            rfengine,
+            concurrency_manager,
+            pd_client,
+            region_info_accessor,
+        )
+    }
+
+    pub(crate) fn new_with_dfs_file_read_admission(
+        status_thread_pool_size: usize,
+        dfs_file_read_admission: DfsFileReadAdmission,
         cfg_controller: ConfigController,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
@@ -414,10 +512,7 @@ impl StatusServer {
             concurrency_manager,
             pd_client,
             region_info_accessor,
-            dfs_file_read_admission: DfsFileReadAdmission::new(
-                dfs_file_read_max_concurrency,
-                dfs_file_read_max_in_flight_bytes,
-            ),
+            dfs_file_read_admission,
         })
     }
 
@@ -2405,7 +2500,6 @@ impl StatusServer {
         let start = Instant::now_coarse();
         let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
-        let admission = ctx.dfs_file_read_admission.clone();
         let spawn_res = Self::spawn_blocking_with_dfs_read_permit(
             &handle,
             request_permit,
@@ -2437,10 +2531,15 @@ impl StatusServer {
                 };
 
                 DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
-                let admission = match admission.try_admit_bytes(request_permit, requested_bytes) {
-                    Ok(admission) => admission,
-                    Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
-                };
+                let memory_guard =
+                    match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
+                        Ok(guard) => guard,
+                        Err(rejection) => {
+                            return DfsFileReadTaskResult::Rejected(rejection.into());
+                        }
+                    };
+                let admission =
+                    DfsFileReadAdmissionGuard::new(request_permit, memory_guard, requested_bytes);
 
                 let read_res = match file_type {
                     FileType::TxnChunk => {
@@ -2488,8 +2587,6 @@ impl StatusServer {
                 debug!(
                     "DFS file read admission rejected";
                     "reason" => rejection.metric_label(),
-                    "admitted_bytes" => ctx.dfs_file_read_admission.admitted_bytes(),
-                    "max_in_flight_bytes" => ctx.dfs_file_read_admission.max_in_flight_bytes(),
                 );
                 return Ok(make_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -4659,6 +4756,7 @@ mod tests {
         header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         service::{make_service_fn, service_fn},
     };
+    use tikv_util::memory::MemoryLimiter;
 
     use super::{
         DfsFileReadAdmission, DfsFileReadAdmissionGuard, DfsFileReadRangeError,
@@ -4666,9 +4764,14 @@ mod tests {
     };
     use crate::StatusServer;
 
-    fn admit(admission: &DfsFileReadAdmission, requested_bytes: u64) -> DfsFileReadAdmissionGuard {
+    fn admit(
+        admission: &DfsFileReadAdmission,
+        memory_limiter: &MemoryLimiter,
+        requested_bytes: u64,
+    ) -> DfsFileReadAdmissionGuard {
         let request = admission.try_acquire_request().unwrap();
-        admission.try_admit_bytes(request, requested_bytes).unwrap()
+        let bytes = memory_limiter.acquire(requested_bytes).unwrap();
+        DfsFileReadAdmissionGuard::new(request, bytes, requested_bytes)
     }
 
     #[test]
@@ -4708,43 +4811,35 @@ mod tests {
     }
 
     #[test]
-    fn test_dfs_file_read_admission_enforces_request_and_byte_limits() {
-        let admission = DfsFileReadAdmission::new(2, 10);
+    fn test_dfs_file_read_admission_updates_request_limit() {
+        let admission = DfsFileReadAdmission::new(3);
+        let memory_limiter = MemoryLimiter::new(10, None);
 
-        let guard1 = admit(&admission, 6);
-        assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 6);
-
-        let request = admission.try_acquire_request().unwrap();
-        assert!(matches!(
-            admission.try_admit_bytes(request, 5),
-            Err(DfsFileReadRejection::ByteLimit)
-        ));
-        assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 6);
-
-        let guard2 = admit(&admission, 4);
+        let guard1 = admit(&admission, &memory_limiter, 3);
+        let guard2 = admit(&admission, &memory_limiter, 3);
+        let guard3 = admit(&admission, &memory_limiter, 4);
         assert_eq!(admission.available_request_permits(), 0);
-        assert_eq!(admission.admitted_bytes(), 10);
+        assert_eq!(memory_limiter.used(), 10);
         assert!(matches!(
             admission.try_acquire_request(),
             Err(DfsFileReadRejection::RequestLimit)
         ));
 
+        // Shrinking does not interrupt active responses. Growing again first
+        // cancels pending shrink debt before adding any new permit.
+        admission.update_max_concurrency(1);
+        admission.update_max_concurrency(2);
         drop(guard1);
-        assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 4);
+        assert_eq!(admission.available_request_permits(), 0);
+        assert_eq!(memory_limiter.used(), 7);
         drop(guard2);
+        assert_eq!(admission.available_request_permits(), 1);
+        drop(guard3);
         assert_eq!(admission.available_request_permits(), 2);
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
 
-        let request = admission.try_acquire_request().unwrap();
-        assert!(matches!(
-            admission.try_admit_bytes(request, 11),
-            Err(DfsFileReadRejection::Oversized)
-        ));
-        assert_eq!(admission.available_request_permits(), 2);
-        assert_eq!(admission.admitted_bytes(), 0);
+        admission.update_max_concurrency(3);
+        assert_eq!(admission.available_request_permits(), 3);
     }
 
     #[tokio::test]
@@ -4756,8 +4851,9 @@ mod tests {
                 .map(|i| (i % u8::MAX as usize) as u8)
                 .collect::<Vec<_>>(),
         );
-        let admission = DfsFileReadAdmission::new(1, data_len as u64);
-        let guard = admit(&admission, data_len as u64);
+        let admission = DfsFileReadAdmission::new(1);
+        let memory_limiter = MemoryLimiter::new(data_len as u64, None);
+        let guard = admit(&admission, &memory_limiter, data_len as u64);
         let response = StatusServer::make_dfs_file_read_response(expected.clone(), guard);
 
         assert_eq!(
@@ -4765,7 +4861,7 @@ mod tests {
             expected.len().to_string().as_str()
         );
         assert_eq!(admission.available_request_permits(), 0);
-        assert_eq!(admission.admitted_bytes(), data_len as u64);
+        assert_eq!(memory_limiter.used(), data_len as u64);
 
         let mut body = response.into_body();
         let mut actual = Vec::with_capacity(expected.len());
@@ -4789,22 +4885,24 @@ mod tests {
         assert_eq!(chunk_uniqueness, vec![false, false, true]);
         assert_eq!(actual, expected);
         assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_admission_outlives_detached_blocking_task() {
-        let admission = DfsFileReadAdmission::new(1, 8);
+        let admission = DfsFileReadAdmission::new(1);
+        let memory_limiter = MemoryLimiter::new(8, None);
         let request = admission.try_acquire_request().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (unblock_tx, unblock_rx) = mpsc::channel();
-        let task_admission = admission.clone();
+        let task_memory_limiter = memory_limiter.clone();
 
         let join_handle = StatusServer::spawn_blocking_with_dfs_read_permit(
             &tokio::runtime::Handle::current(),
             request,
             move |request| {
-                let _guard = task_admission.try_admit_bytes(request, 8).unwrap();
+                let bytes = task_memory_limiter.acquire(8).unwrap();
+                let _guard = DfsFileReadAdmissionGuard::new(request, bytes, 8);
                 started_tx.send(()).unwrap();
                 unblock_rx.recv().unwrap();
             },
@@ -4818,7 +4916,7 @@ mod tests {
             admission.try_acquire_request(),
             Err(DfsFileReadRejection::RequestLimit)
         ));
-        assert_eq!(admission.admitted_bytes(), 8);
+        assert_eq!(memory_limiter.used(), 8);
 
         unblock_tx.send(()).unwrap();
         let request = tokio::time::timeout(Duration::from_secs(5), async {
@@ -4831,16 +4929,17 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
         drop(request);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_response_releases_permit_on_completion_and_drop() {
-        let admission =
-            DfsFileReadAdmission::new(1, (StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64);
+        let admission = DfsFileReadAdmission::new(1);
+        let memory_limiter =
+            MemoryLimiter::new((StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64, None);
 
-        let guard = admit(&admission, 0);
+        let guard = admit(&admission, &memory_limiter, 0);
         let response = StatusServer::make_dfs_file_read_response(Bytes::new(), guard);
         assert!(matches!(
             admission.try_acquire_request(),
@@ -4853,10 +4952,10 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
 
         let data = Bytes::from(vec![42; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1]);
-        let guard = admit(&admission, data.len() as u64);
+        let guard = admit(&admission, &memory_limiter, data.len() as u64);
         let response = StatusServer::make_dfs_file_read_response(data, guard);
         let mut body = response.into_body();
         assert_eq!(
@@ -4868,28 +4967,31 @@ mod tests {
             Err(DfsFileReadRejection::RequestLimit)
         ));
         assert_eq!(
-            admission.admitted_bytes(),
+            memory_limiter.used(),
             (StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64
         );
 
         drop(body);
         assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_response_is_compatible_with_hyper_client() {
         let expected = Bytes::from(vec![7; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 17]);
-        let admission = DfsFileReadAdmission::new(1, expected.len() as u64);
+        let admission = DfsFileReadAdmission::new(1);
+        let memory_limiter = MemoryLimiter::new(expected.len() as u64, None);
         let response_data = expected.clone();
         let response_admission = admission.clone();
+        let response_memory_limiter = memory_limiter.clone();
         let make_service = make_service_fn(move |_| {
             let data = response_data.clone();
             let admission = response_admission.clone();
+            let memory_limiter = response_memory_limiter.clone();
             async move {
                 Ok::<_, Infallible>(service_fn(move |_| {
                     let data = data.clone();
-                    let guard = admit(&admission, data.len() as u64);
+                    let guard = admit(&admission, &memory_limiter, data.len() as u64);
                     async move {
                         Ok::<_, Infallible>(StatusServer::make_dfs_file_read_response(data, guard))
                     }
@@ -4921,7 +5023,7 @@ mod tests {
         let actual = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(actual, expected);
         assert_eq!(admission.available_request_permits(), 1);
-        assert_eq!(admission.admitted_bytes(), 0);
+        assert_eq!(memory_limiter.used(), 0);
 
         drop(client);
         let _ = shutdown_tx.send(());

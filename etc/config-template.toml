@@ -192,13 +192,10 @@
 # status-thread-pool-size = 1
 
 ## Maximum number of concurrent `/dfs/<file_id>` read requests.
-## Restart is required to apply a new value.
+## Response source buffers borrow the shared kvengine DFS load memory quota.
+## Requests return HTTP 503 instead of waiting when that quota is unavailable.
+## This value can be updated online.
 # dfs-file-read-max-concurrency = 64
-
-## Maximum logical source bytes retained by active `/dfs/<file_id>` responses.
-## Requests that exceed either DFS read limit return HTTP 503, allowing remote
-## cache clients to fall back to their inner DFS. Restart is required.
-# dfs-file-read-max-in-flight-bytes = "1GB"
 
 ## Compression type for gRPC channel: none, deflate or gzip.
 # grpc-compression-type = "none"

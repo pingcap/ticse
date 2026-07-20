@@ -4080,7 +4080,10 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use api_version::KvFormat;
     use case_macros::*;
@@ -4097,7 +4100,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        server::config::ServerConfigManager,
+        server::config::{DfsFileReadConcurrencyManager, ServerConfigManager},
         storage::{
             Storage, TestStorageBuilder, lock_manager::MockLockManager,
             txn::flow_controller::FlowController,
@@ -4696,18 +4699,37 @@ mod tests {
         }
     }
 
+    struct TestDfsFileReadConcurrencyManager(Arc<AtomicUsize>);
+
+    impl DfsFileReadConcurrencyManager for TestDfsFileReadConcurrencyManager {
+        fn update_max_concurrency(&self, max_concurrency: usize) {
+            self.0.store(max_concurrency, Ordering::Release);
+        }
+    }
+
+    struct DummyDfsFileReadConcurrencyManager;
+
+    impl DfsFileReadConcurrencyManager for DummyDfsFileReadConcurrencyManager {
+        fn update_max_concurrency(&self, _max_concurrency: usize) {}
+    }
+
     #[test]
     fn test_change_server_config() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let dfs_file_read_max_concurrency =
+            Arc::new(AtomicUsize::new(cfg.server.dfs_file_read_max_concurrency));
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 Box::new(DummyCfgMgr),
+                Box::new(TestDfsFileReadConcurrencyManager(
+                    dfs_file_read_max_concurrency.clone(),
+                )),
             )),
         );
 
@@ -4727,6 +4749,27 @@ mod tests {
             .unwrap();
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-max-concurrency", "23")
+            .unwrap();
+        cfg.server.dfs_file_read_max_concurrency = 23;
+        assert_eq!(
+            dfs_file_read_max_concurrency.load(Ordering::Acquire),
+            cfg.server.dfs_file_read_max_concurrency
+        );
+        check_cfg(&cfg);
+
+        assert!(
+            cfg_controller
+                .update_config("server.dfs-file-read-max-concurrency", "0")
+                .is_err()
+        );
+        assert_eq!(
+            dfs_file_read_max_concurrency.load(Ordering::Acquire),
+            cfg.server.dfs_file_read_max_concurrency
+        );
         check_cfg(&cfg);
     }
 
@@ -4755,6 +4798,7 @@ mod tests {
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 Box::new(cop_manager),
+                Box::new(DummyDfsFileReadConcurrencyManager),
             )),
         );
 

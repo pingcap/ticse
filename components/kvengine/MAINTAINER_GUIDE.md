@@ -1246,6 +1246,17 @@ Why:
 
 - DFS loading is bounded by a global semaphore.
 - Per-request concurrency also limits file load parallelism.
+- Full-file memory is bounded by one shared `DfsLoadLimiter` quota derived from
+  `kvengine.dfs-load-memory-ratio`.
+  - Required engine loads may wait for this quota.
+  - Status-server remote-cache responses borrow unused quota without waiting
+    and return HTTP 503 when it is unavailable.
+  - Opportunistic cache reads yield while a required engine load is waiting and
+    are rejected when their projected allocation reaches the existing process
+    memory high-water mark.
+  - The cache response keeps the shared memory guard until its HTTP body
+    completes or is dropped, so outgoing source buffers and incoming DFS loads
+    cannot independently consume separate full quotas.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
   body streaming loops).
   - The limiter is per-DFS-client-instance (shared by all callers using the same

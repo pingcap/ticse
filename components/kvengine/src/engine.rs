@@ -28,7 +28,9 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc,
+    HandyRwLock, box_err,
+    memory::MemoryLimiterGuard,
+    mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
@@ -42,7 +44,7 @@ use crate::{
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     ia::manager::IaManager,
-    limiter::{DfsLoadLimiter, StoreLimiter},
+    limiter::{DfsLoadLimiter, DfsLoadMemoryRejection, StoreLimiter},
     meta::ShardMeta,
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
@@ -463,6 +465,19 @@ impl Engine {
     /// Returns the hard limit of the memory usage of memtables.
     pub fn memtables_quota(&self) -> u64 {
         self.store_limiter.resource_max_limit()
+    }
+
+    /// Tries to reserve shared DFS load memory for an opportunistic cache read.
+    ///
+    /// The returned guard must outlive every buffer allocated for the read.
+    /// Required engine loads have priority and may wait for this same quota;
+    /// cache reads are rejected instead of waiting or bypassing accounting.
+    pub fn try_acquire_dfs_load_memory_for_cache(
+        &self,
+        file_size: u64,
+    ) -> std::result::Result<MemoryLimiterGuard, DfsLoadMemoryRejection> {
+        self.dfs_load_limiter
+            .try_acquire_memory_opportunistic(file_size)
     }
 }
 

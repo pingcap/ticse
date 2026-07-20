@@ -2,13 +2,17 @@
 
 use std::{
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use prometheus::{IntCounter, IntGauge};
 use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
+    sys::memory_usage_would_reach_high_water,
     time::{Instant, Limiter},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -475,9 +479,43 @@ impl RegionLimiter {
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
     memory_limiter: MemoryLimiter,
+    memory_admission: Arc<Mutex<()>>,
+    waiting_memory_requests: Arc<AtomicUsize>,
 }
 
 pub(crate) type DfsLoadLimiterPermit = OwnedSemaphorePermit;
+
+/// Reason an opportunistic DFS memory reservation was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DfsLoadMemoryRejection {
+    /// One file is larger than the complete shared DFS load memory quota.
+    Oversized,
+    /// The shared DFS load memory quota is currently exhausted.
+    QuotaExhausted,
+    /// Process memory would reach the existing global high-water mark.
+    MemoryPressure,
+    /// A blocking, higher-priority DFS load is already waiting for memory.
+    HigherPriorityLoadWaiting,
+}
+
+struct DfsLoadMemoryWaiter {
+    waiting_memory_requests: Arc<AtomicUsize>,
+}
+
+impl DfsLoadMemoryWaiter {
+    fn new(waiting_memory_requests: Arc<AtomicUsize>) -> Self {
+        waiting_memory_requests.fetch_add(1, Ordering::AcqRel);
+        Self {
+            waiting_memory_requests,
+        }
+    }
+}
+
+impl Drop for DfsLoadMemoryWaiter {
+    fn drop(&mut self) {
+        self.waiting_memory_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 impl DfsLoadLimiter {
     pub(crate) fn new(cfg: &KvEngineConfig, opts: &Options) -> DfsLoadLimiter {
@@ -491,6 +529,8 @@ impl DfsLoadLimiter {
         Self {
             semaphore,
             memory_limiter,
+            memory_admission: Arc::new(Mutex::new(())),
+            waiting_memory_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -502,6 +542,41 @@ impl DfsLoadLimiter {
 
     pub(crate) fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
+    }
+
+    /// Tries to borrow unused DFS load memory for best-effort work.
+    ///
+    /// Unlike [`Self::acquire_memory_blocking`], this never waits and never
+    /// bypasses accounting for an oversized file. Blocking DFS loads have
+    /// priority because they are required for normal engine progress.
+    pub(crate) fn try_acquire_memory_opportunistic(
+        &self,
+        file_size: u64,
+    ) -> Result<MemoryLimiterGuard, DfsLoadMemoryRejection> {
+        if file_size > self.memory_limiter.capacity() {
+            return Err(DfsLoadMemoryRejection::Oversized);
+        }
+        if file_size == 0 {
+            return Ok(self
+                .memory_limiter
+                .acquire(0)
+                .expect("acquiring 0 bytes should always succeed"));
+        }
+        let _admission = self.memory_admission.lock().unwrap();
+        if self.waiting_memory_requests.load(Ordering::Acquire) > 0 {
+            return Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting);
+        }
+
+        let mut memory_usage = 0;
+        if memory_usage_would_reach_high_water(file_size, &mut memory_usage) {
+            return Err(DfsLoadMemoryRejection::MemoryPressure);
+        }
+
+        let guard = self
+            .memory_limiter
+            .acquire(file_size)
+            .map_err(|_| DfsLoadMemoryRejection::QuotaExhausted)?;
+        Ok(guard)
     }
 
     /// Acquires memory for loading one DFS file.
@@ -527,18 +602,24 @@ impl DfsLoadLimiter {
         }
 
         let start = Instant::now();
-        let mut waited = false;
+        let _waiter = {
+            let _admission = self.memory_admission.lock().unwrap();
+            if let Ok(guard) = self.memory_limiter.acquire(file_size) {
+                return guard;
+            }
+            DfsLoadMemoryWaiter::new(self.waiting_memory_requests.clone())
+        };
         loop {
-            match self.memory_limiter.acquire(file_size) {
+            let acquire_result = {
+                let _admission = self.memory_admission.lock().unwrap();
+                self.memory_limiter.acquire(file_size)
+            };
+            match acquire_result {
                 Ok(guard) => {
-                    if waited {
-                        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION
-                            .observe(start.saturating_elapsed_secs());
-                    }
+                    ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.observe(start.saturating_elapsed_secs());
                     return guard;
                 }
                 Err(_) => {
-                    waited = true;
                     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
             }
@@ -549,6 +630,8 @@ impl DfsLoadLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static GLOBAL_MEMORY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn no_global_memory_pressure() -> Option<(u64, u64)> {
         None
@@ -965,5 +1048,98 @@ mod tests {
             drop(guard2);
             assert_eq!(limiter.memory_limiter.used(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_opportunistic_dfs_memory_admission_yields_to_blocking_loads() {
+        use tikv_util::sys::{
+            get_global_memory_usage, memory_usage_high_water, register_memory_usage_high_water,
+            set_memory_usage_for_test,
+        };
+
+        use crate::Options;
+
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+        let previous_usage = get_global_memory_usage();
+        let previous_high_water = memory_usage_high_water();
+        set_memory_usage_for_test(0);
+        register_memory_usage_high_water(u64::MAX);
+
+        let config = KvEngineConfig {
+            dfs_load_concurrency_per_core: 64,
+            dfs_load_memory_ratio: 0.25,
+            ..Default::default()
+        };
+        let mut opts = Options::default();
+        opts.dfs_load_memory_limit = 1024 * 1024;
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+
+        let blocking_guard = limiter.acquire_memory_blocking(800 * 1024).await;
+        let waiting_limiter = limiter.clone();
+        let waiting_task =
+            tokio::spawn(async move { waiting_limiter.acquire_memory_blocking(400 * 1024).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.waiting_memory_requests.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // This request would fit, but cache work must not jump ahead of the
+        // blocking engine load already waiting for the shared quota.
+        assert!(matches!(
+            limiter.try_acquire_memory_opportunistic(100 * 1024),
+            Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting)
+        ));
+
+        drop(blocking_guard);
+        let waiting_guard = waiting_task.await.unwrap();
+        drop(waiting_guard);
+
+        let cache_guard = limiter
+            .try_acquire_memory_opportunistic(1024 * 1024)
+            .unwrap();
+        drop(cache_guard);
+
+        set_memory_usage_for_test(previous_usage);
+        register_memory_usage_high_water(previous_high_water);
+    }
+
+    #[tokio::test]
+    async fn test_opportunistic_dfs_memory_admission_checks_global_pressure() {
+        use tikv_util::sys::{
+            get_global_memory_usage, memory_usage_high_water, register_memory_usage_high_water,
+            set_memory_usage_for_test,
+        };
+
+        use crate::Options;
+
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+        let previous_usage = get_global_memory_usage();
+        let previous_high_water = memory_usage_high_water();
+        set_memory_usage_for_test(600 * 1024);
+        register_memory_usage_high_water(1024 * 1024);
+
+        let config = KvEngineConfig {
+            dfs_load_concurrency_per_core: 64,
+            dfs_load_memory_ratio: 0.25,
+            ..Default::default()
+        };
+        let mut opts = Options::default();
+        opts.dfs_load_memory_limit = 1024 * 1024;
+        let limiter = DfsLoadLimiter::new(&config, &opts);
+
+        assert!(matches!(
+            limiter.try_acquire_memory_opportunistic(424 * 1024),
+            Err(DfsLoadMemoryRejection::MemoryPressure)
+        ));
+        let guard = limiter
+            .try_acquire_memory_opportunistic(423 * 1024)
+            .unwrap();
+        drop(guard);
+
+        set_memory_usage_for_test(previous_usage);
+        register_memory_usage_high_water(previous_high_water);
     }
 }

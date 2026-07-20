@@ -1041,17 +1041,26 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses two independent admission limits:
+The DFS file read path uses two coordinated admission limits:
 - a request semaphore bounds sockets, blocking tasks, and per-request overhead;
-- a byte limiter bounds complete source buffers retained by active responses.
-The restart-only settings are `server.dfs-file-read-max-concurrency` (default
-64) and `server.dfs-file-read-max-in-flight-bytes` (default 1 GiB).
+- kvengine's shared `DfsLoadLimiter` bounds complete source buffers together
+  with other DFS full-file loads.
+The request setting is `server.dfs-file-read-max-concurrency` (default 64)
+and can be updated online. Increasing it adds permits immediately. Decreasing
+it does not cancel active responses; released permits are retired until the
+new limit is reached. The memory capacity reuses
+`kvengine.dfs-load-memory-ratio` instead of defining a
+status-server-specific memory pool.
 
 Why.
 - DFS file reads can be large and block the runtime.
 - A request count alone cannot distinguish small range reads from large
   full-file reads.
 - Byte admission happens before the source buffer is allocated.
+- Cache reads use non-blocking, opportunistic reservations from the shared DFS
+  quota. Required engine loads retain priority and may wait for that quota.
+- A cache read is also rejected when its projected allocation would reach the
+  existing process memory high-water mark.
 - Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
   can fall back to their inner DFS without an unbounded wait queue.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
