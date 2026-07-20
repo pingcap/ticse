@@ -883,11 +883,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         Err(e) => {
                             // Snapshot preparation failed, so publish this
                             // request's error response immediately.
-                            // Successful requests checkpoint in the processing loop below.
                             remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
-                            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                             continue;
                         }
                     };
@@ -967,7 +965,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
                     }
-                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                 }
                 metrics::tls_collect_scan_details(CMD, &statistics);
                 SCHED_HISTOGRAM_VEC_STATIC
