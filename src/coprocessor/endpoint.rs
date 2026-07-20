@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use ::tracker::{
@@ -98,7 +98,10 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{
+        FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
+        sync_read_pool_metrics_to_current_tracker,
+    },
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -113,8 +116,6 @@ use crate::{
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT: u8 = 1;
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX: u8 = 2;
 
 #[derive(Clone)]
 pub struct CpuThrottleMetricsContext {
@@ -357,8 +358,6 @@ fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
 struct CoprReadPoolPollCpuRecorder {
     keyspace_id: u32,
     region_id: u64,
-    request_deadline: StdInstant,
-    fair_global_cpu_task_type: u8,
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
@@ -380,16 +379,12 @@ impl CoprReadPoolPollCpuRecorder {
     fn new(
         keyspace_id: u32,
         region_id: u64,
-        request_deadline: StdInstant,
-        fair_global_cpu_task_type: u8,
         resource_debug: bool,
         resource_publisher: Arc<dyn ResourcePublisher>,
     ) -> Self {
         Self {
             keyspace_id,
             region_id,
-            request_deadline,
-            fair_global_cpu_task_type,
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
@@ -407,18 +402,6 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
     fn observe_poll_cpu_time(&self, cpu_time: Duration) {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
-    }
-
-    fn request_deadline(&self) -> Option<StdInstant> {
-        Some(self.request_deadline)
-    }
-
-    fn uses_fair_global_cpu_gate(&self) -> bool {
-        true
-    }
-
-    fn fair_global_cpu_task_type(&self) -> Option<u8> {
-        Some(self.fair_global_cpu_task_type)
     }
 
     fn finish(&self) {
@@ -578,14 +561,6 @@ impl<E: Engine> Endpoint<E> {
         let allocation_start = std::time::Instant::now();
         let mut retry_count = 0u64;
 
-        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        let max_retry_interval = read_limiter
-            .cpu_throttle_refill_interval()
-            .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
-            .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
-        let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
-
         loop {
             let allocation_result = if is_low_priority_dag {
                 read_limiter.try_allocate_low_priority_dag_cpu(
@@ -689,13 +664,13 @@ impl<E: Engine> Endpoint<E> {
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceFairShareExceeded => {
+                            ThrottleError::KeyspaceFairShareExceeded { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)",
                                     keyspace_id
                                 )
                             }
-                            ThrottleError::KeyspaceCpuExhaustedNoBurst => {
+                            ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => {
                                 format!(
                                     "[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)",
                                     keyspace_id
@@ -711,8 +686,11 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let wait_duration =
-                        retry_interval.min(request_deadline.saturating_duration_since(now));
+                    let retry_at = read_limiter
+                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
+                        .unwrap_or(request_deadline)
+                        .min(request_deadline);
+                    let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
                         info!(
                             "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
@@ -721,10 +699,6 @@ impl<E: Engine> Endpoint<E> {
                     }
                     retry_count += 1;
                     tikv_util::retry::sleep_async(wait_duration).await;
-                    retry_interval = retry_interval
-                        .checked_mul(2)
-                        .unwrap_or(max_retry_interval)
-                        .min(max_retry_interval);
                 }
             }
         }
@@ -1639,30 +1613,26 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = oneshot::channel();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
+        let fair_cpu_task_type = match req_tag {
+            ReqTag::select => Some(FairCpuTaskType::DagSelect),
+            ReqTag::index => Some(FairCpuTaskType::DagIndex),
+            _ => None,
+        };
         let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
-            if !read_limiter.is_cpu_throttle_enabled() {
+            if !read_limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
                 return None;
             }
-            let fair_global_cpu_task_type = match req_tag {
-                ReqTag::select => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
-                ReqTag::index => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX,
-                _ => return None,
-            };
             resource_publisher.as_ref().map(|publisher| {
                 Arc::new(CoprReadPoolPollCpuRecorder::new(
                     keyspace_id,
                     region_id,
-                    request_deadline,
-                    fair_global_cpu_task_type,
                     resource_debug,
                     publisher.clone(),
                 ))
             })
         });
-        let fair_global_cpu_gate_active = self.read_pool.uses_fair_global_cpu_gate()
-            && poll_cpu_recorder
-                .as_ref()
-                .is_some_and(|recorder| recorder.uses_fair_global_cpu_gate());
+        let fair_global_cpu_gate_active =
+            self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
             tracker,
             r.handler_builder,
@@ -1679,8 +1649,15 @@ impl<E: Engine> Endpoint<E> {
         )
         .in_resource_metering_tag(resource_tag)
         .map(|res| {
+            sync_read_pool_metrics_to_current_tracker(true);
             let _ = tx.send(res);
         });
+        let task_options = match (poll_cpu_recorder.as_ref(), fair_cpu_task_type) {
+            (Some(recorder), Some(task_type)) => ReadPoolTaskOptions::default()
+                .with_poll_cpu_recorder(recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>)
+                .with_fair_cpu_admission(task_type, Some(request_deadline)),
+            _ => ReadPoolTaskOptions::default(),
+        };
         let res = self.read_pool_spawn_with_memory_quota_check(
             allocated_bytes,
             remote_dispatch_precharge_bytes,
@@ -1689,7 +1666,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             keyspace_id,
             task_id,
-            poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            task_options,
         );
         TrackedFuture::new(async move {
             res?;
@@ -2020,7 +1997,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             keyspace_id,
             task_id,
-            None,
+            ReadPoolTaskOptions::default(),
         )?;
         Ok(rx)
     }
@@ -2136,7 +2113,7 @@ impl<E: Engine> Endpoint<E> {
         priority: kvrpcpb::CommandPri,
         keyspace_id: u32,
         task_id: u64,
-        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_options: ReadPoolTaskOptions,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2153,7 +2130,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, keyspace_id, task_id, poll_cpu_recorder)
+            .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
@@ -2529,13 +2506,21 @@ pub async fn prefetch_ia_remote_segments(
     let prefetch_segments = segments.len();
     let _enter = ia_mgr.enter_runtime(); // Spawn tasks on runtime of `ia_mgr`.
     let keyspace_id = snap_access.get_keyspace_id();
+    let from_ia_region = snap_access.from_ia_region();
     let mut tasks = vec![];
     for (ident, ftype) in segments {
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let dfs = snap_ctx.dfs.clone();
         let task = async move {
-            mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, Some(dfs.deref())).map_err(|err| -> Error {
+            mgr.prefetch_segment(
+                ident,
+                ftype,
+                keyspace_id,
+                deadline,
+                Some(dfs.deref()),
+                from_ia_region,
+            ).map_err(|err| -> Error {
                 error!("{} prefetch segment failed", tag; "ident" => %ident, "ftype" => ?ftype, "err" => ?err);
                 if let kvengine::table::Error::DeadlineExceeded(_) = err {
                     Error::DeadlineExceeded
@@ -7095,12 +7080,9 @@ mod tests {
             CoprReadPoolConfig::default_for_test(),
         );
         let read_limiter = copr.read_limiter.clone().unwrap();
-        let request_deadline = StdInstant::now() + Duration::from_secs(2);
         let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
             1,
             0,
-            request_deadline,
-            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
             false,
             copr.resource_publisher.clone().unwrap(),
         ));

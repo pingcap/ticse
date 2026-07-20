@@ -420,6 +420,8 @@ Why:
 ### 8.6 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Remote ChangeSet snapshots carry storage-class properties so worker-side
+  preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
@@ -1190,6 +1192,8 @@ Why:
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
 - S3 multipart upload uses the same AWS CRC32 checksum representation as
   single-object uploads. Uploaded part metadata carries the optional checksum
   through to the complete request.
