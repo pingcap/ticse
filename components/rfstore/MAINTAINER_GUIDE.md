@@ -1038,6 +1038,12 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Read statistics carry the wall-clock interval covered by each TLS reporting
+  window. Load-based split normalizes query counts and read bytes to per-second
+  rates, while PD heartbeat accounting keeps the original cumulative counters.
+- Synchronous point gets collect query and flow data on the same execution TLS
+  and report directly through `FlowStatsReporter`; they must not be merged into
+  a read-pool TLS observation with a different reporting window.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and
@@ -1045,6 +1051,11 @@ Flow stats reporting.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
+- The same always-on resource-metering collector feeds heartbeat observability
+  and load-based split. Load split must not register or toggle a second
+  collector. Its region and hottest-range calculations use unified-read CPU
+  time, and disabling or semantically reconfiguring detection discards queued
+  samples and prior recorder history.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1144,6 +1155,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
