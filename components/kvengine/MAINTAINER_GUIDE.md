@@ -1206,7 +1206,9 @@ Why:
 - Bounded local reads validate the end offset from opened-file metadata before
   allocating and report an out-of-file range as `InvalidFileSize`. The status
   server relies on this typed result to validate explicit ranges after byte
-  admission, avoiding a separate path metadata lookup and lock cycle.
+  admission, avoiding a separate path metadata lookup and lock cycle. Full-file
+  reads reuse the size already obtained for admission instead of issuing a
+  second metadata query.
 
 Why:
 

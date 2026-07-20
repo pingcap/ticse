@@ -962,12 +962,18 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Reads a local DFS file or range.
+    ///
+    /// `known_file_size` reuses a size already obtained for admission. When it
+    /// is absent, bounded reads validate `end_off` from the opened file before
+    /// allocating the range buffer.
     pub fn read_local_file(
         &self,
         id: u64,
         file_type: FileType,
         start_off: u64,
         end_off: Option<u64>,
+        known_file_size: Option<u64>,
         check_exists_only: bool,
     ) -> Result<Bytes> {
         let _guard = self.lock_file(id);
@@ -978,10 +984,13 @@ impl EngineCore {
         }
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
         if let Some(end_off) = end_off {
-            let file_size = f
-                .metadata()
-                .table_ctx(id, "read_local_file.range.metadata")?
-                .size();
+            let file_size = match known_file_size {
+                Some(file_size) => file_size,
+                None => f
+                    .metadata()
+                    .table_ctx(id, "read_local_file.range.metadata")?
+                    .size(),
+            };
             if end_off > file_size {
                 return Err(table::Error::InvalidFileSize.into());
             }

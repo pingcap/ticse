@@ -2499,26 +2499,28 @@ impl StatusServer {
             &handle,
             request_permit,
             move |request_permit| {
-                let (requested_bytes, read_end_off) = if check_exists_only {
-                    (0, end_off)
+                let (requested_bytes, read_end_off, known_file_size) = if check_exists_only {
+                    (0, end_off, None)
                 } else {
                     match file_type {
                         FileType::TxnChunk => {
                             match engine.get_txn_chunk_manager().local_chunk_size(id) {
-                                Ok(file_size) => (file_size, end_off),
+                                Ok(file_size) => (file_size, end_off, None),
                                 Err(err) => return DfsFileReadTaskResult::SizeError(err),
                             }
                         }
                         _ => {
-                            let read_end_off = match end_off {
-                                Some(end_off) => end_off,
+                            let (read_end_off, known_file_size) = match end_off {
+                                Some(end_off) => (end_off, None),
                                 None => match engine.local_file_size(id, file_type) {
-                                    Ok(file_size) => file_size,
+                                    Ok(file_size) => (file_size, Some(file_size)),
                                     Err(err) => return DfsFileReadTaskResult::SizeError(err),
                                 },
                             };
                             match Self::calculate_dfs_file_read_bytes(start_off, read_end_off) {
-                                Ok(requested_bytes) => (requested_bytes, Some(read_end_off)),
+                                Ok(requested_bytes) => {
+                                    (requested_bytes, Some(read_end_off), known_file_size)
+                                }
                                 Err(err) => return DfsFileReadTaskResult::InvalidRange(err),
                             }
                         }
@@ -2563,6 +2565,7 @@ impl StatusServer {
                         file_type,
                         start_off,
                         read_end_off,
+                        known_file_size,
                         check_exists_only,
                     ),
                 };
