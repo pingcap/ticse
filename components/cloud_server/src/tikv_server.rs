@@ -949,6 +949,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
+                storage.get_batch_get_fairness_checkpoint_keys(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );

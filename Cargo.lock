@@ -10711,7 +10711,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
