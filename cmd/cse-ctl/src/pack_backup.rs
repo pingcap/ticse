@@ -10,19 +10,19 @@ use tikv_util::{crit, info};
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackKeyspaceSelectArgs {
     /// Regular expression matched against serverless_tenant_id
-    #[clap(long = "keyspace-select.tenant_id_like", value_name = "REGEXP")]
+    #[clap(long = "keyspace-select.tenant-id-like", value_name = "REGEXP")]
     pub tenant_id_like: Option<String>,
 
     /// Regular expression matched against serverless_project_id
-    #[clap(long = "keyspace-select.project_id_like", value_name = "REGEXP")]
+    #[clap(long = "keyspace-select.project-id-like", value_name = "REGEXP")]
     pub project_id_like: Option<String>,
 
     /// Regular expression matched against serverless_cluster_id
-    #[clap(long = "keyspace-select.cluster_id_like", value_name = "REGEXP")]
+    #[clap(long = "keyspace-select.cluster-id-like", value_name = "REGEXP")]
     pub cluster_id_like: Option<String>,
 
     /// Regular expression matched against the keyspace name
-    #[clap(long = "keyspace-select.name_like", value_name = "REGEXP")]
+    #[clap(long = "keyspace-select.name-like", value_name = "REGEXP")]
     pub name_like: Option<String>,
 
     /// Select keyspaces whose ID modulo shard-total equals this number

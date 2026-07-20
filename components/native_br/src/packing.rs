@@ -468,10 +468,10 @@ struct PackKeyspaceSelector {
 impl PackKeyspaceSelector {
     fn from_config(config: &PackConfig) -> Result<Self> {
         let select = &config.keyspace_select;
-        let tenant_id_like = compile_selector_regexp("tenant_id_like", &select.tenant_id_like)?;
-        let project_id_like = compile_selector_regexp("project_id_like", &select.project_id_like)?;
-        let cluster_id_like = compile_selector_regexp("cluster_id_like", &select.cluster_id_like)?;
-        let name_like = compile_selector_regexp("name_like", &select.name_like)?;
+        let tenant_id_like = compile_selector_regexp("tenant-id-like", &select.tenant_id_like)?;
+        let project_id_like = compile_selector_regexp("project-id-like", &select.project_id_like)?;
+        let cluster_id_like = compile_selector_regexp("cluster-id-like", &select.cluster_id_like)?;
+        let name_like = compile_selector_regexp("name-like", &select.name_like)?;
         let shard = match (select.shard_number, select.shard_total) {
             (None, None) => None,
             (Some(_), Some(total)) if total == 0 => {
@@ -2116,28 +2116,28 @@ mod tests {
                     tenant_id_like: Some(String::new()),
                     ..Default::default()
                 },
-                "tenant_id_like must not be empty",
+                "tenant-id-like must not be empty",
             ),
             (
                 PackKeyspaceSelectorConfig {
                     project_id_like: Some("[".to_owned()),
                     ..Default::default()
                 },
-                "invalid keyspace-select.project_id_like",
+                "invalid keyspace-select.project-id-like",
             ),
             (
                 PackKeyspaceSelectorConfig {
                     cluster_id_like: Some(String::new()),
                     ..Default::default()
                 },
-                "cluster_id_like must not be empty",
+                "cluster-id-like must not be empty",
             ),
             (
                 PackKeyspaceSelectorConfig {
                     name_like: Some("[".to_owned()),
                     ..Default::default()
                 },
-                "invalid keyspace-select.name_like",
+                "invalid keyspace-select.name-like",
             ),
             (
                 PackKeyspaceSelectorConfig {
