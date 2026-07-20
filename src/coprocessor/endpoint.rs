@@ -378,7 +378,11 @@ impl<E: Engine> Endpoint<E> {
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
-        let estimated_cpu_us = read_limiter.get_estimated_cpu_per_request_us(keyspace_id);
+        let estimated_cpu_us = if is_low_priority_dag {
+            read_limiter.get_low_priority_dag_estimated_cpu_per_request_us(keyspace_id)
+        } else {
+            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+        };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
 
@@ -405,6 +409,14 @@ impl<E: Engine> Endpoint<E> {
             };
             match allocation_result {
                 Ok(handle) => {
+                    // A ratio hot update can shrink the low-priority bucket between
+                    // estimate lookup and admission. Use the handle allocation so
+                    // request metrics always reflect the amount actually admitted.
+                    let admitted_estimated_cpu_us = if is_low_priority_dag {
+                        handle.allocated()
+                    } else {
+                        estimated_cpu_us
+                    };
                     let handle = Arc::new(handle);
 
                     let wait_duration = allocation_start.elapsed();
@@ -431,10 +443,10 @@ impl<E: Engine> Endpoint<E> {
                     if resource_debug {
                         info!(
                             "[CPU throttle] Token allocated for keyspace {}, estimated_cpu_us: {}, wait_duration: {:?}, retries: {}",
-                            keyspace_id, estimated_cpu_us, wait_duration, retry_count
+                            keyspace_id, admitted_estimated_cpu_us, wait_duration, retry_count
                         );
                     }
-                    return Ok((Some(handle), Some(estimated_cpu_us)));
+                    return Ok((Some(handle), Some(admitted_estimated_cpu_us)));
                 }
                 Err(err) => {
                     if resource_dry_run {
