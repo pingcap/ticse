@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
+    STORAGE_CLASS_KEY, ShardStats, SnapAccess, UserMeta, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
@@ -42,6 +42,7 @@ use test_coprocessor::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeTp,
     codec::{Datum, datum, table},
     expr::EvalContext,
 };
@@ -343,6 +344,117 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         assert_eq!(result_encoded, &*expected_encoded);
     }
     dag_test.check_ia();
+}
+
+#[test]
+fn test_table_and_index_scan_with_commit_ts() {
+    let rows = vec![
+        (1, Some("name:2"), 2),
+        (2, Some("name:1"), 3),
+        (4, Some("name:1"), 1),
+        (5, Some("name:3"), 4),
+    ];
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_and_commit(&rows);
+
+    // Read the commit timestamp from the raw row metadata so the coprocessor
+    // result is checked against the storage source of truth.
+    let read_ts = dag_test.get_ts().into_inner();
+    let key_range = dag_test.get_key_range_all();
+    let snap = dag_test.get_snap_access(read_ts, vec![key_range]);
+    let expected_commit_ts: BTreeMap<_, _> = rows
+        .iter()
+        .map(|(id, ..)| {
+            let key = add_txn_prefix(&table::encode_row_key(
+                product.table_info().get_table_id(),
+                *id,
+            ));
+            let item = snap.get(WRITE_CF, &key, read_ts);
+            assert!(item.exists());
+            let commit_ts = UserMeta::from_slice(item.user_meta()).commit_ts as i64;
+            (*id, commit_ts)
+        })
+        .collect();
+
+    let mut commit_ts_col = tipb::ColumnInfo::default();
+    commit_ts_col.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
+    commit_ts_col
+        .as_mut_accessor()
+        .set_tp(FieldTypeTp::LongLong);
+
+    // Put the virtual column before the primary-key handle. This covers the
+    // layout that previously caused table scan to panic.
+    let mut table_select = DagSelect::from(&product);
+    table_select.execs[0]
+        .mut_tbl_scan()
+        .mut_columns()
+        .insert(0, commit_ts_col.clone());
+    table_select.output_offsets = Some(vec![0, 1, 2, 3]);
+    table_select.start_ts = Some(read_ts);
+    let mut table_resp = dag_test.select_all(table_select.build(), None);
+    let table_rows = DagChunkSpliter::new(table_resp.take_chunks().into(), 4);
+    for (row, (id, name, count)) in table_rows.zip(rows.iter().copied()) {
+        assert_eq!(
+            row,
+            vec![
+                Datum::I64(expected_commit_ts[&id]),
+                Datum::I64(id),
+                name.map(|value| value.as_bytes()).into(),
+                Datum::I64(count),
+            ]
+        );
+    }
+
+    // A single-row range is served by the point-get path rather than by the
+    // range scanner. Keep this check separate so both metadata paths are covered.
+    let point_id = 2;
+    let mut point_select = DagSelect::from(&product);
+    point_select.execs[0]
+        .mut_tbl_scan()
+        .mut_columns()
+        .push(commit_ts_col.clone());
+    point_select.key_ranges = vec![product.get_record_range_one(point_id)];
+    point_select.output_offsets = Some(vec![0, 1, 2, 3]);
+    point_select.start_ts = Some(read_ts);
+    let mut point_resp = dag_test.select_all(point_select.build(), None);
+    let point_rows = DagChunkSpliter::new(point_resp.take_chunks().into(), 4).collect::<Vec<_>>();
+    assert_eq!(
+        point_rows,
+        vec![vec![
+            Datum::I64(point_id),
+            Datum::Bytes(b"name:1".to_vec()),
+            Datum::I64(3),
+            Datum::I64(expected_commit_ts[&point_id]),
+        ]]
+    );
+
+    // Put the virtual column between encoded index columns. This verifies that
+    // it does not shift the ordinary index-value decoders or the handle column.
+    let mut index_select = DagSelect::from_index(&product, &product["name"]);
+    index_select.execs[0]
+        .mut_idx_scan()
+        .mut_columns()
+        .insert(1, commit_ts_col);
+    index_select.output_offsets = Some(vec![0, 1, 2, 3]);
+    index_select.start_ts = Some(read_ts);
+    let mut index_resp = dag_test.select_all(index_select.build(), Some(product["name"].index));
+
+    let mut expected_index_rows = rows.clone();
+    expected_index_rows.sort_by_key(|(id, name, count)| (*name, *count, *id));
+    let index_rows = DagChunkSpliter::new(index_resp.take_chunks().into(), 4);
+    for (row, (id, name, count)) in index_rows.zip(expected_index_rows) {
+        assert_eq!(
+            row,
+            vec![
+                name.map(|value| value.as_bytes()).into(),
+                Datum::I64(expected_commit_ts[&id]),
+                Datum::I64(count),
+                Datum::I64(id),
+            ]
+        );
+    }
 }
 
 #[test]

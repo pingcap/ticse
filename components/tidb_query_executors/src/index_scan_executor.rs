@@ -7,7 +7,6 @@ use DecodeHandleStrategy::*;
 use api_version::KvFormat;
 use async_trait::async_trait;
 use codec::{number::NumberCodec, prelude::NumberDecoder};
-use itertools::izip;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
     Result,
@@ -23,7 +22,10 @@ use tidb_query_datatype::{
         datum::DatumDecoder,
         row::v2::{RowSlice, V1CompatibleEncoder, decode_v2_u64},
         table,
-        table::{INDEX_VALUE_VERSION_FLAG, MAX_OLD_ENCODED_VALUE_LEN, check_index_key},
+        table::{
+            EXTRA_COMMIT_TS_COL_ID, INDEX_VALUE_VERSION_FLAG, MAX_OLD_ENCODED_VALUE_LEN,
+            check_index_key,
+        },
     },
     expr::{EvalConfig, EvalContext},
 };
@@ -83,16 +85,38 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         // EXTRA_PHYSICAL_TABLE_ID_COL_ID (-3) must be requested in this order in
         // columns_info! since current implementation looks for them backwards for -3,
         // -2, -1.
-        let physical_table_id_column_cnt = columns_info.last().map_or(0, |ci| {
+        let commit_ts_column_indices = columns_info
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                (column.get_column_id() == EXTRA_COMMIT_TS_COL_ID).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        if commit_ts_column_indices.len() > 1 {
+            return Err(other_err!(
+                "IndexScan contains more than one _tidb_commit_ts column"
+            ));
+        }
+        let commit_ts_column_idx = commit_ts_column_indices.first().copied();
+        let regular_columns_info = columns_info
+            .iter()
+            .filter(|column| column.get_column_id() != EXTRA_COMMIT_TS_COL_ID)
+            .collect::<Vec<_>>();
+
+        let physical_table_id_column_cnt = regular_columns_info.last().map_or(0, |ci| {
             (ci.get_column_id() == table::EXTRA_PHYSICAL_TABLE_ID_COL_ID) as usize
         });
-        let pid_column_cnt = columns_info
-            .get(columns_info.len() - 1 - physical_table_id_column_cnt)
+        let pid_column_cnt = regular_columns_info
+            .iter()
+            .rev()
+            .nth(physical_table_id_column_cnt)
             .map_or(0, |ci| {
                 (ci.get_column_id() == table::EXTRA_PARTITION_ID_COL_ID) as usize
             });
-        let is_int_handle = columns_info
-            .get(columns_info.len() - 1 - pid_column_cnt - physical_table_id_column_cnt)
+        let is_int_handle = regular_columns_info
+            .iter()
+            .rev()
+            .nth(pid_column_cnt + physical_table_id_column_cnt)
             .is_some_and(|ci| ci.get_pk_handle());
         let is_common_handle = primary_column_ids_len > 0;
         let (decode_handle_strategy, handle_column_cnt) = match (is_int_handle, is_common_handle) {
@@ -108,7 +132,9 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             }
         };
 
-        if handle_column_cnt + pid_column_cnt + physical_table_id_column_cnt > columns_info.len() {
+        if handle_column_cnt + pid_column_cnt + physical_table_id_column_cnt
+            > regular_columns_info.len()
+        {
             return Err(other_err!(
                 "The number of handle columns exceeds the length of `columns_info`, \
                 handle_column_cnt: {}, pid_column_cnt: {}, physical_table_id_column_cnt: {}, \
@@ -125,7 +151,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             .map(|ci| field_type_from_column_info(ci))
             .collect();
 
-        let columns_id_without_handle: Vec<_> = columns_info[..columns_info.len()
+        let columns_id_without_handle: Vec<_> = regular_columns_info[..regular_columns_info.len()
             - handle_column_cnt
             - pid_column_cnt
             - physical_table_id_column_cnt]
@@ -133,8 +159,8 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             .map(|ci| ci.get_column_id())
             .collect();
 
-        let columns_id_for_common_handle = columns_info[columns_id_without_handle.len()
-            ..columns_info.len() - pid_column_cnt - physical_table_id_column_cnt]
+        let columns_id_for_common_handle = regular_columns_info[columns_id_without_handle.len()
+            ..regular_columns_info.len() - pid_column_cnt - physical_table_id_column_cnt]
             .iter()
             .map(|ci| ci.get_column_id())
             .collect();
@@ -147,6 +173,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             decode_handle_strategy,
             pid_column_cnt,
             physical_table_id_column_cnt,
+            commit_ts_column_idx,
             index_version: -1,
             fill_extra_common_handle_key: is_fill_extra_common_handle_key,
         };
@@ -158,6 +185,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
+                load_commit_ts: commit_ts_column_idx.is_some(),
             },
             None,
         )?;
@@ -254,6 +282,10 @@ struct IndexScanExecutorImpl {
     /// Must be last, after pid_column
     physical_table_id_column_cnt: usize,
 
+    /// Output position of `_tidb_commit_ts`. It is excluded from the compact
+    /// index-column layout used by the existing decoders.
+    commit_ts_column_idx: Option<usize>,
+
     index_version: i64,
 }
 
@@ -291,7 +323,9 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
             }
             DecodeCommonHandle => {
                 for _ in self.columns_id_without_handle.len()
-                    ..columns_len - self.pid_column_cnt - self.physical_table_id_column_cnt
+                    ..self.regular_columns_len()
+                        - self.pid_column_cnt
+                        - self.physical_table_id_column_cnt
                 {
                     columns.push(LazyBatchColumn::raw_with_capacity(scan_rows));
                 }
@@ -310,6 +344,13 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
                 scan_rows,
                 EvalType::Int,
             ));
+        }
+
+        if let Some(index) = self.commit_ts_column_idx {
+            columns.insert(
+                index,
+                LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, EvalType::Int),
+            );
         }
 
         assert_eq!(columns.len(), columns_len);
@@ -372,17 +413,32 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
         key: &[u8],
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
+        commit_ts: Option<u64>,
     ) -> Result<()> {
+        let commit_ts = match self.commit_ts_column_idx {
+            Some(_) => Some(commit_ts.ok_or_else(|| {
+                other_err!("Query asks for _tidb_commit_ts, but the data is missing")
+            })?),
+            None => None,
+        };
         check_index_key(key)?;
         let key_payload = &key[table::PREFIX_LEN + table::ID_LEN..];
         if self.index_version == -1 {
             self.index_version = Self::get_index_version(value)?
         }
-        if value.len() > MAX_OLD_ENCODED_VALUE_LEN {
+        let result = if value.len() > MAX_OLD_ENCODED_VALUE_LEN {
             self.process_kv_general(key, key_payload, value, columns)
         } else {
             self.process_old_collation_kv(key, key_payload, value, columns)
+        };
+        result?;
+
+        if let Some(index) = self.commit_ts_column_idx {
+            columns[index]
+                .mut_decoded()
+                .push_int(Some(commit_ts.unwrap() as i64));
         }
+        Ok(())
     }
 }
 
@@ -408,6 +464,41 @@ enum DecodePartitionIdOp<'a> {
 }
 
 impl IndexScanExecutorImpl {
+    #[inline]
+    fn regular_columns_len(&self) -> usize {
+        self.schema.len() - usize::from(self.commit_ts_column_idx.is_some())
+    }
+
+    /// Maps a position in the encoded index-column layout to the output schema.
+    /// `_tidb_commit_ts` is virtual and therefore absent from the encoded
+    /// layout.
+    #[inline]
+    fn output_column_index(&self, compact_index: usize) -> usize {
+        if self
+            .commit_ts_column_idx
+            .is_some_and(|commit_ts_index| commit_ts_index <= compact_index)
+        {
+            compact_index + 1
+        } else {
+            compact_index
+        }
+    }
+
+    #[inline]
+    fn handle_columns_end(&self) -> usize {
+        self.regular_columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt
+    }
+
+    #[inline]
+    fn physical_table_id_column_index(&self) -> usize {
+        self.output_column_index(self.regular_columns_len() - 1)
+    }
+
+    #[inline]
+    fn partition_id_column_index(&self) -> usize {
+        self.output_column_index(self.regular_columns_len() - self.physical_table_id_column_cnt - 1)
+    }
+
     #[inline]
     fn decode_int_handle_from_value(&self, mut value: &[u8]) -> Result<i64> {
         // NOTE: it is not `number::decode_i64`.
@@ -482,13 +573,14 @@ impl IndexScanExecutorImpl {
         columns: &mut LazyBatchColumnVec,
     ) -> Result<()> {
         let row = RowSlice::from_bytes(value)?;
-        for (idx, col_id) in self.columns_id_without_handle.iter().enumerate() {
+        for (compact_index, col_id) in self.columns_id_without_handle.iter().enumerate() {
+            let output_index = self.output_column_index(compact_index);
             if let Some((start, offset)) = row.search_in_non_null_ids(*col_id)? {
-                let mut buffer_to_write = columns[idx].mut_raw().begin_concat_extend();
+                let mut buffer_to_write = columns[output_index].mut_raw().begin_concat_extend();
                 buffer_to_write
-                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[idx])?;
+                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[output_index])?;
             } else if row.search_in_null_ids(*col_id) {
-                columns[idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                columns[output_index].mut_raw().push(datum::DATUM_DATA_NULL);
             } else {
                 return Err(other_err!("Unexpected missing column {}", col_id));
             }
@@ -497,15 +589,19 @@ impl IndexScanExecutorImpl {
     }
 
     fn extract_columns_from_datum_format(
+        &self,
         datum: &mut &[u8],
-        columns: &mut [LazyBatchColumn],
+        columns: &mut LazyBatchColumnVec,
+        compact_indices: impl IntoIterator<Item = usize>,
     ) -> Result<()> {
-        for (i, column) in columns.iter_mut().enumerate() {
+        for (index, compact_index) in compact_indices.into_iter().enumerate() {
             if datum.is_empty() {
-                return Err(other_err!("{}th column is missing value", i));
+                return Err(other_err!("{}th column is missing value", index));
             }
             let (value, remaining) = datum::split_datum(datum, false)?;
-            column.mut_raw().push(value);
+            columns[self.output_column_index(compact_index)]
+                .mut_raw()
+                .push(value);
             *datum = remaining;
         }
         Ok(())
@@ -524,9 +620,10 @@ impl IndexScanExecutorImpl {
         value: &[u8],
         columns: &mut LazyBatchColumnVec,
     ) -> Result<()> {
-        Self::extract_columns_from_datum_format(
+        self.extract_columns_from_datum_format(
             &mut key_payload,
-            &mut columns[..self.columns_id_without_handle.len()],
+            columns,
+            0..self.columns_id_without_handle.len(),
         )?;
 
         // Track partition ID extracted from key (for pid_column_cnt handling below).
@@ -549,7 +646,7 @@ impl IndexScanExecutorImpl {
             DecodeIntHandle if key_payload.is_empty() => {
                 // This is a unique index, and we should look up PK int handle in the value.
                 let handle_val = self.decode_int_handle_from_value(value)?;
-                columns[self.columns_id_without_handle.len()]
+                columns[self.output_column_index(self.columns_id_without_handle.len())]
                     .mut_decoded()
                     .push_int(Some(handle_val));
                 if self.physical_table_id_column_cnt > 0 {
@@ -564,14 +661,14 @@ impl IndexScanExecutorImpl {
                 let (handle_val, pid) =
                     self.decode_int_handle_and_partition_from_key(key_payload)?;
                 partition_id = pid;
-                columns[self.columns_id_without_handle.len()]
+                columns[self.output_column_index(self.columns_id_without_handle.len())]
                     .mut_decoded()
                     .push_int(Some(handle_val));
                 // For global indexes, use the partition ID as physical table ID
                 // instead of the index table ID from the key prefix.
                 if self.physical_table_id_column_cnt > 0 {
                     if let Some(pid) = partition_id {
-                        let col_index = columns.columns_len() - 1;
+                        let col_index = self.physical_table_id_column_index();
                         columns[col_index].mut_decoded().push_int(Some(pid));
                     } else {
                         self.process_physical_table_id_column(key, columns)?;
@@ -580,16 +677,17 @@ impl IndexScanExecutorImpl {
             }
             DecodeCommonHandle => {
                 // Otherwise, if the handle is common handle, we extract it from the key.
-                let end_index =
-                    columns.columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt;
+                let start_index = self.columns_id_without_handle.len();
+                let end_index = self.handle_columns_end();
                 if self.fill_extra_common_handle_key {
                     columns
                         .mut_extra_common_handle_keys()
                         .push(key_payload.to_vec());
                 }
-                Self::extract_columns_from_datum_format(
+                self.extract_columns_from_datum_format(
                     &mut key_payload,
-                    &mut columns[self.columns_id_without_handle.len()..end_index],
+                    columns,
+                    start_index..end_index,
                 )?;
                 if self.physical_table_id_column_cnt > 0 {
                     self.process_physical_table_id_column(key, columns)?;
@@ -601,7 +699,7 @@ impl IndexScanExecutorImpl {
         // If need partition id, append partition id to the last column before physical
         // table id column if exists.
         if self.pid_column_cnt > 0 {
-            let pid_col_idx = columns.columns_len() - self.physical_table_id_column_cnt - 1;
+            let pid_col_idx = self.partition_id_column_index();
             if let Some(pid) = partition_id {
                 columns[pid_col_idx].mut_decoded().push_int(Some(pid));
             } else {
@@ -632,13 +730,18 @@ impl IndexScanExecutorImpl {
     //   the correct original data.
     // - Write the original data into the column, we need to make sure pop() is
     //   called.
-    fn restore_original_data<'a>(
+    fn restore_original_data(
         &self,
         restored_values: &[u8],
-        column_iter: impl Iterator<Item = (&'a FieldType, &'a i64, &'a mut LazyBatchColumn)>,
+        column_ids: &[i64],
+        compact_start_index: usize,
+        columns: &mut LazyBatchColumnVec,
     ) -> Result<()> {
         let row = RowSlice::from_bytes(restored_values)?;
-        for (field_type, column_id, column) in column_iter {
+        for (offset, column_id) in column_ids.iter().enumerate() {
+            let output_index = self.output_column_index(compact_start_index + offset);
+            let field_type = &self.schema[output_index];
+            let column = &mut columns[output_index];
             if !field_type.need_restored_data() {
                 continue;
             }
@@ -750,7 +853,11 @@ impl IndexScanExecutorImpl {
                 }
                 // When it's a global index, will return partition id instead of table id.
                 DecodePartitionIdOp::Pid(_) => {
-                    self.decode_pid_columns(columns, columns.columns_len() - 1, decode_pid)?;
+                    self.decode_pid_columns(
+                        columns,
+                        self.physical_table_id_column_index(),
+                        decode_pid,
+                    )?;
                 }
             }
         }
@@ -762,7 +869,7 @@ impl IndexScanExecutorImpl {
         // If need partition id, append partition id to the last column before physical
         // table id column if exists.
         if self.pid_column_cnt > 0 {
-            let pid_col_idx = columns.columns_len() - self.physical_table_id_column_cnt - 1;
+            let pid_col_idx = self.partition_id_column_index();
             match decode_pid {
                 DecodePartitionIdOp::Nop => {
                     // No partition ID found in key or value. Fall back to table ID
@@ -898,9 +1005,10 @@ impl IndexScanExecutorImpl {
     ) -> Result<()> {
         match restore_data {
             RestoreData::NotExists => {
-                Self::extract_columns_from_datum_format(
+                self.extract_columns_from_datum_format(
                     &mut key_payload,
-                    &mut columns[..self.columns_id_without_handle.len()],
+                    columns,
+                    0..self.columns_id_without_handle.len(),
                 )?;
             }
 
@@ -913,19 +1021,12 @@ impl IndexScanExecutorImpl {
             RestoreData::V5(rst) => {
                 // Extract the data from key, then use the restore data to get the original
                 // data.
-                Self::extract_columns_from_datum_format(
+                self.extract_columns_from_datum_format(
                     &mut key_payload,
-                    &mut columns[..self.columns_id_without_handle.len()],
+                    columns,
+                    0..self.columns_id_without_handle.len(),
                 )?;
-                let limit = self.columns_id_without_handle.len();
-                self.restore_original_data(
-                    rst,
-                    izip!(
-                        &self.schema[..limit],
-                        &self.columns_id_without_handle,
-                        &mut columns[..limit],
-                    ),
-                )?;
+                self.restore_original_data(rst, &self.columns_id_without_handle, 0, columns)?;
             }
         }
 
@@ -943,22 +1044,23 @@ impl IndexScanExecutorImpl {
             DecodeHandleOp::Nop => {}
             DecodeHandleOp::IntFromKey(handle) => {
                 let handle = self.decode_int_handle_from_key(handle)?;
-                columns[self.columns_id_without_handle.len()]
+                columns[self.output_column_index(self.columns_id_without_handle.len())]
                     .mut_decoded()
                     .push_int(Some(handle));
             }
             DecodeHandleOp::IntFromValue(handle) => {
                 let handle = self.decode_int_handle_from_value(handle)?;
-                columns[self.columns_id_without_handle.len()]
+                columns[self.output_column_index(self.columns_id_without_handle.len())]
                     .mut_decoded()
                     .push_int(Some(handle));
             }
             DecodeHandleOp::CommonHandle(mut handle) => {
-                let end_index =
-                    columns.columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt;
-                Self::extract_columns_from_datum_format(
+                let start_index = self.columns_id_without_handle.len();
+                let end_index = self.handle_columns_end();
+                self.extract_columns_from_datum_format(
                     &mut handle,
-                    &mut columns[self.columns_id_without_handle.len()..end_index],
+                    columns,
+                    start_index..end_index,
                 )?;
             }
         }
@@ -970,15 +1072,11 @@ impl IndexScanExecutorImpl {
 
         if let DecodeHandleOp::CommonHandle(_) = decode_handle {
             let skip = self.columns_id_without_handle.len();
-            let end_index =
-                columns.columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt;
             self.restore_original_data(
                 restore_data_bytes,
-                izip!(
-                    &self.schema[skip..end_index],
-                    &self.columns_id_for_common_handle,
-                    &mut columns[skip..end_index],
-                ),
+                &self.columns_id_for_common_handle,
+                skip,
+                columns,
             )?;
         }
 
@@ -992,7 +1090,7 @@ impl IndexScanExecutorImpl {
         columns: &mut LazyBatchColumnVec,
     ) -> Result<()> {
         let table_id = table::decode_table_id(key)?;
-        let col_index = columns.columns_len() - 1;
+        let col_index = self.physical_table_id_column_index();
         columns[col_index].mut_decoded().push_int(Some(table_id));
         Ok(())
     }
@@ -1075,7 +1173,7 @@ impl IndexScanExecutorImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use api_version::ApiV1;
     use codec::prelude::NumberEncoder;
@@ -1162,8 +1260,76 @@ mod tests {
                     (key, value)
                 })
                 .collect();
-            FixtureStorage::from(kv)
+            let commit_ts_by_key = kv
+                .iter()
+                .zip(data.iter())
+                .map(|((key, _), datums)| {
+                    let handle = match datums[2] {
+                        Datum::I64(handle) => handle,
+                        _ => unreachable!(),
+                    };
+                    (key.clone(), 100 + handle as u64)
+                })
+                .collect::<BTreeMap<_, _>>();
+            FixtureStorage::from(kv).with_commit_ts(commit_ts_by_key)
         };
+
+        // The virtual commit-ts column is not part of index-key encoding. Verify that
+        // it can appear before, between, or after encoded index columns without
+        // shifting their decoders.
+        for commit_ts_index in 0..=2 {
+            let mut commit_ts_column = ColumnInfo::default();
+            commit_ts_column
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+            commit_ts_column.set_column_id(EXTRA_COMMIT_TS_COL_ID);
+            let mut requested_columns = vec![columns_info[0].clone(), columns_info[1].clone()];
+            requested_columns.insert(commit_ts_index, commit_ts_column);
+
+            let key_ranges = vec![{
+                let mut range = KeyRange::default();
+                let start_data = datum::encode_key(&mut ctx, &[Datum::Min]).unwrap();
+                range.set_start(table::encode_index_seek_key(
+                    TABLE_ID,
+                    INDEX_ID,
+                    &start_data,
+                ));
+                let end_data = datum::encode_key(&mut ctx, &[Datum::Max]).unwrap();
+                range.set_end(table::encode_index_seek_key(TABLE_ID, INDEX_ID, &end_data));
+                range
+            }];
+
+            let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
+                store.clone(),
+                Arc::new(EvalConfig::default()),
+                requested_columns,
+                key_ranges,
+                0,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            let mut result = block_on(executor.next_batch(10));
+            assert!(result.is_drained.as_ref().unwrap().stop());
+            assert_eq!(
+                result.physical_columns[commit_ts_index]
+                    .decoded()
+                    .to_int_vec(),
+                &[Some(110), Some(105), Some(102)]
+            );
+
+            let int_column_index = usize::from(commit_ts_index == 0);
+            result.physical_columns[int_column_index]
+                .ensure_all_decoded_for_test(&mut ctx, &schema[0])
+                .unwrap();
+            assert_eq!(
+                result.physical_columns[int_column_index]
+                    .decoded()
+                    .to_int_vec(),
+                &[Some(-5), Some(5), Some(5)]
+            );
+        }
 
         {
             // Case 1.1. Normal index, without PK, scan total index in reverse order.
@@ -2267,6 +2433,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2280,6 +2447,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2295,6 +2463,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2318,6 +2487,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2331,6 +2501,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2346,6 +2517,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2369,6 +2541,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2382,6 +2555,7 @@ mod tests {
                 ],
                 &[0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2400,6 +2574,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2428,6 +2603,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2445,6 +2621,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x41,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2473,6 +2650,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x41, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2509,6 +2687,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2522,6 +2701,7 @@ mod tests {
                 ],
                 &[0x30],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2537,6 +2717,7 @@ mod tests {
                 ],
                 &[0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2560,6 +2741,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2575,6 +2757,7 @@ mod tests {
                     0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x2, 0x2, 0x0, 0x61, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2593,6 +2776,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2616,6 +2800,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2631,6 +2816,7 @@ mod tests {
                     0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x2, 0x0, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2649,6 +2835,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2677,6 +2864,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2694,6 +2882,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x20, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2722,6 +2911,7 @@ mod tests {
                     0x0, 0x1, 0x61, 0x20, 0x41, 0x20, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2779,6 +2969,7 @@ mod tests {
             schema: vec![
                 FieldTypeTp::Long.into(),
                 FieldTypeTp::Long.into(),
+                FieldTypeTp::Long.into(),
                 FieldTypeBuilder::new()
                     .tp(FieldTypeTp::String)
                     .collation(Collation::Utf8Mb4Bin)
@@ -2801,6 +2992,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: Some(1),
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2820,30 +3012,32 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                Some(42),
             )
             .unwrap();
         assert_eq!(
             columns[0].raw().last().unwrap().read_datum().unwrap(),
             Datum::I64(1)
         );
+        assert_eq!(columns[1].decoded().to_int_vec(), &[Some(42)]);
         assert_eq!(
-            columns[1].raw().last().unwrap().read_datum().unwrap(),
+            columns[2].raw().last().unwrap().read_datum().unwrap(),
             Datum::I64(1)
         );
         assert_eq!(
-            columns[2].raw().last().unwrap().read_datum().unwrap(),
+            columns[3].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("a".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[3].raw().last().unwrap().read_datum().unwrap(),
+            columns[4].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("A".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[4].raw().last().unwrap().read_datum().unwrap(),
+            columns[5].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("a ".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[5].raw().last().unwrap().read_datum().unwrap(),
+            columns[6].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("A ".as_bytes().to_vec())
         );
 
@@ -2861,30 +3055,32 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                Some(43),
             )
             .unwrap();
         assert_eq!(
             columns[0].raw().last().unwrap().read_datum().unwrap(),
             Datum::I64(1)
         );
+        assert_eq!(columns[1].decoded().to_int_vec(), &[Some(42), Some(43)]);
         assert_eq!(
-            columns[1].raw().last().unwrap().read_datum().unwrap(),
+            columns[2].raw().last().unwrap().read_datum().unwrap(),
             Datum::I64(1)
         );
         assert_eq!(
-            columns[2].raw().last().unwrap().read_datum().unwrap(),
+            columns[3].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("a".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[3].raw().last().unwrap().read_datum().unwrap(),
+            columns[4].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("A".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[4].raw().last().unwrap().read_datum().unwrap(),
+            columns[5].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("a ".as_bytes().to_vec())
         );
         assert_eq!(
-            columns[5].raw().last().unwrap().read_datum().unwrap(),
+            columns[6].raw().last().unwrap().read_datum().unwrap(),
             Datum::Bytes("A ".as_bytes().to_vec())
         );
 
@@ -2919,6 +3115,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -2938,6 +3135,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2978,6 +3176,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3036,6 +3235,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3055,6 +3255,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3095,6 +3296,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3153,6 +3355,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3172,6 +3375,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3212,6 +3416,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3270,6 +3475,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3289,6 +3495,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3329,6 +3536,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3400,6 +3608,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3421,6 +3630,7 @@ mod tests {
                     0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3480,6 +3690,7 @@ mod tests {
                     0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3553,6 +3764,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 1,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3568,6 +3780,7 @@ mod tests {
                 ],
                 &[0x0, 0x7d, 0x1],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3622,6 +3835,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 1,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3638,6 +3852,7 @@ mod tests {
                     0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, // _tidb_rowid
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3678,6 +3893,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeCommonHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };
@@ -3694,6 +3910,7 @@ mod tests {
                     0x0, 0x7d, 0x1, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x1, 0x1, 0x0, 0x0,
                 ],
                 &mut columns,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3743,6 +3960,7 @@ mod tests {
             decode_handle_strategy: DecodeHandleStrategy::DecodeIntHandle,
             pid_column_cnt: 0,
             physical_table_id_column_cnt: 0,
+            commit_ts_column_idx: None,
             index_version: -1,
             fill_extra_common_handle_key: false,
         };

@@ -1296,6 +1296,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             reverse_scan,
                             key_only,
                             false,
+                            false,
                             start_key,
                             end_key,
                         )?;
@@ -1303,7 +1304,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         (scanner, res)
                     } else {
                         let mut scanner = snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .scanner_async(reverse_scan, key_only, false, false, start_key, end_key)
                             .await?;
                         let res = scanner.scan_async(limit, sample_step).await;
                         (scanner, res)

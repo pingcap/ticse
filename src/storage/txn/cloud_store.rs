@@ -9,8 +9,8 @@ use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::{Either, txn_debug};
 use txn_types::{
-    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
-    is_short_value,
+    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, ValueEntry, Write,
+    WriteType, is_short_value,
 };
 
 use crate::storage::{
@@ -116,6 +116,41 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         Ok(result)
     }
 
+    #[maybe_async]
+    async fn incremental_get_entry(
+        &mut self,
+        user_key: &Key,
+        load_commit_ts: bool,
+    ) -> Result<Option<ValueEntry>> {
+        let item = Self::get_inner(
+            user_key,
+            &self.snapshot,
+            self.start_ts,
+            &self.bypass_locks,
+            &mut self.stats,
+            self.value_cache.as_ref(),
+        )
+        .await?;
+
+        if item.value_len() == 0 {
+            return Ok(None);
+        }
+
+        let commit_ts = if load_commit_ts {
+            let commit_ts = if item.user_meta_len() > 0 {
+                UserMeta::from_slice(item.user_meta()).commit_ts
+            } else {
+                // Legacy values may not have UserMeta. Their MVCC version is still the
+                // commit timestamp used to select the visible value.
+                item.version
+            };
+            Some(TimeStamp::new(commit_ts))
+        } else {
+            None
+        };
+        Ok(Some(ValueEntry::new(item.get_value().to_vec(), commit_ts)))
+    }
+
     fn incremental_get_take_statistics(&mut self) -> Statistics {
         std::mem::take(&mut self.stats)
     }
@@ -175,6 +210,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         desc: bool,
         _key_only: bool,
         _check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
@@ -188,7 +224,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "upper_bound" => ?upper_bound
         );
 
-        self.scanner_inner(desc, lower_bound, upper_bound, false)
+        self.scanner_inner(desc, lower_bound, upper_bound, false, load_commit_ts)
             .await
     }
 
@@ -351,6 +387,7 @@ impl<S: Snapshot> CloudStore<S> {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         output_delete: bool,
+        load_commit_ts: bool,
     ) -> Result<CloudStoreScanner> {
         tikv_util::set_current_region(self.snapshot.get_id());
         CloudStoreScanner::new(
@@ -362,6 +399,7 @@ impl<S: Snapshot> CloudStore<S> {
             lower_bound,
             upper_bound,
             output_delete,
+            load_commit_ts,
         )
         .await
     }
@@ -793,6 +831,7 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
+    load_commit_ts: bool,
 }
 
 impl CloudStoreScanner {
@@ -806,6 +845,7 @@ impl CloudStoreScanner {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         output_delete: bool,
+        load_commit_ts: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
@@ -824,6 +864,7 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
+            load_commit_ts,
         })
     }
 
@@ -909,6 +950,16 @@ impl super::Scanner for CloudStoreScanner {
         );
 
         Ok(result)
+    }
+
+    #[maybe_async]
+    async fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
+        Ok(self.next_inner().await?.map(|(key, user_meta, value)| {
+            let commit_ts = self
+                .load_commit_ts
+                .then(|| TimeStamp::new(user_meta.commit_ts));
+            (key, ValueEntry::new(value, commit_ts))
+        }))
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
@@ -998,7 +1049,7 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
         _after_ts: TimeStamp,
         output_delete: bool,
     ) -> Result<Self::Scanner> {
-        self.scanner_inner(false, lower_bound, upper_bound, output_delete)
+        self.scanner_inner(false, lower_bound, upper_bound, output_delete, false)
     }
 }
 

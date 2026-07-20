@@ -8,7 +8,7 @@ use paste::paste;
 use tikv_util::time::Instant;
 use yatp::task::future::reschedule;
 
-use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
+use super::{OwnedKvPair, OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
 use crate::error::StorageError;
 
 const KEY_BUFFER_CAPACITY: usize = 64;
@@ -26,6 +26,7 @@ pub struct RangesScanner<T, F> {
 
     scan_backward_in_range: bool,
     is_key_only: bool,
+    load_commit_ts: bool,
 
     scanned_rows_per_range: Vec<usize>,
 
@@ -77,6 +78,7 @@ pub struct RangesScannerOptions<T> {
     pub ranges: Vec<Range>,
     pub scan_backward_in_range: bool, // TODO: This can be const generics
     pub is_key_only: bool,            // TODO: This can be const generics
+    pub load_commit_ts: bool,
 }
 
 pub struct IndexedKvPair {
@@ -84,19 +86,29 @@ pub struct IndexedKvPair {
     value: Vec<u8>,
     keyspace: Option<u32>,
     offset: usize,
+    commit_ts: Option<u64>,
 }
 
 impl IndexedKvPair {
     pub fn from_kv_pair<F: KvFormat>((k, v): OwnedKvPair) -> Result<Self, StorageError> {
-        let (keyspace, user_key) =
-            F::strip_keyspace(&k).map_err(|e| StorageError(anyhow::Error::new(e)))?;
-        let offset = k.len() - user_key.len();
-
-        Ok(IndexedKvPair {
+        Self::from_kv_pair_entry::<F>(OwnedKvPairEntry {
             key: k,
             value: v,
+            commit_ts: None,
+        })
+    }
+
+    pub fn from_kv_pair_entry<F: KvFormat>(entry: OwnedKvPairEntry) -> Result<Self, StorageError> {
+        let (keyspace, user_key) =
+            F::strip_keyspace(&entry.key).map_err(|e| StorageError(anyhow::Error::new(e)))?;
+        let offset = entry.key.len() - user_key.len();
+
+        Ok(IndexedKvPair {
+            key: entry.key,
+            value: entry.value,
             keyspace,
             offset,
+            commit_ts: entry.commit_ts,
         })
     }
 
@@ -114,6 +126,10 @@ impl IndexedKvPair {
 
     pub fn keyspace(&self) -> Option<u32> {
         self.keyspace
+    }
+
+    pub fn commit_ts(&self) -> Option<u64> {
+        self.commit_ts
     }
 }
 
@@ -135,6 +151,7 @@ impl Debug for IndexedKvPair {
             .field("key", &log_wrappers::Value(self.key()))
             .field("value", &log_wrappers::Value(self.value()))
             .field("keyspace", &self.keyspace)
+            .field("commit_ts", &self.commit_ts)
             .finish()
     }
 }
@@ -175,13 +192,13 @@ macro_rules! begin_scan {
     }};
 }
 
-macro_rules! scan_next {
-    ($expr:expr) => {{ try_sync!($expr, scan_next) }};
+macro_rules! scan_next_entry {
+    ($expr:expr) => {{ try_sync!($expr, scan_next_entry) }};
 }
 
-macro_rules! get {
+macro_rules! get_entry {
     ($expr:expr, ($($args:expr),*)) => {{
-        try_sync!($expr, get, ($($args),*))
+        try_sync!($expr, get_entry, ($($args),*))
     }};
 }
 
@@ -192,6 +209,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges,
             scan_backward_in_range,
             is_key_only,
+            load_commit_ts,
         }: RangesScannerOptions<T>,
     ) -> RangesScanner<T, F> {
         let ranges_len = ranges.len();
@@ -201,6 +219,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges_iter,
             scan_backward_in_range,
             is_key_only,
+            load_commit_ts,
             scanned_rows_per_range: Vec::with_capacity(ranges_len),
             current_range: IntervalRange {
                 lower_inclusive: Vec::with_capacity(KEY_BUFFER_CAPACITY),
@@ -235,20 +254,25 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     self.update_scanned_range_from_new_point(&r);
                     self.ranges_iter.notify_drained();
                     self.scanned_rows_per_range.push(0);
-                    get!(self.storage, (self.is_key_only, r))?
+                    get_entry!(self.storage, (self.is_key_only, self.load_commit_ts, r))?
                 }
                 IterStatus::NewRange(Range::Interval(r)) => {
                     self.update_scanned_range_from_new_range(&r);
                     self.scanned_rows_per_range.push(0);
                     begin_scan!(
                         self.storage,
-                        (self.scan_backward_in_range, self.is_key_only, r)
+                        (
+                            self.scan_backward_in_range,
+                            self.is_key_only,
+                            self.load_commit_ts,
+                            r
+                        )
                     )?;
-                    scan_next!(self.storage)?
+                    scan_next_entry!(self.storage)?
                 }
                 IterStatus::Continue => {
                     force_check = false;
-                    scan_next!(self.storage)?
+                    scan_next_entry!(self.storage)?
                 }
                 IterStatus::Drained => {
                     self.update_working_range_end_key();
@@ -265,7 +289,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                 }
                 self.rescheduler.check_reschedule(force_check).await;
 
-                let row = IndexedKvPair::from_kv_pair::<F>(row)?;
+                let row = IndexedKvPair::from_kv_pair_entry::<F>(row)?;
                 return Ok(Some(row));
             } else {
                 // No more row in the range.
@@ -376,8 +400,8 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         }
     }
 
-    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedKvPair>) {
-        if let Some((key, _)) = some_row {
+    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedKvPairEntry>) {
+        if let Some(OwnedKvPairEntry { key, .. }) = some_row {
             self.working_range_end_key.clear();
             self.working_range_end_key.extend(key);
             if !self.scan_backward_in_range {
@@ -422,6 +446,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -457,6 +482,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -487,6 +513,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: true,
+            load_commit_ts: false,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -526,6 +553,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
         let mut scanned_rows_per_range = Vec::new();
 
@@ -582,6 +610,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(scanner.peek_scanned_bytes_sum(), 0);
@@ -613,6 +642,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         let r = scanner.take_scanned_range();
@@ -632,6 +662,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -647,6 +678,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -662,6 +694,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -699,6 +732,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -743,6 +777,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         let r = scanner.take_scanned_range();
@@ -762,6 +797,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -777,6 +813,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -792,6 +829,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo_3");
@@ -827,6 +865,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"bar_2");
@@ -865,6 +904,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         // Only lower_inclusive is updated.
@@ -916,6 +956,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         // Only lower_inclusive is updated.
@@ -970,6 +1011,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         // Only lower_inclusive is updated.
@@ -1019,6 +1061,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            load_commit_ts: false,
         });
 
         // Lower_inclusive is updated. Upper_exclusive is not update.
