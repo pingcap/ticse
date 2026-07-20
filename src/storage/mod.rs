@@ -3680,14 +3680,14 @@ mod tests {
             .unwrap();
         let consumer = GetConsumer::new();
 
-        let _ = storage.batch_get_command(
+        drop(storage.batch_get_command(
             1,
             vec![create_get_request(b"key", 1)],
             vec![1],
             vec![INVALID_TRACKER_TOKEN],
             consumer,
             Instant::now(),
-        );
+        ));
     }
 
     #[test]
