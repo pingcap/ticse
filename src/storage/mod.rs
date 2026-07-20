@@ -346,9 +346,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let requested_keyspace = match self.api_version {
             ApiVersion::V2
                 if ctx.api_version == ApiVersion::V2
-                    && ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID =>
+                    && ctx.get_keyspace_id() != txn_types::NULL_KEYSPACE_ID =>
             {
-                Some(ctx.keyspace_id)
+                Some(ctx.get_keyspace_id())
             }
             _ => None,
         };
@@ -357,6 +357,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
+            ApiVersion::V3 => {
+                unreachable!("API V3 is not supported on the cloud-engine branch")
+            }
         };
         self.sched
             .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
@@ -1629,7 +1632,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         };
 
         let mut cmd: Command = cmd.into();
-        if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
+        if recovery::check_request_rejected(cmd.ctx().get_keyspace_id()) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }

@@ -537,11 +537,13 @@ impl RpcClient {
         match sync_resp {
             Ok(mut resp) => {
                 for gc_safe_point in resp.take_gc_safe_points().iter() {
+                    let keyspace_id = gc_safe_point.get_keyspace_id();
+                    let gc_safe_point_value = gc_safe_point.get_gc_safe_point();
                     self.ks_safepoint_v2
-                        .insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
+                        .insert(keyspace_id, gc_safe_point_value);
                     debug!(
                         "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
-                        gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point
+                        keyspace_id, gc_safe_point_value
                     );
                 }
                 self.ks_gc_sp_revision

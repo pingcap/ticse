@@ -98,6 +98,9 @@ macro_rules! dispatch_api_version {
             ],
             match $api_version {
                 kvproto::kvrpcpb::ApiVersion::API => $e,
+                kvproto::kvrpcpb::ApiVersion::V3 => {
+                    panic!("API V3 is not supported on the cloud-engine branch")
+                }
             }
         }
     };

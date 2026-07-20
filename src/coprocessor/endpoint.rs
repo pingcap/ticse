@@ -548,7 +548,7 @@ impl<E: Engine> Endpoint<E> {
             return Ok((None, None));
         }
 
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
             read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
@@ -882,10 +882,10 @@ impl<E: Engine> Endpoint<E> {
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
-                            .get(context.keyspace_id, 0)
+                            .get(context.get_keyspace_id(), 0)
                             .is_some()
                     })
-                    .and_then(|ctx| ctx.extract(context.keyspace_id, &ranges, &dag));
+                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
@@ -1261,7 +1261,7 @@ impl<E: Engine> Endpoint<E> {
 
                 Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
                     cpu_token_handle,
-                    keyspace_id: req_ctx.context.keyspace_id,
+                    keyspace_id: req_ctx.context.get_keyspace_id(),
                     region_id: req_ctx.context.region_id,
                     peer: req_ctx.context.peer.clone().into_option(),
                     estimated_cpu_us: estimated_cpu_us_opt,
@@ -1402,7 +1402,7 @@ impl<E: Engine> Endpoint<E> {
         if resource_debug {
             info!(
                 "Handling unary cop request";
-                "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                "keyspace_id" => tracker.req_ctx.context.get_keyspace_id(),
                 "region_id" => tracker.req_ctx.context.region_id,
                 "peer" => ?tracker.req_ctx.context.peer,
                 "priority" => ?priority,
@@ -1447,7 +1447,7 @@ impl<E: Engine> Endpoint<E> {
         // Step 2: Execute request with CPU token checking and CpuObserveFuture
         // Extract necessary values before passing tracker to track()
         let deadline = tracker.req_ctx.deadline;
-        let keyspace_id = tracker.req_ctx.context.keyspace_id;
+        let keyspace_id = tracker.req_ctx.context.get_keyspace_id();
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
@@ -1540,7 +1540,7 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-            local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, processed_time);
+            local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), processed_time);
         });
 
         let mut resp = match result {
@@ -1575,7 +1575,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
         let request_deadline = req_ctx.deadline.to_std_instant();
@@ -1914,7 +1914,7 @@ impl<E: Engine> Endpoint<E> {
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
 
                 LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                    local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
                 });
 
                 match result {
@@ -1960,7 +1960,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -2052,7 +2052,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = req_ctx.context.get_keyspace_id();
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
