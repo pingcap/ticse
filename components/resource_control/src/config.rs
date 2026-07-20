@@ -24,10 +24,19 @@ pub struct CpuThrottleSettings {
     pub low_priority_dag_global_ratio: f64,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
+    /// Token refill cadence. This controls how frequently new CPU budget
+    /// becomes available, independently of bucket capacity.
     pub refill_interval: ReadableDuration,
+    /// Maximum duration of CPU tokens retained by a bucket. The 100ms default
+    /// preserves the effective bucket capacity from before refill cadence and
+    /// capacity were decoupled; increasing it permits proportionally larger
+    /// bursts.
+    pub burst_window: ReadableDuration,
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,
+    /// Enable proportional burst-share enforcement in the legacy throttle
+    /// path. This is independent of keyspace fairness in the read pool.
     pub enable_fair_allocation: bool,
     pub fair_allocation_threshold: f64,
     pub enable_burst: bool,
@@ -59,7 +68,8 @@ impl Default for CpuThrottleSettings {
             low_priority_dag_global_ratio: 0.6,
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
-            refill_interval: ReadableDuration::millis(100),
+            refill_interval: ReadableDuration::millis(10),
+            burst_window: ReadableDuration::millis(100),
             enable_dynamic_adjustment: false,
             high_watermark: 0.8,
             low_watermark: 0.5,
@@ -232,6 +242,11 @@ impl Config {
                     "cpu-throttle.refill-interval cannot be less than 1 milliseconds".into(),
                 );
             }
+            if self.cpu_throttle.burst_window.0 < self.cpu_throttle.refill_interval.0 {
+                return Err(
+                    "cpu-throttle.burst-window cannot be shorter than refill-interval".into(),
+                );
+            }
             if self.cpu_throttle.high_watermark <= self.cpu_throttle.low_watermark {
                 return Err(
                     "cpu-throttle.high-watermark must be greater than cpu-throttle.low-watermark"
@@ -382,6 +397,7 @@ impl Config {
                 .enable_adaptive_estimated_cpu_per_request_us,
             stats_interval_ms: self.stats_interval.as_millis(),
             refill_interval_ms: self.cpu_throttle.refill_interval.as_millis(),
+            burst_window_ms: self.cpu_throttle.burst_window.as_millis(),
             enable_dynamic_adjustment: self.cpu_throttle.enable_dynamic_adjustment,
             high_watermark: self.cpu_throttle.high_watermark,
             low_watermark: self.cpu_throttle.low_watermark,
