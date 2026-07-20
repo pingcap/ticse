@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{fs, sync::Arc};
+use std::{fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
@@ -28,6 +28,10 @@ pub const ENV_TKE_WEB_IDENTITY_TOKEN_FILE: &str = "TKE_WEB_IDENTITY_TOKEN_FILE";
 
 const STS_VERSION: &str = "2018-08-13";
 const STS_ACTION_ASSUME_ROLE_WITH_WEB_IDENTITY: &str = "AssumeRoleWithWebIdentity";
+
+const CVM_ROLE_METADATA_URL: &str =
+    "http://metadata.tencentyun.com/latest/meta-data/cam/security-credentials";
+const CVM_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KMS_HOST: &str = "kms.tencentcloudapi.com";
 const KMS_ENDPOINT: &str = "https://kms.tencentcloudapi.com/";
@@ -93,6 +97,19 @@ struct StsCredentials {
     token: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CvmRoleCredentials {
+    tmp_secret_id: String,
+    tmp_secret_key: String,
+    token: String,
+    code: String,
+    #[serde(default)]
+    expired_time: Option<i64>,
+    #[serde(default)]
+    expiration: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct DecryptRequest<'a> {
     #[serde(rename = "CiphertextBlob")]
@@ -125,6 +142,128 @@ pub struct AssumeRoleWithWebIdentityProvider {
     role_arn: String,
     token_file: String,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+}
+
+#[derive(Default)]
+struct ChainProvider {
+    providers: Vec<Arc<dyn ProvideAwsCredentials + Send + Sync>>,
+}
+
+impl ChainProvider {
+    fn push<P>(&mut self, provider: P)
+    where
+        P: ProvideAwsCredentials + Send + Sync + 'static,
+    {
+        self.providers.push(Arc::new(provider));
+    }
+}
+
+#[async_trait]
+impl ProvideAwsCredentials for ChainProvider {
+    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        let mut last_error = None;
+        for provider in &self.providers {
+            match provider.credentials().await {
+                Ok(credentials) => return Ok(credentials),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CredentialsError::new("no credential provider found")))
+    }
+}
+
+struct CvmRoleCredentialsProvider {
+    metadata_url: String,
+    client: Client<HttpConnector, Body>,
+}
+
+impl CvmRoleCredentialsProvider {
+    fn new() -> Self {
+        Self::with_metadata_url(CVM_ROLE_METADATA_URL.to_owned())
+    }
+
+    fn with_metadata_url(metadata_url: String) -> Self {
+        Self {
+            metadata_url,
+            client: Client::new(),
+        }
+    }
+
+    async fn get(&self, url: String) -> Result<Vec<u8>, CredentialsError> {
+        let request = Request::get(url).body(Body::empty()).map_err(|e| {
+            CredentialsError::new(format!("build CVM metadata request failed: {e}"))
+        })?;
+        let response = tokio::time::timeout(CVM_METADATA_TIMEOUT, self.client.request(request))
+            .await
+            .map_err(|_| CredentialsError::new("CVM metadata request timed out"))?
+            .map_err(|e| CredentialsError::new(format!("CVM metadata request failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(CredentialsError::new(format!(
+                "CVM metadata request returned HTTP {status}"
+            )));
+        }
+        let body = tokio::time::timeout(
+            CVM_METADATA_TIMEOUT,
+            hyper::body::to_bytes(response.into_body()),
+        )
+        .await
+        .map_err(|_| CredentialsError::new("reading CVM metadata response timed out"))?
+        .map_err(|e| CredentialsError::new(format!("read CVM metadata response failed: {e}")))?;
+        Ok(body.to_vec())
+    }
+
+    async fn get_role_name(&self) -> Result<String, CredentialsError> {
+        let body = self.get(format!("{}/", self.metadata_url)).await?;
+        let role_name = String::from_utf8(body)
+            .map_err(|e| CredentialsError::new(format!("CVM role name is not UTF-8: {e}")))?;
+        let role_name = role_name.trim();
+        if role_name.is_empty() {
+            return Err(CredentialsError::new(
+                "CVM metadata returned an empty role name",
+            ));
+        }
+        Ok(role_name.to_owned())
+    }
+}
+
+#[async_trait]
+impl ProvideAwsCredentials for CvmRoleCredentialsProvider {
+    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        let role_name = self.get_role_name().await?;
+        let body = self
+            .get(format!("{}/{}", self.metadata_url, role_name))
+            .await?;
+        let response: CvmRoleCredentials = serde_json::from_slice(&body).map_err(|e| {
+            CredentialsError::new(format!("parse CVM metadata response failed: {e}"))
+        })?;
+        if response.code != "Success" {
+            return Err(CredentialsError::new(format!(
+                "CVM metadata credential request failed with code {}",
+                response.code
+            )));
+        }
+        if response.tmp_secret_id.is_empty()
+            || response.tmp_secret_key.is_empty()
+            || response.token.is_empty()
+        {
+            return Err(CredentialsError::new(
+                "CVM metadata response contains empty credentials",
+            ));
+        }
+        let expiration = parse_expiration(
+            response.expired_time,
+            response.expiration,
+            "CVM metadata response",
+            "",
+        )?;
+        Ok(AwsCredentials::new(
+            response.tmp_secret_id,
+            response.tmp_secret_key,
+            Some(response.token),
+            Some(expiration),
+        ))
+    }
 }
 
 impl AssumeRoleWithWebIdentityProvider {
@@ -214,6 +353,7 @@ impl ProvideAwsCredentials for AssumeRoleWithWebIdentityProvider {
         let expire_at = parse_expiration(
             response.data.expired_time,
             response.data.expiration,
+            "sts response",
             &request_id_suffix,
         )?;
 
@@ -227,7 +367,11 @@ impl ProvideAwsCredentials for AssumeRoleWithWebIdentityProvider {
 }
 
 pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, CredentialsError> {
-    let provider = AssumeRoleWithWebIdentityProvider::new()?;
+    let mut provider = ChainProvider::default();
+    if let Ok(web_identity_provider) = AssumeRoleWithWebIdentityProvider::new() {
+        provider.push(web_identity_provider);
+    }
+    provider.push(CvmRoleCredentialsProvider::new());
     Ok(ActiveRefreshingProvider::new(Arc::new(provider)))
 }
 
@@ -236,9 +380,9 @@ pub async fn decrypt_master_key(
     region: &str,
     endpoint: &str,
 ) -> Result<Vec<u8>, CredentialsError> {
-    let provider = AssumeRoleWithWebIdentityProvider::new()?;
+    let provider = new_credential_provider()?;
     let region = if region.is_empty() {
-        provider.region.clone()
+        read_region()?
     } else {
         region.to_owned()
     };
@@ -338,6 +482,7 @@ async fn call_kms(
 fn parse_expiration(
     expired_time: Option<i64>,
     expiration: Option<String>,
+    source: &str,
     request_id_suffix: &str,
 ) -> Result<DateTime<Utc>, CredentialsError> {
     let mut last_error = None;
@@ -345,7 +490,9 @@ fn parse_expiration(
         match Utc.timestamp_opt(ts, 0).single() {
             Some(parsed) => return Ok(parsed),
             None => {
-                last_error = Some(format!("invalid ExpiredTime {}{}", ts, request_id_suffix));
+                last_error = Some(format!(
+                    "{source} has invalid ExpiredTime {ts}{request_id_suffix}"
+                ));
             }
         }
     }
@@ -354,17 +501,13 @@ fn parse_expiration(
             Ok(parsed) => return Ok(parsed.with_timezone(&Utc)),
             Err(err) => {
                 last_error = Some(format!(
-                    "invalid Expiration {}: {}{}",
-                    exp, err, request_id_suffix
+                    "{source} has invalid Expiration {exp}: {err}{request_id_suffix}"
                 ));
             }
         }
     }
     Err(CredentialsError::new(last_error.unwrap_or_else(|| {
-        format!(
-            "sts response missing ExpiredTime/Expiration fields{}",
-            request_id_suffix
-        )
+        format!("{source} is missing ExpiredTime/Expiration fields{request_id_suffix}")
     })))
 }
 
@@ -453,7 +596,15 @@ fn hmac_sha256(key: &[u8], input: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_authorization;
+    use std::{convert::Infallible, net::TcpListener};
+
+    use hyper::{
+        Body, Response, Server,
+        service::{make_service_fn, service_fn},
+    };
+    use rusoto_credential::ProvideAwsCredentials;
+
+    use super::{CvmRoleCredentialsProvider, build_authorization};
 
     #[test]
     fn test_build_authorization() {
@@ -470,5 +621,44 @@ mod tests {
             auth,
             "TC3-HMAC-SHA256 Credential=TENCENTCLOUD_SECRET_ID/2019-02-25/kms/tc3_request, SignedHeaders=content-type;host, Signature=1ae5c203f5993836b3566b9f034554c71444fc248f5b21eea280a0490538398b"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cvm_role_provider_gets_role_and_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let service = make_service_fn(|_| async {
+            Ok::<_, Infallible>(service_fn(|request| async move {
+                let body = match request.uri().path() {
+                    "/latest/meta-data/cam/security-credentials/" => "test-role\n".to_owned(),
+                    "/latest/meta-data/cam/security-credentials/test-role" => serde_json::json!({
+                        "TmpSecretId": "temporary-secret-id",
+                        "TmpSecretKey": "temporary-secret-key",
+                        "ExpiredTime": 4_102_444_800_i64,
+                        "Expiration": "2100-01-01T00:00:00Z",
+                        "Token": "temporary-token",
+                        "Code": "Success"
+                    })
+                    .to_string(),
+                    path => panic!("unexpected metadata path: {path}"),
+                };
+                Ok::<_, Infallible>(Response::new(Body::from(body)))
+            }))
+        });
+        let server = Server::from_tcp(listener).unwrap().serve(service);
+        let server_task = tokio::spawn(server);
+
+        let provider = CvmRoleCredentialsProvider::with_metadata_url(format!(
+            "http://{address}/latest/meta-data/cam/security-credentials"
+        ));
+        let credentials = provider.credentials().await.unwrap();
+
+        assert_eq!(credentials.aws_access_key_id(), "temporary-secret-id");
+        assert_eq!(credentials.aws_secret_access_key(), "temporary-secret-key");
+        assert_eq!(credentials.token().as_deref(), Some("temporary-token"));
+        assert_eq!(credentials.expires_at().unwrap().timestamp(), 4_102_444_800);
+
+        server_task.abort();
     }
 }
