@@ -169,15 +169,14 @@ impl<T> ScanScheduler<T> {
             if self.normal_running != self.normal_slots {
                 break;
             }
-            if let Some(job) = self.high_queue.pop_front() {
-                self.emergency_high_running += 1;
-                jobs.push(DispatchedScanJob {
-                    job,
-                    slot_kind: ScanSlotKind::EmergencyHigh,
-                });
-                continue;
-            }
-            break;
+            let Some(job) = self.high_queue.pop_front() else {
+                break;
+            };
+            self.emergency_high_running += 1;
+            jobs.push(DispatchedScanJob {
+                job,
+                slot_kind: ScanSlotKind::EmergencyHigh,
+            });
         }
         jobs
     }
