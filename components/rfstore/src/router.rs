@@ -3,10 +3,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crossbeam::channel::TrySendError;
@@ -21,7 +19,7 @@ use tikv_util::{
     deadline::Deadline,
     error,
     mpsc::{self, LooseBoundedSender, Receiver, Sender},
-    time::{Instant, ThreadReadId},
+    time::ThreadReadId,
     warn,
 };
 use trace_event::types::TraceContext;
@@ -80,9 +78,6 @@ pub trait RaftStoreRouter: StoreRouter + ProposalRouter + CasualRouter + Send + 
     fn broadcast_unreachable(&self, store_id: u64) {
         self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
     }
-
-    /// Records that transport to the store is reachable again.
-    fn broadcast_reachable(&self, _store_id: u64) {}
 }
 
 pub trait LocalReadRouter: Send + Clone {
@@ -127,10 +122,6 @@ impl RaftStoreRouter for LocalReader {
     fn broadcast_unreachable(&self, store_id: u64) {
         RaftStoreRouter::broadcast_unreachable(&self.router, store_id)
     }
-
-    fn broadcast_reachable(&self, store_id: u64) {
-        RaftStoreRouter::broadcast_reachable(&self.router, store_id)
-    }
 }
 
 #[derive(Clone)]
@@ -172,101 +163,114 @@ pub fn raft_router_peer_channel(cap: usize) -> (RaftRouterSender, RaftRouterRece
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,
     pub(crate) peer_sender: RaftRouterSender,
-    store_reachability: Arc<StoreReachability>,
+    cold_store_liveness: Arc<ColdStoreLiveness>,
 }
 
 #[derive(Default)]
-struct StoreReachability {
-    has_unreachable: AtomicBool,
-    state: Mutex<StoreReachabilityState>,
+struct ColdStoreLiveness {
+    state: Mutex<ColdStoreLivenessState>,
 }
 
 #[derive(Default)]
-struct StoreReachabilityState {
-    epoch: u64,
-    unreachable: HashMap<u64, StoreReachabilityObservation>,
+struct ColdStoreLivenessState {
+    stale: HashMap<u64, i64>,
+    down: HashMap<u64, ColdStoreLivenessObservation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StoreReachabilityObservation {
-    pub(crate) generation: u64,
-    pub(crate) first_seen: Instant,
+pub(crate) struct ColdStoreLivenessObservation {
+    pub(crate) last_heartbeat: i64,
+    pub(crate) down_seconds: u64,
 }
 
 #[derive(Debug)]
-pub(crate) struct StoreReachabilitySnapshot {
-    pub(crate) epoch: u64,
-    pub(crate) unreachable: Vec<(u64, StoreReachabilityObservation)>,
+pub(crate) struct ColdStoreLivenessSnapshot {
+    pub(crate) down: Vec<(u64, ColdStoreLivenessObservation)>,
 }
 
-impl StoreReachability {
-    fn mark_unreachable(&self, store_id: u64) {
-        // Publish before taking the lock so a concurrent reachable event cannot
-        // miss a transition that is waiting to update the map. Publish again
-        // after insertion in case another removal cleared the fast-path flag.
-        self.has_unreachable.store(true, Ordering::Release);
-        let mut state = self.state.lock().unwrap();
-        if state.unreachable.contains_key(&store_id) {
+impl ColdStoreLiveness {
+    fn update(&self, local_store_id: u64, grace_period: Duration, stores: &[metapb::Store]) {
+        let Some(reference_heartbeat) = stores
+            .iter()
+            .find(|store| store.get_id() == local_store_id)
+            .map(|store| store.get_last_heartbeat())
+            .filter(|heartbeat| *heartbeat > 0)
+        else {
             return;
+        };
+        // Both timestamps come from PD. Requiring the same stale remote token in
+        // two snapshots avoids acting on briefly stale metadata after PD changes
+        // leader; a fresh token still clears confirmed-down state immediately.
+        let grace_nanos = grace_period.as_nanos().min(i64::MAX as u128) as i64;
+        let mut stale = HashMap::default();
+        for store in stores {
+            let store_id = store.get_id();
+            let last_heartbeat = store.get_last_heartbeat();
+            let elapsed_nanos = reference_heartbeat.saturating_sub(last_heartbeat);
+            if store_id != local_store_id && last_heartbeat > 0 && elapsed_nanos >= grace_nanos {
+                stale.insert(store_id, last_heartbeat);
+            }
         }
-        state.epoch = state.epoch.wrapping_add(1);
-        let generation = state.epoch;
-        state.unreachable.insert(
-            store_id,
-            StoreReachabilityObservation {
-                generation,
-                first_seen: Instant::now(),
-            },
-        );
-        self.has_unreachable.store(true, Ordering::Release);
+
+        let mut state = self.state.lock().unwrap();
+        let down = stale
+            .iter()
+            .filter_map(|(&store_id, &last_heartbeat)| {
+                (state.stale.get(&store_id) == Some(&last_heartbeat)).then_some((
+                    store_id,
+                    ColdStoreLivenessObservation {
+                        last_heartbeat,
+                        down_seconds: reference_heartbeat.saturating_sub(last_heartbeat) as u64
+                            / 1_000_000_000,
+                    },
+                ))
+            })
+            .collect();
+        state.stale = stale;
+        state.down = down;
     }
 
-    fn mark_reachable(&self, store_id: u64) {
-        if !self.has_unreachable.load(Ordering::Acquire) {
-            return;
-        }
-        let mut state = self.state.lock().unwrap();
-        if state.unreachable.remove(&store_id).is_none() {
-            return;
-        }
-        state.epoch = state.epoch.wrapping_add(1);
-        if state.unreachable.is_empty() {
-            self.has_unreachable.store(false, Ordering::Release);
-        }
-    }
-
-    fn snapshot(&self) -> StoreReachabilitySnapshot {
+    fn snapshot(&self) -> ColdStoreLivenessSnapshot {
         let state = self.state.lock().unwrap();
-        let mut unreachable = state
-            .unreachable
+        let mut down = state
+            .down
             .iter()
             .map(|(&store_id, &observation)| (store_id, observation))
             .collect::<Vec<_>>();
-        unreachable.sort_unstable_by_key(|(store_id, _)| *store_id);
-        StoreReachabilitySnapshot {
-            epoch: state.epoch,
-            unreachable,
-        }
+        down.sort_unstable_by_key(|(store_id, _)| *store_id);
+        ColdStoreLivenessSnapshot { down }
+    }
+
+    fn contains(&self, store_id: u64) -> bool {
+        self.state.lock().unwrap().down.contains_key(&store_id)
     }
 }
 
 impl RaftRouter {
+    pub(crate) fn update_cold_store_liveness(
+        &self,
+        local_store_id: u64,
+        grace_period: Duration,
+        stores: &[metapb::Store],
+    ) {
+        self.cold_store_liveness
+            .update(local_store_id, grace_period, stores);
+    }
+
+    pub(crate) fn cold_store_liveness_snapshot(&self) -> ColdStoreLivenessSnapshot {
+        self.cold_store_liveness.snapshot()
+    }
+
+    pub(crate) fn is_cold_store_down(&self, store_id: u64) -> bool {
+        self.cold_store_liveness.contains(store_id)
+    }
+
     pub fn new(peer_sender: RaftRouterSender, store_sender: Sender<StoreMsg>) -> Self {
         Self {
             store_sender,
             peer_sender,
-            store_reachability: Arc::default(),
+            cold_store_liveness: Arc::default(),
         }
-    }
-
-    pub(crate) fn store_reachability_snapshot(&self) -> StoreReachabilitySnapshot {
-        self.store_reachability.snapshot()
-    }
-
-    pub(crate) fn has_unreachable_stores(&self) -> bool {
-        self.store_reachability
-            .has_unreachable
-            .load(Ordering::Acquire)
     }
 
     pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
@@ -377,12 +381,7 @@ impl RaftStoreRouter for RaftRouter {
     }
 
     fn broadcast_unreachable(&self, store_id: u64) {
-        self.store_reachability.mark_unreachable(store_id);
         self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
-    }
-
-    fn broadcast_reachable(&self, store_id: u64) {
-        self.store_reachability.mark_reachable(store_id);
     }
 }
 
@@ -498,6 +497,13 @@ mod tests {
         raft_message
     }
 
+    fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
+        let mut store = metapb::Store::default();
+        store.set_id(id);
+        store.set_last_heartbeat(last_heartbeat);
+        store
+    }
+
     #[test]
     fn test_send_store_engine_change_set_reports_send_failure() {
         let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
@@ -545,46 +551,88 @@ mod tests {
     }
 
     #[test]
-    fn test_store_reachability_tracks_failure_generations() {
+    fn test_cold_store_liveness_requires_stable_pd_heartbeat() {
         let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
-        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
+        let second = 1_000_000_000;
+        let grace = std::time::Duration::from_secs(10);
 
-        router.broadcast_unreachable(2);
-        let first_snapshot = router.store_reachability_snapshot();
-        let first_epoch = first_snapshot.epoch;
-        assert_eq!(first_snapshot.unreachable.len(), 1);
-        assert_eq!(first_snapshot.unreachable[0].0, 2);
-        assert_eq!(first_snapshot.unreachable[0].1.generation, first_epoch);
-        let first_seen = first_snapshot.unreachable[0].1.first_seen;
-
-        router.broadcast_unreachable(2);
-        let repeated_snapshot = router.store_reachability_snapshot();
-        assert_eq!(repeated_snapshot.epoch, first_epoch);
-        assert_eq!(repeated_snapshot.unreachable[0].1.first_seen, first_seen);
-
-        let mut message = new_raft_message(1, 0);
-        message.mut_from_peer().set_store_id(2);
-        router.send_raft_msg(message);
-        let inbound_snapshot = router.store_reachability_snapshot();
-        assert_eq!(inbound_snapshot.epoch, first_epoch);
-        assert_eq!(inbound_snapshot.unreachable[0].1.generation, first_epoch);
-        assert_eq!(inbound_snapshot.unreachable[0].1.first_seen, first_seen);
-
-        router.broadcast_reachable(2);
-        let reachable_snapshot = router.store_reachability_snapshot();
-        assert!(reachable_snapshot.unreachable.is_empty());
-        assert!(reachable_snapshot.epoch > first_epoch);
-
-        router.broadcast_unreachable(2);
-        let second_snapshot = router.store_reachability_snapshot();
-        assert!(second_snapshot.epoch > first_epoch);
-        assert_eq!(second_snapshot.unreachable.len(), 1);
-        assert_eq!(second_snapshot.unreachable[0].0, 2);
-        assert_eq!(
-            second_snapshot.unreachable[0].1.generation,
-            second_snapshot.epoch
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[store(1, 100 * second), store(2, 80 * second)],
         );
-        assert!(second_snapshot.unreachable[0].1.first_seen >= first_seen);
+        assert!(!router.is_cold_store_down(2));
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[store(1, 101 * second), store(2, 80 * second)],
+        );
+        let first_snapshot = router.cold_store_liveness_snapshot();
+        assert_eq!(first_snapshot.down.len(), 1);
+        assert_eq!(first_snapshot.down[0].0, 2);
+        assert_eq!(first_snapshot.down[0].1.last_heartbeat, 80 * second);
+        assert_eq!(first_snapshot.down[0].1.down_seconds, 21);
+        assert!(router.is_cold_store_down(2));
+
+        // Raft transport events do not affect PD-based cold liveness.
+        router.broadcast_unreachable(2);
+        assert!(matches!(
+            store_receiver.try_recv(),
+            Ok(StoreMsg::StoreUnreachable { store_id: 2 })
+        ));
+        assert!(router.is_cold_store_down(2));
+
+        // Unrelated PD store changes do not invalidate the target token.
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[
+                store(1, 102 * second),
+                store(2, 80 * second),
+                store(3, 80 * second),
+            ],
+        );
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[
+                store(1, 103 * second),
+                store(2, 80 * second),
+                store(3, 80 * second),
+            ],
+        );
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[
+                store(1, 104 * second),
+                store(2, 80 * second),
+                store(3, 104 * second),
+            ],
+        );
+        assert!(router.is_cold_store_down(2));
+
+        // Recovery clears the target immediately. A later failure must be
+        // confirmed again with its new heartbeat value.
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[store(1, 105 * second), store(2, 105 * second)],
+        );
+        assert!(!router.is_cold_store_down(2));
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[store(1, 120 * second), store(2, 105 * second)],
+        );
+        assert!(!router.is_cold_store_down(2));
+        router.update_cold_store_liveness(
+            1,
+            grace,
+            &[store(1, 121 * second), store(2, 105 * second)],
+        );
+        assert!(router.is_cold_store_down(2));
     }
 }

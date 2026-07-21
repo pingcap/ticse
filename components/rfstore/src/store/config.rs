@@ -35,6 +35,8 @@ const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
 
+pub(crate) const COLD_LEADER_HEARTBEAT_INTERVAL_MS: u64 = 30 * 60 * 1000;
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 
@@ -59,29 +61,84 @@ impl Default for TxnFileLockActiveResolveConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColdRegionPolicy {
+    /// Do not allow peers to enter Cold.
+    #[default]
+    Disabled,
+    /// Allow only followers to stop their regular Raft ticks.
+    EnableFollower,
+    /// Allow both leaders and followers to stop their regular Raft ticks.
+    Enabled,
+}
+
+impl ColdRegionPolicy {
+    /// Returns whether both leaders and followers may enter Cold.
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
+    }
+
+    pub(crate) fn allows_cold(self, is_leader: bool) -> bool {
+        self.is_enabled() || (self == Self::EnableFollower && !is_leader)
+    }
+}
+
+impl std::fmt::Display for ColdRegionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("disabled"),
+            Self::EnableFollower => f.write_str("enable-follower"),
+            Self::Enabled => f.write_str("enabled"),
+        }
+    }
+}
+
+impl From<ColdRegionPolicy> for online_config::ConfigValue {
+    fn from(policy: ColdRegionPolicy) -> Self {
+        Self::String(policy.to_string())
+    }
+}
+
+impl TryFrom<online_config::ConfigValue> for ColdRegionPolicy {
+    type Error = String;
+
+    fn try_from(value: online_config::ConfigValue) -> std::result::Result<Self, Self::Error> {
+        let online_config::ConfigValue::String(value) = value else {
+            return Err(format!("expected string cold-region policy, got {value:?}"));
+        };
+        match value.as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "enable-follower" => Ok(Self::EnableFollower),
+            "enabled" => Ok(Self::Enabled),
+            _ => Err(format!("invalid cold-region policy: {value}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ColdRegionConfig {
-    /// Enables cold-region on-demand Raft activity.
-    pub enabled: bool,
+    /// Controls which Raft roles may enter Cold.
+    pub policy: ColdRegionPolicy,
     /// The minimum age of shard max_ts before a region can enter Cold.
+    #[online_config(skip)]
     pub max_ts_threshold: ReadableDuration,
-    /// Grace period before down-store cold recovery is allowed.
+    /// Required PD Store heartbeat age before cold recovery is allowed.
+    #[online_config(skip)]
     pub store_down_grace_period: ReadableDuration,
-    /// Target duration for a full local down-store cold-region scan.
-    pub down_store_recovery_target_duration: ReadableDuration,
     /// Low-frequency region heartbeat interval for cold leaders.
+    #[online_config(skip)]
     pub region_heartbeat_interval: ReadableDuration,
 }
 
 impl Default for ColdRegionConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            policy: ColdRegionPolicy::Disabled,
             max_ts_threshold: ReadableDuration::hours(24),
             store_down_grace_period: ReadableDuration::minutes(10),
-            down_store_recovery_target_duration: ReadableDuration::minutes(10),
             region_heartbeat_interval: ReadableDuration::minutes(5),
         }
     }
@@ -572,7 +629,7 @@ pub struct Config {
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
 
     #[online_config(submodule)]
@@ -791,6 +848,49 @@ impl Config {
         false
     }
 
+    pub(crate) fn validate_cold_region(&self) -> Result<()> {
+        if self.cold_region.policy == ColdRegionPolicy::Disabled {
+            return Ok(());
+        }
+        if self.split_region_check_tick_interval.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.split-region-check-tick-interval should be greater than 0 when \
+                 cold-region is enabled"
+            ));
+        }
+        if self.cold_region.max_ts_threshold.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.max-ts-threshold should be greater than 0"
+            ));
+        }
+        if self.cold_region.store_down_grace_period.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.store-down-grace-period should be greater than 0"
+            ));
+        }
+        let region_heartbeat_interval = self.cold_region.region_heartbeat_interval.as_millis();
+        if region_heartbeat_interval == 0
+            || region_heartbeat_interval < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "raftstore.cold-region.region-heartbeat-interval should be greater than \
+                 or equal to raft-base-tick-interval"
+            ));
+        }
+        let leader_heartbeat_interval = COLD_LEADER_HEARTBEAT_INTERVAL_MS
+            .div_ceil(region_heartbeat_interval)
+            * region_heartbeat_interval;
+        if self.cold_region.policy.is_enabled()
+            && leader_heartbeat_interval >= self.max_leader_missing_duration.as_millis()
+        {
+            return Err(box_err!(
+                "cold leader heartbeat interval should be less than \
+                 raftstore.max-leader-missing-duration"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(
         &mut self,
         region_split_size: ReadableSize,
@@ -864,55 +964,7 @@ impl Config {
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
         }
-        if self.cold_region.enabled {
-            if self.split_region_check_tick_interval.as_millis() == 0 {
-                return Err(box_err!(
-                    "raftstore.split-region-check-tick-interval should be greater than 0 when \
-                     cold-region is enabled"
-                ));
-            }
-            if self.cold_region.max_ts_threshold.as_millis() == 0 {
-                return Err(box_err!(
-                    "raftstore.cold-region.max-ts-threshold should be greater than 0"
-                ));
-            }
-            if self.cold_region.store_down_grace_period.as_millis() == 0 {
-                return Err(box_err!(
-                    "raftstore.cold-region.store-down-grace-period should be greater than 0"
-                ));
-            }
-            if self
-                .cold_region
-                .down_store_recovery_target_duration
-                .as_millis()
-                == 0
-            {
-                return Err(box_err!(
-                    "raftstore.cold-region.down-store-recovery-target-duration should be \
-                     greater than 0"
-                ));
-            }
-            if self
-                .cold_region
-                .down_store_recovery_target_duration
-                .as_millis()
-                < self.raft_base_tick_interval.as_millis()
-            {
-                return Err(box_err!(
-                    "raftstore.cold-region.down-store-recovery-target-duration should be greater \
-                     than or equal to raft-base-tick-interval"
-                ));
-            }
-            let region_heartbeat_interval = self.cold_region.region_heartbeat_interval.as_millis();
-            if region_heartbeat_interval == 0
-                || region_heartbeat_interval < self.raft_base_tick_interval.as_millis()
-            {
-                return Err(box_err!(
-                    "raftstore.cold-region.region-heartbeat-interval should be greater than \
-                     or equal to raft-base-tick-interval"
-                ));
-            }
-        }
+        self.validate_cold_region()?;
 
         let election_timeout =
             self.raft_base_tick_interval.as_millis() * self.raft_election_timeout_ticks as u64;
@@ -1225,6 +1277,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_cold_region_policy_semantics() {
+        assert!(!ColdRegionPolicy::Disabled.is_enabled());
+        assert!(!ColdRegionPolicy::Disabled.allows_cold(false));
+        assert!(!ColdRegionPolicy::Disabled.allows_cold(true));
+        assert!(!ColdRegionPolicy::EnableFollower.is_enabled());
+        assert!(ColdRegionPolicy::EnableFollower.allows_cold(false));
+        assert!(!ColdRegionPolicy::EnableFollower.allows_cold(true));
+        assert!(ColdRegionPolicy::Enabled.is_enabled());
+        assert!(ColdRegionPolicy::Enabled.allows_cold(false));
+        assert!(ColdRegionPolicy::Enabled.allows_cold(true));
+    }
+
+    #[test]
     fn test_serde_with_custom_config() {
         let content = r#"
         ### deprecated
@@ -1249,10 +1314,9 @@ mod tests {
         concurrency = 6
 
         [cold-region]
-        enabled = true
+        policy = "enable-follower"
         max-ts-threshold = "12h"
         store-down-grace-period = "2m"
-        down-store-recovery-target-duration = "8m"
         region-heartbeat-interval = "6m"
 
         "#;
@@ -1273,7 +1337,7 @@ mod tests {
             ReadableDuration::secs(45)
         );
         assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
-        assert!(cfg.cold_region.enabled);
+        assert_eq!(cfg.cold_region.policy, ColdRegionPolicy::EnableFollower);
         assert_eq!(
             cfg.cold_region.max_ts_threshold,
             ReadableDuration::hours(12)
@@ -1281,10 +1345,6 @@ mod tests {
         assert_eq!(
             cfg.cold_region.store_down_grace_period,
             ReadableDuration::minutes(2)
-        );
-        assert_eq!(
-            cfg.cold_region.down_store_recovery_target_duration,
-            ReadableDuration::minutes(8)
         );
         assert_eq!(
             cfg.cold_region.region_heartbeat_interval,
@@ -1456,99 +1516,49 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_cold_region_heartbeat_interval_below_raft_base() {
-        let mut cfg = Config::new();
-        cfg.cold_region.enabled = true;
-        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
-        cfg.cold_region.region_heartbeat_interval = ReadableDuration::secs(1);
+    fn test_validate_rejects_invalid_cold_region_config() {
+        let mut heartbeat_too_frequent = Config::new();
+        heartbeat_too_frequent.cold_region.policy = ColdRegionPolicy::Enabled;
+        heartbeat_too_frequent.raft_base_tick_interval = ReadableDuration::secs(5);
+        heartbeat_too_frequent.cold_region.region_heartbeat_interval = ReadableDuration::secs(1);
 
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
+        let mut zero_down_grace = Config::new();
+        zero_down_grace.cold_region.policy = ColdRegionPolicy::Enabled;
+        zero_down_grace.cold_region.store_down_grace_period = ReadableDuration::secs(0);
 
-        assert!(
-            err.to_string()
-                .contains("cold-region.region-heartbeat-interval should be greater than"),
-            "unexpected error: {}",
-            err
-        );
-    }
+        let mut split_check_disabled = Config::new();
+        split_check_disabled.cold_region.policy = ColdRegionPolicy::Enabled;
+        split_check_disabled.split_region_check_tick_interval = ReadableDuration::secs(0);
 
-    #[test]
-    fn test_validate_rejects_cold_recovery_target_duration_below_raft_base() {
-        let mut cfg = Config::new();
-        cfg.cold_region.enabled = true;
-        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
-        cfg.cold_region.down_store_recovery_target_duration = ReadableDuration::secs(1);
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("cold-region.down-store-recovery-target-duration should be greater than"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_zero_cold_store_down_grace_period() {
-        let mut cfg = Config::new();
-        cfg.cold_region.enabled = true;
-        cfg.cold_region.store_down_grace_period = ReadableDuration::secs(0);
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("cold-region.store-down-grace-period should be greater than 0"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_disabled_split_check_in_cold_mode() {
-        let mut cfg = Config::new();
-        cfg.cold_region.enabled = true;
-        cfg.split_region_check_tick_interval = ReadableDuration::secs(0);
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string().contains(
-                "split-region-check-tick-interval should be greater than 0 when cold-region is \
-                 enabled"
+        for (mut cfg, expected_error) in [
+            (
+                heartbeat_too_frequent,
+                "cold-region.region-heartbeat-interval should be greater than",
             ),
-            "unexpected error: {}",
-            err
-        );
+            (
+                zero_down_grace,
+                "cold-region.store-down-grace-period should be greater than 0",
+            ),
+            (
+                split_check_disabled,
+                "split-region-check-tick-interval should be greater than 0 when cold-region is \
+                 enabled",
+            ),
+        ] {
+            let err = cfg
+                .validate(
+                    ReadableSize::mb(96),
+                    Some(960_000),
+                    false,
+                    ReadableSize::mb(96),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_error),
+                "unexpected error: {}",
+                err
+            );
+        }
     }
 }
 

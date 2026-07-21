@@ -318,6 +318,7 @@ impl RaftBatchSystem {
         let cpu_util_ref = raft_cpu_util_collector.get_cpu_util_ref();
         let pd_runner = PdRunner::new(
             &ctx.cfg.value(),
+            ctx.cfg.clone().tracker("pd-cold-region".to_owned()),
             store_id,
             pd_client,
             self.router.clone(),
@@ -1385,7 +1386,7 @@ pub(crate) struct PeerTickScheduleUpdate {
     pub(crate) region_id: u64,
     pub(crate) cold: bool,
     pub(crate) cold_read_timeout_after: Option<Duration>,
-    pub(crate) cold_campaign_task: Option<ColdCampaignTask>,
+    pub(crate) cold_leader_probe_task: Option<ColdLeaderProbeTask>,
 }
 
 #[derive(PartialEq)]
@@ -1399,7 +1400,7 @@ pub(crate) enum WorkerType {
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
-    active_tick_regions: Option<Vec<HashSet<u64>>>,
+    active_tick_regions: Vec<HashSet<u64>>,
     pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) startup_batch_state: StartupBatchState,
     pub(crate) idle_regions: HashSet<u64>,
@@ -1415,11 +1416,7 @@ impl StoreContext {
         startup_batch_state: StartupBatchState,
     ) -> StoreContext {
         StoreContext {
-            active_tick_regions: raft_ctx
-                .cfg
-                .cold_region
-                .enabled
-                .then(|| vec![HashSet::new(); PEER_SEGMENTS]),
+            active_tick_regions: vec![HashSet::new(); PEER_SEGMENTS],
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
@@ -1445,47 +1442,33 @@ impl StoreContext {
     pub(crate) fn insert_peer(&mut self, region_id: u64, peer_state: PeerStates) {
         let idx = Self::region_idx(region_id);
         self.peers[idx].insert(region_id, peer_state);
-        if let Some(active_tick_regions) = self.active_tick_regions.as_mut() {
-            active_tick_regions[idx].insert(region_id);
-        }
+        self.active_tick_regions[idx].insert(region_id);
     }
 
     pub(crate) fn remove_peer(&mut self, region_id: u64) {
         let idx = Self::region_idx(region_id);
         self.peers[idx].remove(&region_id);
-        if let Some(active_tick_regions) = self.active_tick_regions.as_mut() {
-            active_tick_regions[idx].remove(&region_id);
-        }
+        self.active_tick_regions[idx].remove(&region_id);
         self.idle_regions.remove(&region_id);
     }
 
-    pub(crate) fn active_tick_regions(&self, segment: usize) -> Option<&HashSet<u64>> {
-        self.active_tick_regions.as_ref().map(|s| &s[segment])
+    pub(crate) fn active_tick_regions(&self, segment: usize) -> &HashSet<u64> {
+        &self.active_tick_regions[segment]
     }
 
     fn active_tick_region_ids(&self) -> Vec<u64> {
-        if let Some(active_tick_regions) = &self.active_tick_regions {
-            return active_tick_regions
-                .iter()
-                .flat_map(|segment| segment.iter().copied())
-                .collect();
-        }
-        self.peers
+        self.active_tick_regions
             .iter()
-            .flat_map(|segment| segment.keys().copied())
-            .filter(|id| !self.idle_regions.contains(id))
+            .flat_map(|segment| segment.iter().copied())
             .collect()
     }
 
     pub(crate) fn set_peer_regular_tick(&mut self, region_id: u64, active: bool) {
-        let Some(active_tick_regions) = self.active_tick_regions.as_mut() else {
-            return;
-        };
         let idx = Self::region_idx(region_id);
         if active {
-            active_tick_regions[idx].insert(region_id);
+            self.active_tick_regions[idx].insert(region_id);
         } else {
-            active_tick_regions[idx].remove(&region_id);
+            self.active_tick_regions[idx].remove(&region_id);
         }
     }
 
@@ -1600,42 +1583,7 @@ pub(crate) struct StoreFsm {
     pub(crate) last_tick: Instant,
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
-    cold_down_store_recovery: ColdDownStoreRecovery,
     pub(crate) stopped: bool,
-}
-
-#[derive(Default)]
-struct ColdDownStoreRecovery {
-    reachability_epoch: u64,
-    scan_target_store_ids: Vec<u64>,
-    cursor_end_key: Vec<u8>,
-    scan_completed: bool,
-}
-
-fn next_cold_recovery_region_batch(
-    ranges: &BTreeMap<Vec<u8>, u64>,
-    cursor_end_key: &mut Vec<u8>,
-    limit: usize,
-) -> (Vec<u64>, bool) {
-    if limit == 0 {
-        return (Vec::new(), false);
-    }
-    if ranges.is_empty() {
-        cursor_end_key.clear();
-        return (Vec::new(), true);
-    }
-
-    let limit = limit.min(ranges.len());
-    let mut region_ids = Vec::with_capacity(limit);
-    let mut entries = ranges.range((Excluded(cursor_end_key.clone()), Unbounded));
-    for _ in 0..limit {
-        let Some((end_key, region_id)) = entries.next() else {
-            break;
-        };
-        region_ids.push(*region_id);
-        cursor_end_key.clone_from(end_key);
-    }
-    (region_ids, entries.next().is_none())
 }
 
 impl StoreFsm {
@@ -1647,7 +1595,6 @@ impl StoreFsm {
             last_tick: Instant::now(),
             tick_millis: cfg.raft_base_tick_interval.as_millis(),
             last_unreachable_report: HashMap::new(),
-            cold_down_store_recovery: ColdDownStoreRecovery::default(),
             stopped: false,
         }
     }
@@ -1729,10 +1676,6 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
                 apply_region = self.on_apply_result(region_id, peer_id);
-            }
-            StoreMsg::ColdPeerEntered(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
-                self.on_cold_peer_entered(region_id);
             }
             StoreMsg::PeerStartupActivated(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -1868,141 +1811,7 @@ impl<'a> StoreMsgHandler<'a> {
                 .pd_scheduler
                 .schedule(PdTask::UpdateRaftCpuUtil);
         }
-        self.on_cold_down_store_recovery_tick();
         self.check_startup_batch_timeout();
-    }
-
-    fn on_cold_down_store_recovery_tick(&mut self) {
-        if !self.ctx.cfg.cold_region.enabled {
-            return;
-        }
-        let now = Instant::now();
-        let (reachability_epoch, suspected_store_ids, recovery_target_store_ids) =
-            self.cold_store_recovery_snapshot(now);
-
-        let recovery = &mut self.store.cold_down_store_recovery;
-        if recovery.reachability_epoch != reachability_epoch
-            || recovery.scan_target_store_ids != recovery_target_store_ids
-        {
-            recovery.reachability_epoch = reachability_epoch;
-            recovery.scan_target_store_ids = recovery_target_store_ids.clone();
-            recovery.cursor_end_key.clear();
-            recovery.scan_completed = false;
-        }
-        if recovery_target_store_ids.is_empty() || recovery.scan_completed {
-            return;
-        }
-
-        let local_region_count = self
-            .ctx
-            .store_meta
-            .lock()
-            .unwrap()
-            .region_map
-            .region_ranges
-            .len();
-        if local_region_count == 0 {
-            self.store.cold_down_store_recovery.scan_completed = true;
-            return;
-        }
-        let target_ticks = self
-            .ctx
-            .cfg
-            .cold_region
-            .down_store_recovery_target_duration
-            .as_millis()
-            .div_ceil(self.ctx.cfg.raft_base_tick_interval.as_millis())
-            .max(1);
-        let batch_size = (local_region_count as u64).div_ceil(target_ticks) as usize;
-        let (region_ids, completed) = self.next_cold_recovery_region_batch(batch_size);
-        self.store.cold_down_store_recovery.scan_completed = completed;
-
-        for region_id in region_ids {
-            self.maybe_schedule_cold_peer_recovery(
-                region_id,
-                &recovery_target_store_ids,
-                &suspected_store_ids,
-                reachability_epoch,
-            );
-        }
-    }
-
-    fn on_cold_peer_entered(&mut self, region_id: u64) {
-        if !self.ctx.cfg.cold_region.enabled {
-            return;
-        }
-        let now = Instant::now();
-        let (reachability_epoch, suspected_store_ids, recovery_target_store_ids) =
-            self.cold_store_recovery_snapshot(now);
-        self.maybe_schedule_cold_peer_recovery(
-            region_id,
-            &recovery_target_store_ids,
-            &suspected_store_ids,
-            reachability_epoch,
-        );
-    }
-
-    fn cold_store_recovery_snapshot(&self, now: Instant) -> (u64, Vec<u64>, Vec<u64>) {
-        let grace_period = self.ctx.cfg.cold_region.store_down_grace_period.0;
-        let snapshot = self.ctx.global.router.store_reachability_snapshot();
-        let mut suspected_store_ids = Vec::with_capacity(snapshot.unreachable.len());
-        let mut recovery_target_store_ids = Vec::with_capacity(snapshot.unreachable.len());
-        for (store_id, observation) in snapshot.unreachable {
-            if store_id == self.ctx.store_id() {
-                continue;
-            }
-            suspected_store_ids.push(store_id);
-            if now.saturating_duration_since(observation.first_seen) >= grace_period {
-                recovery_target_store_ids.push(store_id);
-            }
-        }
-        (
-            snapshot.epoch,
-            suspected_store_ids,
-            recovery_target_store_ids,
-        )
-    }
-
-    fn maybe_schedule_cold_peer_recovery(
-        &self,
-        region_id: u64,
-        recovery_target_store_ids: &[u64],
-        suspected_store_ids: &[u64],
-        reachability_epoch: u64,
-    ) {
-        let Some(peer_state) = self.ctx.try_get_peer(region_id) else {
-            return;
-        };
-        let down_store_id = {
-            let peer_fsm = peer_state.peer_fsm.lock().unwrap();
-            let Some(leader_store_id) = peer_fsm.cold_cached_leader_store_id() else {
-                return;
-            };
-            if recovery_target_store_ids
-                .binary_search(&leader_store_id)
-                .is_err()
-                || !peer_fsm.is_cold_down_store_recovery_candidate(suspected_store_ids)
-            {
-                return;
-            }
-            leader_store_id
-        };
-        self.ctx.global.router.significant_send(
-            region_id,
-            SignificantMsg::ColdLeaderStoreDown {
-                store_id: down_store_id,
-                reachability_epoch,
-            },
-        );
-    }
-
-    fn next_cold_recovery_region_batch(&mut self, limit: usize) -> (Vec<u64>, bool) {
-        let meta = self.ctx.store_meta.lock().unwrap();
-        next_cold_recovery_region_batch(
-            &meta.region_map.region_ranges,
-            &mut self.store.cold_down_store_recovery.cursor_end_key,
-            limit,
-        )
     }
 
     fn update_startup_batch_metrics(&self) {
@@ -3786,25 +3595,6 @@ impl<'a> StoreMsgHandler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_cold_recovery_scan_completes_without_wrapping() {
-        let ranges = BTreeMap::from([(vec![b'a'], 1), (vec![b'b'], 2), (vec![b'c'], 3)]);
-        let mut cursor = Vec::new();
-
-        assert_eq!(
-            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
-            (vec![1, 2], false)
-        );
-        assert_eq!(
-            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
-            (vec![3], true)
-        );
-        assert_eq!(
-            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
-            (Vec::new(), true)
-        );
-    }
 
     #[test]
     fn test_current_region_is_newer() {

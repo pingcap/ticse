@@ -82,8 +82,9 @@ use crate::{
     RaftRouter,
     errors::*,
     store::metrics::{
-        ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
-        STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
+        COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        record_txn_file_split_denied,
     },
 };
 
@@ -1064,14 +1065,37 @@ impl Peer {
         if self.cold_state == state {
             return;
         }
+        let previous_state = self.cold_state;
         self.cold_state = state;
-        info!(
+        if previous_state == ColdPeerState::Cold {
+            COLD_REGION_COUNT.dec();
+        }
+        match state {
+            ColdPeerState::Regular => COLD_REGION_STATE_TRANSITION_COUNTER_VEC.regular.inc(),
+            ColdPeerState::TempRegular => {
+                COLD_REGION_STATE_TRANSITION_COUNTER_VEC.temp_regular.inc();
+            }
+            ColdPeerState::Cold => {
+                COLD_REGION_COUNT.inc();
+                COLD_REGION_STATE_TRANSITION_COUNTER_VEC.cold.inc();
+            }
+        }
+        debug!(
             "update cold peer state";
             "tag" => self.tag(),
             "peer_id" => self.peer_id(),
             "state" => ?state,
             "reason" => reason,
         );
+    }
+
+    /// Stops tracking this peer as cold without recording a runtime state
+    /// transition when the peer is removed or the worker shuts down.
+    pub(crate) fn clear_cold_state_for_removal(&mut self) {
+        if self.cold_state == ColdPeerState::Cold {
+            COLD_REGION_COUNT.dec();
+        }
+        self.cold_state = ColdPeerState::Regular;
     }
 
     #[inline]
@@ -1125,12 +1149,13 @@ impl Peer {
     fn has_active_lagging_replica(&self) -> bool {
         let raft = &self.raft_group.raft;
         let last_index = raft.raft_log.last_index();
+        let committed_index = raft.raft_log.committed;
         // An inactive replica must not keep every region on a permanently
         // unavailable store out of Cold. An in-flight snapshot remains an
         // obligation until its existing timeout path resolves it.
         raft.prs().iter().any(|(&peer_id, progress)| {
             peer_id != self.peer_id()
-                && progress.matched < last_index
+                && (progress.matched < last_index || progress.committed_index < committed_index)
                 && (progress.recent_active || progress.state == ProgressState::Snapshot)
         })
     }
@@ -1210,13 +1235,19 @@ impl Peer {
     ) -> bool {
         if leader_id == raft::INVALID_ID
             || !self.is_cold()
-            || self.get_role() != raft::StateRole::Follower
+            || self.is_leader()
             || response_term != self.term()
         {
             return false;
         }
         if self.raft_group.raft.leader_id != leader_id {
-            self.raft_group.raft.leader_id = leader_id;
+            if self.get_role() == raft::StateRole::Follower {
+                self.raft_group.raft.leader_id = leader_id;
+            } else {
+                self.raft_group
+                    .raft
+                    .become_follower(response_term, leader_id);
+            }
             self.on_leader_changed(leader_id, self.term());
         }
         true
@@ -1685,6 +1716,30 @@ impl Peer {
         down_peers
     }
 
+    fn collect_cold_down_peers(&mut self, router: &RaftRouter) -> Vec<PeerStats> {
+        let snapshot = router.cold_store_liveness_snapshot();
+        let mut down_peers = Vec::new();
+        let mut down_peer_ids = Vec::new();
+        for peer in self.region().get_peers() {
+            if peer.get_id() == self.peer.get_id() {
+                continue;
+            }
+            let Ok(index) = snapshot
+                .down
+                .binary_search_by_key(&peer.get_store_id(), |(store_id, _)| *store_id)
+            else {
+                continue;
+            };
+            let mut stats = PeerStats::new();
+            stats.set_peer(peer.clone());
+            stats.set_down_seconds(snapshot.down[index].1.down_seconds);
+            down_peers.push(stats);
+            down_peer_ids.push(peer.get_id());
+        }
+        self.down_peer_ids = down_peer_ids;
+        down_peers
+    }
+
     /// Collects all pending peers and update `peers_start_pending_time`.
     pub fn collect_pending_peers(&mut self) -> Vec<metapb::Peer> {
         let mut pending_peers = Vec::with_capacity(self.region().get_peers().len());
@@ -2133,11 +2188,16 @@ impl Peer {
                 }
             })
             .unwrap_or(self.peer_stat.approximate_keys);
+        let down_peers = if self.cold_state() != ColdPeerState::Regular {
+            self.collect_cold_down_peers(&ctx.global.router)
+        } else {
+            self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
+        };
         let task = PdTask::Heartbeat(HeartbeatTask {
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
-            down_peers: self.collect_down_peers(ctx.cfg.max_peer_down_duration.0),
+            down_peers,
             pending_peers: self.collect_pending_peers(),
             written_bytes: self.peer_stat.written_bytes,
             written_keys: self.peer_stat.written_keys,
@@ -3492,7 +3552,7 @@ impl Peer {
             simple_merge_bucket_write_stats(buckets, delta);
         }
         if !self.is_leader() {
-            // TODO(x) post_pending_read_index_on_replica
+            self.post_pending_read_index_on_replica(ctx);
         } else if self.ready_to_handle_read() {
             while let Some(mut read) = self.pending_reads.pop_front() {
                 self.response_read(&mut read, ctx, false);
@@ -3704,7 +3764,7 @@ impl Peer {
         if !self.is_leader() {
             // NOTE: there could still be some pending reads proposed by the peer when it
             // was leader. They will be cleared in
-            // `clear_uncommitted_on_role_change` later in the function.
+            // `clear_uncommitted` later in the function.
             self.pending_reads.advance_replica_reads(states);
             self.post_pending_read_index_on_replica(ctx);
         } else {
@@ -3722,7 +3782,7 @@ impl Peer {
         if ready.ss().is_some() {
             let term = self.term();
             // all uncommitted reads will be dropped silently in raft.
-            self.pending_reads.clear_uncommitted_on_role_change(term);
+            self.pending_reads.clear_uncommitted(term, "role change");
         }
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
@@ -3763,8 +3823,7 @@ impl Peer {
         // stale value, which violates linearizability.
         self.get_store().applied_index() >= read_index
             // If it is in pending merge state(i.e. applied PrepareMerge), the data may be stale.
-            // TODO: Add a test to cover this case
-            // TODO(x) && self.pending_merge_state.is_none()
+            && self.pending_merge_state.is_none()
             // a peer which is applying snapshot will clean up its data and ingest a snapshot file,
             // during between the two operations a replica read could read empty data.
             && !self.is_applying_snapshot()
@@ -4237,7 +4296,8 @@ impl Peer {
         cb.invoke_read(self.handle_read(ctx, req, false, Some(self.get_store().commit_index())))
     }
 
-    fn pre_read_index(&self) -> Result<()> {
+    /// Verifies that proposing a read index is safe for the current peer state.
+    pub(crate) fn pre_read_index(&self) -> Result<()> {
         fail_point!(
             "before_propose_readindex",
             |s| if s.is_none_or(|s| s.parse().unwrap_or(true)) {
@@ -4361,21 +4421,7 @@ impl Peer {
         // which would cause a long time waiting for a read response. Then we
         // should return an error directly in this situation.
         if !self.is_leader() && self.leader_id() == INVALID_ID {
-            if self.is_cold() {
-                info!(
-                    "cold follower starts request-driven campaign for leaderless read-index";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer_id(),
-                );
-                if let Some(Err(err)) = self.cold_campaign() {
-                    warn!(
-                        "cold follower request-driven campaign failed";
-                        "tag" => self.tag(),
-                        "peer_id" => self.peer_id(),
-                        "err" => ?err,
-                    );
-                }
-            }
+            // PeerMsgHandler owns the request-driven cold campaign lifecycle.
             ctx.raft_metrics.invalid_proposal.read_index_no_leader.inc();
             cmd_resp::bind_error(&mut err_resp, Error::NotLeader(self.region_id, None));
             cb.invoke_with_response(err_resp);
@@ -5773,6 +5819,7 @@ impl<'a> PreprocessContext<'a> {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        self.clear_cold_state_for_removal();
         self.set_encryption_paused_index(None);
     }
 }

@@ -75,37 +75,28 @@ pub enum PeerMsg {
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
-    ColdRegionTick,
+    ColdRegionTick(u64 /* sweep id */),
     ColdReadIndexTimeout,
-    ColdCampaignDeadline,
+    ColdLeaderProbeTimeout,
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ColdCampaignReason {
-    ReadIndexTimeout {
-        leader_id: u64,
-    },
-    LeaderProbe {
-        probe_id: Uuid,
-    },
+    ReadIndexTimeout,
     LeaderUnknown,
-    LeaderStoreDown {
-        store_id: u64,
-        reachability_epoch: u64,
-    },
+    LeaderStoreDown,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ColdCampaignTask {
-    /// Next time the raft worker may ask the cold peer to campaign.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdLeaderProbeTask {
+    /// Time at which the follower may campaign if the probe has not completed.
     pub(crate) deadline: StdInstant,
-    /// Upper bound for a retry series. A one-shot pre-campaign task has no
-    /// expiration and remains valid until its deadline is handled or canceled.
-    pub(crate) expires_at: Option<StdInstant>,
-    pub(crate) reason: ColdCampaignReason,
+    pub(crate) probe_id: Uuid,
+    pub(crate) leader_id: u64,
+    pub(crate) campaign_reason: ColdCampaignReason,
 }
 
 impl PeerMsg {
@@ -155,9 +146,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
-            PeerMsg::ColdRegionTick => "ColdRegionTick",
+            PeerMsg::ColdRegionTick(_) => "ColdRegionTick",
             PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
-            PeerMsg::ColdCampaignDeadline => "ColdCampaignDeadline",
+            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -180,9 +171,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
-            PeerMsg::ColdRegionTick => 18,
+            PeerMsg::ColdRegionTick(_) => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
-            PeerMsg::ColdCampaignDeadline => 20,
+            PeerMsg::ColdLeaderProbeTimeout => 20,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -305,9 +296,6 @@ pub enum StoreMsg {
         region_id: u64,
         peer_id: u64,
     },
-    /// A `TempRegular` peer entered `Cold`; check whether a completed
-    /// down-store recovery scan previously skipped it.
-    ColdPeerEntered(u64 /* region id */),
     PeerStartupActivated(u64 /* region id */),
     PeerStartupConnected(u64 /* region id */),
     DependentsEmpty(u64 /* region id */),
@@ -706,13 +694,6 @@ impl fmt::Debug for Callback {
 pub enum SignificantMsg {
     StoreUnreachable {
         store_id: u64,
-    },
-    /// A cold peer's cached leader store passed the local down-store recovery
-    /// grace period. The peer must re-check leadership and deterministic
-    /// candidacy before campaigning.
-    ColdLeaderStoreDown {
-        store_id: u64,
-        reachability_epoch: u64,
     },
     /// Capture changes of a region.
     CaptureChange {

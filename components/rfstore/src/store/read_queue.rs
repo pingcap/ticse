@@ -174,16 +174,17 @@ impl ReadIndexQueue {
         self.handled_cnt = 0;
     }
 
-    pub fn clear_uncommitted_on_role_change(&mut self, term: u64) {
+    /// Removes all unresolved reads and notifies their callbacks as stale.
+    pub fn clear_uncommitted(&mut self, term: u64, reason: &str) {
         let mut removed = 0;
         for mut read in self.reads.drain(self.ready_cnt..) {
             removed += read.cmds.len();
             for (_, cb, _) in read.cmds.drain(..) {
-                super::notify_stale_req(term, cb, "role change");
+                super::notify_stale_req(term, cb, reason);
             }
         }
         RAFT_READ_INDEX_PENDING_COUNT.sub(removed as i64);
-        // For a follower changes to leader, and then changes to followr again.
+        // Resolved follower reads have already removed their context entries.
         self.contexts.clear();
     }
 

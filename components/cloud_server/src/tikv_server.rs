@@ -74,9 +74,9 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
-        PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
-        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
+        BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader, MetaChangeListener,
+        PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta,
+        StoreMsg, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -343,7 +343,7 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
-        if config.raft_store.cold_region.enabled {
+        if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
             let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
             let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
             if !delay.is_zero() {
