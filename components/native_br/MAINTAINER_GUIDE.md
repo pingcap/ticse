@@ -331,6 +331,20 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
+For metadata-based CMEK, cross-keyspace restore republishes the source
+encryption meta under a new file ID allocated by the target PD before sending
+snapshots. The keyspace lineage and key material are unchanged; only the meta
+file ID advances beyond the source meta. Before publishing, restore checks the
+target PD state. A target with CMEK disabled or with only its initial CMEK meta
+is accepted; a rotated target, a pending transition, or an unencrypted source
+with a CMEK-enabled target is rejected. Restore owns an empty target and
+excludes reads, writes, and key rotation, so the target's initial meta ID is
+smaller than the newly allocated ID. After snapshots are retained, only the
+target CMEK config is synchronized; BR does not modify PD's rotation state.
+This avoids an ordering conflict when an empty target was created with CMEK
+already enabled while preserving compatibility with existing TiKV restore
+detection.
+
 ### BackupCluster: shared state and invariants
 
 `BackupCluster` is the workhorse that owns:
