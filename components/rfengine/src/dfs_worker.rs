@@ -239,6 +239,12 @@ struct BackgroundSnapshot {
     join_handle: JoinHandle<Result<()>>,
 }
 
+struct PendingWalDurability {
+    epoch_id: u32,
+    file_off: u64,
+    callback: DfsResultCallback,
+}
+
 enum SnapshotState {
     Idle,
     Preparing,
@@ -331,7 +337,8 @@ pub(crate) struct ObjectStorageWorker {
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
     runtime_enabled: bool,
-    ready_callbacks: Vec<DfsResultCallback>,
+    maintenance_snapshots_enabled: bool,
+    pending_wal_durability: Vec<PendingWalDurability>,
 }
 
 impl ObjectStorageWorker {
@@ -382,7 +389,8 @@ impl ObjectStorageWorker {
             statistic,
             last_chunk_upload_time: Instant::now(),
             runtime_enabled: initially_enabled,
-            ready_callbacks: Vec::new(),
+            maintenance_snapshots_enabled: initially_enabled,
+            pending_wal_durability: Vec::new(),
         }
     }
 
@@ -485,7 +493,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn run(&mut self) {
         if self.runtime_enabled {
-            self.enable(self.epoch_id);
+            self.enable(self.epoch_id, true);
         } else {
             self.healthy.set_unhealthy();
         }
@@ -507,23 +515,18 @@ impl ObjectStorageWorker {
             };
             if let ObjectStorageTask::Close = task {
                 info!("ObjectStorageWorker close");
-                self.complete_ready_callbacks(false);
+                self.complete_pending_wal_durability(false);
                 return;
             }
             match task {
-                ObjectStorageTask::Enable { epoch_id, callback } => {
-                    self.ready_callbacks.push(callback);
-                    if self.runtime_enabled {
-                        if self.healthy.is_healthy() {
-                            self.complete_ready_callbacks(true);
-                        }
-                        continue;
+                ObjectStorageTask::Enable { epoch_id } => {
+                    if !self.runtime_enabled {
+                        self.enable(epoch_id, false);
                     }
-                    self.enable(epoch_id);
                 }
                 ObjectStorageTask::Disable { callback } => {
-                    let healthy = self.disable();
-                    callback(healthy);
+                    self.disable();
+                    callback();
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.runtime_enabled {
@@ -560,8 +563,12 @@ impl ObjectStorageWorker {
                     self.flush();
                     drop(notify);
                 }
-                ObjectStorageTask::FlushSlowBackup { callback } => {
-                    callback(self.flush());
+                ObjectStorageTask::EnsureWalDurable {
+                    epoch_id,
+                    file_off,
+                    callback,
+                } => {
+                    self.handle_ensure_wal_durable(epoch_id, file_off, callback);
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
@@ -577,6 +584,7 @@ impl ObjectStorageWorker {
                         error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
                         self.set_unhealthy(self.epoch_id);
                         self.snapshot_state = SnapshotState::Idle;
+                        self.complete_pending_wal_durability(false);
                     }
                 },
                 ObjectStorageTask::Close => unreachable!(),
@@ -584,8 +592,9 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn enable(&mut self, epoch_id: u32) {
+    fn enable(&mut self, epoch_id: u32, maintenance_snapshots_enabled: bool) {
         self.runtime_enabled = true;
+        self.maintenance_snapshots_enabled = maintenance_snapshots_enabled;
         self.healthy.set_unhealthy();
         self.reset(epoch_id);
         self.background_uploads.clear();
@@ -596,11 +605,8 @@ impl ObjectStorageWorker {
         let init_res = self.init();
         match &init_res {
             Ok(()) => {
-                if self.need_snapshot_after_init() {
-                    self.compact_worker_tx
-                        .send(CompactTask::PrepareSnapshot)
-                        .unwrap();
-                    self.snapshot_state = SnapshotState::Preparing;
+                if self.maintenance_snapshots_enabled && self.need_snapshot_after_init() {
+                    self.request_snapshot();
                 }
                 info!("dfs worker init ok, set healthy");
                 self.set_healthy();
@@ -608,19 +614,17 @@ impl ObjectStorageWorker {
             Err(err) => {
                 error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
                 self.healthy.set_unhealthy();
-                self.compact_worker_tx
-                    .send(CompactTask::PrepareSnapshot)
-                    .unwrap();
-                self.snapshot_state = SnapshotState::Preparing;
+                self.request_snapshot();
             }
         }
     }
 
-    fn disable(&mut self) -> bool {
-        let healthy = self.flush();
+    fn disable(&mut self) {
+        self.flush_wal();
         self.runtime_enabled = false;
+        self.maintenance_snapshots_enabled = false;
         self.healthy.set_unhealthy();
-        self.complete_ready_callbacks(false);
+        self.complete_pending_wal_durability(false);
         self.buf.clear();
         self.async_wal_file = None;
         self.background_uploads.clear();
@@ -630,19 +634,100 @@ impl ObjectStorageWorker {
         self.skip_sync_before_epoch = 0;
         self.start_off = 0;
         self.sync_off = 0;
-        healthy
     }
 
     fn flush(&mut self) -> bool {
+        self.flush_wal();
+        self.wait_snap_and_recover_healthy();
+        self.healthy.is_healthy()
+    }
+
+    fn flush_wal(&mut self) {
         if !self.runtime_enabled {
-            return false;
+            return;
         }
         if !self.buf.is_empty() {
             self.next_chunk(false);
         }
         self.wait_uploads();
-        self.wait_snap_and_recover_healthy();
-        self.healthy.is_healthy()
+    }
+
+    fn handle_ensure_wal_durable(
+        &mut self,
+        epoch_id: u32,
+        file_off: u64,
+        callback: DfsResultCallback,
+    ) {
+        if self.try_make_wal_durable(epoch_id, file_off) {
+            callback(true);
+            return;
+        }
+        if !self.runtime_enabled {
+            callback(false);
+            return;
+        }
+
+        self.pending_wal_durability.push(PendingWalDurability {
+            epoch_id,
+            file_off,
+            callback,
+        });
+        if !self.request_snapshot() {
+            self.complete_pending_wal_durability(false);
+        }
+    }
+
+    fn try_make_wal_durable(&mut self, epoch_id: u32, file_off: u64) -> bool {
+        if !self.runtime_enabled {
+            return false;
+        }
+        if self.is_wal_durable(epoch_id, file_off) {
+            return true;
+        }
+
+        if (epoch_id, file_off) > (self.epoch_id, self.sync_off) {
+            if let Err(err) = self.handle_sync(epoch_id, file_off) {
+                error!("dfs worker failed to sync required WAL, set unhealthy";
+                    "err" => ?err,
+                    "required_epoch" => epoch_id,
+                    "required_offset" => file_off,
+                );
+                let current_epoch = self.epoch_id;
+                self.reset(current_epoch);
+                self.set_unhealthy(epoch_id);
+                return false;
+            }
+        }
+        self.flush_wal();
+        self.is_wal_durable(epoch_id, file_off)
+    }
+
+    fn is_wal_durable(&self, epoch_id: u32, file_off: u64) -> bool {
+        if !self.healthy.is_healthy() || !self.buf.is_empty() || !self.background_uploads.is_empty()
+        {
+            return false;
+        }
+        epoch_id <= self.persisted_snap_delayed_to_epoch
+            || (epoch_id, file_off) <= (self.epoch_id, self.start_off)
+    }
+
+    fn request_snapshot(&mut self) -> bool {
+        if !matches!(self.snapshot_state, SnapshotState::Idle) {
+            return true;
+        }
+        if self
+            .compact_worker_tx
+            .send(CompactTask::PrepareSnapshot)
+            .is_err()
+        {
+            error!(
+                "{}: compact worker is closed while requesting snapshot",
+                self.get_engine_id()
+            );
+            return false;
+        }
+        self.snapshot_state = SnapshotState::Preparing;
+        true
     }
 
     fn try_wait_uploads(&mut self) {
@@ -685,6 +770,7 @@ impl ObjectStorageWorker {
                         delayed_to_epoch,
                     );
                     self.snapshot_state = SnapshotState::Idle;
+                    self.complete_pending_wal_durability(false);
                 }
             }
         }
@@ -725,7 +811,9 @@ impl ObjectStorageWorker {
                     "{} dfs worker joined snapshot recovery",
                     self.get_engine_id()
                 );
-                self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
+                self.persisted_snap_delayed_to_epoch = self
+                    .persisted_snap_delayed_to_epoch
+                    .max(snap.delayed_to_epoch_id);
                 if !self.healthy.is_healthy() {
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
@@ -735,6 +823,7 @@ impl ObjectStorageWorker {
                                 snap.delayed_to_epoch_id,
                                 chunk,
                             );
+                            self.complete_pending_wal_durability(false);
                             return;
                         }
                     }
@@ -759,18 +848,21 @@ impl ObjectStorageWorker {
                 if self.is_snap_lag_too_much() {
                     self.set_unhealthy(snap.delayed_to_epoch_id);
                 }
+                self.complete_pending_wal_durability(false);
             }
         }
     }
 
     fn set_healthy(&mut self) {
         self.healthy.set_healthy();
-        self.complete_ready_callbacks(true);
+        self.complete_pending_wal_durability(true);
     }
 
-    fn complete_ready_callbacks(&mut self, healthy: bool) {
-        for callback in std::mem::take(&mut self.ready_callbacks) {
-            callback(healthy);
+    fn complete_pending_wal_durability(&mut self, can_retry: bool) {
+        for pending in std::mem::take(&mut self.pending_wal_durability) {
+            let durable =
+                can_retry && self.try_make_wal_durable(pending.epoch_id, pending.file_off);
+            (pending.callback)(durable);
         }
     }
 
@@ -961,7 +1053,7 @@ impl ObjectStorageWorker {
             self.next_chunk(true);
         }
         self.reset(epoch_id + 1);
-        if epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
+        if self.maintenance_snapshots_enabled && epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
             if !matches!(self.snapshot_state, SnapshotState::Idle) {
                 warn!(
                     "{}: snapshot state is not idle, skip snap epoch {}",
@@ -970,8 +1062,7 @@ impl ObjectStorageWorker {
                 );
                 return;
             }
-            let _ = self.compact_worker_tx.send(CompactTask::PrepareSnapshot);
-            self.snapshot_state = SnapshotState::Preparing;
+            self.request_snapshot();
         }
     }
 
@@ -1010,6 +1101,7 @@ impl ObjectStorageWorker {
                 engine_id
             );
             self.snapshot_state = SnapshotState::Idle;
+            self.complete_pending_wal_durability(false);
             return;
         }
 
@@ -1321,14 +1413,14 @@ impl ChunkHeader {
 }
 
 pub(crate) type DfsResultCallback = Box<dyn FnOnce(bool) + Send>;
+pub(crate) type DfsCallback = Box<dyn FnOnce() + Send>;
 
 pub(crate) enum ObjectStorageTask {
     Enable {
         epoch_id: u32,
-        callback: DfsResultCallback,
     },
     Disable {
-        callback: DfsResultCallback,
+        callback: DfsCallback,
     },
     Sync {
         epoch_id: u32,
@@ -1340,7 +1432,11 @@ pub(crate) enum ObjectStorageTask {
     }, // Rotate to next epoch.
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
-    FlushSlowBackup {
+    // Make the given WAL boundary restorable from object storage before
+    // invoking the callback.
+    EnsureWalDurable {
+        epoch_id: u32,
+        file_off: u64,
         callback: DfsResultCallback,
     },
     Close,
@@ -1363,9 +1459,13 @@ impl Debug for ObjectStorageTask {
                 .finish(),
             ObjectStorageTask::Snapshot(_) => f.write_str("ObjectStorageTask::Snapshot"),
             ObjectStorageTask::Flush(_) => f.write_str("ObjectStorageTask::Flush"),
-            ObjectStorageTask::FlushSlowBackup { .. } => {
-                f.write_str("ObjectStorageTask::FlushSlowBackup")
-            }
+            ObjectStorageTask::EnsureWalDurable {
+                epoch_id, file_off, ..
+            } => f
+                .debug_struct("ObjectStorageTask::EnsureWalDurable")
+                .field("epoch_id", epoch_id)
+                .field("file_off", file_off)
+                .finish(),
             ObjectStorageTask::Close => f.write_str("ObjectStorageTask::Close"),
         }
     }

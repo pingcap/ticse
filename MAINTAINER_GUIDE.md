@@ -746,9 +746,9 @@ Why it is designed this way:
 - Raw KV backup avoids tight coupling to PD metadata formats.
 
 Slow backup uses `/rfengine/backup` with `accept-slowness = true`. Each store
-temporarily enables its DFS worker when needed, flushes WAL before responding,
-and restores its original state. Concurrent slow-backup tasks share that
-store-side lifecycle.
+temporarily enables its DFS worker when needed, freezes and remotely persists a
+specific WAL boundary before responding, and restores its original state.
+Concurrent slow-backup tasks share that store-side lifecycle.
 
 ### 13.2 WAL and snapshot artifacts
 

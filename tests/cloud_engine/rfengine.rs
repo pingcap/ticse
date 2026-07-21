@@ -1,6 +1,7 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fs,
     path::Path,
     sync::{Arc, mpsc},
@@ -135,6 +136,14 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     assert!(!raft.is_lightweight_backup_enabled());
     assert!(!raft.is_dfs_worker_healthy());
 
+    // A slow backup must upload the WAL tail written while lightweight backup
+    // was disabled, even when initialization does not need a recovery snapshot.
+    let initial_backup = request_backup(&raft, true).unwrap();
+    assert!(initial_backup.offset > 0);
+    assert_remote_wal_covers(dfs.as_ref(), &initial_backup);
+    assert!(!raft.is_lightweight_backup_enabled());
+    assert!(!raft.is_dfs_worker_healthy());
+
     let mut entry_index = 1;
     let entry_size = 64 * 1024;
     let objects_before_backup = list_rfengine_objects(dfs.as_ref());
@@ -245,6 +254,23 @@ fn list_rfengine_objects(dfs: &dyn Dfs) -> Vec<String> {
         .collect::<Vec<_>>();
     keys.sort();
     keys
+}
+
+fn assert_remote_wal_covers(dfs: &dyn Dfs, backup: &rfenginepb::StoreBackupMeta) {
+    let mut chunks = list_rfengine_objects(dfs)
+        .into_iter()
+        .filter_map(|key| rfengine::WalChunkMeta::try_from(key).ok())
+        .filter(|chunk| chunk.epoch == backup.epoch)
+        .collect::<Vec<_>>();
+    chunks.sort_by_key(|chunk| (chunk.start_off, chunk.end_off));
+    let (_, durable_offset, _) = rfengine::get_integral_wal_chunks(&chunks, backup.epoch);
+    assert!(
+        durable_offset >= backup.offset,
+        "backup boundary ({}, {}) exceeds durable WAL offset {}",
+        backup.epoch,
+        backup.offset,
+        durable_offset,
+    );
 }
 
 // Helper to append some raft logs to advance WAL progress.

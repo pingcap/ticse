@@ -619,8 +619,8 @@ Runtime state:
   runtime state. If lightweight backup is disabled, the error tells callers to
   opt into `accept_slowness`.
 - Backup requests with `accept_slowness = true` temporarily enable the worker
-  when it started disabled, wait for initialization to become healthy, and
-  restore the disabled state after producing metadata.
+  when it started disabled, freeze the current async-WAL boundary, and restore
+  the disabled state after that boundary is durable in object storage.
 - Disabling lightweight backup makes the worker stop accepting WAL, rotate,
   flush, and snapshot work, and marks its health unhealthy.
 - Disabling lightweight backup also makes the rlog cache dormant. Cache reads
@@ -629,12 +629,20 @@ Runtime state:
 - Enabling lightweight backup reuses normal DFS worker initialization. If
   remote WAL history cannot be rebuilt, the worker remains unhealthy and
   requests a snapshot to establish a new remote baseline.
+- A temporarily enabled worker skips maintenance snapshots after successful
+  initialization and at periodic rotation boundaries. A recovery snapshot is
+  still requested when initialization cannot establish a valid remote history.
 - Backup requests are accepted only while lightweight backup is enabled and
   the DFS worker is healthy.
-- A backup accepting slowness flushes WAL before completing its callback.
-  Temporarily enabled workers flush as part of disabling; workers that were
-  already enabled remain enabled and use a dedicated flush acknowledgement.
-- DFS enable and flush acknowledgements return through callbacks that enqueue
+- `EnsureWalDurable` advances the DFS worker to the frozen boundary, forces the
+  open WAL chunk to object storage, waits for its upload, and reports whether
+  the boundary is covered by a valid restore baseline and continuous WAL.
+- A recovery snapshot is an internal way to satisfy `EnsureWalDurable`; regular
+  maintenance snapshots do not gate a slow backup.
+- Disabling after the barrier drains WAL uploads but does not wait for a
+  maintenance snapshot. Any required recovery snapshot has already completed
+  before the durability acknowledgement.
+- Durability and disable acknowledgements return through callbacks that enqueue
   completion tasks on the service worker. Slow backup progress does not depend
   on periodically polling DFS health or acknowledgement receivers.
 
@@ -719,6 +727,10 @@ When a sync writer rotates:
 - It resets state to start the next epoch.
 - If the epoch is a snapshot boundary, it requests a new snapshot.
 
+Temporarily enabled slow-backup sessions skip the periodic snapshot request.
+Their explicit WAL durability barrier requests a snapshot only when recovery
+needs a new remote baseline.
+
 `skip_sync_before_epoch`:
 
 - When uploads fail, the worker marks itself unhealthy.
@@ -772,11 +784,11 @@ outside rfengine.
 If the DFS worker is unhealthy, the backup request fails with a specific error.
 This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
-`accept_slowness = true` uses the same metadata generation. It queues requests
-while a temporarily enabled DFS worker initializes, batches requests that
-become ready together, flushes WAL before callbacks, and restores the original
-disabled state. Concurrent slow backups share the store-side lifecycle instead
-of being serialized by a cluster coordinator.
+`accept_slowness = true` freezes the current async-WAL epoch and offset when a
+store-side session starts. It queues later requests for the next session,
+ensures the frozen boundary is durable, builds metadata from that exact
+boundary, and restores the original disabled state. Concurrent slow backups
+share store-side sessions instead of being serialized by a cluster coordinator.
 
 ### Lightweight restore (snapshot + WAL replay)
 
