@@ -453,6 +453,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -1515,6 +1518,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
@@ -2855,12 +2863,11 @@ impl Shard {
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
-        let encryption_key = key_state.resolve_ready_key().map_err(|err| {
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,
-                self.tag(),
-                err
+                self.tag()
             ))
         })?;
         if matches!(key_state, EncryptionState::Pending { .. }) {

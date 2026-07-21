@@ -719,8 +719,10 @@ impl PackLoader {
             self.compressed_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .map_err(|e| {
-                    crate::table::Error::Other(format!("encryption key is not ready: {}", e))
+                .map_err(|_| {
+                    crate::table::Error::EncryptionKeyUnavailable(
+                        "encryption key is not ready".to_owned(),
+                    )
                 })?;
             encryption_key.decrypt(
                 decryption_buf,
@@ -1709,6 +1711,7 @@ pub struct ColumnarRowTableReader {
     is_int_handle: bool,
     check_schema: bool,
     max_col_id: i32,
+    schema_version: i64,
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 }
@@ -1720,6 +1723,17 @@ impl ColumnarRowTableReader {
         blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<ColumnarRowTableReader> {
+        Self::new_with_schema_version(schema, iter, blob_tbls, check_schema, encryption_key, 0)
+    }
+
+    pub fn new_with_schema_version(
+        schema: Schema,
+        iter: Box<dyn table::Iterator>,
+        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        check_schema: bool,
+        encryption_key: Option<EncryptionKey>,
+        schema_version: i64,
     ) -> table::Result<ColumnarRowTableReader> {
         let mut prefix = encode_row_key(schema.table_id, 0);
         prefix.truncate(PREFIX_LEN);
@@ -1740,8 +1754,18 @@ impl ColumnarRowTableReader {
             is_int_handle,
             check_schema,
             max_col_id,
+            schema_version,
             encryption_key,
             decryption_buf: vec![],
+        })
+    }
+
+    fn schema_out_of_date(&self, column_id: i64, detail: impl Into<String>) -> table::Error {
+        table::Error::SchemaOutOfDate(table::SchemaOutOfDateInfo {
+            schema_ver: self.schema_version,
+            table_id: self.schema.table_id,
+            column_id,
+            detail: detail.into(),
         })
     }
 
@@ -1849,11 +1873,7 @@ impl ColumnarRowTableReader {
                     && matches!(datums_map.get(&col_id).unwrap(), Datum::Null)
                     && !col_buf.nullable
                 {
-                    let err_info = format!(
-                        "tbl:{} col:{} null_in_not_null",
-                        self.schema.table_id, col_id
-                    );
-                    return Err(table::Error::SchemaOutOfDate(err_info));
+                    return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
                 Self::push_col_buf_with_row_v1_datum(
                     col_buf,
@@ -1893,11 +1913,7 @@ impl ColumnarRowTableReader {
             } else {
                 // The column is skipped in row data and should be read as NULL value, but the
                 // ColumnBuffer is not nullable.
-                let err_info = format!(
-                    "tbl:{} col:{} read null for not null column",
-                    self.schema.table_id, col_id
-                );
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(col_id, "read null for not null column"));
             }
         }
 
@@ -1909,8 +1925,10 @@ impl ColumnarRowTableReader {
         if self.check_schema {
             let row_max_col_id = row_slice.max_col_id();
             if self.max_col_id < row_max_col_id {
-                let err_info = format!("tbl:{} col:{}", self.schema.table_id, row_max_col_id);
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(
+                    row_max_col_id as i64,
+                    "row contains newer column".to_owned(),
+                ));
             }
         }
 
@@ -1921,11 +1939,7 @@ impl ColumnarRowTableReader {
             assert_eq!(col_buf.col_id as i64, col_id);
             if row_slice.search_in_null_ids(col_id) {
                 if self.check_schema && !col_buf.nullable {
-                    let err_info = format!(
-                        "tbl:{} col:{} null_in_not_null",
-                        self.schema.table_id, col_id
-                    );
-                    return Err(table::Error::SchemaOutOfDate(err_info));
+                    return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
                 col_buf.push_null();
                 continue;
@@ -1978,11 +1992,7 @@ impl ColumnarRowTableReader {
             } else {
                 // The column is skipped in row data and should be read as NULL value, but the
                 // ColumnBuffer is not nullable.
-                let err_info = format!(
-                    "tbl:{} col:{} read null for not null column",
-                    self.schema.table_id, col_id
-                );
-                return Err(table::Error::SchemaOutOfDate(err_info));
+                return Err(self.schema_out_of_date(col_id, "read null for not null column"));
             }
         }
         Ok(())
@@ -2344,12 +2354,13 @@ impl RowMvccReader {
     ) -> table::Result<Self> {
         let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
         Ok(Self {
-            row_reader: ColumnarRowTableReader::new(
+            row_reader: ColumnarRowTableReader::new_with_schema_version(
                 schema,
                 merge_iter,
                 blob_tbls,
                 check_schema,
                 encryption_key,
+                0,
             )?,
             read_ts,
         })
@@ -2447,17 +2458,19 @@ impl RowToColumnarReader {
         blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
+        schema_version: i64,
         safe_ts: u64,
         level: u32,
     ) -> table::Result<Self> {
         let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
         Ok(Self {
-            row_reader: ColumnarRowTableReader::new(
+            row_reader: ColumnarRowTableReader::new_with_schema_version(
                 schema,
                 merge_iter,
                 blob_tbls,
                 check_schema,
                 encryption_key,
+                schema_version,
             )?,
             safe_ts,
             level,
@@ -5408,7 +5421,7 @@ pub mod tests {
             .decode_row_columns_v2(&mut block, &row_val)
             .unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
         }
     }
@@ -5432,7 +5445,7 @@ pub mod tests {
             .decode_row_columns_v1(&mut block, &row_val)
             .unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
         }
     }
@@ -5466,7 +5479,9 @@ pub mod tests {
         let mut block = Block::new(&schema);
         let err = block_on(row_tbl_reader.read(&mut block, 16)).unwrap_err();
         match err {
-            table::Error::SchemaOutOfDate(info) => assert!(info.contains("read null")),
+            table::Error::SchemaOutOfDate(info) => {
+                assert_eq!(info.detail, "read null for not null column")
+            }
             other => panic!("unexpected error: {:?}", other),
         }
 
@@ -5558,6 +5573,7 @@ pub mod tests {
             None,
             true,
             None,
+            0,
             safe_ts,
             0,
         )
@@ -5601,7 +5617,8 @@ pub mod tests {
 
         let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
         let mut row_reader =
-            RowToColumnarReader::new(schema.clone(), vec![iter], None, true, None, 200, 2).unwrap();
+            RowToColumnarReader::new(schema.clone(), vec![iter], None, true, None, 0, 200, 2)
+                .unwrap();
         block_on(row_reader.set_unbounded_handle_range()).unwrap();
 
         let mut block = Block::new(&schema);
@@ -5681,6 +5698,7 @@ pub mod tests {
             None,
             true,
             None,
+            0,
             safe_ts,
             0,
         )
