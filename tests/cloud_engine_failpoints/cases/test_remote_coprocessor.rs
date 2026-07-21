@@ -96,11 +96,13 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
             .iter()
             .filter(|s| s.keyspace == KEYSPACE_ID)
             .map(|s| {
-                let pending = kvengine
-                    .get_shard(s.id)
-                    .map(|sh| sh.has_pending_manual_major_compaction());
+                let sh = kvengine.get_shard(s.id);
+                let pending = sh.as_ref().map(|sh| sh.has_pending_manual_major_compaction());
+                let ready = sh.as_ref().map(|sh| sh.ready_to_compact());
+                let init_flushed = sh.as_ref().map(|sh| sh.get_initial_flushed());
+                let unconv_l0s = sh.as_ref().map(|sh| sh.has_unconverted_l0s());
                 format!(
-                    "shard(id={} active={} compacting={} flushed={} l0={} score={:.2} wcf_levels={:?} pending_manual={:?})",
+                    "shard(id={} active={} compacting={} flushed={} l0={} score={:.2} wcf_levels={:?} pending_manual={:?} ready={:?} init_flushed={:?} unconv_l0s={:?})",
                     s.id,
                     s.active,
                     s.compacting,
@@ -109,6 +111,9 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
                     s.compaction_score,
                     s.cfs[WRITE_CF].levels.iter().map(|l| l.num_tables).collect::<Vec<_>>(),
                     pending,
+                    ready,
+                    init_flushed,
+                    unconv_l0s,
                 )
             })
             .collect::<Vec<_>>()
@@ -186,4 +191,18 @@ fn test_remote_cop_prefetch_failure_returns_error_detail() {
         "expected the injected error detail, got {:?}",
         resp
     );
+}
+
+// [DIAG] Run the flake-prone scenario many times in one CI job so a single run
+// gives many independent attempts and timing samples. The helper prints each
+// attempt's L1 wait (DIAG L1_OK / L1_WAIT) and, on a stall, dumps shard state
+// and panics at 120s. Remove with the DIAG logging once the root cause is
+// found.
+#[test]
+fn test_remote_cop_prefetch_diag_stress() {
+    let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(other)");
+    for i in 0..40 {
+        eprintln!("DIAG STRESS iter={}", i);
+        let _ = remote_cop_request_with_prefetch_failure();
+    }
 }
