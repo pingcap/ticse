@@ -77,8 +77,9 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     let pd_client = cluster.get_pd_client();
     request_major_compaction(dfs.get_runtime(), pd_client.as_ref(), KEYSPACE_ID);
     // Major compaction produces the L1+ IA SST that makes the worker snapshot
-    // async, so the prefetch failpoint fires. It can lag under CI load, so match
-    // the 60s wait the cloud_engine remote-cop tests use.
+    // async, so the prefetch failpoint fires. The compaction always triggers but
+    // its execution can lag badly under CI load; must_wait returns as soon as
+    // L1+ appears (~2s), so the large cap only adds headroom for the stuck case.
     must_wait(
         || {
             kvengine.get_all_shard_stats().iter().any(|stats| {
@@ -86,7 +87,7 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
                     && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
             })
         },
-        60,
+        120,
         || "no L1+ table for the keyspace after major compaction".to_string(),
     );
 
