@@ -4728,6 +4728,17 @@ mod tests {
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
         check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "23")
+            .unwrap();
+        cfg.server.dfs_file_read_concurrency = 23;
+        check_cfg(&cfg);
+
+        cfg_controller
+            .update_config("server.dfs-file-read-concurrency", "0")
+            .unwrap_err();
+        check_cfg(&cfg);
     }
 
     #[test]

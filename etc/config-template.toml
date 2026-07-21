@@ -191,6 +191,10 @@
 ## Set the maximum number of worker threads for the status report HTTP service.
 # status-thread-pool-size = 1
 
+## Maximum number of concurrent `/dfs/<file_id>` read responses.
+## This value can be updated online; excess requests return HTTP 503.
+# dfs-file-read-concurrency = 64
+
 ## Compression type for gRPC channel: none, deflate or gzip.
 # grpc-compression-type = "none"
 

@@ -11,7 +11,10 @@ use std::{
     net::SocketAddr,
     ops,
     str::{self, FromStr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -76,13 +79,13 @@ use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
-    server::status_server::profile::start_one_cpu_profile,
+    server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
     storage::CloudStore,
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
-    config::{AbsoluteOrPercentSize, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableSize, VersionTrack},
     future::paired_future_callback,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
@@ -98,10 +101,7 @@ use tikv_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
-    sync::{
-        OwnedSemaphorePermit, Semaphore,
-        oneshot::{self, Receiver, Sender},
-    },
+    sync::oneshot::{self, Receiver, Sender},
     task::JoinSet,
 };
 use txn_types::TsSet;
@@ -137,20 +137,46 @@ const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
+struct DfsFileReadRequestGuard(Arc<AtomicUsize>);
+
+impl DfsFileReadRequestGuard {
+    fn try_acquire(in_flight: &Arc<AtomicUsize>, limit: usize) -> std::result::Result<Self, usize> {
+        in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < limit).then_some(current + 1)
+            })
+            .map(|_| Self(in_flight.clone()))
+    }
+}
+
+impl Drop for DfsFileReadRequestGuard {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0);
+    }
+}
+
 struct DfsFileReadAdmissionGuard {
-    _request: OwnedSemaphorePermit,
+    // Field order is intentional: release the byte reservation before making
+    // the request slot visible to another caller.
     _bytes: MemoryLimiterGuard,
+    _request: DfsFileReadRequestGuard,
     charged_bytes: u64,
     response_started_at: Option<Instant>,
 }
 
 impl DfsFileReadAdmissionGuard {
-    fn new(request: OwnedSemaphorePermit, bytes: MemoryLimiterGuard, charged_bytes: u64) -> Self {
+    fn new(
+        request: DfsFileReadRequestGuard,
+        bytes: MemoryLimiterGuard,
+        charged_bytes: u64,
+    ) -> Self {
         DFS_FILE_READ_ACTIVE.inc();
         DFS_FILE_READ_IN_FLIGHT_BYTES.add(charged_bytes as i64);
         Self {
-            _request: request,
             _bytes: bytes,
+            _request: request,
             charged_bytes,
             response_started_at: None,
         }
@@ -277,6 +303,7 @@ pub struct StatusServer {
     close_rx: Option<Receiver<()>>,
     close_handle: Option<std::thread::JoinHandle<()>>,
     addr: Option<SocketAddr>,
+    server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
@@ -304,6 +331,7 @@ pub struct SstMeta {
 impl StatusServer {
     pub fn new(
         status_thread_pool_size: usize,
+        server_config: Arc<VersionTrack<ServerConfig>>,
         cfg_controller: ConfigController,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
@@ -328,6 +356,7 @@ impl StatusServer {
             close_rx: Some(close_rx),
             close_handle: None,
             addr: None,
+            server_config,
             cfg_controller,
             router,
             security_config,
@@ -2214,7 +2243,6 @@ impl StatusServer {
         )
     }
 
-    const DFS_FILE_READ_CONCURRENCY: usize = 64;
     const DFS_FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
 
     fn calculate_dfs_file_read_bytes(
@@ -2227,19 +2255,19 @@ impl StatusServer {
         Ok(end_off - start_off)
     }
 
-    fn spawn_blocking_with_dfs_read_permit<T, F>(
+    fn spawn_blocking_with_dfs_read_guard<T, F>(
         handle: &tokio::runtime::Handle,
-        permit: OwnedSemaphorePermit,
+        guard: DfsFileReadRequestGuard,
         task: F,
     ) -> tokio::task::JoinHandle<T>
     where
         T: Send + 'static,
-        F: FnOnce(OwnedSemaphorePermit) -> T + Send + 'static,
+        F: FnOnce(DfsFileReadRequestGuard) -> T + Send + 'static,
     {
-        // Dropping a JoinHandle detaches its blocking task. Keep the permit in
+        // Dropping a JoinHandle detaches its blocking task. Keep the guard in
         // the task so request cancellation cannot admit another full-file read
         // while this one is still running.
-        handle.spawn_blocking(move || task(permit))
+        handle.spawn_blocking(move || task(guard))
     }
 
     fn make_dfs_file_read_response(
@@ -2301,26 +2329,33 @@ impl StatusServer {
                 "failed to get tokio runtime handle",
             ));
         }
-        let request_permit = match ctx.dfs_file_read_semaphore.clone().try_acquire_owned() {
-            Err(_) => {
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["request_limit"])
-                    .inc();
-                debug!("too many concurrent DFS file read requests");
-                return Ok(make_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many concurrent DFS file read requests",
-                ));
-            }
-            Ok(permit) => permit,
-        };
+        let request_limit = ctx.server_config.value().dfs_file_read_concurrency;
+        let request_guard =
+            match DfsFileReadRequestGuard::try_acquire(&ctx.dfs_file_read_in_flight, request_limit)
+            {
+                Err(in_flight) => {
+                    DFS_FILE_READ_REJECTED_TOTAL
+                        .with_label_values(&["request_limit"])
+                        .inc();
+                    debug!(
+                        "too many concurrent DFS file read requests";
+                        "in_flight" => in_flight,
+                        "limit" => request_limit,
+                    );
+                    return Ok(make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "too many concurrent DFS file read requests",
+                    ));
+                }
+                Ok(guard) => guard,
+            };
         let start = Instant::now_coarse();
         let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
-        let spawn_res = Self::spawn_blocking_with_dfs_read_permit(
+        let spawn_res = Self::spawn_blocking_with_dfs_read_guard(
             &handle,
-            request_permit,
-            move |request_permit| {
+            request_guard,
+            move |request_guard| {
                 let requested_bytes = if check_exists_only {
                     0
                 } else if file_type == FileType::TxnChunk {
@@ -2352,7 +2387,7 @@ impl StatusServer {
                         Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
                     };
                 let admission =
-                    DfsFileReadAdmissionGuard::new(request_permit, memory_guard, requested_bytes);
+                    DfsFileReadAdmissionGuard::new(request_guard, memory_guard, requested_bytes);
 
                 let read_res = match file_type {
                     FileType::TxnChunk => {
@@ -3659,7 +3694,8 @@ impl StatusServer {
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
-            dfs_file_read_semaphore: Arc::new(Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY)),
+            server_config: self.server_config.clone(),
+            dfs_file_read_in_flight: Arc::new(AtomicUsize::new(0)),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
@@ -3956,7 +3992,8 @@ struct StatusContextInner {
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
-    dfs_file_read_semaphore: Arc<Semaphore>,
+    server_config: Arc<VersionTrack<ServerConfig>>,
+    dfs_file_read_in_flight: Arc<AtomicUsize>,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
@@ -4559,7 +4596,12 @@ mod tests {
     use std::{
         convert::Infallible,
         net::TcpListener,
-        sync::{Arc, mpsc},
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
         time::Duration,
     };
 
@@ -4571,17 +4613,19 @@ mod tests {
         service::{make_service_fn, service_fn},
     };
     use tikv_util::memory::MemoryLimiter;
-    use tokio::sync::Semaphore;
 
-    use super::{DfsFileReadAdmissionGuard, DfsFileReadRangeError, get_first_path_segment};
+    use super::{
+        DfsFileReadAdmissionGuard, DfsFileReadRangeError, DfsFileReadRequestGuard,
+        get_first_path_segment,
+    };
     use crate::StatusServer;
 
     fn admit(
-        request_semaphore: &Arc<Semaphore>,
+        request_in_flight: &Arc<AtomicUsize>,
         memory_limiter: &MemoryLimiter,
         requested_bytes: u64,
     ) -> DfsFileReadAdmissionGuard {
-        let request = request_semaphore.clone().try_acquire_owned().unwrap();
+        let request = DfsFileReadRequestGuard::try_acquire(request_in_flight, 1).unwrap();
         let bytes = memory_limiter.acquire(requested_bytes).unwrap();
         DfsFileReadAdmissionGuard::new(request, bytes, requested_bytes)
     }
@@ -4612,6 +4656,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_dfs_file_read_request_limit_can_shrink_and_grow() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let guard1 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        let guard2 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap_err(),
+            2
+        );
+
+        // Shrinking never interrupts active responses, but blocks new ones
+        // until the in-flight count falls below the latest limit.
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 1).unwrap_err(),
+            2
+        );
+        drop(guard1);
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 1).unwrap_err(),
+            1
+        );
+
+        // Growing takes effect on the next admission attempt.
+        let guard3 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 2);
+        drop((guard2, guard3));
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_dfs_file_read_request_limit_under_concurrency() {
+        const LIMIT: usize = 4;
+        const REQUESTS: usize = 32;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(REQUESTS));
+        thread::scope(|scope| {
+            for _ in 0..REQUESTS {
+                let in_flight = in_flight.clone();
+                let admitted = admitted.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let guard = DfsFileReadRequestGuard::try_acquire(&in_flight, LIMIT).ok();
+                    if guard.is_some() {
+                        admitted.fetch_add(1, Ordering::AcqRel);
+                    }
+                    barrier.wait();
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Acquire), LIMIT);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
     #[tokio::test]
     async fn test_dfs_file_read_response_streams_all_chunks() {
         let final_chunk_size = 37;
@@ -4621,7 +4722,7 @@ mod tests {
                 .map(|i| (i % u8::MAX as usize) as u8)
                 .collect::<Vec<_>>(),
         );
-        let admission = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(AtomicUsize::new(0));
         let memory_limiter = MemoryLimiter::new(data_len as u64, None);
         let guard = admit(&admission, &memory_limiter, data_len as u64);
         let response = StatusServer::make_dfs_file_read_response(expected.clone(), guard);
@@ -4630,7 +4731,7 @@ mod tests {
             response.headers().get(CONTENT_LENGTH).unwrap(),
             expected.len().to_string().as_str()
         );
-        assert_eq!(admission.available_permits(), 0);
+        assert_eq!(admission.load(Ordering::Acquire), 1);
         assert_eq!(memory_limiter.used(), data_len as u64);
 
         let mut body = response.into_body();
@@ -4654,20 +4755,20 @@ mod tests {
         );
         assert_eq!(chunk_uniqueness, vec![false, false, true]);
         assert_eq!(actual, expected);
-        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
         assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_admission_outlives_detached_blocking_task() {
-        let admission = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(AtomicUsize::new(0));
         let memory_limiter = MemoryLimiter::new(8, None);
-        let request = admission.clone().try_acquire_owned().unwrap();
+        let request = DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (unblock_tx, unblock_rx) = mpsc::channel();
         let task_memory_limiter = memory_limiter.clone();
 
-        let join_handle = StatusServer::spawn_blocking_with_dfs_read_permit(
+        let join_handle = StatusServer::spawn_blocking_with_dfs_read_guard(
             &tokio::runtime::Handle::current(),
             request,
             move |request| {
@@ -4682,13 +4783,13 @@ mod tests {
         // Dropping the request-side handle detaches the blocking task, but the
         // task must retain both admission limits until the read itself finishes.
         drop(join_handle);
-        admission.clone().try_acquire_owned().unwrap_err();
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
         assert_eq!(memory_limiter.used(), 8);
 
         unblock_tx.send(()).unwrap();
         let request = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Ok(request) = admission.clone().try_acquire_owned() {
+                if let Ok(request) = DfsFileReadRequestGuard::try_acquire(&admission, 1) {
                     return request;
                 }
                 tokio::task::yield_now().await;
@@ -4701,21 +4802,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dfs_file_read_response_releases_permit_on_completion_and_drop() {
-        let admission = Arc::new(Semaphore::new(1));
+    async fn test_dfs_file_read_response_releases_admission_on_completion_and_drop() {
+        let admission = Arc::new(AtomicUsize::new(0));
         let memory_limiter =
             MemoryLimiter::new((StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64, None);
 
         let guard = admit(&admission, &memory_limiter, 0);
         let response = StatusServer::make_dfs_file_read_response(Bytes::new(), guard);
-        admission.clone().try_acquire_owned().unwrap_err();
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
         assert!(
             hyper::body::to_bytes(response.into_body())
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
         assert_eq!(memory_limiter.used(), 0);
 
         let data = Bytes::from(vec![42; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1]);
@@ -4726,21 +4827,21 @@ mod tests {
             body.data().await.unwrap().unwrap().len(),
             StatusServer::DFS_FILE_READ_CHUNK_SIZE
         );
-        admission.clone().try_acquire_owned().unwrap_err();
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
         assert_eq!(
             memory_limiter.used(),
             (StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64
         );
 
         drop(body);
-        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
         assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_response_is_compatible_with_hyper_client() {
         let expected = Bytes::from(vec![7; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 17]);
-        let admission = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(AtomicUsize::new(0));
         let memory_limiter = MemoryLimiter::new(expected.len() as u64, None);
         let response_data = expected.clone();
         let response_admission = admission.clone();
@@ -4783,7 +4884,7 @@ mod tests {
         assert!(response.headers().get(TRANSFER_ENCODING).is_none());
         let actual = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(actual, expected);
-        assert_eq!(admission.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
         assert_eq!(memory_limiter.used(), 0);
 
         drop(client);

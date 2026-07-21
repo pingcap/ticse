@@ -1063,12 +1063,16 @@ Design note.
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
 The DFS file read path uses two coordinated admission limits:
-- a request semaphore bounds sockets, blocking tasks, and per-request overhead;
+- an atomic in-flight request limit bounds sockets, blocking tasks, and
+  per-request overhead;
 - kvengine's shared `DfsLoadLimiter` bounds complete source buffers together
   with other DFS full-file loads.
-The request limit is fixed at 64. The memory capacity reuses
-`kvengine.dfs-load-memory-ratio` instead of defining a status-server-specific
-memory pool.
+The request limit is online configurable as
+`server.dfs-file-read-concurrency` and defaults to 64. Each request reads the
+latest value before atomically acquiring an owned request guard, so shrinking
+does not interrupt active responses and growing affects later requests. The
+memory capacity reuses `kvengine.dfs-load-memory-ratio` instead of defining a
+status-server-specific memory pool.
 
 Why.
 - DFS file reads can be large and block the runtime.
@@ -1090,7 +1094,7 @@ Why.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
 
 Lifetime invariant.
-- The request permit enters the blocking task before file-size lookup and read.
+- The request guard enters the blocking task before file-size lookup and read.
 - The byte guard is acquired after validating the requested size and before
   allocating the source buffer.
 - Both guards move into the response body and are released only on completion,
