@@ -103,7 +103,7 @@ use tikv_util::{
     get_panic_region_count,
     memory::MemoryQuota,
     mpsc,
-    sys::{SysQuota, register_memory_usage_high_water},
+    sys::{SysQuota, register_memory_usage_high_water, thread::ThreadBuildWrapper},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
