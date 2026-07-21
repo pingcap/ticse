@@ -16,9 +16,9 @@ use std::collections::VecDeque;
 
 use anyhow::{Result, bail};
 use kvenginepb::fts::NgramOption;
-use tantivy::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer};
-
-use super::MultiLingualTokenizer;
+use tantivy::tokenizer::{
+    LowerCaser, RawTokenizer, SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer,
+};
 
 // NGRAM_V1 tokenizer design
 //
@@ -27,10 +27,9 @@ use super::MultiLingualTokenizer;
 // the inner tokenizer decides how input text is segmented before n-gram
 // expansion:
 //
-// - WORD: `MultiLingualTokenizer::new_for_ngram()` splits on charabia word
-//   boundaries and emits original input slices at character-base positions (for
-//   example `"hello world"` -> positions 0 and 6). Each word is expanded
-//   independently; grams never cross words.
+// - WORD: `SimpleTokenizer` splits on non-alphanumeric characters. Each
+//   alphanumeric run is expanded independently; grams never include or cross
+//   separators.
 // - CHAR: `RawTokenizer` keeps the whole field as one token at position 0.
 //   Grams may include whitespace and punctuation and can span semantic word
 //   boundaries.
@@ -44,9 +43,12 @@ use super::MultiLingualTokenizer;
 // For each inner token, `NgramSpanState` walks Unicode scalar boundaries (not
 // UTF-16 code units or grapheme clusters) and emits overlapping grams from
 // `min_gram` through `max_gram` for each start position before sliding the
-// window forward. Positions are derived as `inner.position + gram_char_start`,
-// so all grams that share the same start character also share the same
-// position. Offsets are `inner.offset_from + gram_byte_start/end`.
+// window forward. Positions are derived from a character-base cursor plus
+// `gram_char_start`, so all grams that share the same start character also
+// share the same position. The cursor reserves the full character length of
+// every inner token plus one separator position, including for tokens too short
+// to emit a gram. Inner positions act as a lower bound, preserving explicit
+// larger position gaps. Offsets are `inner.offset_from + gram_byte_start/end`.
 //
 // Optional lowercasing is applied after expansion via `LowerCaser` in the
 // analyzer pipeline, so case folding happens on the sliced gram text without
@@ -114,8 +116,8 @@ impl NgramV1Spec {
 
     /// Builds the Tantivy analyzer described by this specification.
     ///
-    /// `WORD` mode segments the input with charabia before expanding each word
-    /// independently. `CHAR` mode expands the entire input, including
+    /// `WORD` mode splits on non-alphanumeric characters before expanding each
+    /// token independently. `CHAR` mode expands the entire input, including
     /// separators. When enabled, lowercasing is applied after Ngram expansion
     /// so emitted offsets continue to reference the original text.
     pub fn text_analyzer(self) -> TextAnalyzer {
@@ -131,12 +133,11 @@ impl NgramV1Spec {
         }
     }
 
-    /// WORD mode lets charabia establish word boundaries, then expands each
-    /// original word independently using character-base positions.
-    fn word_tokenizer(self) -> NgramTokenizer<MultiLingualTokenizer> {
+    /// WORD mode splits on non-alphanumeric characters, then expands each
+    /// alphanumeric run independently using character-base positions.
+    fn word_tokenizer(self) -> NgramTokenizer<SimpleTokenizer> {
         debug_assert_eq!(self.granularity, NgramV1Granularity::Word);
-        let tokenizer = MultiLingualTokenizer::new_for_ngram();
-        NgramTokenizer::new(tokenizer, self.min_gram, self.max_gram)
+        NgramTokenizer::new(SimpleTokenizer::default(), self.min_gram, self.max_gram)
     }
 
     /// CHAR mode expands the one raw input token, so grams may include
@@ -246,8 +247,8 @@ impl NgramSpanState {
 /// Token metadata is propagated from the inner token:
 /// - `text`: slice `[byte_start..byte_end)` of the inner token text
 /// - `offset_from` / `offset_to`: inner offsets plus the gram's byte range
-/// - `position`: inner position plus the gram's zero-based char index within
-///   the token
+/// - `position`: character-base position plus the gram's zero-based char index
+///   within the token
 /// - `position_length`: always `1`
 ///
 /// See the module-level design note above for WORD vs CHAR inner tokenizers and
@@ -276,13 +277,16 @@ impl<T: Tokenizer> NgramTokenizer<T> {
 /// one.
 ///
 /// `has_current_token` tracks whether `inner` already produced a token whose
-/// grams are still being drained by `spans`. When `spans` is exhausted, the
-/// stream resets `spans` and pulls the next token from `inner`.
+/// grams are still being drained by `spans`. `current_position_base` is the
+/// base position of that token. `next_position_base` prevents consecutive
+/// inner tokens from producing overlapping or decreasing positions.
 struct NgramTokenStream<'a, T> {
     inner: T,
     spans: &'a mut NgramSpanState,
     token: &'a mut Token,
     has_current_token: bool,
+    current_position_base: usize,
+    next_position_base: usize,
 }
 
 impl<T: Tokenizer> Tokenizer for NgramTokenizer<T> {
@@ -296,6 +300,8 @@ impl<T: Tokenizer> Tokenizer for NgramTokenizer<T> {
             spans: &mut self.spans,
             token: &mut self.token,
             has_current_token: false,
+            current_position_base: 0,
+            next_position_base: 0,
         }
     }
 }
@@ -308,7 +314,7 @@ impl<T: TokenStream> TokenStream for NgramTokenStream<'_, T> {
                 if let Some(span) = self.spans.next(&input.text) {
                     self.token.offset_from = input.offset_from + span.byte_start;
                     self.token.offset_to = input.offset_from + span.byte_end;
-                    self.token.position = input.position + span.char_start;
+                    self.token.position = self.current_position_base + span.char_start;
                     self.token.position_length = 1;
                     self.token.text.clear();
                     self.token
@@ -322,6 +328,11 @@ impl<T: TokenStream> TokenStream for NgramTokenStream<'_, T> {
             if !self.inner.advance() {
                 return false;
             }
+            let input = self.inner.token();
+            // SimpleTokenizer positions tokens by word ordinal, which is too
+            // small to follow the character positions emitted for prior words.
+            self.current_position_base = self.next_position_base.max(input.position);
+            self.next_position_base = self.current_position_base + input.text.chars().count() + 1;
             self.spans.reset();
             self.has_current_token = true;
         }
@@ -674,6 +685,25 @@ mod tests {
     }
 
     #[test]
+    fn test_word_ngram_positions_do_not_overlap_between_words() {
+        let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", false)).unwrap();
+        let tokens = word_tokens("abcde dexxx", spec);
+        assert!(
+            tokens
+                .windows(2)
+                .all(|pair| pair[0].position <= pair[1].position)
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|token| token.text == "de")
+                .map(|token| token.position)
+                .collect::<Vec<_>>(),
+            [3, 6]
+        );
+    }
+
+    #[test]
     fn test_word_ngram_uses_unicode_scalar_boundaries() {
         let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", false)).unwrap();
         let tokens = word_tokens("éclair", spec);
@@ -764,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn test_word_ngram_chinese_does_not_cross_words() {
+    fn test_word_ngram_chinese_uses_alphanumeric_run() {
         let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", false)).unwrap();
         let tokens = word_tokens("社会物流总额", spec);
         assert_eq!(
@@ -772,14 +802,20 @@ mod tests {
                 .iter()
                 .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
-            [("社会", 0), ("物流", 3), ("总额", 6)]
+            [
+                ("社会", 0),
+                ("会物", 1),
+                ("物流", 2),
+                ("流总", 3),
+                ("总额", 4),
+            ]
         );
         assert_eq!(
             tokens
                 .iter()
                 .map(|token| (token.offset_from, token.offset_to))
                 .collect::<Vec<_>>(),
-            [(0, 6), (6, 12), (12, 18)]
+            [(0, 6), (3, 9), (6, 12), (9, 15), (12, 18)]
         );
     }
 
@@ -806,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn test_word_ngram_chinese_short_word_advances_position() {
+    fn test_word_ngram_chinese_contiguous_text_emits_all_ngrams() {
         let spec = NgramV1Spec::from_option(&option(2, 3, "WORD", false)).unwrap();
         let tokens = word_tokens("数据库系统", spec);
         assert_eq!(
@@ -814,12 +850,20 @@ mod tests {
                 .iter()
                 .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
-            [("数据", 0), ("系统", 5)]
+            [
+                ("数据", 0),
+                ("数据库", 0),
+                ("据库", 1),
+                ("据库系", 1),
+                ("库系", 2),
+                ("库系统", 2),
+                ("系统", 3),
+            ]
         );
     }
 
     #[test]
-    fn test_word_ngram_chinese_mixed_script_within_word() {
+    fn test_word_ngram_mixed_script_uses_one_alphanumeric_run() {
         let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", false)).unwrap();
         let tokens = word_tokens("Hello世界", spec);
         assert_eq!(
@@ -827,7 +871,14 @@ mod tests {
                 .iter()
                 .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
-            [("He", 0), ("el", 1), ("ll", 2), ("lo", 3), ("世界", 6)]
+            [
+                ("He", 0),
+                ("el", 1),
+                ("ll", 2),
+                ("lo", 3),
+                ("o世", 4),
+                ("世界", 5),
+            ]
         );
         assert_eq!(
             tokens
