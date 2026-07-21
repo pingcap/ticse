@@ -590,8 +590,7 @@ impl DfsLoadLimiter {
         // buffers already reflected in RSS, which is intentionally
         // conservative near the last-resort throttling level.
         let projected_dfs_bytes = self.memory_limiter.used();
-        let mut memory_usage = 0;
-        if memory_usage_would_reach_throttling_level(projected_dfs_bytes, &mut memory_usage) {
+        if memory_usage_would_reach_throttling_level(projected_dfs_bytes) {
             return Err(DfsLoadMemoryRejection::MemoryPressure);
         }
         Ok(guard)
