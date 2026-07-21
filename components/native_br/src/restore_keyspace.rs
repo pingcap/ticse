@@ -935,7 +935,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -1135,7 +1135,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
         let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -2913,6 +2913,7 @@ impl BackupCluster {
             .dfs
             .get_runtime()
             .block_on(self.security_conf.new_master_key());
+        let master_key = box_try!(master_key);
         let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 

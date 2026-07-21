@@ -167,6 +167,10 @@ impl SnapAccess {
         }
     }
 
+    /// Constructs a snapshot from a prepared change set.
+    ///
+    /// This helper does not perform the key-readiness gate. Callers that will
+    /// access encrypted data should use [`Self::construct_snapshot`] instead.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -226,10 +230,10 @@ impl SnapAccess {
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
         )
-        .map_err(|err| {
+        .map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data: {}",
-                tag, err
+                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data",
+                tag
             ))
         })?;
 

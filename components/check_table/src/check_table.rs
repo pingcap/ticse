@@ -50,6 +50,7 @@ use tidb_query_datatype::codec::{
 use tikv_util::{
     codec::number::{decode_i64, decode_u64},
     error, info,
+    memory::MemoryLimiter,
 };
 use txn_types::{KvPair, TimeStamp};
 
@@ -87,7 +88,10 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.security.new_master_key())
+        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
@@ -613,12 +617,14 @@ impl BackupReader {
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("backup_reader_{}", meta.tag());
-        let snap = runtime
-            .block_on(SnapAccess::from_change_set(
+        let snapshot = meta.marshal();
+        let (snap, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
                 &tag,
                 &self.snap_ctx,
-                meta.to_change_set(),
-                true,
+                &[],
+                &snapshot,
+                MemoryLimiter::new(u64::MAX, None),
             ))
             .unwrap();
         let mut guard = self.snap_cache.lock().unwrap();
