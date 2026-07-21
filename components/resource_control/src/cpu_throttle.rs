@@ -420,13 +420,17 @@ impl BurstUsageTracker {
             window_id,
             used_us: 0,
         });
-        if entry.window_id < window_id {
-            entry.window_id = window_id;
-            entry.used_us = 0;
-        } else if entry.window_id > window_id {
-            // A delayed request from an older window must not reset usage that
-            // has already been recorded in a newer window.
-            return 0;
+        match entry.window_id.cmp(&window_id) {
+            std::cmp::Ordering::Less => {
+                entry.window_id = window_id;
+                entry.used_us = 0;
+            }
+            std::cmp::Ordering::Greater => {
+                // A delayed request from an older window must not reset usage that
+                // has already been recorded in a newer window.
+                return 0;
+            }
+            std::cmp::Ordering::Equal => {}
         }
         entry.used_us
     }
@@ -1251,30 +1255,28 @@ impl CpuTokenHandle {
             if self.global_bucket.available() < additional_us {
                 include(self.global_bucket.next_refill_deadline());
             }
-        } else {
-            if let Some(ref bucket) = self.keyspace_bucket {
-                if bucket.available() < additional_us {
-                    let keyspace_retry_at = bucket.next_refill_deadline();
-                    if self.dynamic_burst_policy_allows() {
-                        // Keyspace refill and global burst are alternative
-                        // recovery paths. The global path remains viable after
-                        // refill even when the bucket is currently empty.
-                        include(keyspace_retry_at.min(self.global_bucket.next_refill_deadline()));
-                    } else {
-                        include(keyspace_retry_at);
-                    }
+        } else if let Some(ref bucket) = self.keyspace_bucket {
+            if bucket.available() < additional_us {
+                let keyspace_retry_at = bucket.next_refill_deadline();
+                if self.dynamic_burst_policy_allows() {
+                    // Keyspace refill and global burst are alternative
+                    // recovery paths. The global path remains viable after
+                    // refill even when the bucket is currently empty.
+                    include(keyspace_retry_at.min(self.global_bucket.next_refill_deadline()));
+                } else {
+                    include(keyspace_retry_at);
                 }
-                if self
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| config.enforce_global_limit)
-                    && self.global_bucket.available() < additional_us
-                {
-                    include(self.global_bucket.next_refill_deadline());
-                }
-            } else if !self.skip_throttle && self.global_bucket.available() < additional_us {
+            }
+            if self
+                .config
+                .as_ref()
+                .is_some_and(|config| config.enforce_global_limit)
+                && self.global_bucket.available() < additional_us
+            {
                 include(self.global_bucket.next_refill_deadline());
             }
+        } else if !self.skip_throttle && self.global_bucket.available() < additional_us {
+            include(self.global_bucket.next_refill_deadline());
         }
         retry_at.unwrap_or_else(|| self.global_bucket.next_refill_deadline())
     }
@@ -1390,10 +1392,8 @@ impl CpuTokenHandle {
             if interval_limit > 0 {
                 max_allocation_us = max_allocation_us.min(interval_limit);
             }
-        } else {
-            if let Some(ref bucket) = self.keyspace_bucket {
-                max_allocation_us = max_allocation_us.min(bucket.capacity());
-            }
+        } else if let Some(ref bucket) = self.keyspace_bucket {
+            max_allocation_us = max_allocation_us.min(bucket.capacity());
         }
         if let Some(ref bucket) = self.low_priority_bucket {
             max_allocation_us = max_allocation_us.min(bucket.capacity());
