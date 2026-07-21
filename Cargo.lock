@@ -12677,7 +12677,7 @@ dependencies = [
  "clap 3.2.22",
  "cpu-time",
  "kvproto",
- "libc",
+ "libc 0.2.174",
  "prometheus",
  "rand 0.8.5",
  "resource_control",
