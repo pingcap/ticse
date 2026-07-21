@@ -159,7 +159,8 @@ impl<T> ScanScheduler<T> {
         })
     }
 
-    /// Enqueues one admitted scan and returns every task that became runnable.
+    /// Acquires admission capacity, enqueues the scan, and returns all newly
+    /// runnable tasks.
     ///
     /// The endpoint calls `can_admit` before it mutates registration state. The
     /// endpoint event loop is single-threaded, so scheduler state cannot change

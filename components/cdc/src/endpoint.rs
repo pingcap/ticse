@@ -771,10 +771,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             for task in tasks {
                 if task.payload.downstream_state.load() == DownstreamState::Stopped {
                     info!("cdc skip stopped queued scan task";
-                        "region_id" => task.payload.region_id,
-                        "request_id" => task.payload.request_id.0,
                         "priority" => task.priority.as_str(),
-                        "slot_kind" => task.permit.slot_kind());
+                        "slot_kind" => task.permit.slot_kind(),
+                        "request_id" => task.payload.request_id.0,
+                        "region_id" => task.payload.region_id,
+                        "conn_id" => ?task.payload.conn_id
+                    );
                     stopped_permits.push(task.permit);
                 } else {
                     self.spawn_scan_task(task);
