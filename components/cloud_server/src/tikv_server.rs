@@ -124,7 +124,7 @@ use crate::{
     server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
-    status_server::{DfsFileReadAdmission, StatusServer},
+    status_server::StatusServer,
     transport::ServerTransport,
     txn_file_lock_resolver::TxnFileLockResolverRunner,
 };
@@ -514,11 +514,9 @@ impl TikvServer {
         self.init_yatp();
         let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
         self.init_raftkv(&store_meta);
-        let dfs_file_read_admission =
-            DfsFileReadAdmission::new(self.config.server.dfs_file_read_max_concurrency);
 
         let server_config = dispatch_api_version!(self.config.storage.api_version(), {
-            self.init_servers::<API>(store_meta, dfs_file_read_admission.clone())
+            self.init_servers::<API>(store_meta)
         });
 
         self.register_services();
@@ -526,7 +524,7 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
         self.run_server(server_config);
-        self.run_status_server(dfs_file_read_admission);
+        self.run_status_server();
         spawn_auto_dump_observer(
             AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER,
             self.config.memory_profile_auto_dump.clone(),
@@ -735,7 +733,6 @@ impl TikvServer {
     fn init_servers<F: KvFormat>(
         &mut self,
         store_meta: Arc<Mutex<StoreMeta>>,
-        dfs_file_read_admission: DfsFileReadAdmission,
     ) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
@@ -1057,7 +1054,6 @@ impl TikvServer {
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
                 copr_config_manager,
-                Box::new(dfs_file_read_admission.clone()),
             )),
         );
         cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
@@ -1344,13 +1340,12 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to start server: {}", e));
     }
 
-    fn run_status_server(&mut self, dfs_file_read_admission: DfsFileReadAdmission) {
+    fn run_status_server(&mut self) {
         // Create a status server.
         let status_enabled = !self.config.server.status_addr.is_empty();
         if status_enabled {
-            let mut status_server = match StatusServer::new_with_dfs_file_read_admission(
+            let mut status_server = match StatusServer::new(
                 self.config.server.status_thread_pool_size,
-                dfs_file_read_admission,
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),

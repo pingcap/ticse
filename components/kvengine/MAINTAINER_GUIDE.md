@@ -1203,13 +1203,6 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
-- Bounded local reads validate the end offset from opened-file metadata before
-  allocating and report an out-of-file range as `InvalidFileSize`. The status
-  server relies on this typed result to validate explicit ranges after byte
-  admission, avoiding a separate path metadata lookup and lock cycle. Full-file
-  reads reuse the size already obtained for admission instead of issuing a
-  second metadata query.
-
 Why:
 
 - Distribution across dirs reduces single-disk contention;
@@ -1271,9 +1264,8 @@ Why:
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
 - `RemoteCachedDfs` treats remote-cache failures as misses and falls back to its
-  inner DFS. `kv_engine_dfs_remote_cache_fallback_total` records a bounded
-  fallback reason. Admission HTTP 503 is expected control flow and is logged at
-  debug level; transport, body, and unexpected HTTP failures remain warnings.
+  inner DFS. Admission HTTP 503 is expected control flow and is logged at debug
+  level; transport, body, and unexpected HTTP failures remain warnings.
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.

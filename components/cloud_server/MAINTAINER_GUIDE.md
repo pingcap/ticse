@@ -1066,12 +1066,9 @@ The DFS file read path uses two coordinated admission limits:
 - a request semaphore bounds sockets, blocking tasks, and per-request overhead;
 - kvengine's shared `DfsLoadLimiter` bounds complete source buffers together
   with other DFS full-file loads.
-The request setting is `server.dfs-file-read-max-concurrency` (default 64)
-and can be updated online. Increasing it adds permits immediately. Decreasing
-it does not cancel active responses; released permits are retired until the
-new limit is reached. The memory capacity reuses
-`kvengine.dfs-load-memory-ratio` instead of defining a
-status-server-specific memory pool.
+The request limit is fixed at 64. The memory capacity reuses
+`kvengine.dfs-load-memory-ratio` instead of defining a status-server-specific
+memory pool.
 
 Why.
 - DFS file reads can be large and block the runtime.
@@ -1085,12 +1082,9 @@ Why.
   memory throttling level. Including existing reservations closes the RSS
   sampling window and is intentionally conservative near this last-resort
   threshold.
-- Explicit normal-file ranges are charged directly from `end_off - start_off`
-  without a separate path metadata lookup. Full-file reads and txn chunks still
-  query their complete size before admission. A range that reaches past EOF is
-  translated back to the existing bad-request response by the local read path;
-  the admission-rejection slow path queries size so an invalid range is not
-  misreported as HTTP 503.
+- Normal files query their size before admission so full and ranged reads share
+  one obvious validation path. Txn chunks are always charged by complete chunk
+  size because their read path ignores range parameters.
 - Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
   can fall back to their inner DFS without an unbounded wait queue.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.

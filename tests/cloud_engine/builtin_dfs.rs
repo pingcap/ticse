@@ -24,24 +24,14 @@ struct BuiltinDfsTestContext {
 impl BuiltinDfsTestContext {
     /// Create a new test context with a cluster and BuiltinDfs client.
     fn new() -> Self {
-        Self::new_with_read_admission(None, None)
+        Self::new_with_read_byte_limit(None)
     }
 
     fn new_with_read_byte_limit(max_in_flight_bytes: Option<u64>) -> Self {
-        Self::new_with_read_admission(None, max_in_flight_bytes)
-    }
-
-    fn new_with_read_admission(
-        max_concurrency: Option<usize>,
-        max_in_flight_bytes: Option<u64>,
-    ) -> Self {
         // Start a cluster with builtin DFS
         let nodes = alloc_node_id_vec(1);
         let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
             conf.dfs.s3_endpoint = "local".to_string();
-            if let Some(max_concurrency) = max_concurrency {
-                conf.server.dfs_file_read_max_concurrency = max_concurrency;
-            }
             if let Some(max_in_flight_bytes) = max_in_flight_bytes {
                 conf.kvengine.dfs_load_memory_ratio =
                     max_in_flight_bytes as f64 / SysQuota::memory_limit_in_bytes().max(1) as f64;
@@ -291,9 +281,8 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
     let response = ctx.http_get(&txn_range_url);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // An invalid range remains a bad request even when its requested length
-    // exceeds the byte budget. The rejection slow path validates EOF before
-    // returning an admission response.
+    // Range validation happens before admission, so an out-of-file range
+    // remains a bad request even when its length exceeds the byte budget.
     let invalid_range_url = format!(
         "http://{}/dfs/{}?file_type={}&start_off=0&end_off={}",
         ctx.status_addr,
@@ -308,35 +297,9 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
 }
 
 #[test]
-fn test_builtin_dfs_request_admission_rejects_while_body_is_active() {
-    let ctx = BuiltinDfsTestContext::new_with_read_admission(Some(1), Some(16 * 1024 * 1024));
-    let active_file_id = 12349u64;
-    let active_file_data = vec![7; 3 * 1024 * 1024 + 37];
-    ctx.create_file(active_file_id, &active_file_data);
-
-    let active_url = format!(
-        "http://{}/dfs/{}?file_type={}",
-        ctx.status_addr,
-        active_file_id,
-        FileType::Sst.suffix()
-    );
-    let active_response = ctx.http_get(&active_url);
-    assert_eq!(active_response.status(), StatusCode::OK);
-
-    // The first body is intentionally left unconsumed. Its request permit must
-    // prevent another read even though the byte budget has spare capacity.
-    let rejected_response = ctx.http_get(&active_url);
-    assert_eq!(rejected_response.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-    drop(rejected_response);
-    drop(active_response);
-    ctx.stop();
-}
-
-#[test]
 fn test_builtin_dfs_byte_admission_rejects_while_body_is_active() {
     let byte_limit = 4 * 1024 * 1024;
-    let ctx = BuiltinDfsTestContext::new_with_read_admission(Some(2), Some(byte_limit as u64));
+    let ctx = BuiltinDfsTestContext::new_with_read_byte_limit(Some(byte_limit as u64));
     let active_file_id = 12350u64;
     let active_file_data = vec![8; 3 * 1024 * 1024 + 37];
     let second_file_id = 12351u64;
@@ -353,8 +316,8 @@ fn test_builtin_dfs_byte_admission_rejects_while_body_is_active() {
     let active_response = ctx.http_get(&active_url);
     assert_eq!(active_response.status(), StatusCode::OK);
 
-    // One request slot remains, but the first unconsumed body owns the complete
-    // byte budget, so the second read must be rejected by byte admission.
+    // The first unconsumed body owns most of the byte budget, so the second
+    // read must be rejected by byte admission.
     let second_url = format!(
         "http://{}/dfs/{}?file_type={}",
         ctx.status_addr,

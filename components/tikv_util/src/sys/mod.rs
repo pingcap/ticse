@@ -166,21 +166,10 @@ pub fn register_memory_usage_high_water(mark: u64) {
     MEMORY_USAGE_HIGH_WATER.store(mark, Ordering::Release);
 }
 
-/// Returns the currently registered process memory high-water mark.
-pub fn memory_usage_high_water() -> u64 {
-    MEMORY_USAGE_HIGH_WATER.load(Ordering::Acquire)
-}
-
 pub fn memory_usage_reaches_high_water(usage: &mut u64) -> bool {
-    memory_usage_would_reach_high_water(0, usage)
-}
-
-/// Returns whether the latest process memory usage plus `additional_bytes`
-/// would reach the registered high-water mark.
-pub fn memory_usage_would_reach_high_water(additional_bytes: u64, usage: &mut u64) -> bool {
     fail_point!("memory_usage_reaches_high_water", |_| true);
     *usage = get_global_memory_usage();
-    (*usage).saturating_add(additional_bytes) >= memory_usage_high_water()
+    *usage >= MEMORY_USAGE_HIGH_WATER.load(Ordering::Acquire)
 }
 
 /// Register the throttling level so that

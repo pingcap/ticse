@@ -191,12 +191,6 @@
 ## Set the maximum number of worker threads for the status report HTTP service.
 # status-thread-pool-size = 1
 
-## Maximum number of concurrent `/dfs/<file_id>` read requests.
-## Response source buffers borrow the shared kvengine DFS load memory quota.
-## Requests return HTTP 503 instead of waiting when that quota is unavailable.
-## This value can be updated online.
-# dfs-file-read-max-concurrency = 64
-
 ## Compression type for gRPC channel: none, deflate or gzip.
 # grpc-compression-type = "none"
 

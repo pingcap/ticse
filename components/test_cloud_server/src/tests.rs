@@ -1067,7 +1067,7 @@ fn test_builtin_dfs_create_excludes_learner() {
         let node_id = *store_nodes.get(&store_id).unwrap();
         cluster
             .get_kvengine(node_id)
-            .read_local_file(file_id, dfs::FileType::Sst, 0, None, None, true)
+            .read_local_file(file_id, dfs::FileType::Sst, 0, None, true)
             .is_ok()
     };
 

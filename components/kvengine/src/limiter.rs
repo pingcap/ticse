@@ -479,7 +479,6 @@ impl RegionLimiter {
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
     memory_limiter: MemoryLimiter,
-    memory_admission: Arc<Mutex<()>>,
     waiting_memory_requests: Arc<AtomicUsize>,
 }
 
@@ -496,6 +495,18 @@ pub enum DfsLoadMemoryRejection {
     MemoryPressure,
     /// A blocking, higher-priority DFS load is already waiting for memory.
     HigherPriorityLoadWaiting,
+}
+
+impl DfsLoadMemoryRejection {
+    /// Stable low-cardinality label for DFS admission metrics.
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Oversized => "oversized",
+            Self::QuotaExhausted => "byte_limit",
+            Self::MemoryPressure => "memory_pressure",
+            Self::HigherPriorityLoadWaiting => "higher_priority_load_waiting",
+        }
+    }
 }
 
 struct DfsLoadMemoryWaiter {
@@ -529,7 +540,6 @@ impl DfsLoadLimiter {
         Self {
             semaphore,
             memory_limiter,
-            memory_admission: Arc::new(Mutex::new(())),
             waiting_memory_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -548,7 +558,9 @@ impl DfsLoadLimiter {
     ///
     /// Unlike [`Self::acquire_memory_blocking`], this never waits and never
     /// bypasses accounting for an oversized file. Blocking DFS loads have
-    /// priority because they are required for normal engine progress.
+    /// priority because they are required for normal engine progress. One
+    /// concurrent cache request may race a load becoming a waiter, but the
+    /// shared byte quota remains enforced and later cache requests yield.
     pub(crate) fn try_acquire_memory_opportunistic(
         &self,
         file_size: u64,
@@ -562,27 +574,26 @@ impl DfsLoadLimiter {
                 .acquire(0)
                 .expect("acquiring 0 bytes should always succeed"));
         }
-        let _admission = self.memory_admission.lock().unwrap();
         if self.waiting_memory_requests.load(Ordering::Acquire) > 0 {
             return Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting);
-        }
-
-        // The process RSS snapshot is refreshed periodically, so it may not
-        // include buffers reserved by concurrent DFS loads yet. Include all
-        // existing shared-quota reservations to keep the projected check safe
-        // across that sampling window. This can double-count buffers already
-        // reflected in RSS, which is intentionally conservative near the
-        // last-resort throttling level.
-        let projected_dfs_bytes = self.memory_limiter.used().saturating_add(file_size);
-        let mut memory_usage = 0;
-        if memory_usage_would_reach_throttling_level(projected_dfs_bytes, &mut memory_usage) {
-            return Err(DfsLoadMemoryRejection::MemoryPressure);
         }
 
         let guard = self
             .memory_limiter
             .acquire(file_size)
             .map_err(|_| DfsLoadMemoryRejection::QuotaExhausted)?;
+
+        // Reserve before checking RSS so concurrent cache admissions cannot
+        // all pass using the same stale `used` snapshot. Process RSS is also
+        // sampled periodically, so include every shared-quota reservation to
+        // cover buffers that RSS may not reflect yet. This can double-count
+        // buffers already reflected in RSS, which is intentionally
+        // conservative near the last-resort throttling level.
+        let projected_dfs_bytes = self.memory_limiter.used();
+        let mut memory_usage = 0;
+        if memory_usage_would_reach_throttling_level(projected_dfs_bytes, &mut memory_usage) {
+            return Err(DfsLoadMemoryRejection::MemoryPressure);
+        }
         Ok(guard)
     }
 
@@ -609,19 +620,12 @@ impl DfsLoadLimiter {
         }
 
         let start = Instant::now();
-        let _waiter = {
-            let _admission = self.memory_admission.lock().unwrap();
-            if let Ok(guard) = self.memory_limiter.acquire(file_size) {
-                return guard;
-            }
-            DfsLoadMemoryWaiter::new(self.waiting_memory_requests.clone())
-        };
+        if let Ok(guard) = self.memory_limiter.acquire(file_size) {
+            return guard;
+        }
+        let _waiter = DfsLoadMemoryWaiter::new(self.waiting_memory_requests.clone());
         loop {
-            let acquire_result = {
-                let _admission = self.memory_admission.lock().unwrap();
-                self.memory_limiter.acquire(file_size)
-            };
-            match acquire_result {
+            match self.memory_limiter.acquire(file_size) {
                 Ok(guard) => {
                     ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.observe(start.saturating_elapsed_secs());
                     return guard;

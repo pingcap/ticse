@@ -10,26 +10,10 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::dfs::{
-    Dfs, KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL, ListObjectContent, MultipartUploadPart, Options,
-};
+use crate::dfs::{Dfs, ListObjectContent, MultipartUploadPart, Options};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
 const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
-const FALLBACK_CACHE_EXPIRED: &str = "cache_expired";
-const FALLBACK_REQUEST_TIMEOUT: &str = "request_timeout";
-const FALLBACK_REQUEST_ERROR: &str = "request_error";
-const FALLBACK_HTTP_503: &str = "http_503";
-const FALLBACK_HTTP_OTHER: &str = "http_other";
-const FALLBACK_BODY_TIMEOUT: &str = "body_timeout";
-const FALLBACK_BODY_ERROR: &str = "body_error";
-
-fn record_fallback(reason: &'static str) {
-    KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL
-        .with_label_values(&[reason])
-        .inc();
-}
-
 pub struct RemoteCachedDfs {
     inner: Arc<dyn Dfs>,
     remote_cache_addr: String,
@@ -70,7 +54,6 @@ impl RemoteCachedDfs {
 
     async fn try_read_remote_cache(&self, file_id: u64, opts: Options) -> Option<Bytes> {
         if self.cache_expired(file_id) {
-            record_fallback(FALLBACK_CACHE_EXPIRED);
             debug!("cache expired"; "file_id" => file_id);
             return None;
         }
@@ -86,7 +69,6 @@ impl RemoteCachedDfs {
         .unwrap();
         let res = tokio::time::timeout(READ_REMOTE_CACHE_TIMEOUT, self.http_client.get(uri)).await;
         if res.is_err() {
-            record_fallback(FALLBACK_REQUEST_TIMEOUT);
             warn!("read from cache timeout";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -95,7 +77,6 @@ impl RemoteCachedDfs {
         }
         let resp_res = res.unwrap();
         if resp_res.is_err() {
-            record_fallback(FALLBACK_REQUEST_ERROR);
             warn!("read cache failed";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -107,14 +88,12 @@ impl RemoteCachedDfs {
         if !resp.status().is_success() {
             let status = resp.status();
             if status == StatusCode::SERVICE_UNAVAILABLE {
-                record_fallback(FALLBACK_HTTP_503);
                 debug!("remote cache admission rejected";
                     "file_id" => file_id,
                     "addr" => &self.remote_cache_addr,
                     "status" => ?status,
                 );
             } else {
-                record_fallback(FALLBACK_HTTP_OTHER);
                 warn!("read cache failed";
                     "file_id" => file_id,
                     "addr" => &self.remote_cache_addr,
@@ -129,7 +108,6 @@ impl RemoteCachedDfs {
         )
         .await;
         if res.is_err() {
-            record_fallback(FALLBACK_BODY_TIMEOUT);
             warn!("read body from cache timeout";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -138,7 +116,6 @@ impl RemoteCachedDfs {
         }
         let body_res = res.unwrap();
         if body_res.is_err() {
-            record_fallback(FALLBACK_BODY_ERROR);
             warn!("read cache body failed";
                 "file_id" => file_id,
                 "addr" => &self.remote_cache_addr,
@@ -290,9 +267,6 @@ mod tests {
                 });
             let server_task = tokio::spawn(server);
 
-            let fallback_counter =
-                KVENGINE_DFS_REMOTE_CACHE_FALLBACK_TOTAL.with_label_values(&[FALLBACK_HTTP_503]);
-            let fallback_before = fallback_counter.get();
             let cached = RemoteCachedDfs::new(
                 inner.clone(),
                 addr.to_string(),
@@ -302,7 +276,6 @@ mod tests {
             let actual = cached.read_file(file_id, Options::default()).await.unwrap();
 
             assert_eq!(actual, expected);
-            assert_eq!(fallback_counter.get(), fallback_before + 1);
 
             drop(cached);
             let _ = shutdown_tx.send(());
