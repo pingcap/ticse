@@ -304,10 +304,6 @@ impl Engine {
                 }
                 MANUAL_MAJOR_COMPACTION => {
                     shard.set_manual_major_compaction(v.chunk());
-                    info!(
-                        "DIAG apply MANUAL_MAJOR_COMPACTION property {}",
-                        shard.tag()
-                    );
                     need_refresh_shard_states = true;
                     shard.properties.set(k.as_str(), v.chunk());
                 }

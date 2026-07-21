@@ -2141,12 +2141,9 @@ impl<'a> PeerMsgHandler<'a> {
         callback: Callback,
     ) {
         if !self.peer.is_leader() {
-            info!("DIAG on_manual_major_compact: not leader, no-op"; "region_id" => self.region_id());
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
-        info!("DIAG on_manual_major_compact: proposing property";
-            "region_id" => self.region_id(), "major_compact" => major_compact);
         let id_ver = self.peer.tag().id_ver;
         let mut cmd = self.new_raft_cmd_request();
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());

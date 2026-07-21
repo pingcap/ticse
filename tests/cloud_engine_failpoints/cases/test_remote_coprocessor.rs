@@ -1,10 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{
-    sync::Mutex,
-    thread::sleep,
-    time::{Duration, Instant},
-};
+use std::{sync::Mutex, thread::sleep, time::Duration};
 
 use api_version::ApiV2;
 use kvengine::WRITE_CF;
@@ -63,10 +59,8 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
         |i| build_row_key(KEYSPACE_ID, &schema, &mut eval_ctx.lock().unwrap(), i),
         |i| build_row_val(&schema, &mut eval_ctx.lock().unwrap(), i),
     );
-    // Compact to L1+: the remote-offload gate estimates request blocks from
-    // L1+ tables only and skips L0. Wait for the flush first, or the manual
-    // major compaction sees no tables and skips.
     let kvengine = cluster.get_kvengine(node_id);
+    // Wait for the first flush so there is L0 data to compact.
     must_wait(
         || {
             kvengine
@@ -79,68 +73,27 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     );
     let dfs = cluster.get_dfs().unwrap();
     let pd_client = cluster.get_pd_client();
-    request_major_compaction(dfs.get_runtime(), pd_client.as_ref(), KEYSPACE_ID);
-    // [DIAG] Wait for the L1+ IA SST (needed so the worker snapshot is async and
-    // the prefetch failpoint fires). Dump full shard state periodically and on
-    // timeout to pin whether the major compaction is missing / stuck mid-run /
-    // stats-invisible when it flakes under CI load.
+    // Compact to L1+ so the worker snapshot is async and the prefetch failpoint
+    // fires (the remote-offload gate counts L1+ blocks only, skipping L0). The
+    // manual major compaction is fire-once and compacts only SSTs, so it can
+    // miss committed WRITE_CF rows still in the memtable when it runs; re-issue
+    // it every 500ms until that data flushes to L0 and reaches a WRITE_CF L1+.
     let l1_present = || {
         kvengine.get_all_shard_stats().iter().any(|stats| {
             stats.keyspace == KEYSPACE_ID
                 && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
         })
     };
-    let dump = || {
-        kvengine
-            .get_all_shard_stats()
-            .iter()
-            .filter(|s| s.keyspace == KEYSPACE_ID)
-            .map(|s| {
-                let sh = kvengine.get_shard(s.id);
-                let pending = sh.as_ref().map(|sh| sh.has_pending_manual_major_compaction());
-                let ready = sh.as_ref().map(|sh| sh.ready_to_compact());
-                let init_flushed = sh.as_ref().map(|sh| sh.get_initial_flushed());
-                let unconv_l0s = sh.as_ref().map(|sh| sh.has_unconverted_l0s());
-                format!(
-                    "shard(id={} active={} compacting={} flushed={} l0={} score={:.2} wcf_levels={:?} pending_manual={:?} ready={:?} init_flushed={:?} unconv_l0s={:?})",
-                    s.id,
-                    s.active,
-                    s.compacting,
-                    s.flushed,
-                    s.l0_table_count,
-                    s.compaction_score,
-                    s.cfs[WRITE_CF].levels.iter().map(|l| l.num_tables).collect::<Vec<_>>(),
-                    pending,
-                    ready,
-                    init_flushed,
-                    unconv_l0s,
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
-    };
-    let wait_start = Instant::now();
-    let mut last_log = Instant::now();
-    while !l1_present() {
-        let elapsed = wait_start.elapsed();
-        if elapsed >= Duration::from_secs(120) {
-            eprintln!(
-                "DIAG L1_TIMEOUT after {}s stats=[{}]",
-                elapsed.as_secs(),
-                dump()
-            );
-            panic!("no L1+ table for the keyspace after major compaction");
+    for _ in 0..20 {
+        request_major_compaction(dfs.get_runtime(), pd_client.as_ref(), KEYSPACE_ID);
+        sleep(Duration::from_millis(500));
+        if l1_present() {
+            break;
         }
-        if last_log.elapsed() >= Duration::from_secs(5) {
-            eprintln!("DIAG L1_WAIT {}s stats=[{}]", elapsed.as_secs(), dump());
-            last_log = Instant::now();
-        }
-        sleep(Duration::from_millis(200));
     }
-    eprintln!(
-        "DIAG L1_OK after {}ms stats=[{}]",
-        wait_start.elapsed().as_millis(),
-        dump()
+    assert!(
+        l1_present(),
+        "no WRITE_CF L1+ table after repeated major compaction"
     );
 
     let dag = build_dag(
@@ -191,18 +144,4 @@ fn test_remote_cop_prefetch_failure_returns_error_detail() {
         "expected the injected error detail, got {:?}",
         resp
     );
-}
-
-// [DIAG] Run the flake-prone scenario many times in one CI job so a single run
-// gives many independent attempts and timing samples. The helper prints each
-// attempt's L1 wait (DIAG L1_OK / L1_WAIT) and, on a stall, dumps shard state
-// and panics at 120s. Remove with the DIAG logging once the root cause is
-// found.
-#[test]
-fn test_remote_cop_prefetch_diag_stress() {
-    let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(other)");
-    for i in 0..40 {
-        eprintln!("DIAG STRESS iter={}", i);
-        let _ = remote_cop_request_with_prefetch_failure();
-    }
 }
