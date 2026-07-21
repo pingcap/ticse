@@ -8,13 +8,17 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use kvproto::{metapb::Region, raft_serverpb::RegionLocalState};
+use native_br::common::{ReplayWalLogsContext, replay_wal_logs_from_backup};
 use protobuf::Message;
 use raft_proto::eraftpb::{Entry, EntryType};
 use rand::RngCore;
 use rfengine::{MAX_EPOCH_BACKWARD, WriteBatch, region_state_key};
+use rfenginepb::ClusterBackupMeta;
 use test_cloud_server::{must_wait, oss::prepare_dfs};
+use test_pd_client::TestPdClient;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 #[test]
@@ -177,6 +181,159 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     oss.shutdown();
 }
 
+#[test]
+fn test_slow_backup_restores_from_dfs_without_source_wal() {
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_slow_backup_restore");
+
+    let mut rf_cfg = rfengine::RfEngineConfig::default();
+    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
+    rf_cfg.target_file_size = ReadableSize::kb(512);
+    rf_cfg.lightweight_backup = false;
+    rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
+    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
+    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+
+    let source_dir = temp_dir.path().join("raftdb");
+    let dfs = new_dfs_from_config(dfs_conf);
+    let raft = open_engine(&source_dir, &rf_cfg, dfs.clone());
+    init_raft_data(&raft);
+    let mut entry_index = 1;
+    append_logs(&raft, &mut entry_index, 64 * 1024, 1);
+
+    let backup = request_backup(&raft, true).unwrap();
+    let expected_region_state = raft.get_state(1, &region_state_key(1)).unwrap();
+    let expected_entry = raft.get_raft_entry(1, entry_index - 1).unwrap();
+    assert!(!raft.is_lightweight_backup_enabled());
+    assert!(!raft.is_dfs_worker_healthy());
+    raft.stop_worker(true);
+    drop(raft);
+    fs::remove_dir_all(&source_dir).unwrap();
+    fs::remove_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+
+    let restored_dir = temp_dir.path().join("restored-raftdb");
+    let snap_epoch = rfengine::lightweight_restore(
+        backup.store_id,
+        None,
+        &restored_dir,
+        0,
+        Bytes::new(),
+        Bytes::new(),
+        rf_cfg.epoch_rotate_len,
+    )
+    .unwrap();
+    let mut restore_cfg = rf_cfg.clone();
+    restore_cfg.wal_sync_dir.clear();
+    restore_cfg.disable_compaction = true;
+    let restored = rfengine::RfEngine::open(&restored_dir, &restore_cfg, None, None).unwrap();
+    restored.set_engine_id(backup.store_id);
+
+    let mut cluster_backup = ClusterBackupMeta::default();
+    cluster_backup.mut_stores().push(backup.clone());
+    let replay_ctx = ReplayWalLogsContext {
+        pd_client: Arc::new(TestPdClient::new(1, false)),
+        dfs,
+        store_id: backup.store_id,
+        cluster_backup: &cluster_backup,
+        rf_engine: &restored,
+        complete_wal_chunks: true,
+        full_restore: false,
+        fetch_wal_timeout: Duration::from_secs(1),
+        cache_dir: None,
+        wal_chunks_cache: None,
+        from_archive: false,
+    };
+    replay_wal_logs_from_backup("slow_backup_dfs_only", &replay_ctx, snap_epoch).unwrap();
+    assert_eq!(
+        restored.get_state(1, &region_state_key(1)).unwrap(),
+        expected_region_state
+    );
+    assert_eq!(
+        restored
+            .get_raft_entry(1, expected_entry.get_index())
+            .unwrap(),
+        expected_entry
+    );
+
+    oss.shutdown();
+}
+
+#[test]
+fn test_slow_backups_queue_while_recovery_snapshot_is_in_flight() {
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_slow_backup_snapshot");
+
+    let mut rf_cfg = rfengine::RfEngineConfig::default();
+    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
+    rf_cfg.target_file_size = ReadableSize::kb(128);
+    rf_cfg.lightweight_backup = false;
+    rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
+    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
+    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+
+    let dir = temp_dir.path().join("raftdb");
+    let dfs = new_dfs_from_config(dfs_conf);
+    let raft = open_engine(&dir, &rf_cfg, dfs.clone());
+    init_raft_data(&raft);
+
+    // With no remote snapshot and this epoch gap, temporary Enable must recover
+    // through a snapshot before it can complete Backup A.
+    let mut entry_index = 1;
+    let entry_size = 64 * 1024;
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, MAX_EPOCH_BACKWARD + 2);
+    let required_a = raft.get_epoch_offset();
+    oss.set_put_delay("snapshots", Duration::from_secs(1));
+
+    let backup_a = start_backup(&raft, true);
+    let backup_b = start_backup(&raft, true);
+    must_wait(
+        || raft.is_lightweight_backup_enabled(),
+        5,
+        || "wait for temporary slow-backup enable".to_string(),
+    );
+
+    // B is already queued, but its boundary is captured only after A finishes.
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, required_a.0 + 3);
+    let required_b = raft.get_epoch_offset();
+    assert!(required_b > required_a);
+    assert!(matches!(
+        backup_a.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(matches!(
+        backup_b.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let backup_a = recv_backup(backup_a, "Backup A").unwrap();
+    let backup_b = recv_backup(backup_b, "Backup B").unwrap();
+    assert_eq!((backup_a.epoch, backup_a.offset), required_a);
+    assert_eq!((backup_b.epoch, backup_b.offset), required_b);
+    assert!(!raft.is_lightweight_backup_enabled());
+    assert!(!raft.is_dfs_worker_healthy());
+
+    let snapshot_objects = list_rfengine_objects(dfs.as_ref())
+        .into_iter()
+        .filter(|key| key.contains("/snapshots/"))
+        .collect::<Vec<_>>();
+    assert_eq!(snapshot_objects.len(), 2, "{snapshot_objects:?}");
+    let snapshot_rlog = snapshot_objects
+        .iter()
+        .find(|key| key.ends_with(".rlog"))
+        .unwrap();
+    let snapshot_epoch =
+        rfengine::parse_delayed_to_epoch_from_snapshot_key(Some(snapshot_rlog)).unwrap();
+    let snapshot_meta = rfengine::snapshot_store_meta_key(raft.get_engine_id(), snapshot_epoch);
+    assert!(
+        snapshot_objects
+            .iter()
+            .any(|key| key.ends_with(&snapshot_meta)),
+        "{:?}",
+        snapshot_objects
+    );
+
+    raft.stop_worker(false);
+    oss.shutdown();
+}
+
 fn init_raft_data(raft: &rfengine::RfEngine) {
     let mut wb = WriteBatch::new();
     let key = region_state_key(1);
@@ -229,6 +386,13 @@ fn request_backup(
     raft: &rfengine::RfEngine,
     accept_slowness: bool,
 ) -> rfengine::Result<rfenginepb::StoreBackupMeta> {
+    recv_backup(start_backup(raft, accept_slowness), "lightweight backup")
+}
+
+fn start_backup(
+    raft: &rfengine::RfEngine,
+    accept_slowness: bool,
+) -> mpsc::Receiver<rfengine::Result<rfenginepb::StoreBackupMeta>> {
     let (tx, rx) = mpsc::channel();
     let task = rfengine::BackupTask::new(
         Box::new(move |res| {
@@ -241,8 +405,15 @@ fn request_backup(
         },
     );
     raft.backup(task);
+    rx
+}
+
+fn recv_backup(
+    rx: mpsc::Receiver<rfengine::Result<rfenginepb::StoreBackupMeta>>,
+    label: &str,
+) -> rfengine::Result<rfenginepb::StoreBackupMeta> {
     rx.recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|err| panic!("wait lightweight backup result failed: {:?}", err))
+        .unwrap_or_else(|err| panic!("wait {} result failed: {:?}", label, err))
 }
 
 fn list_rfengine_objects(dfs: &dyn Dfs) -> Vec<String> {
