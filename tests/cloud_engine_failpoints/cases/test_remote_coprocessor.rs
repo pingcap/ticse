@@ -1,6 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 use api_version::ApiV2;
 use kvengine::WRITE_CF;
@@ -76,19 +80,62 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     let dfs = cluster.get_dfs().unwrap();
     let pd_client = cluster.get_pd_client();
     request_major_compaction(dfs.get_runtime(), pd_client.as_ref(), KEYSPACE_ID);
-    // Major compaction produces the L1+ IA SST that makes the worker snapshot
-    // async, so the prefetch failpoint fires. The compaction always triggers but
-    // its execution can lag badly under CI load; must_wait returns as soon as
-    // L1+ appears (~2s), so the large cap only adds headroom for the stuck case.
-    must_wait(
-        || {
-            kvengine.get_all_shard_stats().iter().any(|stats| {
-                stats.keyspace == KEYSPACE_ID
-                    && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+    // [DIAG] Wait for the L1+ IA SST (needed so the worker snapshot is async and
+    // the prefetch failpoint fires). Dump full shard state periodically and on
+    // timeout to pin whether the major compaction is missing / stuck mid-run /
+    // stats-invisible when it flakes under CI load.
+    let l1_present = || {
+        kvengine.get_all_shard_stats().iter().any(|stats| {
+            stats.keyspace == KEYSPACE_ID
+                && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+        })
+    };
+    let dump = || {
+        kvengine
+            .get_all_shard_stats()
+            .iter()
+            .filter(|s| s.keyspace == KEYSPACE_ID)
+            .map(|s| {
+                let pending = kvengine
+                    .get_shard(s.id)
+                    .map(|sh| sh.has_pending_manual_major_compaction());
+                format!(
+                    "shard(id={} active={} compacting={} flushed={} l0={} score={:.2} wcf_levels={:?} pending_manual={:?})",
+                    s.id,
+                    s.active,
+                    s.compacting,
+                    s.flushed,
+                    s.l0_table_count,
+                    s.compaction_score,
+                    s.cfs[WRITE_CF].levels.iter().map(|l| l.num_tables).collect::<Vec<_>>(),
+                    pending,
+                )
             })
-        },
-        120,
-        || "no L1+ table for the keyspace after major compaction".to_string(),
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let wait_start = Instant::now();
+    let mut last_log = Instant::now();
+    while !l1_present() {
+        let elapsed = wait_start.elapsed();
+        if elapsed >= Duration::from_secs(120) {
+            eprintln!(
+                "DIAG L1_TIMEOUT after {}s stats=[{}]",
+                elapsed.as_secs(),
+                dump()
+            );
+            panic!("no L1+ table for the keyspace after major compaction");
+        }
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            eprintln!("DIAG L1_WAIT {}s stats=[{}]", elapsed.as_secs(), dump());
+            last_log = Instant::now();
+        }
+        sleep(Duration::from_millis(200));
+    }
+    eprintln!(
+        "DIAG L1_OK after {}ms stats=[{}]",
+        wait_start.elapsed().as_millis(),
+        dump()
     );
 
     let dag = build_dag(

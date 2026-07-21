@@ -1334,7 +1334,13 @@ impl EngineCore {
 
     fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+        let ready = shard.ready_to_compact();
+        let has_priority = shard.get_compaction_priority().is_some();
+        if shard.has_pending_manual_major_compaction() {
+            info!("DIAG try_trigger_compact (manual pending)";
+                "shard" => ?shard.id_ver(), "ready" => ready, "has_priority" => has_priority);
+        }
+        if ready && has_priority {
             self.trigger_compact(shard.id_ver());
         }
     }

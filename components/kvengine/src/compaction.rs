@@ -1253,6 +1253,7 @@ impl Engine {
             return None;
         }
         store_bool(&shard.compacting, true);
+        info!("DIAG compact start {}", tag; "priority" => ?shard.get_compaction_priority());
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
@@ -2733,6 +2734,7 @@ impl Engine {
         shard: &Shard,
         is_manual: bool,
     ) -> Option<Result<pb::ChangeSet>> {
+        info!("DIAG trigger_major_compaction enter {}", shard.tag(); "is_manual" => is_manual);
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
             return Some(Err(CompactionNotRetryable(format!(
                 "trigger_major_compaction: compaction_request_version must >= {}",
@@ -2769,6 +2771,8 @@ impl Engine {
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
+        info!("DIAG trigger_major_compaction sizes {}", shard.tag();
+            "total_size" => total_size, "num_ln_files" => num_ln_files);
 
         let no_skip = (|| {
             fail_point!("trigger_major_compaction_no_skip_on_empty", |_| true);
@@ -2826,7 +2830,9 @@ impl Engine {
         // execution. This allows ingest to complete before compaction starts,
         // creating a race condition for testing.
         fail_point!("major_compaction_after_input_determined");
-        Some(self.comp_client.compact(req).await)
+        let cs = self.comp_client.compact(req).await;
+        info!("DIAG major compact done {}", shard.tag(); "ok" => cs.is_ok());
+        Some(cs)
     }
 
     pub(crate) async fn trigger_remove_columnar_compaction(
