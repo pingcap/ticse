@@ -9,6 +9,65 @@ use crate::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
 
+/// Appends the canonical per-key BatchGet results and one statistics entry per
+/// key while preserving request order.
+#[maybe_async::both]
+pub(crate) async fn append_batch_get_results<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    results: &mut Vec<Result<Option<Value>>>,
+) {
+    for key in keys {
+        let mut key_statistics = Statistics::default();
+        results.push(store.get(key, &mut key_statistics).await);
+        statistics.push(key_statistics);
+    }
+}
+
+/// Runs the canonical BatchGet loop without async fairness checkpoints.
+pub(crate) fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    _checkpoint_keys: usize,
+) -> Result<Vec<Result<Option<Value>>>> {
+    let mut results = Vec::with_capacity(keys.len());
+    append_batch_get_results(store, keys, statistics, &mut results);
+    Ok(results)
+}
+
+/// Runs the canonical BatchGet loop in chunks and yields between chunks when
+/// the current fair-CPU permit is exhausted.
+pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
+    store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<Option<Value>>>> {
+    let checkpoint_keys = if checkpoint_keys == 0 {
+        keys.len().max(1)
+    } else {
+        checkpoint_keys
+    };
+    let mut results = Vec::with_capacity(keys.len());
+    let is_sync = store.is_sync();
+    for key_chunk in keys.chunks(checkpoint_keys) {
+        if is_sync {
+            append_batch_get_results(store, key_chunk, statistics, &mut results);
+        } else {
+            append_batch_get_results_async(store, key_chunk, statistics, &mut results).await;
+        }
+
+        // The dispatch guard charges the final chunk when the task finishes,
+        // so only yield at checkpoints where more keys remain.
+        if results.len() < keys.len() {
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+        }
+    }
+    Ok(results)
+}
+
 /// Byte counter used by NextGen `paging_size_bytes`.
 ///
 /// Classic TiKV counts only returned entries. CloudStore also reports
@@ -51,6 +110,7 @@ pub trait Store: Send {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
+        checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>>;
 
     /// Retrieve a scanner over the bounds.
@@ -434,6 +494,7 @@ impl Store for FixtureStore {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
+        _checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Vec<u8>>>>> {
         Ok(keys
             .iter()
@@ -935,7 +996,7 @@ mod benches {
         b.iter(|| {
             let store = test::black_box(&store);
             let mut statistics = Vec::default();
-            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics);
+            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics, None);
             test::black_box(value.unwrap());
         })
     }

@@ -37,6 +37,7 @@ use crate::{
     },
     limiter::RegionLimiter,
     metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
+    prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
@@ -452,6 +453,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -465,8 +469,10 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
+        let mut shard_prepare_type = FilePrepareType::default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            shard_prepare_type = FilePrepareType::from_snapshot(snap);
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
@@ -480,21 +486,31 @@ impl Shard {
         } else {
             EncryptionState::Disabled
         };
+        // Non-IA regions may still use IA prepare when worker IA is enabled,
+        // but only snapshots from IA/Auto-IA regions consume IA remote-read throttle.
+        let charge_ia_remote_read = shard_prepare_type.not_local();
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
-                let file = if fm.can_use_ia() {
+                let file = if fm.can_use_ia() && charge_ia_remote_read {
                     ctx.meta_file_cache.get(id)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
-                    ia_mgr.is_segment_cached(ident).then_some(
-                        ia_mgr
-                            .get_segment_handle(ident, fm.file_type, Some(ctx.dfs.deref()))
-                            .await?
-                            .into_inner(),
-                    )
+                    if ia_mgr.is_segment_cached(ident) {
+                        let handle = ia_mgr
+                            .get_segment_handle(
+                                ident,
+                                fm.file_type,
+                                Some(ctx.dfs.deref()),
+                                charge_ia_remote_read,
+                            )
+                            .await?;
+                        Some(handle.into_inner())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -555,6 +571,7 @@ impl Shard {
                     meta_file_cache,
                     strict_file_memory_quota,
                     strict_file_memory_quota_wait_timeout,
+                    charge_ia_remote_read,
                 )
                 .await;
                 if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
@@ -674,6 +691,7 @@ impl Shard {
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
+        charge_ia_remote_read: bool,
     ) -> Result<Arc<dyn table::file::File>> {
         fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
             Err(Error::MemoryLimitExceeded(0))
@@ -704,29 +722,57 @@ impl Shard {
             }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
-                    let file = meta_file_cache
-                        .get_or_insert_async(&id, async move {
-                            let data_dir = get_local_dir(data_dirs, id);
-                            let data = IaFile::prepare_table_meta(
-                                id,
-                                fm.file_type,
-                                fm.table_meta_off as u64,
-                                data_dir.as_path(),
-                                opts,
-                                ia_mgr,
-                                Some(fs),
-                            )
+                    if charge_ia_remote_read {
+                        let file = meta_file_cache
+                            .get_or_insert_async(&id, async move {
+                                let data_dir = get_local_dir(data_dirs, id);
+                                let data = IaFile::prepare_table_meta(
+                                    id,
+                                    fm.file_type,
+                                    fm.table_meta_off as u64,
+                                    data_dir.as_path(),
+                                    opts,
+                                    ia_mgr,
+                                    Some(fs),
+                                )
+                                .await?;
+                                Self::prepare_ia_file_with_meta_data(
+                                    id,
+                                    fm,
+                                    data,
+                                    ia_mgr,
+                                    charge_ia_remote_read,
+                                )
+                            })
                             .await?;
-                            Self::prepare_ia_file_with_meta_data(id, fm, data, ia_mgr)
-                        })
+                        Ok(file)
+                    } else {
+                        let data_dir = get_local_dir(data_dirs, id);
+                        let data = IaFile::prepare_table_meta(
+                            id,
+                            fm.file_type,
+                            fm.table_meta_off as u64,
+                            data_dir.as_path(),
+                            opts,
+                            ia_mgr,
+                            Some(fs),
+                        )
                         .await?;
-                    Ok(file)
+                        Self::prepare_ia_file_with_meta_data(
+                            id,
+                            fm,
+                            data,
+                            ia_mgr,
+                            charge_ia_remote_read,
+                        )
+                    }
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
-                    ia_mgr
-                        .get_segment_handle(ident, fm.file_type, Some(fs))
-                        .await
+                    let handle = ia_mgr
+                        .get_segment_handle(ident, fm.file_type, Some(fs), charge_ia_remote_read)
+                        .await;
+                    handle
                         .map(|handle| handle.into_inner())
                         .map_err(|err| err.into())
                 } else {
@@ -741,10 +787,17 @@ impl Shard {
         fm: &FileMeta,
         data: Bytes,
         ia_mgr: &IaManager,
+        charge_ia_remote_read: bool,
     ) -> Result<Arc<dyn table::file::File>> {
         debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
         let table_meta_file = Arc::new(InMemFile::new(id, data));
-        let file = IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?;
+        let file = IaFile::open(
+            id,
+            fm,
+            table_meta_file,
+            ia_mgr.clone(),
+            charge_ia_remote_read,
+        )?;
         Ok(Arc::new(file))
     }
 
@@ -1465,6 +1518,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
@@ -2805,12 +2863,11 @@ impl Shard {
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
-        let encryption_key = key_state.resolve_ready_key().map_err(|err| {
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,
-                self.tag(),
-                err
+                self.tag()
             ))
         })?;
         if matches!(key_state, EncryptionState::Pending { .. }) {

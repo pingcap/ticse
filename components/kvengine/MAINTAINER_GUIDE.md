@@ -359,6 +359,9 @@ Invariant:
 - Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
+- CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
+  encryption key. If the key is unavailable, the flush worker delays retry
+  instead of failing before the task reaches the retry queue.
 
 Why:
 
@@ -420,6 +423,8 @@ Why:
 ### 8.6 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Remote ChangeSet snapshots carry storage-class properties so worker-side
+  preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
@@ -641,6 +646,9 @@ Why:
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
 - Flush emits a ChangeSet with L0Create entries and properties.
+- For CMEK/keyspace-aware shards, builders may run only after the task resolves
+  to a Ready key or Disabled state. Pending state must not be treated as
+  Disabled, because that would write plaintext files for encrypted shards.
 
 Property handling during flush:
 
