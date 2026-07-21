@@ -787,6 +787,7 @@ mod tests {
         EncryptionState::Pending {
             keyspace_id: 1,
             data_key_id: 1,
+            encryption_meta: Arc::new(pb::EncryptionMeta::default()),
             key_manager: Arc::new(EncryptionKeyManager::new()),
         }
     }

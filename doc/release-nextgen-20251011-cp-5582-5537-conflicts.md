@@ -18,3 +18,16 @@ Resolution notes:
 - `components/native_br/src/lock.rs`: kept 20251011 `ShardResolvedLocks` accounting and ported `try_new_snap_access()` usage.
 - `components/security/src/lib.rs` and master-key call sites: changed `SecurityConfig::new_master_key()` to return `Result`; tests unwrap explicitly, startup paths fail with `expect`, and `replication_worker`/`native_br` propagate the error through their existing error types.
 - `components/check_table/src/check_table.rs` and `components/kvengine/MAINTAINER_GUIDE.md`: these paths do not exist on `release-nextgen-20251011`; kept the target branch deletion. The active check-table code is under `cmd/cse-ctl/src/check_table.rs` and was updated there.
+
+## PR #5582
+
+Source commit: `47880137c5a49a2027fe8c95b24d1049f005d81a`
+
+Resolution notes:
+
+- `components/cloud_encryption/src/lib.rs`: ported `EncryptionState::Pending` so it retains the `Arc<EncryptionMeta>` that created the pending key state. Pending keys now resolve against that retained metadata, which keeps historical shard/peer state usable after restore replaces the manager's preferred cached metadata.
+- `components/cloud_encryption/src/lib.rs`: kept the #5582 cache rule that only writes resolved data keys into `data_key_cache` when the resolved metadata is still the manager's current metadata, and clears cached data keys when restore/master-key replacement changes the cached metadata.
+- `components/cloud_encryption/src/lib.rs`: adapted the new restore/cache tests to 20251011 key APIs. This branch does not have `generate_encryption_key_v2()` or fallible `get_key_id()`, so the tests use `generate_encryption_key()` and direct `get_key_id()` while preserving the same-key-id/different-plaintext restore scenario.
+- `components/kvengine/src/shard.rs`: kept the fast-path read lock from #5537 and updated the pending-state identity check to include `Arc::ptr_eq` on the retained metadata, so a resolved key only promotes the exact pending state it came from.
+- `components/kvengine/src/flush.rs`: updated the local pending-state test helper to provide placeholder encryption metadata required by the new `Pending` shape.
+- `components/rfstore/src/store/tests/test_peer_fsm.rs`: accepted the #5582 peer FSM regression test that verifies a pending encryption state can still parse raft entries after restore metadata replacement.
