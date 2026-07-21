@@ -1,7 +1,13 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryFrom, sync::Arc};
+use std::{
+    convert::TryFrom,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
@@ -55,6 +61,23 @@ pub const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.25;
 
 lazy_static! {
     static ref SPLIT_CONFIG: Mutex<Option<Arc<VersionTrack<SplitConfig>>>> = Mutex::new(None);
+}
+
+static LOAD_BASED_SPLIT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether read producers should defer query accounting for load-based
+/// split.
+#[inline]
+pub fn is_load_based_split_enabled() -> bool {
+    LOAD_BASED_SPLIT_ENABLED.load(Ordering::Relaxed)
+}
+
+fn publish_split_config(split_config: &Arc<VersionTrack<SplitConfig>>) {
+    *SPLIT_CONFIG.lock() = Some(split_config.clone());
+    LOAD_BASED_SPLIT_ENABLED.store(
+        split_config.value().enable_load_based_split,
+        Ordering::Relaxed,
+    );
 }
 
 pub fn get_sample_num() -> usize {
@@ -181,7 +204,7 @@ pub struct SplitConfigManager(pub Arc<VersionTrack<SplitConfig>>);
 
 impl SplitConfigManager {
     pub fn new(split_config: Arc<VersionTrack<SplitConfig>>) -> Self {
-        *SPLIT_CONFIG.lock() = Some(split_config.clone());
+        publish_split_config(&split_config);
         Self(split_config)
     }
 }
@@ -189,7 +212,7 @@ impl SplitConfigManager {
 impl Default for SplitConfigManager {
     fn default() -> Self {
         let split_config = Arc::new(VersionTrack::new(SplitConfig::default()));
-        *SPLIT_CONFIG.lock() = Some(split_config.clone());
+        publish_split_config(&split_config);
         Self(split_config)
     }
 }
@@ -204,6 +227,7 @@ impl ConfigManager for SplitConfigManager {
             self.0
                 .update(move |cfg: &mut SplitConfig| cfg.update(change))?;
         }
+        LOAD_BASED_SPLIT_ENABLED.store(self.0.value().enable_load_based_split, Ordering::Relaxed);
         info!(
             "load base split config changed";
             "change" => ?change,
@@ -231,17 +255,17 @@ mod tests {
         SplitConfig, SplitConfigManager,
         worker::split_config::{
             DEFAULT_SAMPLE_NUM, MAX_RECORDED_SAMPLES_PER_REGION, MAX_SAMPLE_NUM, get_sample_num,
+            is_load_based_split_enabled,
         },
     };
 
     #[test]
     fn test_static_var_after_config_change() {
-        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
-
         let mut split_config = SplitConfig::default();
         split_config.sample_num = 30;
         let mut cfg_manager = SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
 
+        assert!(!is_load_based_split_enabled());
         assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
 
         let mut config_change = ConfigChange::new();
@@ -256,7 +280,17 @@ mod tests {
             ConfigValue::Bool(true),
         );
         cfg_manager.dispatch(config_change).unwrap();
+        assert!(is_load_based_split_enabled());
         assert_eq!(get_sample_num(), 50);
+
+        let mut config_change = ConfigChange::new();
+        config_change.insert(
+            String::from("enable_load_based_split"),
+            ConfigValue::Bool(false),
+        );
+        cfg_manager.dispatch(config_change).unwrap();
+        assert!(!is_load_based_split_enabled());
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
     }
 
     #[test]

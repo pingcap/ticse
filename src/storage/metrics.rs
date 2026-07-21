@@ -192,7 +192,6 @@ pub fn tls_collect_read_flow(
     });
 }
 
-#[cfg(test)]
 pub fn tls_collect_query(
     region_id: u64,
     peer: &metapb::Peer,

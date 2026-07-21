@@ -1044,9 +1044,13 @@ Flow stats reporting.
 - Synchronous point gets collect query and flow data on the same execution TLS
   and report directly through `FlowStatsReporter`; they must not be merged into
   a read-pool TLS observation with a different reporting window.
-- Cloud reads report query samples immediately after their final async read,
-  next to flow accounting and without another yield, so both parts enter the
-  same read-pool TLS window.
+- When load-based split is enabled, cloud reads defer query samples until their
+  final async read, next to flow accounting and without another yield, so both
+  parts enter the same read-pool TLS window. When it is disabled, producers use
+  the original direct accounting path and do not construct the deferred guard.
+- The producer enable check is a lock-free projection published by
+  `SplitConfigManager`; read requests capture it once and never lock the split
+  config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and
