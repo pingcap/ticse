@@ -1463,6 +1463,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
