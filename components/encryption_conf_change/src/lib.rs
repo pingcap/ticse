@@ -513,6 +513,27 @@ impl EncryptionConfChangeManager {
         keyspace_id: u32,
         region_id: u64,
     ) -> Result<u64, EncryptionConfChangeError> {
+        Ok(self
+            .request_get_region_encryption_meta(
+                security_mgr,
+                http_client,
+                store_status_addr,
+                keyspace_id,
+                region_id,
+            )
+            .await?
+            .get_current()
+            .get_file_id())
+    }
+
+    async fn request_get_region_encryption_meta(
+        &self,
+        security_mgr: &SecurityManager,
+        http_client: &HttpClient,
+        store_status_addr: &str,
+        keyspace_id: u32,
+        region_id: u64,
+    ) -> Result<EncryptionMeta, EncryptionConfChangeError> {
         let uri = build_uri(
             security_mgr,
             store_status_addr,
@@ -559,7 +580,28 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        Ok(meta.get_current().get_file_id())
+        Ok(meta)
+    }
+
+    /// Loads the current encryption metadata from the first region of a
+    /// keyspace. This also covers keyspaces created with CMEK whose initial
+    /// metadata file ID has not been backfilled to PD yet.
+    pub async fn load_current_encryption_meta_from_first_region(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<EncryptionMeta, EncryptionConfChangeError> {
+        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
+        let first_region = self
+            .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
+            .await?;
+        self.request_get_region_encryption_meta(
+            security_mgr.as_ref(),
+            &http_client,
+            &first_region.store_status_addr,
+            keyspace_id,
+            first_region.region_id,
+        )
+        .await
     }
 
     async fn apply_gen_meta_to_pd(

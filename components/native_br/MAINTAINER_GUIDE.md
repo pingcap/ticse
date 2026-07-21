@@ -334,16 +334,19 @@ catastrophic misrouting of data.
 For metadata-based CMEK, cross-keyspace restore republishes the source
 encryption meta under a new file ID allocated by the target PD before sending
 snapshots. The keyspace lineage and key material are unchanged; only the meta
-file ID advances beyond the source meta. Before publishing, restore checks the
-target PD state. A target with CMEK disabled or with only its initial CMEK meta
-is accepted; a rotated target, a pending transition, or an unencrypted source
-with a CMEK-enabled target is rejected. Restore owns an empty target and
-excludes reads, writes, and key rotation, so the target's initial meta ID is
-smaller than the newly allocated ID. After snapshots are retained, only the
-target CMEK config is synchronized; BR does not modify PD's rotation state.
-This avoids an ordering conflict when an empty target was created with CMEK
-already enabled while preserving compatibility with existing TiKV restore
-detection.
+file ID advances beyond both the source and target meta. Before publishing,
+restore checks the target PD state and, when CMEK is enabled, loads the first
+target region's current meta. A target with CMEK disabled or with one initial
+same-keyspace key and no history is accepted. A rotated, pending, or previously
+restored target is rejected, as is an unencrypted source with an encrypted
+target. BR also rejects source and target metas with overlapping data-key IDs
+to avoid stale-key cache collisions in existing TiKV versions. Restore owns an
+empty target and excludes reads, writes, and key rotation, so the target's
+initial meta ID is smaller than the newly allocated ID. After snapshots are
+retained, only the target CMEK config is synchronized; BR does not modify PD's
+rotation state. This avoids an ordering conflict when an empty target was
+created with CMEK already enabled while preserving compatibility with existing
+TiKV restore detection.
 
 ### BackupCluster: shared state and invariants
 

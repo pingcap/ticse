@@ -130,6 +130,8 @@ pub enum Error {
     Incompatible(String),
     #[error("Reject replay restore")]
     RejectReplayRestore,
+    #[error("Reject restore due to encryption state: {0}")]
+    RejectRestoreEncryptionState(String),
 }
 
 #[derive(Debug, thiserror::Error)]
