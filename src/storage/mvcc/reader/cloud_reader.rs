@@ -10,7 +10,7 @@ use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
-    config::{ExtraCfScanMode, current_extra_cf_scan_mode},
+    config::ExtraCfScanMode,
     kv::Error as KvError,
     mvcc::{
         ErrorInner, Result, TxnCommitRecord,
@@ -67,7 +67,7 @@ pub struct CloudReader {
 
 impl CloudReader {
     pub fn new(snapshot: kvengine::SnapAccess, fill_cache: bool) -> Self {
-        Self::new_with_scan_mode(snapshot, fill_cache, current_extra_cf_scan_mode())
+        Self::new_with_scan_mode(snapshot, fill_cache, ExtraCfScanMode::default())
     }
 
     pub fn new_with_scan_mode(
@@ -304,7 +304,9 @@ impl CloudReader {
     /// order. The two-step strategy performs the exact self-rollback lookup
     /// before scanning for newer conflicts.
     ///
-    /// Uses a heuristic to choose between two strategies:
+    /// `Legacy` restores the pre-pruning conflict-selection behavior by always
+    /// using one ordered full-source scan. `Pruned` and `Both` use a heuristic
+    /// to choose between two strategies:
     /// - **Unified scan** (when `max_allowed_write` is close to `start_ts`):
     ///   single scan with conservative pruning, detecting self-rollback inline.
     ///   Saves one point GET in the common no-conflict path.
@@ -333,6 +335,10 @@ impl CloudReader {
         start_ts: TimeStamp,
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
+        if self.extra_cf_scan_mode == ExtraCfScanMode::Legacy {
+            return self.find_extra_cf_conflict_unified(raw_key, start_ts, max_allowed_write);
+        }
+
         let physical_gap = max_allowed_write
             .physical()
             .saturating_sub(start_ts.physical());

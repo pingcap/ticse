@@ -19,7 +19,7 @@ use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::storage::{
     TxnScheduler,
-    config::{BlockCacheConfig, ExtraCfScanMode, set_current_extra_cf_scan_mode},
+    config::{BlockCacheConfig, ExtraCfScanMode},
     lock_manager::LockManager,
 };
 
@@ -134,7 +134,7 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
         }
         if let Some(v) = change.remove("extra_cf_scan_mode") {
             let mode: ExtraCfScanMode = String::from(v).try_into()?;
-            set_current_extra_cf_scan_mode(mode);
+            self.scheduler.lock().unwrap().set_extra_cf_scan_mode(mode);
         }
 
         Ok(())
@@ -148,30 +148,34 @@ mod tests {
         config::{ConfigController, Module, TikvConfig},
         storage::{
             TestEngineBuilder, TestStorageBuilderApiV1,
-            config::{
-                Config, ExtraCfScanMode, current_extra_cf_scan_mode, set_current_extra_cf_scan_mode,
-            },
+            config::{Config, ExtraCfScanMode},
             lock_manager::MockLockManager,
         },
     };
 
     #[test]
-    fn test_dispatch_updates_extra_cf_scan_mode_runtime() {
+    fn test_dispatch_updates_only_its_scheduler_extra_cf_scan_mode() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .config(Config::default())
             .build()
             .unwrap();
+        let scheduler = storage.get_scheduler();
+        let other_storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(Config::default())
+            .build()
+            .unwrap();
+        let other_scheduler = other_storage.get_scheduler();
         let mut mgr = StorageConfigManager::new(
             storage.get_engine(),
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
-            storage.get_scheduler(),
+            scheduler.clone(),
             storage.get_batch_get_fairness_checkpoint_keys(),
             false,
         );
 
-        set_current_extra_cf_scan_mode(ExtraCfScanMode::Legacy);
-        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
 
         let mut change = ConfigChange::default();
         change.insert(
@@ -179,7 +183,8 @@ mod tests {
             ConfigValue::String("pruned".to_owned()),
         );
         mgr.dispatch(change).unwrap();
-        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Pruned);
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Pruned);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
 
         let mut change = ConfigChange::default();
         change.insert(
@@ -187,7 +192,8 @@ mod tests {
             ConfigValue::String("both".to_owned()),
         );
         mgr.dispatch(change).unwrap();
-        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
 
         let mut change = ConfigChange::default();
         change.insert(
@@ -195,7 +201,8 @@ mod tests {
             ConfigValue::String("legacy".to_owned()),
         );
         mgr.dispatch(change).unwrap();
-        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
     }
 
     #[test]

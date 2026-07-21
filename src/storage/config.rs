@@ -2,13 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Storage configuration.
 
-use std::{
-    borrow::ToOwned,
-    cmp::max,
-    convert::TryFrom,
-    error::Error,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
@@ -72,21 +66,22 @@ pub enum ExtraCfScanMode {
     Both = 2,
 }
 
+impl Default for ExtraCfScanMode {
+    fn default() -> Self {
+        if cfg!(any(test, feature = "testexport")) {
+            Self::Both
+        } else {
+            Self::Pruned
+        }
+    }
+}
+
 impl ExtraCfScanMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Legacy => "legacy",
             Self::Pruned => "pruned",
             Self::Both => "both",
-        }
-    }
-
-    fn from_u8(value: u8) -> Self {
-        match value {
-            0 => Self::Legacy,
-            1 => Self::Pruned,
-            2 => Self::Both,
-            _ => panic!("invalid extra cf scan mode runtime value: {}", value),
         }
     }
 
@@ -127,19 +122,6 @@ impl TryFrom<String> for ExtraCfScanMode {
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::try_from(value.as_str())
     }
-}
-
-#[cfg(any(test, feature = "testexport"))]
-static EXTRA_CF_SCAN_MODE_RUNTIME: AtomicU8 = AtomicU8::new(ExtraCfScanMode::Both as u8);
-#[cfg(not(any(test, feature = "testexport")))]
-static EXTRA_CF_SCAN_MODE_RUNTIME: AtomicU8 = AtomicU8::new(ExtraCfScanMode::Pruned as u8);
-
-pub fn current_extra_cf_scan_mode() -> ExtraCfScanMode {
-    ExtraCfScanMode::from_u8(EXTRA_CF_SCAN_MODE_RUNTIME.load(Ordering::Acquire))
-}
-
-pub fn set_current_extra_cf_scan_mode(mode: ExtraCfScanMode) {
-    EXTRA_CF_SCAN_MODE_RUNTIME.store(mode as u8, Ordering::Release);
 }
 
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {

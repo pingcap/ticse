@@ -303,8 +303,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         info!("Storage started.");
 
-        crate::storage::config::set_current_extra_cf_scan_mode(config.extra_cf_scan_mode());
-
         Ok(Storage {
             engine,
             sched,
@@ -2650,6 +2648,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: storage.concurrency_manager.clone(),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),

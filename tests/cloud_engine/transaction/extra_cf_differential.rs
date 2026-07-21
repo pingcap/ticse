@@ -11,10 +11,7 @@ use test_cloud_server::{
     client::{ClusterClient, Error, PrewriteOptions, TxnMutations},
     util::Mutation,
 };
-#[cfg(any(test, feature = "testexport"))]
-use tikv::storage::config::{
-    ExtraCfScanMode, current_extra_cf_scan_mode, set_current_extra_cf_scan_mode,
-};
+use tikv::storage::config::ExtraCfScanMode;
 use tikv_util::config::ReadableDuration;
 use txn_types::TimeStamp;
 
@@ -47,24 +44,6 @@ enum ScenarioOutcome {
 struct ScenarioRecord {
     name: &'static str,
     outcome: ScenarioOutcome,
-}
-
-struct ExtraCfModeGuard {
-    prev_mode: ExtraCfScanMode,
-}
-
-impl ExtraCfModeGuard {
-    fn new(mode: ExtraCfScanMode) -> Self {
-        let prev_mode = current_extra_cf_scan_mode();
-        set_current_extra_cf_scan_mode(mode);
-        Self { prev_mode }
-    }
-}
-
-impl Drop for ExtraCfModeGuard {
-    fn drop(&mut self) {
-        set_current_extra_cf_scan_mode(self.prev_mode);
-    }
 }
 
 #[test]
@@ -110,10 +89,83 @@ fn test_extra_cf_transaction_semantics_match_between_modes() {
     );
 }
 
+#[test]
+fn test_extra_cf_scan_mode_is_isolated_per_storage() {
+    test_util::init_log_for_test();
+
+    // Keep both stores alive so constructing the pruned store would overwrite
+    // the legacy store's mode if the setting were still process-global.
+    let (mut legacy_cluster, mut legacy_client) =
+        new_cluster_with_extra_cf_scan_mode(ExtraCfScanMode::Legacy);
+    let (mut pruned_cluster, mut pruned_client) =
+        new_cluster_with_extra_cf_scan_mode(ExtraCfScanMode::Pruned);
+
+    let legacy_key = i_to_key(9_001);
+    let pruned_key = i_to_key(9_002);
+    prepare_rollback_and_newer_lock(&mut legacy_client, &legacy_key);
+    prepare_rollback_and_newer_lock(&mut pruned_client, &pruned_key);
+
+    // Legacy preserves ordered conflict selection and sees the newer LOCK
+    // before the exact rollback record.
+    let legacy_error = acquire_pessimistic_lock_error(&mut legacy_client, &legacy_key);
+    assert!(legacy_error.has_conflict(), "{:?}", legacy_error);
+    let conflict = legacy_error.get_conflict();
+    assert_eq!(conflict.get_reason(), WriteConflictReason::PessimisticRetry);
+    assert_eq!(conflict.get_conflict_ts(), ts(3_000).into_inner());
+    assert_eq!(conflict.get_conflict_commit_ts(), ts(4_000).into_inner());
+
+    // Pruned mode uses point-GET-first selection beyond the one-second gap and
+    // therefore reports the exact rollback record.
+    let pruned_error = acquire_pessimistic_lock_error(&mut pruned_client, &pruned_key);
+    assert!(
+        pruned_error
+            .get_abort()
+            .contains("PessimisticLockRolledBack"),
+        "{:?}",
+        pruned_error
+    );
+
+    legacy_cluster.stop();
+    pruned_cluster.stop();
+}
+
+fn new_cluster_with_extra_cf_scan_mode(mode: ExtraCfScanMode) -> (ServerCluster, ClusterClient) {
+    let nodes = alloc_node_id_vec(1);
+    let cluster = ServerCluster::new(nodes, |_, cfg| {
+        cfg.storage.check_backup_ts = false;
+        cfg.storage.extra_cf_scan_mode = mode.as_str().to_owned();
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+    (cluster, client)
+}
+
+fn prepare_rollback_and_newer_lock(client: &mut ClusterClient, key: &[u8]) {
+    rollback_lock_record(client, key, ts(10));
+    commit_lock_record(client, key, ts(3_000), ts(4_000));
+}
+
+fn acquire_pessimistic_lock_error(client: &mut ClusterClient, key: &[u8]) -> kvrpcpb::KeyError {
+    let (_, mut errors) = client
+        .kv_pessimistic_lock(
+            Bytes::copy_from_slice(key),
+            vec![Bytes::copy_from_slice(key)],
+            ts(10),
+            20_000,
+            ts(2_000),
+            None,
+        )
+        .unwrap();
+    assert_eq!(errors.len(), 1, "unexpected key errors: {errors:?}");
+    errors.remove(0)
+}
+
 fn run_seeded_scenarios(nodes: &[u16], seed: u64) -> Vec<ScenarioRecord> {
-    let _guard = ExtraCfModeGuard::new(ExtraCfScanMode::Both);
     let mut cluster = ServerCluster::new(nodes.to_vec(), |_, cfg| {
         cfg.storage.check_backup_ts = false;
+        cfg.storage.extra_cf_scan_mode = ExtraCfScanMode::Both.as_str().to_owned();
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();

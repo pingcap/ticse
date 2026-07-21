@@ -407,6 +407,15 @@ Ensures the latest visible version is returned.
   before publishing the updated max timestamp.
 - Key-bound pruning for EXTRA_CF uses the timestamp-free raw key prefix so all
   status records for the same user key remain visible.
+- `storage.extra-cf-scan-mode = "legacy"` restores the pre-pruning conflict
+  check: one ordered scan over all sources, with self-rollback detection inline.
+  `pruned` and the test-only `both` mode use the physical-gap strategy heuristic.
+  When a scan is needed, `both` runs full-source and pruned-source scans with
+  identical conflict parameters and compares their results.
+- The runtime scan mode is owned by each Storage scheduler, captured once per
+  command, and passed explicitly to readers that perform EXTRA_CF conflict
+  checks. It must not use process-global state because tests and embedded users
+  can run multiple Storage instances with different modes concurrently.
 
 Why:
 

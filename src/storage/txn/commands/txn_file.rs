@@ -559,6 +559,7 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
+        extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
@@ -610,7 +611,8 @@ impl TxnFileCommand {
 
             let start_ts = self.ts();
             let for_update_ts = self.lock_prefix.as_ref().unwrap().for_update_ts;
-            let reader = CloudReader::new(snap_access.clone(), true);
+            let reader =
+                CloudReader::new_with_scan_mode(snap_access.clone(), true, extra_cf_scan_mode);
             let current_raw_key = ApiV2::get_keyspace_prefix_by_id(snap_access.get_keyspace_id());
             let mut checker = TxnFilePessimisticActionChecker {
                 err: None,
@@ -1231,8 +1233,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                     .await?
             }
             Command::PrewritePessimistic(_) => {
-                self.process_pessimistic_prewrite(snap, &txn.concurrency_manager)
-                    .await?
+                self.process_pessimistic_prewrite(
+                    snap,
+                    &txn.concurrency_manager,
+                    context.extra_cf_scan_mode,
+                )
+                .await?
             }
             Command::Commit(commit) => {
                 let pr = self
