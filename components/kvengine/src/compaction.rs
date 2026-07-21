@@ -36,6 +36,7 @@ use protobuf::{Message, ProtobufEnum};
 use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
+    SchemaOutOfDateInfo,
     columnar::{ColumnarFile, ColumnarTableReader},
     schema_file::Schema,
 };
@@ -434,6 +435,16 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
+                        if matches!(e, TableError(table::Error::SchemaOutOfDate(_))) {
+                            error!(
+                                "{} remote compaction failed without retry: {:?}", tag, e;
+                                "req" => ?req,
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                            // No need retry in SchemaOutOfDate error, wait a new schema file
+                            // install to shard.
+                            break Err(e);
+                        }
                         if matches!(e, RemoteCompactorIsBusy(_)) {
                             warn!(
                                 "{} remote compactor is busy: {:?}", tag, e;
@@ -497,16 +508,7 @@ impl CompactionClient {
         let body = hyper::body::to_bytes(response.into_body()).await?;
         if !status.is_success() {
             let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-            return if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE {
-                Err(IncompatibleRemoteCompactor {
-                    url: remote_url.to_string(),
-                    msg: err_msg,
-                })
-            } else if status == StatusCode::SERVICE_UNAVAILABLE {
-                Err(RemoteCompactorIsBusy(err_msg))
-            } else {
-                Err(RemoteCompaction(err_msg))
-            };
+            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
         }
         let mut cs = pb::ChangeSet::new();
         if let Err(err) = cs.merge_from_bytes(&body) {
@@ -522,6 +524,35 @@ impl CompactionClient {
 pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
+pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
+
+fn decode_remote_compaction_error(
+    status: StatusCode,
+    err_msg: String,
+    remote_url: &str,
+) -> crate::Error {
+    if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE {
+        IncompatibleRemoteCompactor {
+            url: remote_url.to_string(),
+            msg: err_msg,
+        }
+    } else if status == StatusCode::SERVICE_UNAVAILABLE {
+        RemoteCompactorIsBusy(err_msg)
+    } else if status == SCHEMA_OUT_OF_DATE_ERROR_CODE {
+        let info = match serde_json::from_str::<SchemaOutOfDateInfo>(&err_msg) {
+            Ok(info) => info,
+            Err(_) => SchemaOutOfDateInfo {
+                schema_ver: 0,
+                table_id: 0,
+                column_id: 0,
+                detail: err_msg,
+            },
+        };
+        TableError(table::Error::SchemaOutOfDate(info))
+    } else {
+        RemoteCompaction(err_msg)
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -6862,6 +6893,7 @@ async fn transform_for_columnar(
             blob_tbls.clone(),
             true,
             ctx.encryption_key.clone(),
+            schema_file.get_version(),
             ctx.req.gc_safe_point,
             target_lvl,
         )?;
@@ -7315,6 +7347,7 @@ async fn convert_row_file_to_columnar_file(
             None,
             true,
             ctx.encryption_key.clone(),
+            schema_file.get_version(),
             ctx.req.gc_safe_point,
             0,
         )?;
@@ -8659,16 +8692,18 @@ impl CompactRunner {
                 error!("shard {} compaction failed {}, not retryable", tag, e);
                 true
             }
-            Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
+            Some(Err(TableError(table::Error::SchemaOutOfDate(info)))) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["schema_out_of_date"])
                     .inc();
-                error!("shard {} decode row to columnar failed {}", tag, e);
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if let Some(schema_file) = shard.get_schema_file() {
-                        shard.set_outdated_schema_ver(schema_file.get_version());
+                error!("shard {} decode row to columnar failed {}", tag, info);
+                if info.schema_ver > 0 {
+                    if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                        shard.set_outdated_schema_ver(info.schema_ver);
+                        self.engine.refresh_shard_states(&shard);
                     }
                 }
+                self.schedule_pending_compaction();
                 true
             }
             Some(Err(e)) => {
@@ -9214,6 +9249,53 @@ mod tests {
             }
             other => panic!("unexpected compaction type: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_decode_remote_compaction_error() {
+        let encoded = serde_json::to_string(&SchemaOutOfDateInfo {
+            schema_ver: 148,
+            table_id: 119,
+            column_id: 5,
+            detail: "null_in_not_null".to_owned(),
+        })
+        .unwrap();
+        let err =
+            decode_remote_compaction_error(SCHEMA_OUT_OF_DATE_ERROR_CODE, encoded, "http://worker");
+        assert!(matches!(
+            err,
+            TableError(table::Error::SchemaOutOfDate(SchemaOutOfDateInfo {
+                schema_ver: 148,
+                table_id: 119,
+                column_id: 5,
+                ref detail,
+            })) if detail == "null_in_not_null"
+        ));
+
+        let err = decode_remote_compaction_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(err, RemoteCompactorIsBusy(ref msg) if msg == "busy"));
+    }
+
+    #[test]
+    fn test_decode_remote_compaction_error_legacy_payload() {
+        let err = decode_remote_compaction_error(
+            SCHEMA_OUT_OF_DATE_ERROR_CODE,
+            "tbl:119 col:5".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(
+            err,
+            TableError(table::Error::SchemaOutOfDate(SchemaOutOfDateInfo {
+                schema_ver: 0,
+                table_id: 0,
+                column_id: 0,
+                ref detail,
+            })) if detail == "tbl:119 col:5"
+        ));
     }
 
     #[test]
