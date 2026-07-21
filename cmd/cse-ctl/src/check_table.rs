@@ -137,7 +137,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     ));
     let master_key = s3fs
         .get_runtime()
-        .block_on(config.security.new_master_key());
+        .block_on(config.security.new_master_key())
+        .expect("failed to decrypt master key");
     let txn_chunk_manager = TxnChunkManager::new(
         None,
         s3fs.clone(),

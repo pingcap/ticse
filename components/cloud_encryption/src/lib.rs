@@ -55,6 +55,7 @@ const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 const MASTER_KEY_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
 const MASTER_KEY_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MASTER_KEY_DECRYPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -766,6 +767,10 @@ impl MasterKeyConfig {
         }
     }
 
+    fn parsed_vendor(&self) -> Option<KmsVendor> {
+        self.vendor.parse::<KmsVendor>().ok()
+    }
+
     fn cloud_kms_config(&self) -> cloud::Result<cloud::kms::Config> {
         cloud::kms::Config::from_parts(
             self.key_id.clone(),
@@ -784,9 +789,9 @@ impl MasterKeyConfig {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
         let result = async {
-            let vendor = self.vendor.parse::<KmsVendor>();
+            let vendor = self.parsed_vendor();
             match vendor {
-                Ok(KmsVendor::Aws) => {
+                Some(KmsVendor::Aws) => {
                     let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                     let key_pair = kms.generate_data_key().await?;
 
@@ -795,7 +800,7 @@ impl MasterKeyConfig {
                         cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                     Ok((master_key, master_key_ciphertext))
                 }
-                Ok(KmsVendor::Aliyun) => {
+                Some(KmsVendor::Aliyun) => {
                     let key_pair = aliyun::generate_data_key(
                         &self.key_id,
                         &self.region,
@@ -808,13 +813,13 @@ impl MasterKeyConfig {
                         cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                     Ok((master_key, master_key_ciphertext))
                 }
-                Ok(KmsVendor::Test) => {
+                Some(KmsVendor::Test) => {
                     let mut master_key = self.key_id.as_bytes().to_vec();
                     master_key.resize(32, 11);
                     let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
                     Ok((MasterKey::new(&master_key), master_key_ciphertext))
                 }
-                _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
         }
         .await;
@@ -825,21 +830,36 @@ impl MasterKeyConfig {
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
+    ///
+    /// `is_legacy` is only for the process-level legacy master-key config,
+    /// where an empty vendor means encryption is disabled. CMEK metadata must
+    /// pass `false` so missing or unknown vendors fail closed.
     pub async fn decrypt(&self, is_legacy: bool) -> Result<MasterKey> {
         let start = Instant::now_coarse();
 
-        let result = async {
-            let vendor = self.vendor.parse::<KmsVendor>();
+        let decrypt = async {
+            let vendor = self.parsed_vendor();
             match vendor {
-                Ok(KmsVendor::Aws) => {
-                    let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                Some(KmsVendor::Aws) => {
+                    let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
+                        EncryptionKeyError::InvalidEncryptionMeta(format!(
+                            "invalid master key ciphertext: {}",
+                            e
+                        ))
+                    })?;
                     let encrypted_key =
-                        cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap())
-                            .unwrap();
+                        cloud::EncryptedKey::new(encrypted_key_bytes).map_err(|e| {
+                            EncryptionKeyError::InvalidEncryptionMeta(format!(
+                                "invalid master key ciphertext: {}",
+                                e
+                            ))
+                        })?;
+
+                    let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                     let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
                     Ok(MasterKey::new(&master_key_plain_text))
                 }
-                Ok(KmsVendor::Aliyun) => {
+                Some(KmsVendor::Aliyun) => {
                     let master_key_plain_text = aliyun::decrypt_master_key(
                         &self.cipher_text,
                         &self.region,
@@ -849,26 +869,24 @@ impl MasterKeyConfig {
                     .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                     Ok(MasterKey::new(&master_key_plain_text))
                 }
-                Ok(KmsVendor::Test) => {
+                Some(KmsVendor::Test) => {
                     let mut master_key = self.key_id.as_bytes().to_vec();
                     master_key.resize(32, 11);
                     Ok(MasterKey::new(&master_key))
                 }
-                _ => {
-                    if is_legacy {
-                        // use a fixed master key for test.
-                        let master_key = vec![1u8; 32];
-                        Ok(MasterKey::new(&master_key))
-                    } else {
-                        // For next-gen, reject unknown vendors.
-                        Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
-                    }
-                }
+                None if is_legacy && self.vendor.is_empty() => Ok(MasterKey::new(&[])),
+                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
-        }
-        .await;
+        };
+        let result = match tokio::time::timeout(MASTER_KEY_DECRYPT_TIMEOUT, decrypt).await {
+            Ok(result) => result,
+            Err(_) => Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                "master key decrypt timed out after {}s",
+                MASTER_KEY_DECRYPT_TIMEOUT.as_secs()
+            ))),
+        };
         match &result {
-            Ok(_) if !is_legacy => {
+            Ok(_) => {
                 let elapsed = start.saturating_elapsed().as_secs_f64();
                 info!(
                     "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
@@ -877,7 +895,6 @@ impl MasterKeyConfig {
                 MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
             }
             Err(err) => observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err),
-            _ => {}
         }
         result
     }
@@ -1789,7 +1806,7 @@ impl KeyspaceEncryptionEntry {
             }
         }
 
-        let fut = master_key_config.decrypt(false /* is_legacy */);
+        let fut = master_key_config.decrypt(false);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
             // `TxnChunkHandler::acquire_keyspace_info`), calling
@@ -1878,7 +1895,7 @@ impl KeyspaceEncryptionEntry {
                 };
                 // `decrypt` observes master key failure metrics on every
                 // failed attempt.
-                let result = master_key_config.decrypt(false /* is_legacy */).await;
+                let result = master_key_config.decrypt(false).await;
                 match result {
                     Ok(master_key) => {
                         let mut guard = entry.lock().unwrap();
@@ -1939,7 +1956,7 @@ impl KeyspaceEncryptionEntry {
     async fn check_cmek_health(&self) -> CheckCmekHealthResult {
         let meta = self.encryption_meta();
         let result = Self::build_master_key_config(&meta)
-            .decrypt(false /* is_legacy */)
+            .decrypt(false)
             .await
             .and_then(|master_key| {
                 if master_key.is_valid() {
@@ -2132,7 +2149,7 @@ mod tests {
             encryption_context: master_key_encryption_context(meta.get_master_key()),
         };
         let master_key = new_test_runtime()
-            .block_on(master_key.decrypt(false /* is_legacy */))
+            .block_on(master_key.decrypt(false))
             .unwrap();
         let data_key = master_key.generate_encryption_key();
         let mut dk = kvenginepb::DataKey::new();
@@ -2181,10 +2198,73 @@ mod tests {
         let (master_key, encrypted_key) =
             runtime.block_on(config.generate_new_master_key()).unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
-        let decoded_master_key = runtime
-            .block_on(config.decrypt(false /* is_legacy */))
-            .unwrap();
+        let decoded_master_key = runtime.block_on(config.decrypt(false)).unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let config = MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
+            Ok(_) => panic!("invalid aws ciphertext should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_rejects_unsupported_vendor() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let critical_error = CRITICAL_ERROR.with_label_values(&["cmek_master_key_decrypt"]);
+        let before = critical_error.get();
+
+        let config = MasterKeyConfig {
+            vendor: "unknown-vendor".to_owned(),
+            key_id: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
+            Ok(_) => panic!("unsupported vendor should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            EncryptionKeyError::UnsupportedVendor(v) if v == "unknown-vendor"
+        ));
+        assert_eq!(critical_error.get(), before + 1);
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_empty_vendor_only_allowed_for_legacy() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let config = MasterKeyConfig::default();
+        let master_key = new_test_runtime().block_on(config.decrypt(true)).unwrap();
+        assert!(!master_key.is_valid());
+
+        let config = MasterKeyConfig::default();
+        let err = match new_test_runtime().block_on(config.decrypt(false)) {
+            Ok(_) => panic!("empty CMEK vendor should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            EncryptionKeyError::UnsupportedVendor(v) if v.is_empty()
+        ));
     }
 
     #[test]
@@ -2196,12 +2276,16 @@ mod tests {
         let critical_error = CRITICAL_ERROR.with_label_values(&["cmek_master_key_decrypt"]);
         let before = critical_error.get();
 
-        let mut config = MasterKeyConfig::default();
-        config.vendor = "aws".to_owned();
-        let result = new_test_runtime().block_on(config.decrypt(false /* is_legacy */));
+        let config = MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+        let result = new_test_runtime().block_on(config.decrypt(false));
         assert!(
             result.is_err(),
-            "empty AWS KMS key id should fail before calling KMS"
+            "invalid AWS master key ciphertext should fail before calling KMS"
         );
 
         assert_eq!(critical_error.get(), before + 1);
@@ -2459,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cmek_health_check_rejects_invalid_master_key() {
+    fn test_cmek_health_check_rejects_unsupported_vendor() {
         let _guard = METRICS_TEST_LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner());

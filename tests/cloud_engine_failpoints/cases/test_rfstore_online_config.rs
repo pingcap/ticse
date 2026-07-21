@@ -39,7 +39,8 @@ fn test_rfstore_online_config() {
     );
     let master_key = dfs
         .get_runtime()
-        .block_on(test_cfg.security.new_master_key());
+        .block_on(test_cfg.security.new_master_key())
+        .unwrap();
     let security_manager = Arc::new(SecurityManager::new(&test_cfg.security).unwrap());
     let cfg = test_raftstore::Config::new(test_cfg, true);
     let engines = create_test_engine(

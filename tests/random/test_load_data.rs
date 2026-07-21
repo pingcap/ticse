@@ -53,7 +53,7 @@ pub(crate) fn spawn_load_data(
             dfs_conf.s3_region,
             dfs_conf.s3_bucket,
         ));
-        let master_key = runtime.block_on(security_config.new_master_key());
+        let master_key = runtime.block_on(security_config.new_master_key()).unwrap();
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let start_time = Instant::now();
         let mut last_time = start_time;

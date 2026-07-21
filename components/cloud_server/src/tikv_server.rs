@@ -323,7 +323,10 @@ impl TikvServer {
         ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+        let master_key = dfs
+            .get_runtime()
+            .block_on(config.security.new_master_key())
+            .expect("failed to decrypt master key");
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,

@@ -243,7 +243,8 @@ fn start_server(
     let security_mgr = pd.get_security_mgr();
     let master_key = s3fs
         .get_runtime()
-        .block_on(config.security.new_master_key());
+        .block_on(config.security.new_master_key())
+        .expect("failed to decrypt master key");
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     let cluster_id = pd.get_cluster_id().unwrap();
