@@ -144,6 +144,12 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
+#[inline]
+fn force_get_read_pool() -> bool {
+    fail_point!("force_get_read_pool", |_| true);
+    false
+}
+
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
 /// [`Engine`] has multiple implementations. When a TiKV server is running, a
@@ -624,6 +630,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
         async move {
             with_tls_tracker(|tracker| {
@@ -665,7 +677,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     return Err(err);
                 }
             };
-            let is_sync = snapshot.is_sync();
+            // A fully local snapshot normally completes inline. Tests can
+            // force only the scheduling choice so the same Get implementation
+            // is exercised through the read pool without requiring remote IA
+            // files.
+            let is_sync = snapshot.is_sync() && !force_get_read_pool();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
                 tls_collect_query(
@@ -800,13 +816,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
-        let priority = requests[0].get_context().get_priority();
+        let first_ctx = requests[0].get_context();
+        let priority = first_ctx.get_priority();
         assert!(
             requests
                 .iter()
                 .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
             "batch_get_command requests must belong to one keyspace"
         );
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            first_ctx.get_resource_group_tag(),
+            first_ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -976,7 +1000,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
             ReadPoolTaskOptions::default()
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGetCommand, None),
         );
@@ -1019,6 +1043,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         // Capture the online value once so one request keeps a stable
         // checkpoint interval while it is running.
         let batch_get_checkpoint_keys = self
@@ -1179,7 +1210,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
             ReadPoolTaskOptions::default()
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
@@ -1468,6 +1499,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
         let keyspace_id = ctx.get_keyspace_id();
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let res = self.read_pool.spawn_handle(
             async move {
                 if let Some(start_key) = &start_key {
@@ -1619,7 +1657,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
