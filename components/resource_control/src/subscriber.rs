@@ -50,7 +50,7 @@ impl ReadSubscriberData {
                 self.config.dry_run && !new_config.dry_run,
                 self.cpu_throttle_manager.as_ref(),
             ) {
-                manager.reset_fair_global_cpu_after_dry_run();
+                manager.reset_fair_cpu_after_dry_run();
             }
             self.read_limiter.update_dry_run(new_config.dry_run);
         }
