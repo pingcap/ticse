@@ -270,6 +270,33 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+fn is_same_pending_encryption_state(
+    current: &EncryptionState,
+    resolved_from: &EncryptionState,
+) -> bool {
+    match (current, resolved_from) {
+        (
+            EncryptionState::Pending {
+                keyspace_id: current_keyspace_id,
+                data_key_id: current_data_key_id,
+                encryption_meta: current_meta,
+                ..
+            },
+            EncryptionState::Pending {
+                keyspace_id,
+                data_key_id,
+                encryption_meta,
+                ..
+            },
+        ) => {
+            current_keyspace_id == keyspace_id
+                && current_data_key_id == data_key_id
+                && Arc::ptr_eq(current_meta, encryption_meta)
+        }
+        _ => false,
+    }
+}
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -2875,7 +2902,7 @@ impl Shard {
                 return Ok(None);
             };
             let mut guard = self.encryption_state.write().unwrap();
-            if guard.matches_key_identity(&key_state) {
+            if is_same_pending_encryption_state(&guard, &key_state) {
                 *guard = EncryptionState::Ready(encryption_key.clone());
             }
         }
