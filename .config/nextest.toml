@@ -19,6 +19,12 @@ test-group = 'unsafe-recover-clear'
 filter = 'package(cdc)'
 retries = 1
 
+# [DIAG] retries=0 so the flaky remote-cop test fails (not flaky-passes) and
+# nextest emits its DIAG output. Remove with the DIAG logging.
+[[profile.ci.overrides]]
+filter = 'test(/test_remote_cop_prefetch/)'
+retries = 0
+
 [profile.random]
 retries = 0
 fail-fast = false
