@@ -114,8 +114,9 @@ impl Initializer {
         }
         let deadline = self.new_incremental_scan_deadline();
 
-        // To avoid holding too many snapshots and holding them too long,
-        // we need to acquire scan concurrency permit before taking snapshot.
+        // The endpoint grants a scan slot before spawning the initializer. Taking
+        // the snapshot here therefore bounds both scan concurrency and snapshot
+        // lifetime.
         let sched = self.sched.clone();
         let region_epoch = self.region_epoch.clone();
         let downstream_state = self.downstream_state.clone();

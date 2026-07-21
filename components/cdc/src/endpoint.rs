@@ -543,6 +543,12 @@ pub struct Endpoint<T, S> {
     // Incremental scan stuffs.
     workers: Runtime,
     scan_scheduler: ScanScheduler<Initializer>,
+    /// Whether deregistration may have left stopped scans in the scheduler
+    /// queues.
+    ///
+    /// The endpoint batches queue cleanup on its timer and forces cleanup only
+    /// when stale admission would otherwise reject a new scan.
+    queued_scan_cleanup_pending: bool,
     scan_speed_limiter: Limiter,
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
@@ -648,6 +654,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
             workers,
             scan_scheduler,
+            queued_scan_cleanup_pending: false,
             scan_speed_limiter,
             fetch_speed_limiter,
             max_scan_batch_bytes,
@@ -831,11 +838,17 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     }
 
     fn release_stopped_queued_scan_tasks(&mut self) {
+        if !self.queued_scan_cleanup_pending {
+            return;
+        }
+
         // Deregistration marks downstreams stopped before their queued scans
-        // run, so release those admitted tasks without waiting for a scan slot.
+        // run. Batch their removal to avoid repeatedly scanning the full queues
+        // during a deregistration storm.
         let stopped_task_count = self
             .scan_scheduler
             .cancel_queued(|task| task.downstream_state.load() == DownstreamState::Stopped);
+        self.queued_scan_cleanup_pending = false;
         if stopped_task_count == 0 {
             return;
         }
@@ -956,7 +969,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 self.deregister_observe(region_id, delegate.handle.id);
             }
         }
-        self.release_stopped_queued_scan_tasks();
+        self.queued_scan_cleanup_pending = true;
     }
 
     pub fn on_register(&mut self, mut request: ChangeDataRequest, mut downstream: Downstream) {
@@ -967,6 +980,11 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let conn_id = downstream.conn_id;
         let downstream_id = downstream.id;
         let downstream_state = downstream.get_state();
+        let scan_priority = scan_priority_from_request(&request);
+
+        if !self.scan_scheduler.can_admit(scan_priority) && self.queued_scan_cleanup_pending {
+            self.release_stopped_queued_scan_tasks();
+        }
 
         // The connection can be deregistered by some internal errors. Clients will
         // always be notified by closing the GRPC server stream, so it's OK to drop
@@ -997,7 +1015,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             return;
         }
 
-        let scan_priority = scan_priority_from_request(&request);
         if !self.scan_scheduler.can_admit(scan_priority) {
             let scan_task_count = self.scan_scheduler.stats().admitted();
             let scan_task_limit = self.scan_scheduler.admission_limit(scan_priority);
@@ -1422,6 +1439,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
 
 impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for Endpoint<T, S> {
     fn on_timeout(&mut self) {
+        self.release_stopped_queued_scan_tasks();
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["unresolved"])
@@ -2257,7 +2275,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_stopped_queued_scan_releases_admission() {
+    fn test_stopped_queued_scan_cleanup_releases_admission() {
         let cfg = CdcConfig {
             min_ts_interval: ReadableDuration(Duration::from_secs(60)),
             incremental_scan_concurrency: 1,
@@ -2310,8 +2328,38 @@ pub mod tests {
             request_id: RequestId(2),
             region_id: 1,
         }));
+        assert!(suite.endpoint.queued_scan_cleanup_pending);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
+
+        suite.endpoint.on_timeout();
+        assert!(!suite.endpoint.queued_scan_cleanup_pending);
         assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 1);
         assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 0);
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(2);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(2),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(2),
+            region_id: 1,
+        }));
+        assert!(suite.endpoint.queued_scan_cleanup_pending);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
+        assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);
 
         let mut req = ChangeDataRequest::default();
         req.set_region_id(1);
@@ -2328,6 +2376,7 @@ pub mod tests {
             request: req,
             downstream,
         });
+        assert!(!suite.endpoint.queued_scan_cleanup_pending);
         assert_eq!(suite.endpoint.scan_scheduler.stats().admitted(), 2);
         assert_eq!(suite.endpoint.scan_scheduler.stats().normal_running, 1);
         assert_eq!(suite.endpoint.scan_scheduler.stats().low_queued, 1);

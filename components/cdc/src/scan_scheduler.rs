@@ -66,6 +66,9 @@ pub(crate) struct ScanAdmissionPermit {
 
 impl Drop for ScanAdmissionPermit {
     fn drop(&mut self) {
+        // Admission does not publish task data. The endpoint serializes increments,
+        // and each unique permit contributes at most one decrement, so a stale
+        // relaxed read may delay admission but cannot let it exceed the limit.
         self.admitted
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_sub(1)
