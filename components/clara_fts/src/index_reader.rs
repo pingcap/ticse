@@ -247,7 +247,10 @@ mod tests {
     use paste::paste;
 
     use super::*;
-    use crate::query::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
+    use crate::query::test_util::{
+        PlainFtsQueryInfo, make_query_with_legacy_single_field_layout, make_scored_query,
+        make_unscored_query, standard_index_field,
+    };
 
     fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
         let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
@@ -472,7 +475,7 @@ mod tests {
         }
         .as_query_info();
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        let query = crate::Query::new_with_single_field_layout(query_info, &layout)?;
+        let query = make_query_with_legacy_single_field_layout(query_info, &layout)?;
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
@@ -485,8 +488,12 @@ mod tests {
         let layout = crate::IndexLayout::from_field_names(["101", "202"]);
         let field_101 = layout.field_by_name("101").unwrap();
         let field_202 = layout.field_by_name("202").unwrap();
+        let index_fields = [
+            standard_index_field(101, true),
+            standard_index_field(202, true),
+        ];
         let mut writer =
-            crate::TantivyIndexWriter::new_in_memory_with_layout("STANDARD_V1", &layout)?;
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
         writer.add_document_fields([(field_101.field(), "alpha"), (field_202.field(), "bravo")])?;
         writer
             .add_document_fields([(field_101.field(), "charlie"), (field_202.field(), "delta")])?;
@@ -501,7 +508,8 @@ mod tests {
         }
         .as_query_info();
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        let query = crate::Query::new_with_single_field_layout(query_info, &field_202)?;
+        let query =
+            crate::Query::new_with_index_layout(query_info, &index_fields, &layout, &field_202)?;
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;

@@ -1935,12 +1935,12 @@ impl SnapAccessCore {
         Ok(vec![Box::new(row_reader)])
     }
 
-    fn new_fts_delta_index_schema(
+    fn new_fts_delta_index_context(
         &self,
         table_id: i64,
         index_id: i64,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
-    ) -> Result<Option<Schema>> {
+    ) -> Result<Option<(Schema, Vec<pb::fts::FullTextIndexFieldDef>)>> {
         let Some(schema_file) = self.data.schema_file.as_ref() else {
             return Ok(None);
         };
@@ -1969,7 +1969,7 @@ impl SnapAccessCore {
 
         let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
         let mut columns = Vec::with_capacity(tracked_index_fields.len());
-        for tracked_index_field in tracked_index_fields {
+        for tracked_index_field in &tracked_index_fields {
             let col_id = tracked_index_field.get_col_id();
             if !seen_col_ids.insert(col_id) {
                 continue;
@@ -1980,18 +1980,21 @@ impl SnapAccessCore {
             columns.push(col.clone());
         }
 
-        Ok(Some(Schema::new(SchemaBuf::new(
-            table_id,
-            table_schema.handle_column.clone(),
-            table_schema.version_column.clone(),
-            columns,
-            table_schema.pk_col_ids.clone(),
-            table_schema.max_col_id,
-            table_schema.vector_indexes.clone(),
-            table_schema.fulltext_indexes.clone(),
-            table_schema.get_storage_class_spec().clone(),
-            table_schema.partitions.clone(),
-        ))))
+        Ok(Some((
+            Schema::new(SchemaBuf::new(
+                table_id,
+                table_schema.handle_column.clone(),
+                table_schema.version_column.clone(),
+                columns,
+                table_schema.pk_col_ids.clone(),
+                table_schema.max_col_id,
+                table_schema.vector_indexes.clone(),
+                table_schema.fulltext_indexes.clone(),
+                table_schema.get_storage_class_spec().clone(),
+                table_schema.partitions.clone(),
+            )),
+            tracked_index_fields,
+        )))
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -2087,12 +2090,7 @@ impl SnapAccessCore {
             Ok(layout) => layout,
             Err(_) => return Ok(None),
         };
-        let query = clara_fts::Query::new_with_single_field_layout(
-            query.info().clone(),
-            &selected_field_layout,
-        )
-        .map_err(|e| Error::Other(e.to_string().into()))?;
-        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+        let Some((delta_index_schema, tracked_index_fields)) = self.new_fts_delta_index_context(
             table_id,
             query.info().get_index_id(),
             &tracked_index_layout,
@@ -2100,6 +2098,13 @@ impl SnapAccessCore {
         else {
             return Ok(None);
         };
+        let query = clara_fts::Query::new_with_index_layout(
+            query.info().clone(),
+            &tracked_index_fields,
+            &tracked_index_layout.index_layout,
+            &selected_field_layout,
+        )
+        .map_err(|e| Error::Other(e.to_string().into()))?;
         validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.to_string().into()))?;
 
         // FTS reader chain overview (handles are int/common depending on schema):

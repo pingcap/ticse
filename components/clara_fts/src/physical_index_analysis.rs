@@ -8,12 +8,40 @@ use tantivy::{
 };
 
 /// Physical Tantivy schema and analyzers derived from tracked index metadata.
+///
+/// Shared by index writers and query construction so both paths use the same
+/// field options, tokenizer registration, and evaluation schema.
 pub(crate) struct PhysicalIndexAnalysis {
     schema: Schema,
     tokenizers: TokenizerManager,
+    tokenizer_names: Vec<String>,
 }
 
 impl PhysicalIndexAnalysis {
+    pub(crate) fn document_tokenizer(
+        &self,
+        selected_field: &crate::SingleFieldLayout,
+    ) -> Result<tantivy::tokenizer::TextAnalyzer> {
+        let field_idx = selected_field.field().field_id() as usize;
+        let tokenizer_name = self.tokenizer_names.get(field_idx).ok_or_else(|| {
+            anyhow::anyhow!(
+                "selected field id {} has no physical tokenizer",
+                selected_field.field().field_id()
+            )
+        })?;
+        self.tokenizers.get(tokenizer_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "physical tokenizer {:?} is not registered for selected field {:?}",
+                tokenizer_name,
+                selected_field.field_name()
+            )
+        })
+    }
+
+    pub(crate) fn into_schema(self) -> Schema {
+        self.schema
+    }
+
     pub(crate) fn into_parts(self) -> (Schema, TokenizerManager) {
         (self.schema, self.tokenizers)
     }
@@ -55,6 +83,16 @@ pub(crate) fn physical_index_analysis(
     build_physical_index_analysis(index_fields, layout)
 }
 
+pub(crate) fn legacy_physical_index_analysis(
+    tokenizer_name: &str,
+    layout: &crate::IndexLayout,
+) -> Result<PhysicalIndexAnalysis> {
+    let index_fields = std::iter::repeat_n(tokenizer_name, layout.fields().len())
+        .map(legacy_index_field)
+        .collect::<Result<Vec<_>>>()?;
+    physical_index_analysis(&index_fields, layout)
+}
+
 fn build_physical_index_analysis(
     index_fields: &[FullTextIndexFieldDef],
     layout: &crate::IndexLayout,
@@ -62,7 +100,11 @@ fn build_physical_index_analysis(
     let tokenizer_names = validate_index_fields(index_fields, layout)?;
     let schema = build_schema_with_validated_index_fields(index_fields, layout, &tokenizer_names)?;
     let tokenizers = index_tokenizers_from_index_fields(index_fields, &tokenizer_names)?;
-    Ok(PhysicalIndexAnalysis { schema, tokenizers })
+    Ok(PhysicalIndexAnalysis {
+        schema,
+        tokenizers,
+        tokenizer_names,
+    })
 }
 
 pub(crate) fn legacy_index_field(tokenizer_name: &str) -> Result<FullTextIndexFieldDef> {

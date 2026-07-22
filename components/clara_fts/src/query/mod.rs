@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
-    schema::Field,
+    schema::{Field, Schema},
     tokenizer::TextAnalyzer,
 };
 
@@ -23,14 +23,31 @@ pub struct Query(Arc<QueryCore>);
 struct QueryCore {
     info: tipb::FtsQueryInfo,
     field: Field,
+    evaluation_schema: Schema,
 
     /// For indexed searcher.
     tantivy_query: Box<dyn TantivyQuery + 'static>,
 
-    /// For BruteScoredSearcher:
-    /// The tokenizer used to tokenize the query text. Currently it is also used
-    /// to tokenize the document text.
+    /// Tokenizer for `FtsQueryInfo.query_text`, chosen by the SQL/planner layer
+    /// via `FtsQueryInfo.query_tokenizer`.
+    ///
+    /// This only builds the query-side terms searched in the index. It must not
+    /// be reused to tokenize document text.
     query_tokenizer: TextAnalyzer,
+
+    /// Physical analyzer for the selected index field, derived from tracked
+    /// `FullTextIndexFieldDef` (or the legacy layout fallback).
+    ///
+    /// Indexed documents are tokenized at write time and are not re-tokenized
+    /// on read. This analyzer is used for external/unindexed rows so their
+    /// term frequencies match the indexed corpus.
+    ///
+    /// The two tokenizers diverge for non-standard analyzers. For example, an
+    /// NGRAM index stores n-gram tokens from `"Hello"`, while the query `"hel"`
+    /// may arrive already as a single term via `EXACT_VALUE_V1` or
+    /// `STANDARD_V1`; a PATH index stores hierarchy prefixes, while the query
+    /// prefix may be supplied as an exact path string.
+    document_tokenizer: TextAnalyzer,
 
     /// For BruteScoredSearcher:
     /// Pre-tokenized query terms with their indices (deduplicated order of
@@ -52,27 +69,87 @@ struct QueryCore {
     /// token in one query they will be counted here.
     token_occurs: Vec<u32>,
 
-    /// Prepared global BM25 statistics for this query (if available).
+    /// Prepared shard-local BM25 statistics for this query (if available).
     ///
     /// When present, indexed search will use this as Tantivy's
-    /// `Bm25StatisticsProvider` so that scores from different indexes are on
-    /// the same scale.
+    /// `Bm25StatisticsProvider` so that scores from different index sources in
+    /// the same shard read are on the same scale.
     prepared_bm25: OnceLock<PreparedBm25Stats>,
 }
 
 impl Query {
+    /// Builds a legacy single-body query from `FtsQueryInfo` alone.
+    ///
+    /// The physical analyzer is inferred from `query_tokenizer` because legacy
+    /// callers do not supply tracked `index_fields`. Production reads with
+    /// tracked metadata should rebuild the query via
+    /// [`Self::new_with_index_layout`].
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
-        Self::new_with_field(info, crate::SINGLE_TEXT_FIELD)
+        let layout = crate::IndexLayout::legacy_body();
+        let selected_field = layout.first_field().clone();
+        Self::validate_selected_field(&layout, &selected_field)?;
+        let analysis = crate::physical_index_analysis::legacy_physical_index_analysis(
+            info.get_query_tokenizer(),
+            &layout,
+        )?;
+        let document_tokenizer = analysis.document_tokenizer(&selected_field)?;
+        Self::new_with_schema(
+            info,
+            selected_field.field(),
+            analysis.into_schema(),
+            document_tokenizer,
+        )
     }
 
-    pub fn new_with_single_field_layout(
+    /// Builds a query against an exact physical index definition.
+    ///
+    /// `index_fields` must be the immutable field definitions recorded with
+    /// the tracked index and must have the same order as `index_layout`.
+    pub fn new_with_index_layout(
         info: tipb::FtsQueryInfo,
-        layout: &crate::SingleFieldLayout,
+        index_fields: &[kvenginepb::fts::FullTextIndexFieldDef],
+        index_layout: &crate::IndexLayout,
+        selected_field: &crate::SingleFieldLayout,
     ) -> Result<Self> {
-        Self::new_with_field(info, layout.field())
+        Self::validate_selected_field(index_layout, selected_field)?;
+        let analysis =
+            crate::physical_index_analysis::physical_index_analysis(index_fields, index_layout)?;
+        let document_tokenizer = analysis.document_tokenizer(selected_field)?;
+        Self::new_with_schema(
+            info,
+            selected_field.field(),
+            analysis.into_schema(),
+            document_tokenizer,
+        )
     }
 
-    pub fn new_with_field(info: tipb::FtsQueryInfo, field: Field) -> Result<Self> {
+    fn validate_selected_field(
+        index_layout: &crate::IndexLayout,
+        selected_field: &crate::SingleFieldLayout,
+    ) -> Result<()> {
+        if !index_layout
+            .fields()
+            .iter()
+            .any(|field| field == selected_field)
+        {
+            return Err(anyhow!(
+                "selected field {:?} with id {} is not part of the index layout",
+                selected_field.field_name(),
+                selected_field.field().field_id()
+            ));
+        }
+        Ok(())
+    }
+
+    fn new_with_schema(
+        info: tipb::FtsQueryInfo,
+        field: Field,
+        evaluation_schema: Schema,
+        document_tokenizer: TextAnalyzer,
+    ) -> Result<Self> {
+        // Query text and document text follow different analyzer contracts:
+        // query_tokenizer comes from the request; document_tokenizer comes from
+        // the physical index definition of the selected field.
         let mut tokenizer = crate::TOKENIZERS
             .get(info.get_query_tokenizer())
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
@@ -123,8 +200,10 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field,
+            evaluation_schema,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
             query_tokenizer: tokenizer,
+            document_tokenizer,
             query_tokens,
             query_terms_by_token_idx,
             token_occurs,
@@ -132,9 +211,20 @@ impl Query {
         })))
     }
 
+    /// Returns the query-side tokenizer from `FtsQueryInfo.query_tokenizer`.
     #[inline]
     pub fn tokenizer(&self) -> &TextAnalyzer {
         &self.0.query_tokenizer
+    }
+
+    /// Returns the physical index analyzer for the selected field.
+    ///
+    /// Use this to tokenize external/unindexed document text. Matching is done
+    /// by comparing these document tokens against the terms produced by
+    /// [`Self::tokenizer`].
+    #[inline]
+    pub fn document_tokenizer(&self) -> &TextAnalyzer {
+        &self.0.document_tokenizer
     }
 
     #[inline]
@@ -145,6 +235,13 @@ impl Query {
     #[inline]
     pub fn field(&self) -> Field {
         self.0.field
+    }
+
+    /// Returns the complete physical schema used to compile external-document
+    /// evaluators.
+    #[inline]
+    pub fn evaluation_schema(&self) -> &Schema {
+        &self.0.evaluation_schema
     }
 
     /// Returns the deduplicated query tokens with their indices.
@@ -182,9 +279,9 @@ impl Query {
 
     /// Sets prepared BM25 statistics for this query if it has not been set.
     ///
-    /// This is used to make scores produced by different sources directly
-    /// comparable by forcing them to use the same global `(N, df, avgdl)`
-    /// statistics.
+    /// This is used to make scores produced by different index sources in the
+    /// same shard read directly comparable by forcing them to use the same
+    /// shard-local `(N, df, avgdl)` statistics.
     ///
     /// Returns `true` if the prepared statistics were stored by this call.
     pub fn prepare_bm25_once(&self, stats: Bm25Stats) -> Result<bool> {
@@ -219,7 +316,10 @@ impl std::convert::TryFrom<tipb::FtsQueryInfo> for Query {
 }
 
 pub mod test_util {
-    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, NgramOption};
+    use anyhow::anyhow;
+    use kvenginepb::fts::{
+        FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption, NgramOption,
+    };
 
     use super::Query;
 
@@ -227,6 +327,35 @@ pub mod test_util {
     pub const DEFAULT_FTS_COLUMN_ID: i64 = 130;
     pub const DEFAULT_FTS_INDEX_ID: i64 = 42;
     pub const DEFAULT_FTS_TOKENIZER: &str = "STANDARD_V1";
+
+    pub fn standard_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(col_id);
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        option.set_enable_bm25(enable_bm25);
+        index_field.set_index_field_option(option);
+        index_field
+    }
+
+    /// Builds a query for legacy single-field index layouts in tests.
+    ///
+    /// Production code should use [`Query::new_with_index_layout`] with tracked
+    /// `index_fields` instead.
+    pub fn make_query_with_legacy_single_field_layout(
+        info: tipb::FtsQueryInfo,
+        layout: &crate::SingleFieldLayout,
+    ) -> anyhow::Result<Query> {
+        if layout.field() != crate::SINGLE_TEXT_FIELD {
+            return Err(anyhow!(
+                "legacy single-field layout requires field id 0, got {}",
+                layout.field().field_id()
+            ));
+        }
+        let index_layout = crate::IndexLayout::new(vec![layout.clone()]);
+        let index_fields = [standard_index_field(DEFAULT_FTS_COLUMN_ID, true)];
+        Query::new_with_index_layout(info, &index_fields, &index_layout, layout)
+    }
 
     /// Builds an NGRAM full-text field definition for tests.
     pub fn ngram_index_field(
