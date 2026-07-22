@@ -1,18 +1,15 @@
 // Copyright 2026 PingCAP, Inc.
 
 use anyhow::{Result, bail};
-use tantivy::{
-    TantivyError, Term,
-    query::{Bm25StatisticsProvider, Bm25Weight},
-    schema::Field,
-};
+use tantivy::{TantivyError, Term, query::Bm25StatisticsProvider, schema::Field};
 
 use crate::Query;
 
 /// Accumulates BM25 statistics across multiple Tantivy indexes for a query.
 ///
-/// This is typically used to build `PreparedBm25` and store it into `Query` so
-/// that scores from different sources are comparable on the same scale.
+/// Callers typically aggregate this within a single shard read by summing stats
+/// from each visible FTS index source (L0/L1/L2 and delta indexes) before
+/// storing the result into `Query` via `prepare_bm25_once`.
 ///
 /// The document count follows Tantivy's BM25 convention: `max_doc` (including
 /// empty-placeholder documents), not `num_docs`.
@@ -41,18 +38,20 @@ impl Bm25Stats {
     }
 }
 
-/// Prepared BM25 statistics and per-term weights for a specific query.
+/// Prepared shard-local BM25 statistics for a specific query.
 ///
-/// This is computed by aggregating BM25 statistics across a chosen "stats
-/// corpus" (typically multiple Tantivy indexes) so that scores produced by
-/// different sources are directly comparable.
+/// This is computed by aggregating BM25 statistics across all Tantivy index
+/// sources visible to one shard read so that indexed hits, delta indexes, and
+/// unindexed rows scored in the same request are comparable. It is not a
+/// table-wide or cluster-wide corpus. Tantivy builds per-term BM25 weights from
+/// these totals through `Bm25StatisticsProvider` at search or single-document
+/// evaluation time.
 ///
 /// The vectors are aligned to `Query::query_tokens()`'s `token_index`.
 pub struct PreparedBm25Stats {
     total_docs: u64,
     total_tokens: u64,
     doc_freqs_by_token_idx: Vec<u64>,
-    weights_by_token_idx: Vec<Bm25Weight>,
     /// Token indices sorted by their term order.
     ///
     /// This enables `O(log n)` `doc_freq(term)` lookup via binary search while
@@ -81,8 +80,8 @@ impl PreparedBm25Stats {
         // where the single indexed field has no tokens at all (`total_tokens == 0`).
         // These cases are normal and should not fail BM25 preparation.
         //
-        // We sanitize the totals to keep the BM25 math numerically stable, and
-        // then compute weights based on the sanitized values.
+        // We sanitize the totals to keep the BM25 math numerically stable when
+        // Tantivy builds weights through this statistics provider.
         let bm25_total_docs = total_docs.max(1);
         let bm25_total_tokens = if total_tokens == 0 {
             bm25_total_docs
@@ -96,16 +95,6 @@ impl PreparedBm25Stats {
             }
         }
 
-        let avgdl = bm25_total_tokens as f32 / bm25_total_docs as f32;
-        let mut weights_by_token_idx = Vec::with_capacity(doc_freqs_by_token_idx.len());
-        for df in doc_freqs_by_token_idx.iter() {
-            weights_by_token_idx.push(Bm25Weight::for_one_term_without_explain(
-                *df,
-                bm25_total_docs,
-                avgdl,
-            ));
-        }
-
         let mut sorted_token_idx_by_term: Vec<usize> =
             (0..query_terms_by_token_idx.len()).collect();
         sorted_token_idx_by_term.sort_unstable_by(|&a, &b| {
@@ -116,15 +105,8 @@ impl PreparedBm25Stats {
             total_docs: bm25_total_docs,
             total_tokens: bm25_total_tokens,
             doc_freqs_by_token_idx,
-            weights_by_token_idx,
             sorted_token_idx_by_term,
         })
-    }
-
-    /// Precomputed BM25 weights aligned to `Query::query_tokens()` indices.
-    #[inline]
-    pub fn weights_by_token_idx(&self) -> &[Bm25Weight] {
-        &self.weights_by_token_idx
     }
 }
 
@@ -185,19 +167,19 @@ mod tests {
         let stats = Bm25Stats::empty(&query);
         assert!(query.prepare_bm25_once(stats)?);
 
-        let prepared = query.prepared_bm25().unwrap();
-        assert_eq!(
-            prepared.weights_by_token_idx().len(),
-            query.query_tokens().len()
-        );
+        assert!(query.prepared_bm25().is_some());
 
         let total_docs = Bm25StatisticsProvider::total_num_docs(&query)?;
         assert!(total_docs >= 1);
         let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, query.field())?;
         assert!(total_tokens >= total_docs);
 
-        let mut brute = crate::BruteScoredSearcher::new(&query)?;
-        let score = brute.score_document("rust rust");
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let tantivy::query::DocumentEvaluation::Match(score) =
+            evaluator.evaluate_document("rust rust")?
+        else {
+            panic!("prepared query should match the document");
+        };
         assert!(score.is_finite());
         assert!(score > 0.0);
         Ok(())
@@ -222,8 +204,11 @@ mod tests {
         let term = Term::from_field_text(query.field(), "rust");
         assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
 
-        let mut brute = crate::BruteScoredSearcher::new(&query)?;
-        assert_eq!(brute.score_document("rust rust"), 0.0);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        assert_eq!(
+            evaluator.evaluate_document("rust rust")?,
+            tantivy::query::DocumentEvaluation::NoMatch
+        );
         Ok(())
     }
 }

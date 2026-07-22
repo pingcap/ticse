@@ -49,7 +49,7 @@ struct QueryCore {
     /// prefix may be supplied as an exact path string.
     document_tokenizer: TextAnalyzer,
 
-    /// For BruteScoredSearcher:
+    /// For brute-force batch evaluation:
     /// Pre-tokenized query terms with their indices (deduplicated order of
     /// appearance).
     query_tokens: HashMap<String, /* token_index */ usize>,
@@ -59,15 +59,6 @@ struct QueryCore {
     /// This is used for BM25 global statistics accumulation without repeatedly
     /// constructing Tantivy `Term`s on hot paths.
     query_terms_by_token_idx: Vec<Term>,
-
-    /// For BruteScoredSearcher:
-    /// Occurrence count per token, aligned with `query_tokens` order.
-    /// Tantivy is calculating BM25 by summing token scores and if there are
-    /// duplicate tokens in the query, they will be counted multiple times.
-    /// We provide the same score as Tantivy. The number of occurs for each
-    /// token in the query: `[Token0, Token1, ...]` if there are duplicate
-    /// token in one query they will be counted here.
-    token_occurs: Vec<u32>,
 
     /// Prepared shard-local BM25 statistics for this query (if available).
     ///
@@ -157,7 +148,6 @@ impl Query {
         let mut subqueries = Vec::new();
         let mut query_tokens = HashMap::new();
         let mut query_terms_by_token_idx = Vec::new();
-        let mut token_occurs = Vec::new();
         let mut token_idx = 0usize;
         {
             let mut token_stream = tokenizer.token_stream(info.get_query_text());
@@ -171,23 +161,16 @@ impl Query {
                 let boxed: Box<dyn TantivyQuery + 'static> = Box::new(term_query);
                 subqueries.push((Occur::Should, boxed));
 
-                let entry = query_tokens.entry(text);
-                match entry {
-                    Entry::Occupied(e) => {
-                        token_occurs[*e.get()] += 1;
-                    }
-                    Entry::Vacant(e) => {
-                        debug_assert_eq!(
-                            query_terms_by_token_idx.len(),
-                            token_idx,
-                            "token_index must be contiguous starting from 0"
-                        );
-                        query_terms_by_token_idx
-                            .push(tantivy::Term::from_field_text(field, e.key().as_str()));
-                        e.insert(token_idx);
-                        token_idx += 1;
-                        token_occurs.push(1);
-                    }
+                if let Entry::Vacant(entry) = query_tokens.entry(text) {
+                    debug_assert_eq!(
+                        query_terms_by_token_idx.len(),
+                        token_idx,
+                        "token_index must be contiguous starting from 0"
+                    );
+                    query_terms_by_token_idx
+                        .push(tantivy::Term::from_field_text(field, entry.key().as_str()));
+                    entry.insert(token_idx);
+                    token_idx += 1;
                 }
             }
         }
@@ -206,7 +189,6 @@ impl Query {
             document_tokenizer,
             query_tokens,
             query_terms_by_token_idx,
-            token_occurs,
             prepared_bm25: OnceLock::new(),
         })))
     }
@@ -257,12 +239,6 @@ impl Query {
     #[inline]
     pub fn query_terms_by_token_idx(&self) -> &[Term] {
         self.0.query_terms_by_token_idx.as_ref()
-    }
-
-    /// Returns occurrence counts per token aligned to `query_tokens` ordering.
-    #[inline]
-    pub fn token_occurs(&self) -> &[u32] {
-        &self.0.token_occurs
     }
 
     /// Returns the tantivy query object.

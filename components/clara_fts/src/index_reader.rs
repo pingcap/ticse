@@ -81,6 +81,20 @@ impl IndexReader {
         layout.validate_schema(&self.index.schema())
     }
 
+    /// Validates the complete physical schema, including tokenizer names and
+    /// text indexing options.
+    pub fn validate_schema(&self, expected_schema: &tantivy::schema::Schema) -> Result<()> {
+        let actual_schema = self.index.schema();
+        if &actual_schema != expected_schema {
+            bail!(
+                "unexpected Tantivy schema, expected {:?}, got {:?}",
+                expected_schema,
+                actual_schema
+            );
+        }
+        Ok(())
+    }
+
     /// Returns the underlying Tantivy index object.
     #[inline]
     pub fn tantivy_index(&self) -> &tantivy::Index {
@@ -243,14 +257,107 @@ impl BitmapFilter<'_> {
 #[cfg(test)]
 mod tests {
 
+    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef};
     use ordered_float::OrderedFloat;
     use paste::paste;
+    use tantivy::schema::{Field, FieldType, IndexRecordOption};
 
     use super::*;
     use crate::query::test_util::{
         PlainFtsQueryInfo, make_query_with_legacy_single_field_layout, make_scored_query,
-        make_unscored_query, standard_index_field,
+        make_unscored_query, ngram_index_field, standard_index_field,
     };
+
+    fn path_index_field(col_id: i64, delimiter: &str, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(col_id);
+        let option = index_field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1);
+        option.set_enable_bm25(enable_bm25);
+        option
+            .mut_path_hierarchy()
+            .set_delimiter(delimiter.to_string());
+        index_field
+    }
+
+    fn assert_evaluator_matches_physical_index(
+        case_name: &str,
+        index_field: FullTextIndexFieldDef,
+        expected_tokenizer: &str,
+        document: &str,
+        query_text: &str,
+    ) -> Result<()> {
+        let enable_bm25 = index_field.get_index_field_option().get_enable_bm25();
+        let layout =
+            crate::IndexLayout::new(vec![crate::SingleFieldLayout::new_with_field_and_bm25(
+                Field::from_field_id(0),
+                "0",
+                enable_bm25,
+            )]);
+        let index_fields = [index_field];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document(document)?;
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut query_info = PlainFtsQueryInfo {
+            query: query_text.to_string(),
+            column_id: index_fields[0].get_col_id(),
+            tokenizer: "EXACT_VALUE_V1".to_string(),
+            ..Default::default()
+        }
+        .as_query_info();
+        query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        let query = crate::Query::new_with_index_layout(
+            query_info,
+            &index_fields,
+            &layout,
+            layout.first_field(),
+        )?;
+        reader.validate_schema(query.evaluation_schema())?;
+
+        let FieldType::Str(options) = query
+            .evaluation_schema()
+            .get_field_entry(query.field())
+            .field_type()
+        else {
+            panic!("{case_name}: expected text field");
+        };
+        let indexing = options.get_indexing_options().unwrap();
+        assert_eq!(indexing.tokenizer(), expected_tokenizer, "{case_name}");
+        assert_eq!(indexing.fieldnorms(), enable_bm25, "{case_name}");
+        assert_eq!(
+            indexing.index_option(),
+            if enable_bm25 {
+                IndexRecordOption::WithFreqsAndPositions
+            } else {
+                IndexRecordOption::Basic
+            },
+            "{case_name}"
+        );
+
+        let mut stats = crate::Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?, "{case_name}");
+
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+        assert_eq!(indexed_results.len(), 1, "{case_name}");
+
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
+            evaluator.evaluate_document(document)?
+        else {
+            panic!("{case_name}: evaluator should match the indexed document");
+        };
+        assert!(
+            (evaluator_score - indexed_results[0].score).abs() < 0.001,
+            "{case_name}: indexed score {}, evaluator score {}",
+            indexed_results[0].score,
+            evaluator_score
+        );
+        Ok(())
+    }
 
     fn assert_doc_ids_eq(results: &[ScoredResult], expected_doc_ids: &[u32]) {
         let doc_ids: Vec<u32> = results.iter().map(|r| r.doc_id).collect();
@@ -510,10 +617,176 @@ mod tests {
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
         let query =
             crate::Query::new_with_index_layout(query_info, &index_fields, &layout, &field_202)?;
+        layout.validate_schema(query.evaluation_schema())?;
+        assert_eq!(query.field(), field_202.field());
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
         assert_doc_ids_eq(&results, &[1]);
+
+        let mut scored_query_info = PlainFtsQueryInfo {
+            query: "delta".to_string(),
+            ..Default::default()
+        }
+        .as_query_info();
+        scored_query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        let scored_query = crate::Query::new_with_index_layout(
+            scored_query_info,
+            &index_fields,
+            &layout,
+            &field_202,
+        )?;
+        let mut stats = crate::Bm25Stats::empty(&scored_query);
+        reader.accumulate_bm25_stats(&scored_query, &mut stats)?;
+        assert!(scored_query.prepare_bm25_once(stats)?);
+
+        reader.search(&scored_query, &mut results)?;
+        assert_doc_ids_eq(&results, &[1]);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&scored_query);
+        let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
+            evaluator.evaluate_document("delta")?
+        else {
+            panic!("selected field should match the external document");
+        };
+        assert!((evaluator_score - results[0].score).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_uses_selected_physical_schema_and_document_analyzer() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
+        let selected_field = layout.field_by_id(1).unwrap();
+        let index_fields = [
+            standard_index_field(101, true),
+            ngram_index_field(202, 3, 3, "WORD", true, false),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "unrelated"),
+            (Field::from_field_id(1), "Hello Hello"),
+        ])?;
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut query_info = PlainFtsQueryInfo {
+            query: "hel".to_string(),
+            column_id: 202,
+            ..Default::default()
+        }
+        .as_query_info();
+        query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        let query = crate::Query::new_with_index_layout(
+            query_info,
+            &index_fields,
+            &layout,
+            &selected_field,
+        )?;
+        reader.validate_schema(query.evaluation_schema())?;
+
+        let FieldType::Str(options) = query
+            .evaluation_schema()
+            .get_field_entry(selected_field.field())
+            .field_type()
+        else {
+            panic!("expected selected text field");
+        };
+        let indexing = options.get_indexing_options().unwrap();
+        assert_eq!(indexing.tokenizer(), "NGRAM_V1_FIELD_1");
+        assert!(!indexing.fieldnorms());
+        assert_eq!(indexing.index_option(), IndexRecordOption::Basic);
+
+        let mut stats = crate::Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+        assert_doc_ids_eq(&indexed_results, &[0]);
+
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
+            evaluator.evaluate_document("Hello Hello")?
+        else {
+            panic!("physical Ngram analyzer should match the external document");
+        };
+        assert!((evaluator_score - indexed_results[0].score).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_standard_analyzers_match_index_with_bm25_options() -> Result<()> {
+        let cases = [
+            (
+                "ngram_bm25_enabled",
+                ngram_index_field(202, 3, 3, "WORD", true, true),
+                "NGRAM_V1_FIELD_0",
+                "Hello Hello",
+                "hel",
+            ),
+            (
+                "ngram_bm25_disabled",
+                ngram_index_field(202, 3, 3, "WORD", true, false),
+                "NGRAM_V1_FIELD_0",
+                "Hello Hello",
+                "hel",
+            ),
+            (
+                "path_bm25_enabled",
+                path_index_field(202, "/", true),
+                "PATH_HIERARCHY_V1_FIELD_0",
+                "/products/books/rust",
+                "/products/books",
+            ),
+            (
+                "path_bm25_disabled",
+                path_index_field(202, "/", false),
+                "PATH_HIERARCHY_V1_FIELD_0",
+                "/products/books/rust",
+                "/products/books",
+            ),
+        ];
+
+        for (case_name, index_field, tokenizer, document, query_text) in cases {
+            assert_evaluator_matches_physical_index(
+                case_name,
+                index_field,
+                tokenizer,
+                document,
+                query_text,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_complete_schema_validation_rejects_tokenizer_mismatch() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let writer = crate::TantivyIndexWriter::new_in_memory_with_layout("STANDARD_V1", &layout)?;
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut exact_field = FullTextIndexFieldDef::new();
+        exact_field.set_col_id(101);
+        let option = exact_field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        option.set_enable_bm25(true);
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "target".to_string(),
+            tokenizer: "EXACT_VALUE_V1".to_string(),
+            ..Default::default()
+        });
+        let query = crate::Query::new_with_index_layout(
+            query.info().clone(),
+            &[exact_field],
+            &layout,
+            layout.first_field(),
+        )?;
+
+        // Layout-only validation cannot distinguish STANDARD from EXACT.
+        layout.validate_schema(query.evaluation_schema())?;
+        assert!(reader.validate_schema(query.evaluation_schema()).is_err());
         Ok(())
     }
 
