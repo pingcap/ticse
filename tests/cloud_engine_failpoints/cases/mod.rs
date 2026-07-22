@@ -19,6 +19,7 @@ mod test_merge;
 mod test_native_br;
 mod test_raft_router_liveness;
 mod test_read_pool_task_details;
+mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_split_region;
