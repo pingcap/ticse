@@ -3022,8 +3022,8 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
             .map(|meta| meta.copyable_path.as_str())
             .collect::<Vec<_>>(),
         vec![
-            format!("{batch_meta_prefix}0000000000001234_ks1.meta"),
-            format!("{batch_meta_prefix}0000000000000000_ks4.meta"),
+            format!("{batch_meta_prefix}4660_ks1.meta"),
+            format!("{batch_meta_prefix}_ks4.meta"),
         ]
     );
     let storage_prefix = format!("{}/", dfs.cfg.s3_bucket);
@@ -3042,7 +3042,7 @@ fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: 
     s3fs.get_runtime()
         .block_on(s3fs.delete_object(missing_meta_key.clone(), missing_meta_key))
         .unwrap();
-    let decoy_key = format!("{batch_object_prefix}new_tables/0000000000000000_ks4.meta");
+    let decoy_key = format!("{batch_object_prefix}new_tables/_ks4.meta");
     s3fs.get_runtime()
         .block_on(s3fs.put_object(decoy_key.clone(), Bytes::new(), decoy_key))
         .unwrap();

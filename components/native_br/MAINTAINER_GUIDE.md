@@ -707,12 +707,12 @@ Each config-driven pack gets one lexically sortable ID composed of a fixed-width
 UTC timestamp and a random suffix. All objects created by that pack share the
 prefix `<dfs-prefix>/packed_backup/native/<backup-name>/<pack-id>/`: manifests
 are placed below `meta/` as
-`<serverless-cluster-id-16-digit-lowercase-hex>_<keyspace-name>.meta`, while
-newly flushed engine files are placed below `new_tables/`. The cluster ID is
-parsed from the decimal `serverless_cluster_id` config value; a missing or
-invalid value emits a warning and uses zero. Consumers can list the backup
-prefix to enumerate packs in creation-time order, then list `meta/` to
-enumerate the independently restorable keyspaces in one pack.
+`<serverless-cluster-id>_<keyspace-name>.meta`, while newly flushed engine
+files are placed below `new_tables/`. The cluster ID is copied directly from
+the string-valued `serverless_cluster_id` config field without parsing; a
+missing field uses an empty string. Consumers can list the backup prefix to
+enumerate packs in creation-time order, then list `meta/` to enumerate the
+independently restorable keyspaces in one pack.
 
 `cse-ctl pack-backup --use-id <pack-id>` resumes that batch. Initialization
 lists only the reused batch's `meta/` prefix, follows list pagination, and
