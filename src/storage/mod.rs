@@ -638,14 +638,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
         async move {
-            let query_guard = is_load_based_split_enabled().then(|| {
-                ReadQueryGuard::new(
-                    ctx.get_region_id(),
-                    ctx.get_peer(),
-                    build_key_range(key.as_encoded(), key.as_encoded(), false),
-                    QueryKind::Get,
-                )
-            });
+            let defer_read_query = is_load_based_split_enabled();
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
@@ -674,18 +667,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
-                    if let Some(query_guard) = query_guard {
-                        drop(query_guard);
-                    } else {
-                        tls_collect_query(
-                            ctx.get_region_id(),
-                            ctx.get_peer(),
-                            key.as_encoded(),
-                            key.as_encoded(),
-                            false,
-                            QueryKind::Get,
-                        );
-                    }
+                    tls_collect_query(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        key.as_encoded(),
+                        key.as_encoded(),
+                        false,
+                        QueryKind::Get,
+                    );
                     return Err(err);
                 }
             };
@@ -696,7 +685,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let is_sync = snapshot.is_sync() && !force_get_read_pool();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
-                if query_guard.is_none() {
+                // Borrow the request key so an async Get does not retain a second
+                // encoded point range while the read is in flight.
+                let query_guard = if defer_read_query {
+                    Some(ReadQueryGuard::new_batch(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        std::slice::from_ref(&key),
+                        QueryKind::Get,
+                    ))
+                } else {
                     tls_collect_query(
                         ctx.get_region_id(),
                         ctx.get_peer(),
@@ -705,7 +703,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         QueryKind::Get,
                     );
-                }
+                    None
+                };
                 let begin_instant = Instant::now();
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();

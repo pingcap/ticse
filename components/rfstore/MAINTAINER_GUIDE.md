@@ -1048,9 +1048,22 @@ Flow stats reporting.
   final async read, next to flow accounting and without another yield, so both
   parts enter the same read-pool TLS window. When it is disabled, producers use
   the original direct accounting path and do not construct the deferred guard.
+- Point gets create the deferred guard only when their actual read task starts
+  and borrow the request key until recording, so queued or in-flight reads do
+  not retain another encoded point range. Snapshot errors are recorded directly;
+  tasks rejected before execution do not enter load-split sampling.
 - The producer enable check is a lock-free projection published by
   `SplitConfigManager`; read requests capture it once and never lock the split
   config on the hot path.
+- Enabled online split-config changes are reconstructed and validated against
+  the current value while holding the `VersionTrack` write lock. Disabled
+  dormant values remain upgrade-compatible, but enabling them is rejected if
+  the resulting sampling budget is invalid.
+- Load-split sampling uses item-count bounds rather than a global byte bound.
+  Each Region recorder keeps a sliding window of at most `detect_times` rounds,
+  each round is capped at `sample_num`, and `sample_threshold` cannot exceed
+  `sample_num * detect_times`. Key payloads, active Regions, producer threads,
+  and spare vector capacity still add memory beyond those item counts.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and

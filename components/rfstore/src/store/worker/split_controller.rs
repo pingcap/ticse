@@ -3,7 +3,7 @@
 
 use std::{
     cmp::{Ordering, Reverse, min},
-    collections::{BinaryHeap, HashSet},
+    collections::{BinaryHeap, HashSet, VecDeque},
     result::Result::Ok,
     slice::{Iter, IterMut},
     sync::{Arc, mpsc::Receiver},
@@ -313,7 +313,8 @@ impl SplitInfo {
 // sample and split them according to the split config appropriately.
 pub struct Recorder {
     pub detect_times: usize,
-    pub key_ranges: Vec<Vec<KeyRange>>,
+    // Advancing a full observation window should not shift all retained rounds.
+    pub key_ranges: VecDeque<Vec<KeyRange>>,
     pub create_time: Instant,
     pub cpu_usage: CpuUsage,
     pub hottest_key_range: Option<KeyRange>,
@@ -323,15 +324,23 @@ impl Recorder {
     fn new(detect_times: u64) -> Recorder {
         Recorder {
             detect_times: detect_times as usize,
-            key_ranges: vec![],
+            key_ranges: VecDeque::new(),
             create_time: Instant::now_coarse(),
             cpu_usage: CpuUsage(0.0),
             hottest_key_range: None,
         }
     }
 
-    fn record(&mut self, key_ranges: Vec<KeyRange>) {
-        self.key_ranges.push(key_ranges);
+    fn record(&mut self, mut key_ranges: Vec<KeyRange>, sample_num: usize) {
+        if self.detect_times == 0 || sample_num == 0 {
+            self.key_ranges.clear();
+            return;
+        }
+        key_ranges.truncate(sample_num);
+        while self.key_ranges.len() >= self.detect_times {
+            let _ = self.key_ranges.pop_front();
+        }
+        self.key_ranges.push_back(key_ranges);
     }
 
     fn update_cpu_usage(&mut self, cpu_usage: CpuUsage) {
@@ -343,7 +352,7 @@ impl Recorder {
     }
 
     fn is_ready(&self) -> bool {
-        self.key_ranges.len() >= self.detect_times
+        self.detect_times > 0 && self.key_ranges.len() >= self.detect_times
     }
 
     // collect the split keys from the recorded key_ranges.
@@ -351,7 +360,8 @@ impl Recorder {
     // evaluate the samples according to the given key range, and compute the split
     // keys finally.
     fn collect(&self, config: &SplitConfig) -> Key {
-        let sampled_key_ranges = sample(config.sample_num, self.key_ranges.clone(), |x| x);
+        let recorded_rounds: Vec<_> = self.key_ranges.iter().cloned().collect();
+        let sampled_key_ranges = sample(config.sample_num, recorded_rounds, |x| x);
         let mut samples = Samples::from(sampled_key_ranges);
         let recorded_key_ranges: Vec<&KeyRange> = self.key_ranges.iter().flatten().collect();
         // Because we need to observe the number of `no_enough_key` of all the actual
@@ -716,7 +726,7 @@ impl AutoSplitController {
                 LOAD_BASE_SPLIT_EVENT.empty_statistical_key.inc();
                 continue;
             }
-            recorder.record(key_ranges);
+            recorder.record(key_ranges, self.cfg.sample_num);
             if recorder.is_ready() {
                 let key = recorder.collect(&self.cfg);
                 if !key.is_empty() {
@@ -1202,14 +1212,59 @@ mod tests {
         let mut recorder = Recorder::new(config.detect_times);
         for _ in 0..config.detect_times {
             assert!(!recorder.is_ready());
-            recorder.record(vec![
-                build_key_range(b"a", b"b", false),
-                build_key_range(b"b", b"c", false),
-            ]);
+            recorder.record(
+                vec![
+                    build_key_range(b"a", b"b", false),
+                    build_key_range(b"b", b"c", false),
+                ],
+                config.sample_num,
+            );
         }
         assert!(recorder.is_ready());
         let key = recorder.collect(&config);
         assert_eq!(key.as_encoded(), b"b" as &[u8]);
+    }
+
+    #[test]
+    fn test_recorder_failed_collection_keeps_latest_bounded_window() {
+        let config = SplitConfig {
+            detect_times: 3,
+            sample_num: 2,
+            sample_threshold: 6,
+            split_balance_score: 0.0,
+            ..Default::default()
+        };
+        let mut recorder = Recorder::new(config.detect_times);
+
+        for round in 0..6_u8 {
+            let ranges = (0..3_u8)
+                .map(|sample| build_key_range(&[round, sample], &[round, sample], false))
+                .collect();
+            recorder.record(ranges, config.sample_num);
+
+            assert!(recorder.key_ranges.len() <= config.detect_times as usize);
+            assert!(
+                recorder.key_ranges.iter().map(Vec::len).sum::<usize>()
+                    <= config.sample_num * config.detect_times as usize
+            );
+            if round + 1 >= config.detect_times as u8 {
+                assert!(recorder.is_ready());
+                assert!(recorder.collect(&config).is_empty());
+            }
+        }
+
+        let retained_rounds: Vec<_> = recorder
+            .key_ranges
+            .iter()
+            .map(|ranges| ranges[0].start_key[0])
+            .collect();
+        assert_eq!(retained_rounds, vec![3, 4, 5]);
+        assert!(
+            recorder
+                .key_ranges
+                .iter()
+                .all(|ranges| ranges.len() == config.sample_num)
+        );
     }
 
     #[test]
