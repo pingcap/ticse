@@ -6223,24 +6223,16 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Prepare ChangeSet File Load Source",
-                description="The file load statistic when preparing changeset",
+                title="Duplicated ChangeSet Rate",
+                description="The rate of duplicated changesets detected by KvEngine",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
+                            "kv_engine_duplicated_changeset_counter",
                             by_labels=[],
                         ),
-                        legend_format="s3",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
-                            by_labels=[],
-                        ),
-                        legend_format="local",
+                        legend_format="duplicated changeset",
                         additional_groupby=True,
                     ),
                 ],
@@ -6591,6 +6583,26 @@ def KvEngineCompaction() -> RowPanel:
                             by_labels=["type"],
                         ),
                         legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Compaction Exceed Memory Limit Rate",
+                description="Rate of remote compaction requests that exceed the memory limit",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_remote_compact_exceed_memory_limit_counter",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="exceed memory limit",
                         additional_groupby=True,
                     ),
                 ],
@@ -7362,7 +7374,50 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Native BR RPC Duration",
+                title="TiKV/Cop Worker Duration (P99)",
+                description="P99 duration of remote coprocessor prefetch",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_remote_cop_prefetch_duration_seconds",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="prefetch",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cop Worker IA Prefetch Cache Hit",
+                description="P99 cache hit percentage of remote coprocessor prefetch",
+                yaxes=yaxes(left_format=UNITS.PERCENT_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_remote_cop_prefetch_cache_hit_percent",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="prefetch cache hit",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def CloudWorkerNativeBR() -> RowPanel:
+    layout = Layout(title="Cloud Worker - Native BR")
+    layout.row(
+        [
+            graph_panel(
+                title="Native BR Duration",
                 description=None,
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=1),
                 targets=[
@@ -7385,6 +7440,15 @@ def CloudWorkerService() -> RowPanel:
                             skip_default_instance=True,
                         ),
                         legend_format="{{type}}-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_worker_native_br_duration_seconds",
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{type}}-avg",
                         additional_groupby=True,
                     ),
                 ],
@@ -7476,6 +7540,104 @@ def CloudWorkerService() -> RowPanel:
                 description="Duration of restore snapshot of a shard",
                 metric="native_br_restore_snapshot_request_secs_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Restore keyspace bytes",
+                description="Pending and restored keyspace data sizes",
+                yaxes=yaxes(
+                    left_format=UNITS.BYTES_IEC,
+                    right_format=UNITS.BYTES_SEC_IEC,
+                ),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "native_br_restore_pending_data_size",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Pending data size",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "native_br_restored_data_size",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored data size rate",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "native_br_restored_kv_size",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored kv size rate",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "native_br_restored_data_size",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored data size (total)",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "native_br_restored_kv_size",
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="Restored kv size (total)",
+                        hide=True,
+                    ),
+                ],
+                series_overrides=[
+                    series_override(
+                        alias="/.*rate/",
+                        yaxis=2,
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
+def CloudWorkerSchemaManager() -> RowPanel:
+    layout = Layout(title="Cloud Worker - Schema Manager")
+    layout.row(
+        [
+            graph_panel(
+                title="Schema manager loops",
+                description="Schema manager sync loops and errors per minute",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_schema_manager_sync_loop_count",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            range_selector="1m",
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="loops - {{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_schema_manager_sync_loop_error_count",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            range_selector="1m",
+                            by_labels=["type", "instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="error ({{type}}) - {{instance}}",
+                    ),
+                ],
             ),
         ]
     )
@@ -10389,6 +10551,8 @@ dashboard = Dashboard(
         # Not supported.
         # InMemoryEngine(),
         CloudWorkerService(),
+        CloudWorkerNativeBR(),
+        CloudWorkerSchemaManager(),
         LocalFileGC(),
         # Scheduler and Read Pools
         FlowControl(),
