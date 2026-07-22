@@ -1055,15 +1055,6 @@ Flow stats reporting.
 - The producer enable check is a lock-free projection published by
   `SplitConfigManager`; read requests capture it once and never lock the split
   config on the hot path.
-- Enabled online split-config changes are reconstructed and validated against
-  the current value while holding the `VersionTrack` write lock. Disabled
-  dormant values remain upgrade-compatible, but enabling them is rejected if
-  the resulting sampling budget is invalid.
-- Load-split sampling uses item-count bounds rather than a global byte bound.
-  Each Region recorder keeps a sliding window of at most `detect_times` rounds,
-  each round is capped at `sample_num`, and `sample_threshold` cannot exceed
-  `sample_num * detect_times`. Key payloads, active Regions, producer threads,
-  and spare vector capacity still add memory beyond those item counts.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and

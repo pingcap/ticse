@@ -1,12 +1,9 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{
-    convert::TryFrom,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use lazy_static::lazy_static;
@@ -18,16 +15,10 @@ use tikv_util::{config::VersionTrack, info};
 const DEFAULT_DETECT_TIMES: u64 = 10;
 const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
-// Item-count limits, not global byte limits. Key payloads, spare Vec capacity,
-// producer threads, and active Regions add memory beyond these counts.
-// 1024 leaves more than 50x tuning room over the default per-round reservoir.
-const MAX_SAMPLE_NUM: usize = 1024;
-// 4096 leaves more than 20x tuning room over the default 20 * 10 history while
-// bounding both a Region's retained sample items and split-key selection work.
-// `Recorder::collect` can compare up to 2 * sample_num candidate keys with
-// sample_num * detect_times retained ranges. Benchmark before raising either
-// limit.
-const MAX_RECORDED_SAMPLES_PER_REGION: usize = 4096;
+// Keep sampling work close to the defaults. At both limits, the first ready
+// collection evaluates at most 2 * 64 * 64 * 20 candidate/range pairs.
+const MAX_SAMPLE_NUM: usize = 64;
+const MAX_DETECT_TIMES: u64 = 20;
 const DEFAULT_QPS_THRESHOLD: usize = 3000;
 const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
 
@@ -161,27 +152,12 @@ impl SplitConfig {
             )
             .into());
         }
-        if self.detect_times == 0 {
-            return Err("detect_times must be greater than 0 for load-base-split.".into());
-        }
-        let recorded_sample_num = usize::try_from(self.detect_times)
-            .ok()
-            .and_then(|detect_times| self.sample_num.checked_mul(detect_times));
-        let recorded_sample_num = match recorded_sample_num {
-            Some(sample_num) if sample_num <= MAX_RECORDED_SAMPLES_PER_REGION => sample_num,
-            _ => {
-                return Err(format!(
-                    "sample_num * detect_times should not exceed {} for load-base-split.",
-                    MAX_RECORDED_SAMPLES_PER_REGION
-                )
-                .into());
-            }
-        };
-        if self.sample_threshold > recorded_sample_num as u64 {
-            return Err(
-                "sample_threshold should not exceed sample_num * detect_times for load-base-split."
-                    .into(),
-            );
+        if !(1..=MAX_DETECT_TIMES).contains(&self.detect_times) {
+            return Err(format!(
+                "detect_times should be between 1 and {} for load-base-split.",
+                MAX_DETECT_TIMES
+            )
+            .into());
         }
         if self.split_balance_score > 1.0
             || self.split_balance_score < 0.0
@@ -235,20 +211,8 @@ impl ConfigManager for SplitConfigManager {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         {
             let change = change.clone();
-            self.0.update(
-                move |cfg: &mut SplitConfig| -> std::result::Result<_, Box<dyn std::error::Error>> {
-                    // ConfigController validates before acquiring its commit lock, so
-                    // another update can make that snapshot stale. Validate the combined
-                    // value while holding VersionTrack's write lock.
-                    let mut candidate = cfg.clone();
-                    candidate.update(change)?;
-                    if candidate.enable_load_based_split {
-                        candidate.validate()?;
-                    }
-                    *cfg = candidate;
-                    Ok(())
-                },
-            )?;
+            self.0
+                .update(move |cfg: &mut SplitConfig| cfg.update(change))?;
         }
         LOAD_BASED_SPLIT_ENABLED.store(self.0.value().enable_load_based_split, Ordering::Relaxed);
         info!(
@@ -277,8 +241,8 @@ mod tests {
     use crate::store::{
         SplitConfig, SplitConfigManager,
         worker::split_config::{
-            DEFAULT_DETECT_TIMES, DEFAULT_SAMPLE_NUM, MAX_RECORDED_SAMPLES_PER_REGION,
-            MAX_SAMPLE_NUM, get_sample_num, is_load_based_split_enabled,
+            DEFAULT_SAMPLE_NUM, MAX_DETECT_TIMES, MAX_SAMPLE_NUM, get_sample_num,
+            is_load_based_split_enabled,
         },
     };
 
@@ -314,27 +278,10 @@ mod tests {
         cfg_manager.dispatch(config_change).unwrap();
         assert!(!is_load_based_split_enabled());
         assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
-
-        let mut config_change = ConfigChange::new();
-        config_change.insert(String::from("sample_num"), ConfigValue::Usize(usize::MAX));
-        cfg_manager.dispatch(config_change).unwrap();
-        assert_eq!(cfg_manager.value().sample_num, usize::MAX);
-
-        let mut config_change = ConfigChange::new();
-        config_change.insert(
-            String::from("enable_load_based_split"),
-            ConfigValue::Bool(true),
-        );
-        let err = cfg_manager.dispatch(config_change).unwrap_err().to_string();
-        assert!(err.contains("sample_num should be between"));
-
-        let current = cfg_manager.value();
-        assert!(!current.enable_load_based_split);
-        assert_eq!(current.sample_num, usize::MAX);
     }
 
     #[test]
-    fn test_validate_sampling_memory_budget() {
+    fn test_validate_sampling_limits() {
         let mut config = SplitConfig {
             qps_threshold: 0,
             ..Default::default()
@@ -347,48 +294,21 @@ mod tests {
         assert!(config.validate().is_err());
 
         config.sample_num = MAX_SAMPLE_NUM;
-        config.detect_times = (MAX_RECORDED_SAMPLES_PER_REGION / MAX_SAMPLE_NUM) as u64;
         config.validate().unwrap();
 
-        config.detect_times += 1;
-        assert!(config.validate().is_err());
-
-        config.sample_num = 1;
         config.detect_times = 0;
         assert!(config.validate().is_err());
 
-        config.detect_times = u64::MAX;
+        config.detect_times = MAX_DETECT_TIMES + 1;
         assert!(config.validate().is_err());
 
-        config.sample_num = DEFAULT_SAMPLE_NUM;
-        config.detect_times = DEFAULT_DETECT_TIMES;
-        config.sample_threshold = (DEFAULT_SAMPLE_NUM as u64) * DEFAULT_DETECT_TIMES;
+        config.detect_times = MAX_DETECT_TIMES;
         config.validate().unwrap();
 
-        config.sample_threshold += 1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_online_update_validates_current_sampling_budget() {
-        let split_config = SplitConfig {
-            enable_load_based_split: true,
-            qps_threshold: 0,
-            sample_num: 400,
-            detect_times: 10,
-            ..Default::default()
-        };
-        split_config.validate().unwrap();
-        let config = Arc::new(VersionTrack::new(split_config));
-        let mut cfg_manager = SplitConfigManager(config);
-        let before_rejected_update = cfg_manager.value().clone();
-
-        let mut config_change = ConfigChange::new();
-        config_change.insert(String::from("detect_times"), ConfigValue::U64(200));
-        let err = cfg_manager.dispatch(config_change).unwrap_err().to_string();
-        assert!(err.contains("sample_num * detect_times should not exceed"));
-
-        let current = cfg_manager.value();
-        assert_eq!(&*current, &before_rejected_update);
+        // Keep the base behavior: sample_threshold is not a retained-window cap.
+        config.sample_num = DEFAULT_SAMPLE_NUM;
+        config.detect_times = 10;
+        config.sample_threshold = 300;
+        config.validate().unwrap();
     }
 }
