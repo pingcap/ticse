@@ -4,7 +4,7 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 
 use async_trait::async_trait;
 use bytes::Buf;
-use clara_fts::{BruteScoredSearcher, Query};
+use clara_fts::{BruteQueryEvaluator, Query};
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -27,19 +27,20 @@ const SCORE_COLUMN_IDX: usize = 1;
 const TOPK_BUFFER_LIMIT: u32 = 50_000;
 
 /// A conditional brute force reader that only performs brute force FTS on rows
-/// whose score column is NULL using the text column. Rows with NULL or zero
-/// score are filtered out.
+/// whose score column is NULL using the text column. Rows that do not match are
+/// filtered out. The block-local scoring fallback retains its legacy behavior
+/// of filtering non-positive prefilled scores.
 ///
 /// This reader has the same output schema as the inner reader's schema. It
 /// requires inner reader to have schema = (NullableText, NullableScore). Other
-/// schema is not valid. This reader will always fill in the score column as not
-/// NULL value (as NULL or zero score rows are filtered out).
+/// schema is not valid. This reader will always fill in the score column as a
+/// non-NULL value for retained rows.
 pub struct FtsBruteForceCondReader<R> {
     inner: R,
     top_k: Option<u32>,
     query: Query,
     string_fn: StringifyFn,
-    brute_searcher: BruteScoredSearcher,
+    brute_evaluator: BruteQueryEvaluator,
     /// A reusable buffer to store brute search results.
     score_results: Vec<clara_fts::ScoredResult>,
     /// A reusable buffer to mark which rows to keep.
@@ -118,15 +119,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         }
         let string_fn = build_stringify_fn(&inner.get_schema().columns[TEXT_COLUMN_IDX])
             .unwrap_or_else(|_| empty_stringify_fn());
-        let brute_searcher =
-            BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
+        let brute_evaluator = BruteQueryEvaluator::new(query);
         let top_k = super::effective_top_k(query).map(|k| k as u32);
         Ok(Self {
             inner,
             top_k,
             query: query.clone(),
             string_fn,
-            brute_searcher,
+            brute_evaluator,
             score_results: Vec::new(),
             keep_rows: Vec::new(),
 
@@ -137,57 +137,41 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         })
     }
 
-    /// Given a block with possibly NULL scores, fill in the scores using
-    /// brute force search on text column, and filter out rows with NULL or zero
-    /// scores.
+    /// Given a block with possibly NULL scores, fill in the scores using brute
+    /// force search on the text column and filter out non-matching rows.
     fn transform_block(&mut self, block: &mut Block) -> Result<usize> {
         let rows = block.length();
         if rows == 0 {
             return Ok(0);
         }
 
-        // Fast path: when global BM25 stats are prepared (from indexed sources),
-        // score unindexed rows using the same weights so their scores are on the
-        // same scale as indexed hits.
-        if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
-            && self.query.prepared_bm25().is_some()
-        {
-            return self.transform_block_bm25_prepared(block);
-        }
-
-        self.transform_block_fallback(block)
-    }
-
-    fn transform_block_bm25_prepared(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
-
+        let has_prepared_bm25 = self.query.info().get_query_type()
+            == tipb::FtsQueryType::FtsQueryTypeWithScore
+            && self.query.prepared_bm25().is_some();
         let mut has_unindexed = false;
         {
             let score_col = &block.columns[SCORE_COLUMN_IDX];
             let text_col = &block.columns[TEXT_COLUMN_IDX];
 
-            self.score_results.clear();
+            self.brute_evaluator.clear();
             for row in 0..rows {
                 if !score_col.is_null(row) {
+                    // Keep document ids aligned with row indices. With prepared
+                    // statistics, placeholders do not affect BM25 weights.
+                    self.brute_evaluator.add_null();
                     continue;
                 }
                 has_unindexed = true;
-                let Some(fts_data) = text_col.get_value(row) else {
-                    continue;
-                };
-                let Ok(fts_text) = (self.string_fn)(fts_data) else {
-                    continue;
-                };
-                if fts_text.is_empty() {
-                    continue;
-                }
-                let score = self.brute_searcher.score_document(fts_text.as_ref());
-                if score > 0.0 {
-                    self.score_results.push(clara_fts::ScoredResult {
-                        doc_id: row as u32,
-                        score,
-                    });
+                if let Some(fts_data) = text_col.get_value(row) {
+                    match (self.string_fn)(fts_data) {
+                        Ok(fts_text) if !fts_text.is_empty() => self
+                            .brute_evaluator
+                            .add_document(fts_text.as_ref())
+                            .map_err(|e| Error::Other(e.to_string()))?,
+                        _ => self.brute_evaluator.add_null(),
+                    }
+                } else {
+                    self.brute_evaluator.add_null();
                 }
             }
         }
@@ -197,6 +181,10 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
 
         {
             let score_col = &mut block.columns[SCORE_COLUMN_IDX];
+            self.score_results.clear();
+            self.brute_evaluator
+                .evaluate_batch(&mut self.score_results)
+                .map_err(|e| Error::Other(e.to_string()))?;
 
             if let Some(top_k) = self.top_k {
                 if self.score_results.len() > top_k as usize {
@@ -225,84 +213,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     self.keep_rows[row] = false;
                     continue;
                 }
-                let score = score_col.get_not_null_value(row).get_f64_le();
-                if score <= 0.0 {
-                    self.keep_rows[row] = false;
-                }
-            }
-        }
-
-        block.retain_rows(|row| self.keep_rows[row]);
-        Ok(block.length())
-    }
-
-    fn transform_block_fallback(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
-        let mut has_unindexed = false;
-        {
-            let score_col = &block.columns[SCORE_COLUMN_IDX];
-            let text_col = &block.columns[TEXT_COLUMN_IDX];
-
-            self.brute_searcher.clear();
-            for row in 0..rows {
-                if !score_col.is_null(row) {
-                    self.brute_searcher.add_null(); // This makes DocId aligned with row index.
-                    continue;
-                }
-                has_unindexed = true;
-                if let Some(fts_data) = text_col.get_value(row) {
-                    match (self.string_fn)(fts_data) {
-                        Ok(fts_text) if !fts_text.is_empty() => {
-                            self.brute_searcher.add_document(fts_text.as_ref())
-                        }
-                        _ => self.brute_searcher.add_null(),
+                // Preserve the legacy block-local fallback behavior for
+                // prefilled scores. The prepared path treats every non-NULL
+                // prefilled score as an indexed hit.
+                if !has_prepared_bm25 {
+                    let score = score_col.get_not_null_value(row).get_f64_le();
+                    if score <= 0.0 {
+                        self.keep_rows[row] = false;
                     }
-                } else {
-                    self.brute_searcher.add_null();
-                }
-            }
-        }
-        if !has_unindexed {
-            return Ok(block.length());
-        }
-        {
-            let score_col = &mut block.columns[SCORE_COLUMN_IDX];
-            self.score_results.clear();
-            self.brute_searcher
-                .search(&mut self.score_results)
-                .map_err(|e| Error::Other(e.to_string()))?;
-
-            if let Some(top_k) = self.top_k {
-                if self.score_results.len() > top_k as usize {
-                    self.score_results
-                        .select_nth_unstable_by(top_k as usize, |a, b| {
-                            b.score.partial_cmp(&a.score).unwrap()
-                        });
-                    self.score_results.truncate(top_k as usize);
-                }
-            }
-
-            for result in &self.score_results {
-                let doc_id = result.doc_id as usize;
-                // Update score column in place.
-                score_col.set_null(doc_id, false);
-                let score_bytes = (result.score as f64).to_le_bytes();
-                score_col
-                    .mut_not_null_value(doc_id)
-                    .copy_from_slice(&score_bytes);
-            }
-
-            self.keep_rows.clear();
-            self.keep_rows.resize(rows, true);
-            for row in 0..rows {
-                if score_col.is_null(row) {
-                    self.keep_rows[row] = false;
-                    continue;
-                }
-                let score = score_col.get_not_null_value(row).get_f64_le();
-                if score <= 0.0 {
-                    self.keep_rows[row] = false;
                 }
             }
         }
@@ -1109,6 +1027,72 @@ mod tests {
                 s2
             );
             assert!(s1.is_finite() && s1 > 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_path_preserves_non_positive_prefilled_matches() {
+        let schema = build_schema();
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "rust".into(),
+            column_id: TEXT_COL_ID,
+            index_id: 1,
+            ..Default::default()
+        });
+
+        let idx = index_for_test(&["rust stats", "other"] as &[&str])
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let stats_reader = clara_fts::IndexReader::from_tantivy_index(idx).unwrap();
+        let mut stats = clara_fts::Bm25Stats::empty(&query);
+        stats_reader
+            .accumulate_bm25_stats(&query, &mut stats)
+            .unwrap();
+        assert!(query.prepare_bm25_once(stats).unwrap());
+
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum("prefilled positive");
+                datum(0.5);
+            });
+            row(2, 10, false, |datum| {
+                datum("prefilled zero");
+                datum(0.0);
+            });
+            row(3, 10, false, |datum| {
+                datum("prefilled negative");
+                datum(-0.2);
+            });
+            row(4, 10, false, |datum| {
+                datum("rust match");
+                datum.null();
+            });
+            row(5, 10, false, |datum| {
+                datum("python miss");
+                datum.null();
+            });
+        });
+        let mut reader =
+            FtsBruteForceCondReader::new(MockColumnarFilterReader::new(schema, block), &query)
+                .unwrap();
+
+        let mut output = reader.read_all().await;
+        output.sort();
+        assert_eq!(output.length(), 4);
+        let score_col = &output.columns[SCORE_COLUMN_IDX];
+        for (row, &(expected_handle, expected_score)) in
+            [(1, Some(0.5)), (2, Some(0.0)), (3, Some(-0.2)), (4, None)]
+                .iter()
+                .enumerate()
+        {
+            assert_eq!(output.handles.get_int_handle_value(row), expected_handle,);
+            let score = score_col.get_not_null_value(row).get_f64_le();
+            if let Some(expected_score) = expected_score {
+                assert_eq!(score, expected_score);
+            } else {
+                assert!(score.is_finite() && score > 0.0);
+            }
         }
     }
 }
