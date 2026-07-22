@@ -113,6 +113,7 @@ impl Initializer {
             info!("cdc async incremental scan canceled before start";
                 "downstream_id" => ?downstream_id,
                 "request_id" => ?self.request_id,
+                "checkpoint_ts" => self.checkpoint_ts.into_inner(),
                 "region_id" => region_id,
                 "conn_id" => ?self.conn_id);
             return Err(Error::Other(box_err!("scan canceled")));
@@ -205,11 +206,13 @@ impl Initializer {
         let request_id = self.request_id;
         let downstream_id = self.downstream_id;
         let conn_id = self.conn_id;
+        let checkpoint_ts = self.checkpoint_ts.into_inner();
         let on_cancel = || -> Result<ScanStat> {
             info!(
                 "cdc async incremental scan canceled";
                 "downstream_id" => ?downstream_id,
                 "request_id" => ?request_id,
+                "checkpoint_ts" => checkpoint_ts,
                 "region_id" => region_id,
                 "conn_id" =>?conn_id,
             );
@@ -330,6 +333,7 @@ impl Initializer {
                     "scanned_bytes" => scan_stat.emit, "scanned_entries" => total_scanned_entries,
                     "sink_takes" => ?sink_time, "takes" => ?start.saturating_elapsed(),
                     "downstream_id" => ?self.downstream_id, "request_id" => ?request_id,
+                    "checkpoint_ts" => checkpoint_ts,
                     "region_id" => region_id, "conn_id" => ?self.conn_id,
                 );
             }
@@ -362,6 +366,7 @@ impl Initializer {
             "scanned_bytes" => scan_stat.emit, "scanned_entries" => total_scanned_entries,
             "sink_takes" => ?sink_time, "takes" => ?takes,
             "downstream_id" => ?downstream_id, "request_id" => ?self.request_id,
+            "checkpoint_ts" => checkpoint_ts,
             "region_id" => region_id, "conn_id" => ?conn_id);
 
         CDC_SCAN_DURATION_HISTOGRAM.observe(takes.as_secs_f64());
