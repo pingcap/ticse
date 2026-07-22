@@ -56,7 +56,6 @@ use tikv_util::{
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
@@ -750,7 +749,6 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;

@@ -32,13 +32,6 @@ impl<C: ExecSummaryCollector, T> WithSummaryCollector<C, T> {
     }
 }
 
-/// Applies rate limiting for scan executors on a per-batch basis.
-#[async_trait]
-pub trait ScanLimiter: Send + Sync {
-    /// Called after a batch is produced with the batch's raw KV byte size.
-    async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
-}
-
 /// Reports coprocessor runtime CPU usage at batch boundaries.
 #[async_trait]
 pub trait CoprRuntimeBudget: Send + Sync {
@@ -48,6 +41,10 @@ pub trait CoprRuntimeBudget: Send + Sync {
 
 /// Shared coprocessor runtime budget handle.
 pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
+
+pub(crate) async fn check_fair_cpu_budget() {
+    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+}
 
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.
@@ -141,7 +138,11 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        (**self).next_batch(scan_rows).await
+        let result = (**self).next_batch(scan_rows).await;
+        // Production executor trees connect every parent and child through a
+        // boxed executor, making this the common post-next_batch checkpoint.
+        check_fair_cpu_budget().await;
+        result
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {

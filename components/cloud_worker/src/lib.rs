@@ -66,7 +66,6 @@ use tikv_util::{
     AsyncSafeRuntime,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
-    quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
         SysQuota,
