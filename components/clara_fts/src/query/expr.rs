@@ -8,19 +8,27 @@ use serde::Deserialize;
 /// Version of the JSON metadata stored in a match-expression node's `Expr.val`.
 ///
 /// An empty `val` means `FtsScoreMode::Inherit`. Version 1 uses this shape:
-/// `{"version":1,"score_mode":"inherit|score|filter"}`. Unknown versions,
-/// fields, and score modes are rejected rather than silently ignored.
+/// `{"version":1,"score_mode":"inherit|filter"}`. Unknown versions, fields,
+/// and score modes are rejected rather than silently ignored.
 pub const FTS_MATCH_EXPR_METADATA_VERSION: u32 = 1;
 
-/// Controls whether a match-expression subtree contributes to the result score.
+const MAX_FTS_MATCH_EXPR_DEPTH: usize = 64;
+const MAX_FTS_MATCH_EXPR_NODES: usize = 1024;
+const MAX_FTS_MATCH_EXPR_QUERY_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_FTS_MATCH_EXPR_COLUMN_REFS: usize = 4096;
+const MAX_FTS_MATCH_EXPR_METADATA_BYTES: usize = 64 * 1024;
+
+/// Controls whether a match-expression subtree may contribute to the result
+/// score.
+///
+/// `FtsQueryTypeNoScore` takes precedence over every node. For a scored query,
+/// `Filter` is inherited by the complete subtree and cannot be overridden.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FtsScoreMode {
-    /// Inherit the nearest ancestor annotation or the query-level score mode.
+    /// Inherit the nearest ancestor mode, or the query-level mode at the root.
     #[default]
     Inherit,
-    /// Match and contribute to the result score.
-    Score,
     /// Match without contributing to the result score.
     Filter,
 }
@@ -41,34 +49,50 @@ struct FtsExprMetadataV1 {
 /// The FTS matching operation represented by a match-expression leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FtsMatchType {
+    /// Match analyzed query terms.
     Word,
+    /// Match analyzed query-term prefixes.
     Prefix,
 }
 
 /// A leaf predicate in an FTS match-expression tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FtsMatchPredicate {
+    /// The matching operation requested by TiDB.
     pub match_type: FtsMatchType,
+    /// UTF-8 query text supplied to the matching operation.
     pub query_text: String,
+    /// Logical TiDB column IDs, in producer order and without duplicates.
     pub column_ids: Vec<i64>,
 }
 
 /// A storage-independent node in `FtsQueryInfo.match_expr`.
 ///
-/// Physical field resolution, text analysis, scoring, and conversion into an
-/// execution-engine query are intentionally handled by later stages.
+/// Physical field resolution, text analysis, and conversion into an execution
+/// engine query are intentionally handled by later stages. Effective scoring is
+/// determined by the query-level mode and the nearest `Filter` ancestor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FtsMatchExpr {
-    /// The node-local score annotation decoded from `tipb::Expr.val`.
+    /// The node-local score mode decoded from `tipb::Expr.val`.
+    ///
+    /// `Not` nodes are normalized to `Filter` because prohibited clauses never
+    /// contribute to a score. Descendants keep their node-local modes, but the
+    /// ancestor `Filter` remains dominant.
     pub score_mode: FtsScoreMode,
+    /// The Boolean or leaf operation represented by this node.
     pub kind: FtsMatchExprKind,
 }
 
+/// The supported, storage-independent FTS expression operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FtsMatchExprKind {
+    /// An FTS matching predicate.
     Match(FtsMatchPredicate),
+    /// A conjunction. All children must match.
     And(Vec<FtsMatchExpr>),
+    /// A disjunction. At least one child must match.
     Or(Vec<FtsMatchExpr>),
+    /// A prohibited subtree. It never contributes to the score.
     Not(Box<FtsMatchExpr>),
 }
 
@@ -80,72 +104,151 @@ impl FtsMatchExpr {
 
 /// Parses the roots in `FtsQueryInfo.match_expr` into one expression tree.
 ///
-/// Multiple roots are treated as implicit conjunctions.
+/// Multiple roots are treated as an implicit conjunction. The parser limits
+/// expression depth, node count, cumulative query text, column references, and
+/// JSON metadata before allocating the corresponding AST values.
+///
+/// This function does not receive `FtsQueryInfo.query_type`. Execution stages
+/// must make query-level `NoScore` override all node modes. They must also
+/// reject a scored pure-negative tree until indexed and brute-force search
+/// share an explicit pure-negative scoring and ordering policy.
 pub fn parse_match_exprs(expressions: &[tipb::Expr]) -> Result<FtsMatchExpr> {
     if expressions.is_empty() {
         bail!("FTS match_expr must not be empty");
     }
+    if expressions.len() > MAX_FTS_MATCH_EXPR_NODES {
+        bail!(
+            "FTS match_expr node count {} exceeds limit {}",
+            expressions.len(),
+            MAX_FTS_MATCH_EXPR_NODES
+        );
+    }
 
-    let roots = expressions
-        .iter()
-        .map(parse_match_expr)
-        .collect::<Result<Vec<_>>>()?;
+    let mut budget = ParseBudget::default();
+    let mut roots = Vec::with_capacity(expressions.len());
+    for expression in expressions {
+        roots.push(parse_match_expr(expression, &mut budget, 1)?);
+    }
     Ok(and_or_single(roots))
 }
 
-fn parse_match_expr(expr: &tipb::Expr) -> Result<FtsMatchExpr> {
-    parse_match_expr_with_context(expr, false)
+#[derive(Default)]
+struct ParseBudget {
+    nodes: usize,
+    query_text_bytes: usize,
+    column_refs: usize,
+    metadata_bytes: usize,
 }
 
-fn parse_match_expr_with_context(
+impl ParseBudget {
+    fn enter_node(&mut self, expr: &tipb::Expr, depth: usize) -> Result<()> {
+        if depth > MAX_FTS_MATCH_EXPR_DEPTH {
+            bail!(
+                "FTS match_expr depth {} exceeds limit {}",
+                depth,
+                MAX_FTS_MATCH_EXPR_DEPTH
+            );
+        }
+        charge_budget(&mut self.nodes, 1, MAX_FTS_MATCH_EXPR_NODES, "node count")?;
+        charge_budget(
+            &mut self.metadata_bytes,
+            expr.get_val().len(),
+            MAX_FTS_MATCH_EXPR_METADATA_BYTES,
+            "metadata bytes",
+        )
+    }
+
+    fn add_query_text(&mut self, bytes: usize) -> Result<()> {
+        charge_budget(
+            &mut self.query_text_bytes,
+            bytes,
+            MAX_FTS_MATCH_EXPR_QUERY_TEXT_BYTES,
+            "query text bytes",
+        )
+    }
+
+    fn add_column_refs(&mut self, count: usize) -> Result<()> {
+        charge_budget(
+            &mut self.column_refs,
+            count,
+            MAX_FTS_MATCH_EXPR_COLUMN_REFS,
+            "column references",
+        )
+    }
+}
+
+fn charge_budget(total: &mut usize, amount: usize, limit: usize, name: &str) -> Result<()> {
+    let next = total
+        .checked_add(amount)
+        .ok_or_else(|| anyhow!("FTS match_expr {} overflow", name))?;
+    if next > limit {
+        bail!("FTS match_expr {} {} exceeds limit {}", name, next, limit);
+    }
+    *total = next;
+    Ok(())
+}
+
+fn parse_match_expr(
     expr: &tipb::Expr,
-    inside_filter_subtree: bool,
+    budget: &mut ParseBudget,
+    depth: usize,
 ) -> Result<FtsMatchExpr> {
+    budget.enter_node(expr, depth)?;
     if expr.get_tp() != tipb::ExprType::ScalarFunc {
         bail!("unsupported FTS match_expr type {:?}", expr.get_tp());
     }
 
     let score_mode = parse_score_mode(expr)?;
-    if inside_filter_subtree && score_mode == FtsScoreMode::Score {
-        bail!(
-            "FTS match_expr node {:?} cannot enable scoring inside a filter subtree",
-            expr.get_sig()
-        );
-    }
-    let child_inside_filter = inside_filter_subtree || score_mode == FtsScoreMode::Filter;
-
-    let kind = match expr.get_sig() {
+    let (score_mode, kind) = match expr.get_sig() {
         tipb::ScalarFuncSig::UnaryNotInt | tipb::ScalarFuncSig::UnaryNotReal => {
             require_children(expr, 1, "UnaryNot")?;
-            FtsMatchExprKind::Not(Box::new(parse_match_expr_with_context(
-                &expr.get_children()[0],
-                child_inside_filter,
-            )?))
+            (
+                FtsScoreMode::Filter,
+                FtsMatchExprKind::Not(Box::new(parse_match_expr(
+                    &expr.get_children()[0],
+                    budget,
+                    depth + 1,
+                )?)),
+            )
         }
         tipb::ScalarFuncSig::LogicalAnd => {
             require_children(expr, 2, "LogicalAnd")?;
-            FtsMatchExprKind::And(vec![
-                parse_match_expr_with_context(&expr.get_children()[0], child_inside_filter)?,
-                parse_match_expr_with_context(&expr.get_children()[1], child_inside_filter)?,
-            ])
+            (
+                score_mode,
+                FtsMatchExprKind::And(vec![
+                    parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
+                    parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
+                ]),
+            )
         }
         tipb::ScalarFuncSig::LogicalOr => {
             require_children(expr, 2, "LogicalOr")?;
-            FtsMatchExprKind::Or(vec![
-                parse_match_expr_with_context(&expr.get_children()[0], child_inside_filter)?,
-                parse_match_expr_with_context(&expr.get_children()[1], child_inside_filter)?,
-            ])
+            (
+                score_mode,
+                FtsMatchExprKind::Or(vec![
+                    parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
+                    parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
+                ]),
+            )
         }
-        tipb::ScalarFuncSig::FtsMatchWord => FtsMatchExprKind::Match(parse_match_predicate(
-            expr,
-            FtsMatchType::Word,
-            "FtsMatchWord",
-        )?),
-        tipb::ScalarFuncSig::FtsMatchPrefix => FtsMatchExprKind::Match(parse_match_predicate(
-            expr,
-            FtsMatchType::Prefix,
-            "FtsMatchPrefix",
-        )?),
+        tipb::ScalarFuncSig::FtsMatchWord => (
+            score_mode,
+            FtsMatchExprKind::Match(parse_match_predicate(
+                expr,
+                FtsMatchType::Word,
+                "FtsMatchWord",
+                budget,
+            )?),
+        ),
+        tipb::ScalarFuncSig::FtsMatchPrefix => (
+            score_mode,
+            FtsMatchExprKind::Match(parse_match_predicate(
+                expr,
+                FtsMatchType::Prefix,
+                "FtsMatchPrefix",
+                budget,
+            )?),
+        ),
         sig => bail!("unsupported FTS match_expr scalar function {:?}", sig),
     };
     Ok(FtsMatchExpr::new(score_mode, kind))
@@ -155,6 +258,7 @@ fn parse_match_predicate(
     expr: &tipb::Expr,
     match_type: FtsMatchType,
     function_name: &str,
+    budget: &mut ParseBudget,
 ) -> Result<FtsMatchPredicate> {
     let children = expr.get_children();
     if children.len() < 2 {
@@ -168,6 +272,8 @@ fn parse_match_predicate(
         bail!("{} query text must be a string expression", function_name);
     }
 
+    budget.add_query_text(children[0].get_val().len())?;
+    budget.add_column_refs(children.len() - 1)?;
     let query_text = str::from_utf8(children[0].get_val())?.to_owned();
     let mut column_ids = Vec::with_capacity(children.len() - 1);
     let mut seen_column_ids = HashSet::with_capacity(children.len() - 1);
@@ -301,6 +407,10 @@ mod tests {
         FtsMatchExpr::new(FtsScoreMode::Inherit, kind)
     }
 
+    fn filter_node(kind: FtsMatchExprKind) -> FtsMatchExpr {
+        FtsMatchExpr::new(FtsScoreMode::Filter, kind)
+    }
+
     fn predicate(match_type: FtsMatchType, query_text: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
@@ -331,7 +441,7 @@ mod tests {
                 predicate(FtsMatchType::Word, "rust", vec![TITLE_COL_ID]),
                 node(FtsMatchExprKind::Or(vec![
                     predicate(FtsMatchType::Prefix, "data", vec![BODY_COL_ID]),
-                    node(FtsMatchExprKind::Not(Box::new(predicate(
+                    filter_node(FtsMatchExprKind::Not(Box::new(predicate(
                         FtsMatchType::Word,
                         "draft",
                         vec![TITLE_COL_ID, BODY_COL_ID],
@@ -356,11 +466,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_versioned_score_metadata_on_any_subtree() {
-        let scored = with_metadata(
-            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
-            r#"{"version":1,"score_mode":"score"}"#,
-        );
+    fn parses_versioned_filter_metadata_on_any_subtree() {
+        let inherited = match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]);
         let filtered = with_metadata(
             boolean(
                 tipb::ScalarFuncSig::LogicalOr,
@@ -370,14 +477,17 @@ mod tests {
             r#"{"version":1,"score_mode":"filter"}"#,
         );
 
-        let parsed =
-            parse_match_exprs(&[boolean(tipb::ScalarFuncSig::LogicalAnd, scored, filtered)])
-                .unwrap();
+        let parsed = parse_match_exprs(&[boolean(
+            tipb::ScalarFuncSig::LogicalAnd,
+            inherited,
+            filtered,
+        )])
+        .unwrap();
         assert_eq!(parsed.score_mode, FtsScoreMode::Inherit);
         let FtsMatchExprKind::And(children) = parsed.kind else {
             panic!("expected AND expression");
         };
-        assert_eq!(children[0].score_mode, FtsScoreMode::Score);
+        assert_eq!(children[0].score_mode, FtsScoreMode::Inherit);
         assert_eq!(children[1].score_mode, FtsScoreMode::Filter);
         let FtsMatchExprKind::Or(filter_children) = &children[1].kind else {
             panic!("expected filter OR expression");
@@ -419,25 +529,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown variant `constant`"));
+
+        let err = parse_match_exprs(&[make_expression(r#"{"version":1,"score_mode":"score"}"#)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant `score`"));
     }
 
     #[test]
-    fn rejects_score_override_inside_filter_subtree() {
-        let scored_child = with_metadata(
-            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
-            r#"{"version":1,"score_mode":"score"}"#,
-        );
-        let filter_root = with_metadata(
-            unary_not(scored_child),
-            r#"{"version":1,"score_mode":"filter"}"#,
-        );
+    fn normalizes_not_to_filter() {
+        let parsed = parse_match_exprs(&[unary_not(match_expr(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "draft",
+            &[BODY_COL_ID],
+        ))])
+        .unwrap();
 
-        assert!(
-            parse_match_exprs(&[filter_root])
-                .unwrap_err()
-                .to_string()
-                .contains("cannot enable scoring inside a filter subtree")
-        );
+        assert_eq!(parsed.score_mode, FtsScoreMode::Filter);
+        let FtsMatchExprKind::Not(child) = parsed.kind else {
+            panic!("expected NOT expression");
+        };
+        assert_eq!(child.score_mode, FtsScoreMode::Inherit);
     }
 
     #[test]
@@ -515,5 +627,62 @@ mod tests {
                 .to_string()
                 .contains("unsupported FTS match_expr scalar function")
         );
+    }
+
+    #[test]
+    fn rejects_expression_over_depth_limit() {
+        let mut expression = match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]);
+        for _ in 0..MAX_FTS_MATCH_EXPR_DEPTH {
+            expression = unary_not(expression);
+        }
+
+        let err = parse_match_exprs(&[expression]).unwrap_err().to_string();
+        assert!(err.contains("depth 65 exceeds limit 64"));
+    }
+
+    #[test]
+    fn rejects_expression_over_node_limit() {
+        let expressions = (0..=MAX_FTS_MATCH_EXPR_NODES)
+            .map(|_| match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]))
+            .collect::<Vec<_>>();
+
+        let err = parse_match_exprs(&expressions).unwrap_err().to_string();
+        assert!(err.contains("node count 1025 exceeds limit 1024"));
+    }
+
+    #[test]
+    fn rejects_expression_over_query_text_limit() {
+        let query_text = "x".repeat(MAX_FTS_MATCH_EXPR_QUERY_TEXT_BYTES + 1);
+        let expression = match_expr(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            &query_text,
+            &[TITLE_COL_ID],
+        );
+
+        let err = parse_match_exprs(&[expression]).unwrap_err().to_string();
+        assert!(err.contains("query text bytes 1048577 exceeds limit 1048576"));
+    }
+
+    #[test]
+    fn rejects_expression_over_column_reference_limit() {
+        let column_ids = (0..=MAX_FTS_MATCH_EXPR_COLUMN_REFS as i64).collect::<Vec<_>>();
+        let expression = match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &column_ids);
+
+        let err = parse_match_exprs(&[expression]).unwrap_err().to_string();
+        assert!(err.contains("column references 4097 exceeds limit 4096"));
+    }
+
+    #[test]
+    fn rejects_expression_over_metadata_limit() {
+        let mut metadata = r#"{"version":1,"score_mode":"filter"}"#.to_owned();
+        metadata.push_str(&" ".repeat(MAX_FTS_MATCH_EXPR_METADATA_BYTES));
+        let expression = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+            &metadata,
+        );
+
+        let err = parse_match_exprs(&[expression]).unwrap_err().to_string();
+        assert!(err.contains("metadata bytes"));
+        assert!(err.contains("exceeds limit 65536"));
     }
 }
