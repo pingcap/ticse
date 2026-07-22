@@ -43,9 +43,6 @@ pub use index_reader::*;
 mod tokenizer;
 pub use tokenizer::*;
 
-mod brute_searcher;
-pub use brute_searcher::*;
-
 mod brute_query_evaluator;
 pub use brute_query_evaluator::*;
 

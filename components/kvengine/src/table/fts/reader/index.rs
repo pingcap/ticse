@@ -90,6 +90,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 .entry
                 .index_reader()
                 .validate_index_layout(&self.index_layout)?;
+            delta
+                .entry
+                .index_reader()
+                .validate_schema(self.query.evaluation_schema())?;
             let lp = delta.entry.lp().as_pk::<Pk>()?.clone();
             sources.push(SearchSource {
                 reader: Arc::clone(delta.entry.index_reader()),
@@ -182,7 +186,14 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         let futures: FuturesUnordered<_> = l0
             .chain(l1)
             .chain(l2)
-            .map(|task| Self::collect_source(task, lp_key, self.index_layout.clone()))
+            .map(|task| {
+                Self::collect_source(
+                    task,
+                    lp_key,
+                    self.index_layout.clone(),
+                    self.query.evaluation_schema().clone(),
+                )
+            })
             .collect();
         let sources: Vec<_> = futures
             .try_filter_map(|maybe_source| async move { Ok(maybe_source) })
@@ -195,6 +206,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
         task: Source,
         lp_key: &[u8],
         index_layout: clara_fts::IndexLayout,
+        evaluation_schema: tantivy::schema::Schema,
     ) -> Result<Option<SearchSource<Pk>>> {
         match task {
             Source::L0(file) => {
@@ -203,6 +215,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 };
                 let reader = lp.cached_read_index()?;
                 reader.validate_index_layout(&index_layout)?;
+                reader.validate_schema(&evaluation_schema)?;
                 Ok(Some(SearchSource {
                     reader,
                     lp: SourceLp::Packed(lp),
@@ -216,6 +229,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 };
                 let reader = lp.cached_read_index()?;
                 reader.validate_index_layout(&index_layout)?;
+                reader.validate_schema(&evaluation_schema)?;
                 Ok(Some(SearchSource {
                     reader,
                     lp: SourceLp::Packed(lp),
@@ -227,6 +241,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
                 let handle = SourceLp::Dedicated(file.as_pk::<Pk>()?.clone());
                 let reader = file.cached_read_index().await?;
                 reader.validate_index_layout(&index_layout)?;
+                reader.validate_schema(&evaluation_schema)?;
                 Ok(Some(SearchSource {
                     reader,
                     lp: handle,
