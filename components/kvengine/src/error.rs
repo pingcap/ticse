@@ -96,6 +96,12 @@ impl From<http::Error> for Error {
     }
 }
 
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
 // Ref: [`anyhow::Context`](https://github.com/dtolnay/anyhow/blob/1.0.26/src/lib.rs#L543)
 pub trait IoContext<T> {
     fn ctx<C>(self, ctx: C) -> Result<T>

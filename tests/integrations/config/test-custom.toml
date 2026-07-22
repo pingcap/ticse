@@ -578,6 +578,7 @@ memory-limit = "1GB"
 ca-path = "invalid path"
 cert-path = "invalid path"
 key-path = "invalid path"
+cert-reload-interval = "0s"
 redact-info-log = true
 cert-allowed-cn = ["example.tikv.com"]
 

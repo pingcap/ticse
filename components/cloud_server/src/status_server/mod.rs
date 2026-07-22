@@ -3537,6 +3537,7 @@ mod tests {
             ca_path: cert_path("ca.pem"),
             cert_path: cert_path("server.pem"),
             key_path: cert_path("key.pem"),
+            cert_reload_interval: tikv_util::config::ReadableDuration::ZERO,
             override_ssl_target: String::new(),
             cert_allowed_cn: allowed_cn.into_iter().collect(),
             redact_info_log: Some(true),

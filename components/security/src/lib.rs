@@ -1,7 +1,11 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod http;
-pub use crate::http::{HttpClient, RestfulClient, Result as HttpResult};
+mod metrics;
+pub use crate::http::{
+    Error as HttpClientError, HttpClient, HttpClientOptions, RestfulClient, Result as HttpResult,
+    TlsAcceptor, TlsStream,
+};
 
 #[macro_use]
 extern crate serde_derive;
@@ -22,8 +26,9 @@ use grpcio::{
     RpcContext, RpcStatus, RpcStatusCode, ServerBuilder, ServerChecker, ServerCredentialsBuilder,
     ServerCredentialsFetcher,
 };
+use tikv_util::config::ReadableDuration;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SecurityConfig {
@@ -31,6 +36,7 @@ pub struct SecurityConfig {
     pub ca_path: String,
     pub cert_path: String,
     pub key_path: String,
+    pub cert_reload_interval: ReadableDuration,
     // Test purpose only.
     #[serde(skip)]
     pub override_ssl_target: String,
@@ -38,6 +44,22 @@ pub struct SecurityConfig {
     pub redact_info_log: Option<bool>,
     pub encryption: EncryptionConfig,
     pub master_key: cloud_encryption::MasterKeyConfig,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            ca_path: String::default(),
+            cert_path: String::default(),
+            key_path: String::default(),
+            cert_reload_interval: ReadableDuration::hours(1),
+            override_ssl_target: String::default(),
+            cert_allowed_cn: HashSet::default(),
+            redact_info_log: None,
+            encryption: EncryptionConfig::default(),
+            master_key: cloud_encryption::MasterKeyConfig::default(),
+        }
+    }
 }
 
 /// Checks and opens key file. Returns `Ok(None)` if the path is empty.
