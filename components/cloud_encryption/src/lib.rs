@@ -2341,6 +2341,10 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
         let config = MasterKeyConfig {
             vendor: "aws".to_owned(),
             key_id: "test-key".to_owned(),
@@ -2382,6 +2386,10 @@ mod tests {
 
     #[test]
     fn test_master_key_config_decrypt_empty_vendor_only_allowed_for_legacy() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
         let config = MasterKeyConfig::default();
         let master_key = new_test_runtime().block_on(config.decrypt(true)).unwrap();
         assert!(!master_key.is_valid());
