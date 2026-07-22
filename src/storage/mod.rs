@@ -178,6 +178,9 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     /// The thread pool used to run most read operations.
     read_pool: ReadPoolHandle,
 
+    /// Whether synchronous transactional point gets run on `read_pool`.
+    enable_get_in_read_pool: bool,
+
     concurrency_manager: ConcurrencyManager,
 
     /// How many strong references. Thread pool and workers will be stopped
@@ -214,6 +217,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             engine: self.engine.clone(),
             sched: self.sched.clone(),
             read_pool: self.read_pool.clone(),
+            enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
             concurrency_manager: self.concurrency_manager.clone(),
@@ -297,6 +301,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             engine,
             sched,
             read_pool,
+            enable_get_in_read_pool: config.enable_get_in_read_pool,
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
@@ -622,6 +627,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .inc();
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
+        let enable_get_in_read_pool = self.enable_get_in_read_pool;
         let task_id = thread_rng().next_u64();
         async move {
             with_tls_tracker(|tracker| {
@@ -745,7 +751,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     },
                 ))
             };
-            if is_sync {
+            if is_sync && !enable_get_in_read_pool {
                 task(None).in_resource_metering_tag(resource_tag).await
             } else {
                 let stage_scheduled_ts = Instant::now();
@@ -2527,6 +2533,171 @@ mod tests {
             types::{PessimisticLockKeyResult, PessimisticLockResults},
         },
     };
+
+    #[derive(Clone)]
+    struct GetThreadRecorderEngine<E> {
+        engine: E,
+        snap_access: kvengine::SnapAccess,
+        observed_threads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<E: Engine> Engine for GetThreadRecorderEngine<E> {
+        type Snap = GetThreadRecorderSnapshot<E::Snap>;
+        type Local = E::Local;
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            self.engine.kv_engine()
+        }
+
+        fn modify_on_kv_engine(
+            &self,
+            region_modifies: HashMap<u64, Vec<Modify>>,
+        ) -> tikv_kv::Result<()> {
+            self.engine.modify_on_kv_engine(region_modifies)
+        }
+
+        type SnapshotRes = impl Future<Output = tikv_kv::Result<Self::Snap>> + Send;
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            let snapshot = self.engine.async_snapshot(ctx);
+            let snap_access = self.snap_access.clone();
+            let observed_threads = self.observed_threads.clone();
+            async move {
+                Ok(GetThreadRecorderSnapshot {
+                    snapshot: snapshot.await?,
+                    snap_access,
+                    observed_threads,
+                })
+            }
+        }
+
+        type WriteRes = E::WriteRes;
+        fn async_write(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            subscribed: u8,
+            on_applied: Option<OnAppliedCb>,
+            tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            self.engine
+                .async_write(ctx, batch, subscribed, on_applied, tracker)
+        }
+    }
+
+    #[derive(Clone)]
+    struct GetThreadRecorderSnapshot<S> {
+        snapshot: S,
+        snap_access: kvengine::SnapAccess,
+        observed_threads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: Snapshot> GetThreadRecorderSnapshot<S> {
+        fn record_thread(&self) {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            self.observed_threads.lock().push(name);
+        }
+    }
+
+    impl<S: Snapshot> Snapshot for GetThreadRecorderSnapshot<S> {
+        type Iter = S::Iter;
+        type Ext<'a>
+            = S::Ext<'a>
+        where
+            S: 'a;
+
+        fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get(key)
+        }
+
+        fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get_cf(cf, key)
+        }
+
+        fn get_cf_opt(
+            &self,
+            opts: engine_traits::ReadOptions,
+            cf: CfName,
+            key: &Key,
+        ) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get_cf_opt(opts, cf, key)
+        }
+
+        fn iter(
+            &self,
+            cf: CfName,
+            iter_opt: engine_traits::IterOptions,
+        ) -> tikv_kv::Result<Self::Iter> {
+            self.record_thread();
+            self.snapshot.iter(cf, iter_opt)
+        }
+
+        fn ext(&self) -> Self::Ext<'_> {
+            self.snapshot.ext()
+        }
+
+        fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+            // `CloudStore::new` calls this immediately before executing the
+            // point read, so it observes the executor selected by `Storage::get`.
+            self.record_thread();
+            Some(&self.snap_access)
+        }
+    }
+
+    fn assert_get_read_pool_routing(enable_get_in_read_pool: bool, expected_on_read_pool: bool) {
+        let observed_threads = Arc::new(Mutex::new(Vec::new()));
+        let engine = TestEngineBuilder::new()
+            .api_version(ApiVersion::V1)
+            .build()
+            .unwrap();
+        let (kv_engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+        let shard = kv_engine.get_shard(1).unwrap();
+        let engine = GetThreadRecorderEngine {
+            engine,
+            snap_access: kvengine::SnapAccess::new(&shard),
+            observed_threads: observed_threads.clone(),
+        };
+        let mut config = Config::default();
+        config.enable_get_in_read_pool = enable_get_in_read_pool;
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
+                .config(config)
+                .build()
+                .unwrap();
+
+        let result = block_on(storage.get(
+            Context::default(),
+            Key::from_raw(b"missing-key"),
+            100.into(),
+        ))
+        .unwrap();
+        assert!(result.0.is_none());
+
+        let observed_threads = observed_threads.lock();
+        assert!(!observed_threads.is_empty());
+        let ran_on_read_pool = observed_threads
+            .iter()
+            .all(|name| name.starts_with("store-read-normal"));
+        assert_eq!(
+            ran_on_read_pool, expected_on_read_pool,
+            "unexpected point-get execution threads: {observed_threads:?}"
+        );
+    }
+
+    #[test]
+    fn test_get_runs_on_request_thread_by_default() {
+        assert_get_read_pool_routing(false, false);
+    }
+
+    #[test]
+    fn test_get_runs_on_read_pool_when_enabled() {
+        assert_get_read_pool_routing(true, true);
+    }
 
     #[test]
     fn test_prewrite_blocks_read() {
