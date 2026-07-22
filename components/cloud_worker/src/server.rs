@@ -672,9 +672,20 @@ async fn handle_remote_coprocessor_internal(
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
