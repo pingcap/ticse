@@ -398,7 +398,34 @@ The read order is deterministic:
 
 Ensures the latest visible version is returned.
 
-### 8.4 Blob Reference Resolution
+### 8.4 Timestamp-Pruned EXTRA_CF Scans
+
+- EXTRA_CF conflict scans may prune immutable memtables, L0 tables, and
+  level tables whose max timestamp cannot contain a conflicting write.
+- The writable memtable must always be included even if its current
+  `data_max_ts` is below the pruning threshold, because writers insert entries
+  before publishing the updated max timestamp.
+- Key-bound pruning for EXTRA_CF uses the timestamp-free raw key prefix so all
+  status records for the same user key remain visible.
+- `storage.extra-cf-scan-mode = "legacy"` restores the pre-pruning conflict
+  check: one ordered scan over all sources, with self-rollback detection inline.
+  `pruned` and the test-only `both` mode use the physical-gap strategy heuristic.
+  When a scan is needed, `both` runs full-source and pruned-source scans with
+  identical conflict parameters and compares their results.
+- The runtime scan mode is owned by each Storage scheduler, captured once per
+  command, and passed explicitly to readers that perform EXTRA_CF conflict
+  checks. It must not use process-global state because tests and embedded users
+  can run multiple Storage instances with different modes concurrently.
+
+Why:
+
+- Dataset pruning reduces conflict-check scan cost without changing MVCC
+  visibility.
+- The writable-memtable exception avoids a read/write race where a concurrent
+  reader could observe a stale max timestamp and skip a newly inserted status
+  record.
+
+### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
@@ -409,7 +436,7 @@ Why:
 - Blob separation reduces large-value write amplification;
 - Also allows different storage classes for large values.
 
-### 8.5 Value Cache
+### 8.6 Value Cache
 
 - Optional cache stores latest visible values per (shard, keyspace, key).
 - Cache entries include a valid SnapVersion.
@@ -420,7 +447,7 @@ Why:
 - Avoids repeated L0/L1+ traversals for hot keys;
 - Validation prevents stale reads after memtable or L0 changes.
 
-### 8.6 Snapshot Construction For Remote Reads
+### 8.7 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Remote ChangeSet snapshots carry storage-class properties so worker-side
@@ -459,11 +486,17 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- WRITE_CF delta scans group memtable and L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with stable-level
+  iterators in the outer async merge.
 
 Why:
 
 - Async is needed when reads can block on remote fetches;
 - Dual-mode traits reuse the same logic in both paths.
+- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
+  by the number of stable levels plus one, instead of the number of memtables,
+  L0s, and stable levels combined.
 
 ## 10. LSM Layout And File Types
 
