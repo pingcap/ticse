@@ -17,15 +17,17 @@ use std::collections::VecDeque;
 use anyhow::{Result, bail};
 use kvenginepb::fts::NgramOption;
 use tantivy::tokenizer::{
-    LowerCaser, RawTokenizer, SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer,
+    LowerCaser, RawTokenizer, SimpleTokenizer, TextAnalyzer, Token, TokenFilter, TokenStream,
+    Tokenizer,
 };
 
 // NGRAM_V1 tokenizer design
 //
 // `NgramV1Spec` turns protobuf `NgramOption` into a Tantivy `TextAnalyzer`. The
-// analyzer always has the shape `NgramTokenizer<inner> [-> LowerCaser]`, where
-// the inner tokenizer decides how input text is segmented before n-gram
-// expansion:
+// analyzer always has the shape
+// `inner tokenizer [-> LowerCaser] -> NgramTokenizer`, where the inner
+// tokenizer decides how input text is segmented before optional lowercasing and
+// n-gram expansion:
 //
 // - WORD: `SimpleTokenizer` splits on non-alphanumeric characters. Each
 //   alphanumeric run is expanded independently; grams never include or cross
@@ -35,10 +37,8 @@ use tantivy::tokenizer::{
 //   boundaries.
 //
 // `NgramTokenizer` is a tokenizer wrapper, not a Tantivy `TokenFilter`, because
-// every emitted gram must carry the exact byte offsets of its subrange in the
-// original field text. Token filters are required to preserve their input
-// offsets, which is incompatible with slicing one inner token into many
-// overlapping grams.
+// it expands one inner token into many overlapping tokens with independent
+// positions.
 //
 // For each inner token, `NgramSpanState` walks Unicode scalar boundaries (not
 // UTF-16 code units or grapheme clusters) and emits overlapping grams from
@@ -48,11 +48,12 @@ use tantivy::tokenizer::{
 // share the same position. The cursor reserves the full character length of
 // every inner token plus one separator position, including for tokens too short
 // to emit a gram. Inner positions act as a lower bound, preserving explicit
-// larger position gaps. Offsets are `inner.offset_from + gram_byte_start/end`.
+// larger position gaps. Every gram retains its parent token's original offsets.
 //
-// Optional lowercasing is applied after expansion via `LowerCaser` in the
-// analyzer pipeline, so case folding happens on the sliced gram text without
-// changing offset boundaries.
+// Optional lowercasing is applied once per inner token before expansion, so
+// gram boundaries and positions are based on normalized Unicode scalars. Since
+// Unicode lowercasing can change scalar counts and UTF-8 byte boundaries, gram
+// offsets are not derived from the normalized byte ranges.
 
 const MIN_GRAM_LIMIT: u64 = 2;
 const MAX_GRAM_LIMIT: u64 = 128;
@@ -118,35 +119,25 @@ impl NgramV1Spec {
     ///
     /// `WORD` mode splits on non-alphanumeric characters before expanding each
     /// token independently. `CHAR` mode expands the entire input, including
-    /// separators. When enabled, lowercasing is applied after Ngram expansion
-    /// so emitted offsets continue to reference the original text.
+    /// separators. When enabled, lowercasing is applied to each inner token
+    /// before Ngram expansion.
     pub fn text_analyzer(self) -> TextAnalyzer {
-        match (self.granularity, self.lower_case) {
-            (NgramV1Granularity::Word, false) => TextAnalyzer::from(self.word_tokenizer()),
-            (NgramV1Granularity::Word, true) => TextAnalyzer::builder(self.word_tokenizer())
-                .filter(LowerCaser)
-                .build(),
-            (NgramV1Granularity::Char, false) => TextAnalyzer::from(self.char_tokenizer()),
-            (NgramV1Granularity::Char, true) => TextAnalyzer::builder(self.char_tokenizer())
-                .filter(LowerCaser)
-                .build(),
+        match self.granularity {
+            NgramV1Granularity::Word => self.text_analyzer_with(SimpleTokenizer::default()),
+            NgramV1Granularity::Char => self.text_analyzer_with(RawTokenizer::default()),
         }
     }
 
-    /// WORD mode splits on non-alphanumeric characters, then expands each
-    /// alphanumeric run independently using character-base positions.
-    fn word_tokenizer(self) -> NgramTokenizer<SimpleTokenizer> {
-        debug_assert_eq!(self.granularity, NgramV1Granularity::Word);
-        NgramTokenizer::new(SimpleTokenizer::default(), self.min_gram, self.max_gram)
-    }
-
-    /// CHAR mode expands the one raw input token, so grams may include
-    /// whitespace and punctuation or cross semantic word boundaries. For text
-    /// longer than `max_gram`, the emitted gram count grows approximately with
-    /// `text_chars * (max_gram - min_gram + 1)`.
-    fn char_tokenizer(self) -> NgramTokenizer<RawTokenizer> {
-        debug_assert_eq!(self.granularity, NgramV1Granularity::Char);
-        NgramTokenizer::new(RawTokenizer::default(), self.min_gram, self.max_gram)
+    fn text_analyzer_with<T: Tokenizer>(self, inner: T) -> TextAnalyzer {
+        if self.lower_case {
+            TextAnalyzer::from(NgramTokenizer::new(
+                LowerCaser.transform(inner),
+                self.min_gram,
+                self.max_gram,
+            ))
+        } else {
+            TextAnalyzer::from(NgramTokenizer::new(inner, self.min_gram, self.max_gram))
+        }
     }
 }
 
@@ -244,9 +235,9 @@ impl NgramSpanState {
 ///                         overlapping min..=max grams
 /// ```
 ///
-/// Token metadata is propagated from the inner token:
+/// Token metadata is derived from the inner token:
 /// - `text`: slice `[byte_start..byte_end)` of the inner token text
-/// - `offset_from` / `offset_to`: inner offsets plus the gram's byte range
+/// - `offset_from` / `offset_to`: the parent token's original offsets
 /// - `position`: character-base position plus the gram's zero-based char index
 ///   within the token
 /// - `position_length`: always `1`
@@ -312,8 +303,8 @@ impl<T: TokenStream> TokenStream for NgramTokenStream<'_, T> {
             if self.has_current_token {
                 let input = self.inner.token();
                 if let Some(span) = self.spans.next(&input.text) {
-                    self.token.offset_from = input.offset_from + span.byte_start;
-                    self.token.offset_to = input.offset_from + span.byte_end;
+                    self.token.offset_from = input.offset_from;
+                    self.token.offset_to = input.offset_to;
                     self.token.position = self.current_position_base + span.char_start;
                     self.token.position_length = 1;
                     self.token.text.clear();
@@ -482,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ngram_wrapper_adds_input_positions_and_offsets() {
+    fn test_ngram_wrapper_adds_positions_and_inherits_offsets() {
         let inner = FixedTokenizer::new(vec![
             fixed_token("hello", 10, 6),
             fixed_token("a", 20, 12),
@@ -512,7 +503,7 @@ mod tests {
                 .iter()
                 .map(|token| (token.offset_from, token.offset_to))
                 .collect::<Vec<_>>(),
-            [(10, 13), (11, 14), (12, 15), (22, 25), (23, 26), (24, 27)]
+            [(10, 15), (10, 15), (10, 15), (22, 27), (22, 27), (22, 27)]
         );
     }
 
@@ -543,13 +534,16 @@ mod tests {
     }
 
     #[test]
-    fn test_char_ngram_uses_unicode_scalar_boundaries_and_original_offsets() {
+    fn test_char_ngram_uses_unicode_scalar_boundaries() {
         let spec = NgramV1Spec::from_option(&option(2, 2, "CHAR", false)).unwrap();
         let tokens = char_tokens("é界a", spec);
-        assert_eq!(tokens[0].text, "é界");
-        assert_eq!((tokens[0].offset_from, tokens[0].offset_to), (0, 5));
-        assert_eq!(tokens[1].text, "界a");
-        assert_eq!((tokens[1].offset_from, tokens[1].offset_to), (2, 6));
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            ["é界", "界a"]
+        );
     }
 
     #[test]
@@ -574,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_char_ngram_lowercases_after_slicing() {
+    fn test_char_ngram_lowercases_before_slicing() {
         let spec = NgramV1Spec::from_option(&option(2, 3, "CHAR", true)).unwrap();
         let tokens = char_tokens("Thé", spec);
         assert_eq!(
@@ -591,12 +585,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 0, 1]
         );
+    }
+
+    #[test]
+    fn test_char_ngram_lowercase_uses_normalized_scalar_boundaries() {
+        let spec = NgramV1Spec::from_option(&option(2, 2, "CHAR", true)).unwrap();
+
+        // `İ` lowercases to two Unicode scalars and therefore forms one bigram.
+        let tokens = char_tokens("İ", spec);
         assert_eq!(
             tokens
                 .iter()
-                .map(|token| (token.offset_from, token.offset_to))
+                .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
-            [(0, 2), (0, 4), (1, 4)]
+            [("i\u{307}", 0)]
+        );
+
+        let tokens = char_tokens("İA", spec);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("i\u{307}", 0), ("\u{307}a", 1)]
         );
     }
 
@@ -631,13 +642,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("Th", 0), ("Thé", 0), ("hé", 1)]
         );
-        assert_eq!(
-            tokens
-                .iter()
-                .map(|token| (token.offset_from, token.offset_to))
-                .collect::<Vec<_>>(),
-            [(0, 2), (0, 4), (1, 4)]
-        );
     }
 
     #[test]
@@ -650,6 +654,19 @@ mod tests {
                 .map(|token| token.text.as_str())
                 .collect::<Vec<_>>(),
             ["th", "thé", "hé"]
+        );
+    }
+
+    #[test]
+    fn test_word_ngram_tokenizes_before_lowercase() {
+        let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", true)).unwrap();
+        let tokens = word_tokens("İA", spec);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("i\u{307}", 0), ("\u{307}a", 1)]
         );
     }
 
@@ -708,9 +725,7 @@ mod tests {
         let spec = NgramV1Spec::from_option(&option(2, 2, "WORD", false)).unwrap();
         let tokens = word_tokens("éclair", spec);
         assert_eq!(tokens[0].text, "éc");
-        assert_eq!((tokens[0].offset_from, tokens[0].offset_to), (0, 3));
         assert_eq!(tokens[1].text, "cl");
-        assert_eq!((tokens[1].offset_from, tokens[1].offset_to), (2, 4));
     }
 
     #[test]
@@ -723,13 +738,6 @@ mod tests {
                 .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
             [("你好", 0), ("好世", 1), ("世界", 2)]
-        );
-        assert_eq!(
-            tokens
-                .iter()
-                .map(|token| (token.offset_from, token.offset_to))
-                .collect::<Vec<_>>(),
-            [(0, 6), (3, 9), (6, 12)]
         );
     }
 
@@ -754,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn test_char_ngram_chinese_mixed_ascii_utf8_offsets() {
+    fn test_char_ngram_chinese_mixed_ascii_utf8_boundaries() {
         let spec = NgramV1Spec::from_option(&option(2, 2, "CHAR", false)).unwrap();
         let tokens = char_tokens("ab你好", spec);
         assert_eq!(
@@ -763,13 +771,6 @@ mod tests {
                 .map(|token| (token.text.as_str(), token.position))
                 .collect::<Vec<_>>(),
             [("ab", 0), ("b你", 1), ("你好", 2)]
-        );
-        assert_eq!(
-            tokens
-                .iter()
-                .map(|token| (token.offset_from, token.offset_to))
-                .collect::<Vec<_>>(),
-            [(0, 2), (1, 5), (2, 8)]
         );
     }
 
@@ -783,13 +784,6 @@ mod tests {
                 .map(|token| token.text.as_str())
                 .collect::<Vec<_>>(),
             ["he", "el", "ll", "lo", "o世", "世界"]
-        );
-        assert_eq!(
-            tokens
-                .iter()
-                .map(|token| (token.offset_from, token.offset_to))
-                .collect::<Vec<_>>(),
-            [(0, 2), (1, 3), (2, 4), (3, 5), (4, 8), (5, 11)]
         );
     }
 
@@ -809,13 +803,6 @@ mod tests {
                 ("流总", 3),
                 ("总额", 4),
             ]
-        );
-        assert_eq!(
-            tokens
-                .iter()
-                .map(|token| (token.offset_from, token.offset_to))
-                .collect::<Vec<_>>(),
-            [(0, 6), (3, 9), (6, 12), (9, 15), (12, 18)]
         );
     }
 
@@ -879,13 +866,6 @@ mod tests {
                 ("o世", 4),
                 ("世界", 5),
             ]
-        );
-        assert_eq!(
-            tokens
-                .iter()
-                .find(|token| token.text == "世界")
-                .map(|token| (token.offset_from, token.offset_to)),
-            Some((5, 11))
         );
     }
 }
