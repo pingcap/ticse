@@ -42,7 +42,7 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
             storage.get_batch_get_fairness_checkpoint_keys(),
-            storage.get_scan_fairness_checkpoint_keys(),
+            storage.get_scan_fairness_checkpoint_entries(),
             use_separated_scheduler_pool,
         )),
     );

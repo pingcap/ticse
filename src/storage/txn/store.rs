@@ -186,6 +186,12 @@ pub trait Scanner: Send {
     }
 }
 
+/// Reports cumulative engine work used to place cooperative Scan checkpoints.
+pub(crate) trait ScanWork {
+    /// Returns the number of merged MVCC entries visited by the scanner.
+    fn scanned_mvcc_entries(&self) -> usize;
+}
+
 #[derive(PartialEq, Eq)]
 enum ScanNext {
     VisibleKey,
@@ -227,17 +233,21 @@ fn collect_scan_next(
 }
 
 /// Runs the canonical Scan loop and yields after each configured number of
-/// visible keys when the current fair-CPU permit is exhausted.
-pub(crate) async fn scan_with_fair_cpu_checkpoints_async<S: Scanner>(
+/// visited MVCC entries when the current fair-CPU permit is exhausted.
+pub(crate) async fn scan_with_fair_cpu_checkpoints_async<S: Scanner + ScanWork>(
     scanner: &mut S,
     limit: usize,
     sample_step: usize,
-    checkpoint_keys: usize,
+    checkpoint_entries: usize,
     is_sync: bool,
 ) -> Result<Vec<Result<KvPair>>> {
     debug!("scan limit {}", limit);
     let mut row_count = 0;
-    let mut visible_keys_since_checkpoint = 0;
+    let mut entries_at_last_checkpoint = if checkpoint_entries > 0 {
+        scanner.scanned_mvcc_entries()
+    } else {
+        0
+    };
     let mut results = Vec::with_capacity(limit);
     while results.len() < limit {
         let next = if is_sync {
@@ -252,10 +262,10 @@ pub(crate) async fn scan_with_fair_cpu_checkpoints_async<S: Scanner>(
 
         // The dispatch guard charges the final chunk when the task finishes,
         // so only yield at checkpoints where more output is still needed.
-        if checkpoint_keys > 0 {
-            visible_keys_since_checkpoint += 1;
-            if visible_keys_since_checkpoint == checkpoint_keys && results.len() < limit {
-                visible_keys_since_checkpoint = 0;
+        if checkpoint_entries > 0 && results.len() < limit {
+            let scanned_entries = scanner.scanned_mvcc_entries();
+            if scanned_entries.saturating_sub(entries_at_last_checkpoint) >= checkpoint_entries {
+                entries_at_last_checkpoint = scanned_entries;
                 tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
             }
         }
@@ -614,6 +624,8 @@ impl Store for FixtureStore {
         Ok(FixtureStoreScanner {
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
+            scanned_mvcc_entries: 0,
+            scanned_mvcc_entries_per_next: 1,
         })
     }
 }
@@ -621,6 +633,8 @@ impl Store for FixtureStore {
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
+    scanned_mvcc_entries: usize,
+    scanned_mvcc_entries_per_next: usize,
 }
 
 impl Scanner for FixtureStoreScanner {
@@ -629,8 +643,18 @@ impl Scanner for FixtureStoreScanner {
         let value = self.data.next();
         match value {
             None => Ok(None),
-            Some((k, Ok(v))) => Ok(Some((k, v))),
-            Some((_k, Err(e))) => Err(e),
+            Some((k, Ok(v))) => {
+                self.scanned_mvcc_entries = self
+                    .scanned_mvcc_entries
+                    .saturating_add(self.scanned_mvcc_entries_per_next);
+                Ok(Some((k, v)))
+            }
+            Some((_k, Err(e))) => {
+                self.scanned_mvcc_entries = self
+                    .scanned_mvcc_entries
+                    .saturating_add(self.scanned_mvcc_entries_per_next);
+                Err(e)
+            }
         }
     }
 
@@ -647,6 +671,19 @@ impl Scanner for FixtureStoreScanner {
     #[inline]
     fn statistics(&self) -> Statistics {
         Statistics::default()
+    }
+}
+
+#[cfg(test)]
+impl FixtureStoreScanner {
+    pub(crate) fn set_scanned_mvcc_entries_per_next(&mut self, entries: usize) {
+        self.scanned_mvcc_entries_per_next = entries;
+    }
+}
+
+impl ScanWork for FixtureStoreScanner {
+    fn scanned_mvcc_entries(&self) -> usize {
+        self.scanned_mvcc_entries
     }
 }
 

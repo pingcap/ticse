@@ -13,6 +13,7 @@ use txn_types::{
     is_short_value,
 };
 
+use super::ScanWork;
 use crate::storage::{
     REQUEST_EXCEED_BOUND, mvcc,
     mvcc::NewerTsCheckState,
@@ -955,6 +956,15 @@ impl super::Scanner for CloudStoreScanner {
     }
 }
 
+impl ScanWork for CloudStoreScanner {
+    fn scanned_mvcc_entries(&self) -> usize {
+        self.lock_iter
+            .iter_stats()
+            .keys
+            .saturating_add(self.iter.iter_stats().keys)
+    }
+}
+
 impl super::TxnEntryScanner for CloudStoreScanner {
     fn next_entry(&mut self) -> Result<Option<TxnEntry>> {
         Ok(self.next_inner()?.map(|(key, user_meta, val)| {
@@ -1016,7 +1026,7 @@ mod tests {
     use txn_types::{LockType, TimeStamp};
 
     use super::*;
-    use crate::storage::txn::{TxnEntryScanner, nextgen_scanned_bytes};
+    use crate::storage::txn::{Scanner, TxnEntryScanner, nextgen_scanned_bytes};
 
     #[test]
     fn test_nextgen_scanned_bytes_uses_total_versions_size() {
@@ -1115,6 +1125,25 @@ mod tests {
         assert_eq!(stats.lock.seek_tombstone, 0);
         assert_eq!(stats.lock.next, 1);
         assert_eq!(stats.lock.next_tombstone, 4);
+
+        // ScanWork peeks at the same non-draining iterator statistics used by
+        // final request statistics, including internally skipped tombstones.
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut scanner = CloudStoreScanner::new(
+            snap,
+            false,
+            false,
+            TsSet::All,
+            u64::MAX,
+            Some(Key::from_raw(&active_key)),
+            Some(Key::from_raw(&kb.i_to_outer_key(106))),
+            false,
+        )
+        .unwrap();
+        assert!(scanner.next().unwrap().is_none());
+        assert_eq!(scanner.scanned_mvcc_entries(), 6);
+        let stats = Scanner::take_statistics(&mut scanner);
+        assert_eq!(stats.lock.next + stats.write.next, 6);
     }
 
     #[test]
