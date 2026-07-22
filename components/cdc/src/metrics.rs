@@ -128,6 +128,14 @@ lazy_static! {
         &["slot"]
     )
     .unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_LOW_QUEUE_LENGTH: IntGauge =
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH.with_label_values(&["low"]);
+    pub static ref CDC_SCAN_SCHEDULER_HIGH_QUEUE_LENGTH: IntGauge =
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH.with_label_values(&["high"]);
+    pub static ref CDC_SCAN_SCHEDULER_NORMAL_RUNNING: IntGauge =
+        CDC_SCAN_SCHEDULER_RUNNING.with_label_values(&["normal"]);
+    pub static ref CDC_SCAN_SCHEDULER_EMERGENCY_HIGH_RUNNING: IntGauge =
+        CDC_SCAN_SCHEDULER_RUNNING.with_label_values(&["emergency_high"]);
     pub static ref CDC_SCAN_SCHEDULER_CANCELLED_TASKS: IntCounterVec = register_int_counter_vec!(
         "tikv_cdc_scan_scheduler_cancelled_tasks_total",
         "Cancelled CDC incremental scan tasks removed by source",

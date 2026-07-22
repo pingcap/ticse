@@ -63,7 +63,7 @@ use crate::{
     old_value::{OldValueCache, OldValueCallback},
     scan_scheduler::{
         DispatchBatch, DispatchedScanTask, ScanAdmissionPermit, ScanPermit, ScanPriority,
-        ScanScheduler, ScanSchedulerStats, ScanSlotKind,
+        ScanScheduler, ScanSchedulerStats,
     },
     service::{Conn, ConnId, RequestId},
 };
@@ -758,18 +758,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             emergency_high_running,
             ..
         } = self.scan_scheduler.stats();
-        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
-            .with_label_values(&[ScanPriority::Low.as_str()])
-            .set(low_queued as i64);
-        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
-            .with_label_values(&[ScanPriority::High.as_str()])
-            .set(high_queued as i64);
-        CDC_SCAN_SCHEDULER_RUNNING
-            .with_label_values(&[ScanSlotKind::Normal.as_str()])
-            .set(normal_running as i64);
-        CDC_SCAN_SCHEDULER_RUNNING
-            .with_label_values(&[ScanSlotKind::EmergencyHigh.as_str()])
-            .set(emergency_high_running as i64);
+        CDC_SCAN_SCHEDULER_LOW_QUEUE_LENGTH.set(low_queued as i64);
+        CDC_SCAN_SCHEDULER_HIGH_QUEUE_LENGTH.set(high_queued as i64);
+        CDC_SCAN_SCHEDULER_NORMAL_RUNNING.set(normal_running as i64);
+        CDC_SCAN_SCHEDULER_EMERGENCY_HIGH_RUNNING.set(emergency_high_running as i64);
     }
 
     fn dispatch_scan_tasks(&self, batch: DispatchBatch<Initializer>) {
