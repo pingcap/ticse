@@ -7,9 +7,26 @@ use serde::Deserialize;
 
 /// Version of the JSON metadata stored in a match-expression node's `Expr.val`.
 ///
-/// An empty `val` means `FtsScoreMode::Inherit`. Version 1 uses this shape:
-/// `{"version":1,"score_mode":"inherit|filter"}`. Unknown versions, fields,
-/// and score modes are rejected rather than silently ignored.
+/// An empty `val` means inherited scoring with no explicit index-field
+/// selectors. A canonical SQL path-prefix filter can use:
+///
+/// ```json
+/// {
+///   "version": 1,
+///   "score_mode": "filter",
+///   "field_selectors": [
+///     {
+///       "analyzer_type": "PATH_HIERARCHY_V1",
+///       "delimiter": "/"
+///     }
+///   ]
+/// }
+/// ```
+///
+/// Each selector corresponds by position to one column argument of the match
+/// expression. The parser combines them into `(column_id, index field)` pairs.
+/// Unknown versions, fields, enum values, and analyzer options are rejected
+/// rather than silently ignored.
 pub const FTS_MATCH_EXPR_METADATA_VERSION: u32 = 1;
 
 const MAX_FTS_MATCH_EXPR_DEPTH: usize = 64;
@@ -33,6 +50,60 @@ pub enum FtsScoreMode {
     Filter,
 }
 
+/// N-gram unit used to identify one configured index field.
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FtsNgramGranularity {
+    Word,
+    Char,
+}
+
+/// Selects one logical index field for a column referenced by a match leaf.
+///
+/// The parser pairs this selector with a column ID in `FtsMatchPredicate`.
+/// Analyzer parameters are part of the selector because one column may have
+/// multiple fields using the same analyzer family with different options.
+/// `enable_bm25` is intentionally not included: scoring is a query-node
+/// property, while BM25 storage capability is validated when the selector is
+/// resolved against the persisted index schema.
+#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq)]
+#[serde(tag = "analyzer_type", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(deny_unknown_fields)]
+pub enum FtsIndexFieldSelector {
+    // Empty struct variants preserve the object-shaped JSON contract and make
+    // Serde reject analyzer options that do not belong to these analyzers.
+    ExactValueV1 {},
+    StandardV1 {},
+    MultilingualV1 {},
+    NgramV1 {
+        min_gram: u64,
+        max_gram: u64,
+        granularity: FtsNgramGranularity,
+        lower_case: bool,
+    },
+    PathHierarchyV1 {
+        delimiter: String,
+    },
+}
+
+impl FtsIndexFieldSelector {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::NgramV1 {
+                min_gram, max_gram, ..
+            } if *min_gram == 0 || max_gram < min_gram => bail!(
+                "invalid FTS NGRAM_V1 field selector: require 0 < min_gram <= max_gram, got {}..{}",
+                min_gram,
+                max_gram
+            ),
+            Self::PathHierarchyV1 { delimiter } if delimiter.is_empty() => {
+                bail!("invalid FTS PATH_HIERARCHY_V1 field selector: delimiter must not be empty")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct FtsExprMetadataVersion {
     version: u32,
@@ -44,15 +115,36 @@ struct FtsExprMetadataV1 {
     version: u32,
     #[serde(default)]
     score_mode: FtsScoreMode,
+    #[serde(default)]
+    field_selectors: Vec<FtsIndexFieldSelector>,
+}
+
+#[derive(Default)]
+struct ParsedFtsExprMetadata {
+    score_mode: FtsScoreMode,
+    field_selectors: Vec<FtsIndexFieldSelector>,
 }
 
 /// The FTS matching operation represented by a match-expression leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FtsMatchType {
-    /// Match analyzed query terms.
+    /// Match one analyzer-specific query term exactly.
     Word,
-    /// Match analyzed query-term prefixes.
+    /// Match one analyzer-specific query-term prefix.
     Prefix,
+}
+
+/// One logical query target resolved from a column argument and its analyzer
+/// selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtsMatchFieldRef {
+    /// Logical TiDB column ID.
+    pub column_id: i64,
+    /// Identifies the physical index field for this column.
+    ///
+    /// It is absent for the legacy producer, whose field is resolved later
+    /// from `FtsQueryInfo.query_tokenizer`.
+    pub index_field: Option<FtsIndexFieldSelector>,
 }
 
 /// A leaf predicate in an FTS match-expression tree.
@@ -62,8 +154,9 @@ pub struct FtsMatchPredicate {
     pub match_type: FtsMatchType,
     /// UTF-8 query text supplied to the matching operation.
     pub query_text: String,
-    /// Logical TiDB column IDs, in producer order and without duplicates.
-    pub column_ids: Vec<i64>,
+    /// Logical fields, in producer order and without duplicate
+    /// `(column_id, index_field)` pairs.
+    pub fields: Vec<FtsMatchFieldRef>,
 }
 
 /// A storage-independent node in `FtsQueryInfo.match_expr`.
@@ -198,9 +291,11 @@ fn parse_match_expr(
         bail!("unsupported FTS match_expr type {:?}", expr.get_tp());
     }
 
-    let score_mode = parse_score_mode(expr)?;
+    let metadata = parse_expr_metadata(expr)?;
+    let score_mode = metadata.score_mode;
     let (score_mode, kind) = match expr.get_sig() {
         tipb::ScalarFuncSig::UnaryNotInt | tipb::ScalarFuncSig::UnaryNotReal => {
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 1, "UnaryNot")?;
             (
                 FtsScoreMode::Filter,
@@ -212,6 +307,7 @@ fn parse_match_expr(
             )
         }
         tipb::ScalarFuncSig::LogicalAnd => {
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 2, "LogicalAnd")?;
             (
                 score_mode,
@@ -222,6 +318,7 @@ fn parse_match_expr(
             )
         }
         tipb::ScalarFuncSig::LogicalOr => {
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 2, "LogicalOr")?;
             (
                 score_mode,
@@ -238,6 +335,7 @@ fn parse_match_expr(
                 FtsMatchType::Word,
                 "FtsMatchWord",
                 budget,
+                metadata.field_selectors,
             )?),
         ),
         tipb::ScalarFuncSig::FtsMatchPrefix => (
@@ -247,6 +345,7 @@ fn parse_match_expr(
                 FtsMatchType::Prefix,
                 "FtsMatchPrefix",
                 budget,
+                metadata.field_selectors,
             )?),
         ),
         sig => bail!("unsupported FTS match_expr scalar function {:?}", sig),
@@ -259,6 +358,7 @@ fn parse_match_predicate(
     match_type: FtsMatchType,
     function_name: &str,
     budget: &mut ParseBudget,
+    field_selectors: Vec<FtsIndexFieldSelector>,
 ) -> Result<FtsMatchPredicate> {
     let children = expr.get_children();
     if children.len() < 2 {
@@ -271,35 +371,74 @@ fn parse_match_predicate(
     if children[0].get_tp() != tipb::ExprType::String {
         bail!("{} query text must be a string expression", function_name);
     }
+    let field_count = children.len() - 1;
+    if !field_selectors.is_empty() && field_selectors.len() != field_count {
+        bail!(
+            "{} field selector count {} does not match column count {}",
+            function_name,
+            field_selectors.len(),
+            field_count
+        );
+    }
+    for index_field in &field_selectors {
+        index_field.validate()?;
+    }
 
     budget.add_query_text(children[0].get_val().len())?;
-    budget.add_column_refs(children.len() - 1)?;
+    budget.add_column_refs(field_count)?;
     let query_text = str::from_utf8(children[0].get_val())?.to_owned();
-    let mut column_ids = Vec::with_capacity(children.len() - 1);
-    let mut seen_column_ids = HashSet::with_capacity(children.len() - 1);
-    for child in &children[1..] {
+    let selectors = if field_selectors.is_empty() {
+        std::iter::repeat_with(|| None)
+            .take(field_count)
+            .collect::<Vec<_>>()
+    } else {
+        field_selectors.into_iter().map(Some).collect()
+    };
+    let mut fields = Vec::with_capacity(field_count);
+    let mut seen_fields = HashSet::with_capacity(field_count);
+    for (child, index_field) in children[1..].iter().zip(selectors) {
         if child.get_tp() != tipb::ExprType::String {
             bail!("{} column name must be a string expression", function_name);
         }
         let column_name = str::from_utf8(child.get_val())?;
         let column_id = parse_column_id(column_name)?;
-        if !seen_column_ids.insert(column_id) {
-            bail!("{} contains duplicate column {}", function_name, column_id);
+        if !seen_fields.insert((column_id, index_field.clone())) {
+            bail!(
+                "{} contains duplicate field for column {}",
+                function_name,
+                column_id
+            );
         }
-        column_ids.push(column_id);
+        fields.push(FtsMatchFieldRef {
+            column_id,
+            index_field,
+        });
     }
 
     Ok(FtsMatchPredicate {
         match_type,
         query_text,
-        column_ids,
+        fields,
     })
 }
 
-fn parse_score_mode(expr: &tipb::Expr) -> Result<FtsScoreMode> {
+fn validate_logical_node_metadata(
+    expr: &tipb::Expr,
+    metadata: &ParsedFtsExprMetadata,
+) -> Result<()> {
+    if !metadata.field_selectors.is_empty() {
+        bail!(
+            "FTS match_expr node {:?} contains leaf-only field_selectors metadata",
+            expr.get_sig()
+        );
+    }
+    Ok(())
+}
+
+fn parse_expr_metadata(expr: &tipb::Expr) -> Result<ParsedFtsExprMetadata> {
     let value = expr.get_val();
     if value.is_empty() {
-        return Ok(FtsScoreMode::Inherit);
+        return Ok(ParsedFtsExprMetadata::default());
     }
 
     let version = serde_json::from_slice::<FtsExprMetadataVersion>(value).map_err(|err| {
@@ -326,7 +465,10 @@ fn parse_score_mode(expr: &tipb::Expr) -> Result<FtsScoreMode> {
         )
     })?;
     debug_assert_eq!(metadata.version, FTS_MATCH_EXPR_METADATA_VERSION);
-    Ok(metadata.score_mode)
+    Ok(ParsedFtsExprMetadata {
+        score_mode: metadata.score_mode,
+        field_selectors: metadata.field_selectors,
+    })
 }
 
 fn require_children(expr: &tipb::Expr, expected: usize, function_name: &str) -> Result<()> {
@@ -411,11 +553,21 @@ mod tests {
         FtsMatchExpr::new(FtsScoreMode::Filter, kind)
     }
 
+    fn field_ref(column_id: i64, index_field: Option<FtsIndexFieldSelector>) -> FtsMatchFieldRef {
+        FtsMatchFieldRef {
+            column_id,
+            index_field,
+        }
+    }
+
     fn predicate(match_type: FtsMatchType, query_text: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
             query_text: query_text.to_owned(),
-            column_ids,
+            fields: column_ids
+                .into_iter()
+                .map(|column_id| field_ref(column_id, None))
+                .collect(),
         }))
     }
 
@@ -500,6 +652,160 @@ mod tests {
     }
 
     #[test]
+    fn parses_explicit_fields_for_sql_filter_leaves() {
+        let exact = with_metadata(
+            match_expr(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "README.md",
+                &[TITLE_COL_ID],
+            ),
+            r#"{"version":1,"score_mode":"filter","field_selectors":[{"analyzer_type":"EXACT_VALUE_V1"}]}"#,
+        );
+        let path_prefix = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "/src", &[BODY_COL_ID]),
+            r#"{"version":1,"score_mode":"filter","field_selectors":[{"analyzer_type":"PATH_HIERARCHY_V1","delimiter":"/"}]}"#,
+        );
+
+        assert_eq!(
+            parse_match_exprs(&[boolean(tipb::ScalarFuncSig::LogicalAnd, exact, path_prefix,)])
+                .unwrap(),
+            node(FtsMatchExprKind::And(vec![
+                filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
+                    match_type: FtsMatchType::Word,
+                    query_text: "README.md".to_owned(),
+                    fields: vec![field_ref(
+                        TITLE_COL_ID,
+                        Some(FtsIndexFieldSelector::ExactValueV1 {}),
+                    )],
+                })),
+                filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
+                    match_type: FtsMatchType::Word,
+                    query_text: "/src".to_owned(),
+                    fields: vec![field_ref(
+                        BODY_COL_ID,
+                        Some(FtsIndexFieldSelector::PathHierarchyV1 {
+                            delimiter: "/".to_owned(),
+                        }),
+                    )],
+                })),
+            ]))
+        );
+    }
+
+    #[test]
+    fn parses_an_explicit_index_field_with_analyzer_options() {
+        let expression = with_metadata(
+            match_expr(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "database systems",
+                &[BODY_COL_ID],
+            ),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"NGRAM_V1","min_gram":2,"max_gram":3,"granularity":"CHAR","lower_case":true}]}"#,
+        );
+
+        assert_eq!(
+            parse_match_exprs(&[expression]).unwrap(),
+            node(FtsMatchExprKind::Match(FtsMatchPredicate {
+                match_type: FtsMatchType::Word,
+                query_text: "database systems".to_owned(),
+                fields: vec![field_ref(
+                    BODY_COL_ID,
+                    Some(FtsIndexFieldSelector::NgramV1 {
+                        min_gram: 2,
+                        max_gram: 3,
+                        granularity: FtsNgramGranularity::Char,
+                        lower_case: true,
+                    }),
+                )],
+            }))
+        );
+    }
+
+    #[test]
+    fn allows_one_column_to_reference_different_index_fields() {
+        let expression = with_metadata(
+            match_expr(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "/src",
+                &[BODY_COL_ID, BODY_COL_ID],
+            ),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"EXACT_VALUE_V1"},{"analyzer_type":"PATH_HIERARCHY_V1","delimiter":"/"}]}"#,
+        );
+
+        assert_eq!(
+            parse_match_exprs(&[expression]).unwrap(),
+            node(FtsMatchExprKind::Match(FtsMatchPredicate {
+                match_type: FtsMatchType::Word,
+                query_text: "/src".to_owned(),
+                fields: vec![
+                    field_ref(BODY_COL_ID, Some(FtsIndexFieldSelector::ExactValueV1 {}),),
+                    field_ref(
+                        BODY_COL_ID,
+                        Some(FtsIndexFieldSelector::PathHierarchyV1 {
+                            delimiter: "/".to_owned(),
+                        }),
+                    ),
+                ],
+            }))
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_field_selector_metadata() {
+        let field_on_logical_node = with_metadata(
+            boolean(
+                tipb::ScalarFuncSig::LogicalAnd,
+                match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+                match_expr(tipb::ScalarFuncSig::FtsMatchWord, "search", &[BODY_COL_ID]),
+            ),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"EXACT_VALUE_V1"}]}"#,
+        );
+        assert!(
+            parse_match_exprs(&[field_on_logical_node])
+                .unwrap_err()
+                .to_string()
+                .contains("contains leaf-only field_selectors metadata")
+        );
+
+        let selector_count_mismatch = with_metadata(
+            match_expr(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "rust",
+                &[TITLE_COL_ID, BODY_COL_ID],
+            ),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"STANDARD_V1"}]}"#,
+        );
+        assert!(
+            parse_match_exprs(&[selector_count_mismatch])
+                .unwrap_err()
+                .to_string()
+                .contains("field selector count 1 does not match column count 2")
+        );
+
+        let empty_delimiter = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "/src/", &[BODY_COL_ID]),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"PATH_HIERARCHY_V1","delimiter":""}]}"#,
+        );
+        assert!(
+            parse_match_exprs(&[empty_delimiter])
+                .unwrap_err()
+                .to_string()
+                .contains("delimiter must not be empty")
+        );
+
+        let invalid_ngram = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[BODY_COL_ID]),
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"NGRAM_V1","min_gram":4,"max_gram":3,"granularity":"WORD","lower_case":false}]}"#,
+        );
+        assert!(
+            parse_match_exprs(&[invalid_ngram])
+                .unwrap_err()
+                .to_string()
+                .contains("require 0 < min_gram <= max_gram")
+        );
+    }
+
+    #[test]
     fn rejects_invalid_or_unsupported_metadata() {
         let make_expression = |metadata: &str| {
             with_metadata(
@@ -534,6 +840,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown variant `score`"));
+
+        let err = parse_match_exprs(&[make_expression(
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"EXACT_VALUE_V1","delimiter":"/"}]}"#,
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `delimiter`"));
+
+        let err = parse_match_exprs(&[make_expression(
+            r#"{"version":1,"field_selectors":[{"analyzer_type":"UNKNOWN_V1"}]}"#,
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown variant `UNKNOWN_V1`"));
     }
 
     #[test]
@@ -610,7 +930,7 @@ mod tests {
             parse_match_exprs(&[duplicate_columns])
                 .unwrap_err()
                 .to_string(),
-            format!("FtsMatchPrefix contains duplicate column {BODY_COL_ID}")
+            format!("FtsMatchPrefix contains duplicate field for column {BODY_COL_ID}")
         );
     }
 
