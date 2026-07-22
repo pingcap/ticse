@@ -54,6 +54,7 @@ struct PackedSource {
 /// `(u32_le key_len, u32_le value_len, key, value)` frames. Clean process EOF
 /// terminates the stream.
 pub fn execute_dumper(args: DumperArgs) -> Result<()> {
+    log_wrappers::set_redact_info_log(true);
     let mut perf = DumperPerfContext::new();
     let result = execute_dumper_inner(&args, &mut perf);
     perf.emit(result.is_ok());
@@ -337,5 +338,17 @@ mod tests {
                 "accepted [{start},{end})"
             );
         }
+
+        log_wrappers::set_redact_info_log(false);
+        let err = execute_dumper(DumperArgs {
+            metadata_url: "s3://bucket/backup.meta".to_owned(),
+            start_key_hex: String::new(),
+            end_key_hex: "01".to_owned(),
+            legacy_encryption: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("range keys must not be empty"));
+        assert_eq!(format!("{}", log_wrappers::Value::key(b"sensitive")), "?");
+        log_wrappers::set_redact_info_log(false);
     }
 }

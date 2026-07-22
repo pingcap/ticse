@@ -30,6 +30,7 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::PackedBackup;
+use log_wrappers::Value as LogValue;
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
@@ -175,7 +176,8 @@ impl PackedBackupReader {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!(
-                                    "packed row key {key:x?} is outside keyspace {}",
+                                    "packed row key {} is outside keyspace {}",
+                                    LogValue::key(key),
                                     self.keyspace_id
                                 ),
                             )
@@ -215,8 +217,9 @@ impl PackedBackupReader {
             }
             if shard_start > covered_until.as_slice() {
                 return Err(invalid_data(format!(
-                    "packed backup does not cover key range [{:x?},{:x?})",
-                    covered_until, shard_start
+                    "packed backup does not cover key range [{}, {})",
+                    LogValue::key(&covered_until),
+                    LogValue::key(shard_start)
                 )));
             }
             let range_end = end.min(shard_end);
@@ -281,8 +284,9 @@ impl PackedBackupReader {
             return Ok(());
         }
         Err(invalid_data(format!(
-            "packed backup does not cover key range [{:x?},{end:x?})",
-            covered_until
+            "packed backup does not cover key range [{}, {})",
+            LogValue::key(&covered_until),
+            LogValue::key(end)
         )))
     }
 }
@@ -760,6 +764,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_manifests_and_scans_without_panicking() {
+        log_wrappers::set_redact_info_log(true);
         assert!(reader_error(&PackedBackup::default()).contains("contains no shards"));
 
         let mut packed = PackedBackup::default();
@@ -813,6 +818,7 @@ mod tests {
             .block_on(reader.scan_range(b"b", b"c", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
+        assert!(err.to_string().contains("[?, ?)"));
 
         let mut packed = manifest_covering_range(b"a", b"b");
         packed.shards[0].mut_snapshot().l0_creates.push(L0Create {
@@ -826,5 +832,6 @@ mod tests {
             .block_on(reader.scan_range(b"a", b"b", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("no object key for file 99"));
+        log_wrappers::set_redact_info_log(false);
     }
 }
