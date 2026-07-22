@@ -25,27 +25,6 @@ const EXTRA_CF_TXN_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_TXN_FUZZ_DURATION";
 const EXTRA_CF_TXN_DEFAULT_ROUNDS: usize = 3;
 const EXTRA_CF_TXN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConflictSummary {
-    reason: WriteConflictReason,
-    start_ts: u64,
-    conflict_ts: u64,
-    conflict_commit_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ScenarioOutcome {
-    Success,
-    Conflict(ConflictSummary),
-    Unexpected(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ScenarioRecord {
-    name: &'static str,
-    outcome: ScenarioOutcome,
-}
-
 #[test]
 fn test_extra_cf_transaction_semantics_match_between_modes() {
     test_util::init_log_for_test();
@@ -162,7 +141,7 @@ fn acquire_pessimistic_lock_error(client: &mut ClusterClient, key: &[u8]) -> kvr
     errors.remove(0)
 }
 
-fn run_seeded_scenarios(nodes: &[u16], seed: u64) -> Vec<ScenarioRecord> {
+fn run_seeded_scenarios(nodes: &[u16], seed: u64) {
     let mut cluster = ServerCluster::new(nodes.to_vec(), |_, cfg| {
         cfg.storage.check_backup_ts = false;
         cfg.storage.extra_cf_scan_mode = ExtraCfScanMode::Both.as_str().to_owned();
@@ -173,18 +152,15 @@ fn run_seeded_scenarios(nodes: &[u16], seed: u64) -> Vec<ScenarioRecord> {
     client.split_keyspace(keyspace_id);
 
     let mut rng = rng_from_seed(seed);
-    let records = vec![
-        run_optimistic_extra_cf_conflict(&mut client, &mut rng),
-        run_optimistic_success(&mut client, &mut rng),
-        run_self_rollback_conflict(&mut client, &mut rng),
-        run_acquire_pessimistic_lock_conflict(&mut client, &mut rng),
-        run_acquire_pessimistic_lock_success(&mut client, &mut rng),
-        run_amend_pessimistic_lock_conflict(&mut client, &mut rng),
-        run_mixed_multi_key_conflict(&mut client, &mut rng),
-    ];
+    run_optimistic_extra_cf_conflict(&mut client, &mut rng);
+    run_optimistic_success(&mut client, &mut rng);
+    run_self_rollback_conflict(&mut client, &mut rng);
+    run_acquire_pessimistic_lock_conflict(&mut client, &mut rng);
+    run_acquire_pessimistic_lock_success(&mut client, &mut rng);
+    run_amend_pessimistic_lock_conflict(&mut client, &mut rng);
+    run_mixed_multi_key_conflict(&mut client, &mut rng);
     client.verify_data_with_ref_store();
     cluster.stop();
-    records
 }
 
 fn should_continue_extra_cf_fuzz(
@@ -211,137 +187,145 @@ fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
     }
 }
 
-fn run_optimistic_extra_cf_conflict(
-    client: &mut ClusterClient,
-    rng: &mut XorShiftRng,
-) -> ScenarioRecord {
+fn run_optimistic_extra_cf_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "opt_conflict", 0);
     commit_lock_record(client, &key, ts(10), ts(15));
 
     let mutations = single_mutation_txn_muts(new_put_mutation(key.clone(), i_to_val(1)));
-    let outcome = normalize_result(client.kv_prewrite_with_retry_opt_with_options(
-        Bytes::from(key.clone()),
-        None,
-        mutations,
+    let error = client
+        .kv_prewrite_with_retry_opt_with_options(
+            Bytes::from(key.clone()),
+            None,
+            mutations,
+            ts(12),
+            PrewriteOptions::default(),
+        )
+        .expect_err("optimistic prewrite should conflict with the newer LOCK record");
+    assert_write_conflict(
+        error,
+        WriteConflictReason::Optimistic,
         ts(12),
-        PrewriteOptions::default(),
-    ));
-    ScenarioRecord {
-        name: "optimistic_extra_cf_conflict",
-        outcome,
-    }
+        ts(10),
+        ts(15),
+    );
 }
 
-fn run_optimistic_success(client: &mut ClusterClient, rng: &mut XorShiftRng) -> ScenarioRecord {
+fn run_optimistic_success(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "opt_success", 0);
     commit_lock_record(client, &key, ts(10), ts(15));
 
     let mutations = single_mutation_txn_muts(new_put_mutation(key.clone(), i_to_val(2)));
-    let outcome = match client.kv_prewrite_with_retry_opt_with_options(
-        Bytes::from(key.clone()),
-        None,
-        mutations.clone(),
-        ts(20),
-        PrewriteOptions::default(),
-    ) {
-        Ok(()) => normalize_commit_result(client.kv_commit(mutations, ts(20), ts(25), false)),
-        Err(err) => normalize_error(err),
-    };
-    ScenarioRecord {
-        name: "optimistic_success",
-        outcome,
-    }
+    client
+        .kv_prewrite_with_retry_opt_with_options(
+            Bytes::from(key.clone()),
+            None,
+            mutations.clone(),
+            ts(20),
+            PrewriteOptions::default(),
+        )
+        .expect("optimistic prewrite should ignore the older LOCK record");
+    client
+        .kv_commit(mutations, ts(20), ts(25), false)
+        .expect("optimistic transaction should commit");
 }
 
-fn run_self_rollback_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) -> ScenarioRecord {
+fn run_self_rollback_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "self_rollback", 0);
     rollback_lock_record(client, &key, ts(10));
 
     let mutations = single_mutation_txn_muts(new_put_mutation(key.clone(), i_to_val(3)));
-    let outcome = normalize_result(client.kv_prewrite_with_retry_opt_with_options(
-        Bytes::from(key.clone()),
-        None,
-        mutations,
+    let error = client
+        .kv_prewrite_with_retry_opt_with_options(
+            Bytes::from(key.clone()),
+            None,
+            mutations,
+            ts(10),
+            PrewriteOptions::default(),
+        )
+        .expect_err("prewrite should reject a transaction that was already rolled back");
+    assert_write_conflict(
+        error,
+        WriteConflictReason::SelfRolledBack,
         ts(10),
-        PrewriteOptions::default(),
-    ));
-    ScenarioRecord {
-        name: "self_rollback_conflict",
-        outcome,
-    }
+        ts(10),
+        ts(10),
+    );
 }
 
-fn run_acquire_pessimistic_lock_conflict(
-    client: &mut ClusterClient,
-    rng: &mut XorShiftRng,
-) -> ScenarioRecord {
+fn run_acquire_pessimistic_lock_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "pes_lock_conflict", 0);
     commit_lock_record(client, &key, ts(10), ts(15));
 
-    let outcome = normalize_pessimistic_lock_result(client.kv_pessimistic_lock(
-        Bytes::from(key.clone()),
-        vec![Bytes::from(key.clone())],
+    let (_, mut key_errors) = client
+        .kv_pessimistic_lock(
+            Bytes::from(key.clone()),
+            vec![Bytes::from(key.clone())],
+            ts(12),
+            20_000,
+            ts(12),
+            None,
+        )
+        .expect("pessimistic-lock RPC should return a key-level conflict");
+    assert_eq!(key_errors.len(), 1, "unexpected key errors: {key_errors:?}");
+    let mut key_error = key_errors.remove(0);
+    assert!(
+        key_error.has_conflict(),
+        "unexpected key error: {:?}",
+        key_error
+    );
+    let conflict = key_error.take_conflict();
+    assert_write_conflict_fields(
+        &conflict,
+        WriteConflictReason::PessimisticRetry,
         ts(12),
-        20_000,
-        ts(12),
-        None,
-    ));
-    ScenarioRecord {
-        name: "acquire_pessimistic_lock_conflict",
-        outcome,
-    }
+        ts(10),
+        ts(15),
+    );
 }
 
-fn run_acquire_pessimistic_lock_success(
-    client: &mut ClusterClient,
-    rng: &mut XorShiftRng,
-) -> ScenarioRecord {
+fn run_acquire_pessimistic_lock_success(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "pes_lock_success", 0);
     commit_lock_record(client, &key, ts(10), ts(15));
 
-    let outcome = normalize_pessimistic_lock_result(client.kv_pessimistic_lock(
-        Bytes::from(key.clone()),
-        vec![Bytes::from(key.clone())],
-        ts(12),
-        20_000,
-        ts(15),
-        None,
-    ));
-    ScenarioRecord {
-        name: "acquire_pessimistic_lock_success",
-        outcome,
-    }
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            Bytes::from(key.clone()),
+            vec![Bytes::from(key.clone())],
+            ts(12),
+            20_000,
+            ts(15),
+            None,
+        )
+        .expect("pessimistic-lock RPC should succeed at the conflict threshold");
+    assert!(
+        key_errors.is_empty(),
+        "unexpected key errors: {:?}",
+        key_errors
+    );
 }
 
-fn run_amend_pessimistic_lock_conflict(
-    client: &mut ClusterClient,
-    rng: &mut XorShiftRng,
-) -> ScenarioRecord {
+fn run_amend_pessimistic_lock_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key = seeded_key(rng, "amend_conflict", 0);
     commit_put_record(client, &key, ts(20), ts(25));
 
     let mutations = single_mutation_txn_muts(new_put_mutation(key.clone(), i_to_val(4)));
-    let outcome = normalize_result(client.kv_prewrite_with_retry_opt_with_options(
-        Bytes::from(key.clone()),
-        None,
-        mutations,
-        ts(10),
-        PrewriteOptions {
-            for_update_ts: ts(22),
-            pessimistic_action: PrewriteRequestPessimisticAction::DoConstraintCheck,
-            ..Default::default()
-        },
-    ));
-    ScenarioRecord {
-        name: "amend_pessimistic_lock_conflict",
-        outcome,
-    }
+    let error = client
+        .kv_prewrite_with_retry_opt_with_options(
+            Bytes::from(key.clone()),
+            None,
+            mutations,
+            ts(10),
+            PrewriteOptions {
+                for_update_ts: ts(22),
+                pessimistic_action: PrewriteRequestPessimisticAction::DoConstraintCheck,
+                ..Default::default()
+            },
+        )
+        .expect_err("amending the lost pessimistic lock should fail");
+    assert_key_error_abort(error, "PessimisticLockNotFound");
 }
 
-fn run_mixed_multi_key_conflict(
-    client: &mut ClusterClient,
-    rng: &mut XorShiftRng,
-) -> ScenarioRecord {
+fn run_mixed_multi_key_conflict(client: &mut ClusterClient, rng: &mut XorShiftRng) {
     let key_a = seeded_key(rng, "mixed_batch", 0);
     let key_b = seeded_key(rng, "mixed_batch", 1);
     commit_lock_record(client, &key_b, ts(30), ts(35));
@@ -350,17 +334,22 @@ fn run_mixed_multi_key_conflict(
         new_put_mutation(key_a.clone(), i_to_val(5)),
         new_put_mutation(key_b.clone(), i_to_val(6)),
     ]);
-    let outcome = normalize_result(client.kv_prewrite_with_retry_opt_with_options(
-        Bytes::from(key_a.clone()),
-        None,
-        mutations,
+    let error = client
+        .kv_prewrite_with_retry_opt_with_options(
+            Bytes::from(key_a.clone()),
+            None,
+            mutations,
+            ts(32),
+            PrewriteOptions::default(),
+        )
+        .expect_err("multi-key prewrite should report the conflicting key");
+    assert_write_conflict(
+        error,
+        WriteConflictReason::Optimistic,
         ts(32),
-        PrewriteOptions::default(),
-    ));
-    ScenarioRecord {
-        name: "mixed_multi_key_conflict",
-        outcome,
-    }
+        ts(30),
+        ts(35),
+    );
 }
 
 fn commit_lock_record(
@@ -423,61 +412,77 @@ fn single_mutation_txn_muts(mutation: Mutation) -> TxnMutations {
     TxnMutations::from_normal(vec![mutation])
 }
 
-fn normalize_result(result: Result<(), Error>) -> ScenarioOutcome {
-    match result {
-        Ok(()) => ScenarioOutcome::Success,
-        Err(err) => normalize_error(err),
-    }
-}
-
-fn normalize_commit_result(result: Result<TimeStamp, Error>) -> ScenarioOutcome {
-    match result {
-        Ok(_) => ScenarioOutcome::Success,
-        Err(err) => normalize_error(err),
-    }
-}
-
-fn normalize_pessimistic_lock_result(
-    result: Result<
-        (
-            Vec<kvrpcpb::PessimisticLockKeyResult>,
-            Vec<kvrpcpb::KeyError>,
-        ),
-        Error,
-    >,
-) -> ScenarioOutcome {
-    match result {
-        Ok((_, key_errors)) if key_errors.is_empty() => ScenarioOutcome::Success,
-        Ok((_, mut key_errors)) => normalize_key_error(key_errors.remove(0)),
-        Err(err) => normalize_error(err),
-    }
-}
-
-fn normalize_error(err: Error) -> ScenarioOutcome {
-    match err {
-        Error::WriteConflict(conflict) => ScenarioOutcome::Conflict(conflict_summary(&conflict)),
-        Error::KeyError(key_error) => normalize_key_error(key_error),
-        Error::KeyErrors(mut key_errors) if !key_errors.is_empty() => {
-            normalize_key_error(key_errors.remove(0))
+fn assert_write_conflict(
+    error: Error,
+    expected_reason: WriteConflictReason,
+    expected_start_ts: TimeStamp,
+    expected_conflict_ts: TimeStamp,
+    expected_conflict_commit_ts: TimeStamp,
+) {
+    let conflict = match error {
+        Error::WriteConflict(conflict) => conflict,
+        error => {
+            let mut key_error = take_single_key_error(error);
+            assert!(
+                key_error.has_conflict(),
+                "expected write conflict, got key error: {:?}",
+                key_error
+            );
+            key_error.take_conflict()
         }
-        other => ScenarioOutcome::Unexpected(format!("{other:?}")),
-    }
+    };
+    assert_write_conflict_fields(
+        &conflict,
+        expected_reason,
+        expected_start_ts,
+        expected_conflict_ts,
+        expected_conflict_commit_ts,
+    );
 }
 
-fn normalize_key_error(key_error: kvrpcpb::KeyError) -> ScenarioOutcome {
-    if key_error.has_conflict() {
-        ScenarioOutcome::Conflict(conflict_summary(key_error.get_conflict()))
-    } else {
-        ScenarioOutcome::Unexpected(format!("{key_error:?}"))
-    }
+fn assert_write_conflict_fields(
+    conflict: &kvrpcpb::WriteConflict,
+    expected_reason: WriteConflictReason,
+    expected_start_ts: TimeStamp,
+    expected_conflict_ts: TimeStamp,
+    expected_conflict_commit_ts: TimeStamp,
+) {
+    assert_eq!(conflict.get_reason(), expected_reason, "{conflict:?}");
+    assert_eq!(
+        conflict.get_start_ts(),
+        expected_start_ts.into_inner(),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        conflict.get_conflict_ts(),
+        expected_conflict_ts.into_inner(),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        conflict.get_conflict_commit_ts(),
+        expected_conflict_commit_ts.into_inner(),
+        "{conflict:?}"
+    );
 }
 
-fn conflict_summary(conflict: &kvrpcpb::WriteConflict) -> ConflictSummary {
-    ConflictSummary {
-        reason: conflict.get_reason(),
-        start_ts: conflict.get_start_ts(),
-        conflict_ts: conflict.get_conflict_ts(),
-        conflict_commit_ts: conflict.get_conflict_commit_ts(),
+fn assert_key_error_abort(error: Error, expected_abort: &str) {
+    let key_error = take_single_key_error(error);
+    assert!(
+        key_error.get_abort().contains(expected_abort),
+        "expected abort containing {:?}, got {:?}",
+        expected_abort,
+        key_error
+    );
+}
+
+fn take_single_key_error(error: Error) -> kvrpcpb::KeyError {
+    match error {
+        Error::KeyError(key_error) => key_error,
+        Error::KeyErrors(mut key_errors) => {
+            assert_eq!(key_errors.len(), 1, "unexpected key errors: {key_errors:?}");
+            key_errors.remove(0)
+        }
+        error => panic!("expected key error, got {:?}", error),
     }
 }
 

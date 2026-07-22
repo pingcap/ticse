@@ -42,6 +42,23 @@ make_static_metric! {
         txn_file,
     }
 
+    pub label_enum ExtraCfScanModeKind {
+        legacy,
+        pruned,
+        both,
+    }
+
+    pub label_enum ExtraCfScanStrategyKind {
+        unified,
+        two_step,
+    }
+
+    pub label_enum ExtraCfConflictOutcomeKind {
+        self_rollback,
+        write_conflict,
+        no_conflict,
+    }
+
     pub struct MvccConflictCounterVec: IntCounter {
         "type" => MvccConflictKind,
     }
@@ -66,6 +83,29 @@ make_static_metric! {
         "type" => {
             non_retry_req,
             retry_req,
+        },
+    }
+
+    pub struct ExtraCfScanExaminedEntriesVec: Histogram {
+        "mode" => ExtraCfScanModeKind,
+    }
+
+    pub struct ExtraCfConflictCheckCounterVec: IntCounter {
+        "mode" => ExtraCfScanModeKind,
+        "strategy" => ExtraCfScanStrategyKind,
+        "outcome" => ExtraCfConflictOutcomeKind,
+    }
+
+    pub struct ExtraCfPruningDatasetsCounterVec: IntCounter {
+        "phase" => {
+            candidate,
+            filtered,
+            selected,
+        },
+        "source" => {
+            memtable,
+            l0,
+            stable,
         },
     }
 }
@@ -121,25 +161,31 @@ lazy_static! {
         )
         .unwrap()
     };
-    pub static ref EXTRA_CF_SCAN_EXAMINED_ENTRIES: HistogramVec = register_histogram_vec!(
-        "tikv_storage_extra_cf_scan_examined_entries",
-        "Number of EXTRA_CF entries examined during conflict checks",
-        &["mode"],
-        exponential_buckets(1.0, 2.0, 25).unwrap()
-    )
-    .unwrap();
-    pub static ref EXTRA_CF_CONFLICT_CHECK_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_storage_extra_cf_conflict_check_total",
-        "Total EXTRA_CF conflict checks by scan mode, strategy and outcome",
-        &["mode", "strategy", "outcome"]
-    )
-    .unwrap();
-    pub static ref EXTRA_CF_PRUNING_DATASETS_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_storage_extra_cf_pruning_datasets_total",
-        "Total EXTRA_CF datasets counted by pruning phase and source in pruned mode",
-        &["phase", "source"]
-    )
-    .unwrap();
+    pub static ref EXTRA_CF_SCAN_EXAMINED_ENTRIES: ExtraCfScanExaminedEntriesVec =
+        register_static_histogram_vec!(
+            ExtraCfScanExaminedEntriesVec,
+            "tikv_storage_extra_cf_scan_examined_entries",
+            "Number of EXTRA_CF entries examined during conflict checks",
+            &["mode"],
+            exponential_buckets(1.0, 2.0, 25).unwrap()
+        )
+        .unwrap();
+    pub static ref EXTRA_CF_CONFLICT_CHECK_COUNTER: ExtraCfConflictCheckCounterVec =
+        register_static_int_counter_vec!(
+            ExtraCfConflictCheckCounterVec,
+            "tikv_storage_extra_cf_conflict_check_total",
+            "Total EXTRA_CF conflict checks by scan mode, strategy and outcome",
+            &["mode", "strategy", "outcome"]
+        )
+        .unwrap();
+    pub static ref EXTRA_CF_PRUNING_DATASETS_COUNTER: ExtraCfPruningDatasetsCounterVec =
+        register_static_int_counter_vec!(
+            ExtraCfPruningDatasetsCounterVec,
+            "tikv_storage_extra_cf_pruning_datasets_total",
+            "Total EXTRA_CF datasets counted by pruning phase and source in pruned mode",
+            &["phase", "source"]
+        )
+        .unwrap();
     pub static ref MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC: MvccCommitRejectByBackupTsCounterVec = {
         register_static_int_counter_vec!(
             MvccCommitRejectByBackupTsCounterVec,

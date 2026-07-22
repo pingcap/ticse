@@ -16,7 +16,8 @@ use crate::storage::{
         ErrorInner, Result, TxnCommitRecord,
         metrics::{
             EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
-            EXTRA_CF_SCAN_EXAMINED_ENTRIES,
+            EXTRA_CF_SCAN_EXAMINED_ENTRIES, ExtraCfConflictOutcomeKind, ExtraCfScanModeKind,
+            ExtraCfScanStrategyKind,
         },
     },
 };
@@ -98,15 +99,28 @@ impl CloudReader {
     }
 
     #[inline]
-    fn extra_cf_mode_label(mode: ExtraCfScanMode) -> &'static str {
-        mode.as_str()
+    fn extra_cf_mode_label(mode: ExtraCfScanMode) -> ExtraCfScanModeKind {
+        match mode {
+            ExtraCfScanMode::Legacy => ExtraCfScanModeKind::legacy,
+            ExtraCfScanMode::Pruned => ExtraCfScanModeKind::pruned,
+            ExtraCfScanMode::Both => ExtraCfScanModeKind::both,
+        }
+    }
+
+    #[inline]
+    fn extra_cf_strategy_label(strategy: ExtraCfScanStrategyKind) -> &'static str {
+        match strategy {
+            ExtraCfScanStrategyKind::unified => "unified",
+            ExtraCfScanStrategyKind::two_step => "two_step",
+        }
     }
 
     fn compare_both_mode_results(
-        strategy: &str,
+        strategy: ExtraCfScanStrategyKind,
         full: Option<UserMeta>,
         pruned: Option<UserMeta>,
     ) -> Option<UserMeta> {
+        let strategy = Self::extra_cf_strategy_label(strategy);
         match (full, pruned) {
             (None, None) => None,
             (Some(full_um), Some(pruned_um))
@@ -155,7 +169,7 @@ impl CloudReader {
         &mut self,
         raw_key: &[u8],
         params: &ScanParams,
-        strategy: &str,
+        strategy: ExtraCfScanStrategyKind,
     ) -> Result<Option<UserMeta>> {
         match self.extra_cf_scan_mode {
             ExtraCfScanMode::Legacy => {
@@ -173,43 +187,70 @@ impl CloudReader {
     }
 
     fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::TsFilterStats) {
-        Self::inc_extra_cf_pruning_datasets("candidate", "memtable", stats.candidate_memtables);
-        Self::inc_extra_cf_pruning_datasets("candidate", "l0", stats.candidate_l0s);
-        Self::inc_extra_cf_pruning_datasets("candidate", "stable", stats.candidate_stables);
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.memtable,
+            stats.candidate_memtables,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.l0,
+            stats.candidate_l0s,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.candidate.stable,
+            stats.candidate_stables,
+        );
 
         Self::inc_extra_cf_pruning_datasets(
-            "filtered",
-            "memtable",
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.memtable,
             stats.pruned_memtables_by_max_ts,
         );
-        Self::inc_extra_cf_pruning_datasets("filtered", "l0", stats.pruned_l0s_by_max_ts);
-        Self::inc_extra_cf_pruning_datasets("filtered", "stable", stats.pruned_stables_by_max_ts);
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.l0,
+            stats.pruned_l0s_by_max_ts,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.filtered.stable,
+            stats.pruned_stables_by_max_ts,
+        );
 
-        Self::inc_extra_cf_pruning_datasets("selected", "memtable", stats.surviving_memtables);
-        Self::inc_extra_cf_pruning_datasets("selected", "l0", stats.surviving_l0s);
-        Self::inc_extra_cf_pruning_datasets("selected", "stable", stats.surviving_stables);
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.memtable,
+            stats.surviving_memtables,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.l0,
+            stats.surviving_l0s,
+        );
+        Self::inc_extra_cf_pruning_datasets(
+            &EXTRA_CF_PRUNING_DATASETS_COUNTER.selected.stable,
+            stats.surviving_stables,
+        );
     }
 
-    fn inc_extra_cf_pruning_datasets(phase: &str, source: &str, count: usize) {
+    fn inc_extra_cf_pruning_datasets(counter: &prometheus::IntCounter, count: usize) {
         if count == 0 {
             return;
         }
-        EXTRA_CF_PRUNING_DATASETS_COUNTER
-            .with_label_values(&[phase, source])
-            .inc_by(count as u64);
+        counter.inc_by(count as u64);
     }
 
     #[inline]
     fn observe_extra_cf_scan_examined_entries(mode: ExtraCfScanMode, entries: usize) {
         EXTRA_CF_SCAN_EXAMINED_ENTRIES
-            .with_label_values(&[mode.as_str()])
+            .get(Self::extra_cf_mode_label(mode))
             .observe(entries as f64);
     }
 
     #[inline]
-    fn observe_extra_cf_conflict_check(mode: &str, strategy: &str, outcome: &str) {
+    fn observe_extra_cf_conflict_check(
+        mode: ExtraCfScanMode,
+        strategy: ExtraCfScanStrategyKind,
+        outcome: ExtraCfConflictOutcomeKind,
+    ) {
         EXTRA_CF_CONFLICT_CHECK_COUNTER
-            .with_label_values(&[mode, strategy, outcome])
+            .get(Self::extra_cf_mode_label(mode))
+            .get(strategy)
+            .get(outcome)
             .inc();
     }
 
@@ -358,8 +399,11 @@ impl CloudReader {
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
         if let Some(user_meta) = self.check_self_rollback(raw_key, start_ts)? {
-            let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
-            Self::observe_extra_cf_conflict_check(mode, "two_step", "self_rollback");
+            Self::observe_extra_cf_conflict_check(
+                self.extra_cf_scan_mode,
+                ExtraCfScanStrategyKind::two_step,
+                ExtraCfConflictOutcomeKind::self_rollback,
+            );
             return Ok(Some(user_meta));
         }
 
@@ -368,15 +412,15 @@ impl CloudReader {
             conflict_threshold: max_allowed_write,
             detect_self_rollback: None,
         };
-        let result = self.run_extra_cf_conflict_scan(raw_key, &params, "two_step")?;
-        let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
+        let result =
+            self.run_extra_cf_conflict_scan(raw_key, &params, ExtraCfScanStrategyKind::two_step)?;
         Self::observe_extra_cf_conflict_check(
-            mode,
-            "two_step",
+            self.extra_cf_scan_mode,
+            ExtraCfScanStrategyKind::two_step,
             if result.is_some() {
-                "write_conflict"
+                ExtraCfConflictOutcomeKind::write_conflict
             } else {
-                "no_conflict"
+                ExtraCfConflictOutcomeKind::no_conflict
             },
         );
         Ok(result)
@@ -404,15 +448,19 @@ impl CloudReader {
             conflict_threshold: max_allowed_write,
             detect_self_rollback: Some(start_ts),
         };
-        let result = self.run_extra_cf_conflict_scan(raw_key, &params, "unified")?;
+        let result =
+            self.run_extra_cf_conflict_scan(raw_key, &params, ExtraCfScanStrategyKind::unified)?;
 
         let outcome = match &result {
-            Some(um) if um.is_rollback() => "self_rollback",
-            Some(_) => "write_conflict",
-            None => "no_conflict",
+            Some(um) if um.is_rollback() => ExtraCfConflictOutcomeKind::self_rollback,
+            Some(_) => ExtraCfConflictOutcomeKind::write_conflict,
+            None => ExtraCfConflictOutcomeKind::no_conflict,
         };
-        let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
-        Self::observe_extra_cf_conflict_check(mode, "unified", outcome);
+        Self::observe_extra_cf_conflict_check(
+            self.extra_cf_scan_mode,
+            ExtraCfScanStrategyKind::unified,
+            outcome,
+        );
         Ok(result)
     }
 
@@ -1074,13 +1122,13 @@ pub fn parse_write(user_meta: &UserMeta, value: &[u8]) -> (TimeStamp, Write) {
 mod tests {
     use kvengine::UserMeta;
 
-    use super::CloudReader;
+    use super::{CloudReader, ExtraCfScanStrategyKind};
 
     #[test]
     #[should_panic(expected = "legacy rollback flag true != pruned rollback flag false")]
     fn test_both_mode_compare_panics_on_rollback_kind_mismatch() {
         CloudReader::compare_both_mode_results(
-            "unit_test",
+            ExtraCfScanStrategyKind::unified,
             Some(UserMeta::new(10, 0)),
             Some(UserMeta::new(11, 12)),
         );
