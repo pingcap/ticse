@@ -128,6 +128,12 @@ lazy_static! {
         &["slot"]
     )
     .unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_CANCELLED_TASKS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_scan_scheduler_cancelled_tasks_total",
+        "Cancelled CDC incremental scan tasks removed by source",
+        &["source"]
+    )
+    .unwrap();
     pub static ref CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_cdc_scan_scheduler_dispatch_latency_seconds",
         "Bucketed histogram of CDC incremental scan scheduler dispatch latency",

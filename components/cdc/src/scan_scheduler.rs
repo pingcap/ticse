@@ -101,6 +101,14 @@ pub(crate) struct DispatchedScanTask<T> {
     pub(crate) admission: ScanAdmissionPermit,
 }
 
+/// Runnable scans and the number of canceled queued scans removed while
+/// finding them.
+#[must_use = "dispatch results must be run and cancellation metrics recorded"]
+pub(crate) struct DispatchBatch<T> {
+    pub(crate) tasks: Vec<DispatchedScanTask<T>>,
+    pub(crate) cancelled: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScanSchedulerStats {
     pub(crate) low_queued: usize,
@@ -128,6 +136,7 @@ pub(crate) struct ScanScheduler<T> {
     emergency_high_slots: usize,
     admission_limit: usize,
     admitted: Arc<AtomicUsize>,
+    is_cancelled: fn(&T) -> bool,
 }
 
 impl<T> ScanScheduler<T> {
@@ -135,6 +144,7 @@ impl<T> ScanScheduler<T> {
         normal_slots: usize,
         emergency_high_slots: usize,
         admission_limit: usize,
+        is_cancelled: fn(&T) -> bool,
     ) -> Self {
         Self {
             high_queue: VecDeque::new(),
@@ -145,6 +155,7 @@ impl<T> ScanScheduler<T> {
             emergency_high_slots,
             admission_limit,
             admitted: Arc::default(),
+            is_cancelled,
         }
     }
 
@@ -165,11 +176,7 @@ impl<T> ScanScheduler<T> {
     /// The endpoint calls `can_admit` before it mutates registration state. The
     /// endpoint event loop is single-threaded, so scheduler state cannot change
     /// between that check and this enqueue operation.
-    pub(crate) fn enqueue(
-        &mut self,
-        priority: ScanPriority,
-        payload: T,
-    ) -> Vec<DispatchedScanTask<T>> {
+    pub(crate) fn enqueue(&mut self, priority: ScanPriority, payload: T) -> DispatchBatch<T> {
         assert!(
             self.can_admit(priority),
             "scan task must pass admission before enqueue"
@@ -193,18 +200,8 @@ impl<T> ScanScheduler<T> {
         self.dispatch_ready()
     }
 
-    pub(crate) fn complete(&mut self, permit: ScanPermit) -> Vec<DispatchedScanTask<T>> {
+    pub(crate) fn complete(&mut self, permit: ScanPermit) -> DispatchBatch<T> {
         self.release_slot(permit);
-        self.dispatch_ready()
-    }
-
-    pub(crate) fn complete_batch(
-        &mut self,
-        permits: impl IntoIterator<Item = ScanPermit>,
-    ) -> Vec<DispatchedScanTask<T>> {
-        for permit in permits {
-            self.release_slot(permit);
-        }
         self.dispatch_ready()
     }
 
@@ -230,38 +227,28 @@ impl<T> ScanScheduler<T> {
         normal_slots: usize,
         emergency_high_slots: usize,
         admission_limit: usize,
-    ) -> Vec<DispatchedScanTask<T>> {
+    ) -> DispatchBatch<T> {
         self.normal_slots = normal_slots;
         self.emergency_high_slots = emergency_high_slots;
         self.admission_limit = admission_limit;
         self.dispatch_ready()
     }
 
-    pub(crate) fn cancel_queued<F>(&mut self, mut should_cancel: F) -> usize
-    where
-        F: FnMut(&T) -> bool,
-    {
-        let mut canceled = 0;
-        Self::cancel_from_queue(&mut self.high_queue, &mut should_cancel, &mut canceled);
-        Self::cancel_from_queue(&mut self.low_queue, &mut should_cancel, &mut canceled);
-        canceled
+    /// Removes all canceled queued scans while preserving the order of the
+    /// remaining scans.
+    pub(crate) fn remove_cancelled_queued(&mut self) -> usize {
+        let is_cancelled = self.is_cancelled;
+        Self::remove_cancelled_from_queue(&mut self.high_queue, is_cancelled)
+            + Self::remove_cancelled_from_queue(&mut self.low_queue, is_cancelled)
     }
 
-    fn cancel_from_queue<F>(
+    fn remove_cancelled_from_queue(
         queue: &mut VecDeque<QueuedScan<T>>,
-        should_cancel: &mut F,
-        canceled: &mut usize,
-    ) where
-        F: FnMut(&T) -> bool,
-    {
-        for _ in 0..queue.len() {
-            let task = queue.pop_front().unwrap();
-            if should_cancel(&task.payload) {
-                *canceled += 1;
-            } else {
-                queue.push_back(task);
-            }
-        }
+        is_cancelled: fn(&T) -> bool,
+    ) -> usize {
+        let original_len = queue.len();
+        queue.retain(|task| !is_cancelled(&task.payload));
+        original_len - queue.len()
     }
 
     pub(crate) fn stats(&self) -> ScanSchedulerStats {
@@ -281,9 +268,19 @@ impl<T> ScanScheduler<T> {
         self.admitted.load(Ordering::Relaxed)
     }
 
-    fn dispatch_ready(&mut self) -> Vec<DispatchedScanTask<T>> {
+    fn total_running(&self) -> usize {
+        self.normal_running
+            .saturating_add(self.emergency_high_running)
+    }
+
+    fn total_slots(&self) -> usize {
+        self.normal_slots.saturating_add(self.emergency_high_slots)
+    }
+
+    fn dispatch_ready(&mut self) -> DispatchBatch<T> {
         let mut tasks = Vec::new();
-        while self.normal_running < self.normal_slots {
+        let mut cancelled = 0;
+        while self.normal_running < self.normal_slots && self.total_running() < self.total_slots() {
             let task = self
                 .high_queue
                 .pop_front()
@@ -296,6 +293,10 @@ impl<T> ScanScheduler<T> {
             let Some((priority, task)) = task else {
                 break;
             };
+            if (self.is_cancelled)(&task.payload) {
+                cancelled += 1;
+                continue;
+            }
             self.normal_running += 1;
             tasks.push(Self::dispatch(task, priority, ScanSlotKind::Normal));
         }
@@ -310,6 +311,10 @@ impl<T> ScanScheduler<T> {
             let Some(task) = self.high_queue.pop_front() else {
                 break;
             };
+            if (self.is_cancelled)(&task.payload) {
+                cancelled += 1;
+                continue;
+            }
             self.emergency_high_running += 1;
             tasks.push(Self::dispatch(
                 task,
@@ -317,7 +322,7 @@ impl<T> ScanScheduler<T> {
                 ScanSlotKind::EmergencyHigh,
             ));
         }
-        tasks
+        DispatchBatch { tasks, cancelled }
     }
 
     fn dispatch(
@@ -339,12 +344,30 @@ impl<T> ScanScheduler<T> {
 mod tests {
     use super::*;
 
+    fn scheduler(
+        normal_slots: usize,
+        emergency_high_slots: usize,
+        admission_limit: usize,
+    ) -> ScanScheduler<u64> {
+        ScanScheduler::new(
+            normal_slots,
+            emergency_high_slots,
+            admission_limit,
+            |payload| *payload == 0,
+        )
+    }
+
+    fn into_tasks(batch: DispatchBatch<u64>) -> Vec<DispatchedScanTask<u64>> {
+        assert_eq!(batch.cancelled, 0);
+        batch.tasks
+    }
+
     fn enqueue(
         scheduler: &mut ScanScheduler<u64>,
         priority: ScanPriority,
         payload: u64,
     ) -> Vec<DispatchedScanTask<u64>> {
-        scheduler.enqueue(priority, payload)
+        into_tasks(scheduler.enqueue(priority, payload))
     }
 
     fn dispatched(tasks: &[DispatchedScanTask<u64>]) -> Vec<(u64, ScanPriority, &'static str)> {
@@ -359,12 +382,12 @@ mod tests {
         mut tasks: Vec<DispatchedScanTask<u64>>,
     ) -> Vec<DispatchedScanTask<u64>> {
         assert_eq!(tasks.len(), 1);
-        scheduler.complete(tasks.pop().unwrap().permit)
+        into_tasks(scheduler.complete(tasks.pop().unwrap().permit))
     }
 
     #[test]
     fn test_low_tasks_fill_normal_slots() {
-        let mut scheduler = ScanScheduler::new(2, 1, 3);
+        let mut scheduler = scheduler(2, 1, 3);
         let mut tasks = enqueue(&mut scheduler, ScanPriority::Low, 1);
         tasks.extend(enqueue(&mut scheduler, ScanPriority::Low, 2));
         assert!(enqueue(&mut scheduler, ScanPriority::Low, 3).is_empty());
@@ -393,7 +416,7 @@ mod tests {
 
     #[test]
     fn test_high_task_uses_normal_slot_when_available() {
-        let mut scheduler = ScanScheduler::new(2, 1, 3);
+        let mut scheduler = scheduler(2, 1, 3);
         let tasks = enqueue(&mut scheduler, ScanPriority::High, 1);
 
         assert_eq!(dispatched(&tasks), vec![(1, ScanPriority::High, "normal")]);
@@ -402,7 +425,7 @@ mod tests {
 
     #[test]
     fn test_high_task_dispatches_before_queued_low_task() {
-        let mut scheduler = ScanScheduler::new(1, 0, 3);
+        let mut scheduler = scheduler(1, 0, 3);
         let running = enqueue(&mut scheduler, ScanPriority::Low, 1);
         assert!(enqueue(&mut scheduler, ScanPriority::Low, 2).is_empty());
         assert!(enqueue(&mut scheduler, ScanPriority::High, 3).is_empty());
@@ -414,8 +437,59 @@ mod tests {
     }
 
     #[test]
+    fn test_cancelled_task_does_not_take_normal_slot() {
+        let mut scheduler = scheduler(1, 0, 1);
+
+        let batch = scheduler.enqueue(ScanPriority::Low, 0);
+
+        assert!(batch.tasks.is_empty());
+        assert_eq!(batch.cancelled, 1);
+        assert_eq!(scheduler.stats().admitted(), 0);
+        assert_eq!(scheduler.stats().normal_running, 0);
+    }
+
+    #[test]
+    fn test_complete_skips_cancelled_prefix() {
+        let mut scheduler = scheduler(1, 0, 4);
+        let running = enqueue(&mut scheduler, ScanPriority::Low, 1);
+        assert!(enqueue(&mut scheduler, ScanPriority::High, 0).is_empty());
+        assert!(enqueue(&mut scheduler, ScanPriority::High, 0).is_empty());
+        assert!(enqueue(&mut scheduler, ScanPriority::High, 3).is_empty());
+
+        let batch = scheduler.complete(running.into_iter().next().unwrap().permit);
+
+        assert_eq!(batch.cancelled, 2);
+        assert_eq!(
+            dispatched(&batch.tasks),
+            vec![(3, ScanPriority::High, "normal")]
+        );
+        assert_eq!(scheduler.stats().admitted(), 1);
+        assert_eq!(scheduler.stats().normal_running, 1);
+    }
+
+    #[test]
+    fn test_dispatch_ready_skips_large_cancelled_prefix() {
+        const CANCELLED_TASKS: usize = 10_000;
+        let mut scheduler = scheduler(0, 0, CANCELLED_TASKS + 1);
+        for _ in 0..CANCELLED_TASKS {
+            assert!(enqueue(&mut scheduler, ScanPriority::Low, 0).is_empty());
+        }
+        assert!(enqueue(&mut scheduler, ScanPriority::Low, 1).is_empty());
+
+        let batch = scheduler.reconfigure(1, 0, CANCELLED_TASKS + 1);
+
+        assert_eq!(batch.cancelled, CANCELLED_TASKS);
+        assert_eq!(
+            dispatched(&batch.tasks),
+            vec![(1, ScanPriority::Low, "normal")]
+        );
+        assert_eq!(scheduler.stats().admitted(), 1);
+        assert_eq!(scheduler.stats().normal_running, 1);
+    }
+
+    #[test]
     fn test_high_task_uses_emergency_slot_when_normal_slots_are_full() {
-        let mut scheduler = ScanScheduler::new(2, 1, 3);
+        let mut scheduler = scheduler(2, 1, 3);
         let mut running = enqueue(&mut scheduler, ScanPriority::Low, 1);
         running.extend(enqueue(&mut scheduler, ScanPriority::Low, 2));
 
@@ -431,7 +505,7 @@ mod tests {
 
     #[test]
     fn test_emergency_slot_never_runs_low_task() {
-        let mut scheduler = ScanScheduler::new(1, 1, 2);
+        let mut scheduler = scheduler(1, 1, 2);
         let _running = enqueue(&mut scheduler, ScanPriority::Low, 1);
 
         assert!(enqueue(&mut scheduler, ScanPriority::Low, 2).is_empty());
@@ -439,17 +513,34 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_queued_tasks_preserves_priority_order() {
-        let mut scheduler = ScanScheduler::new(0, 0, 4);
-        assert!(enqueue(&mut scheduler, ScanPriority::Low, 1).is_empty());
-        assert!(enqueue(&mut scheduler, ScanPriority::Low, 2).is_empty());
-        assert!(enqueue(&mut scheduler, ScanPriority::High, 3).is_empty());
-        assert!(enqueue(&mut scheduler, ScanPriority::High, 4).is_empty());
+    fn test_cancelled_high_task_does_not_take_emergency_slot() {
+        let mut scheduler = scheduler(1, 1, 2);
+        let _normal = enqueue(&mut scheduler, ScanPriority::Low, 1);
 
-        assert_eq!(scheduler.cancel_queued(|payload| payload % 2 == 0), 2);
+        let cancelled = scheduler.enqueue(ScanPriority::High, 0);
+        assert!(cancelled.tasks.is_empty());
+        assert_eq!(cancelled.cancelled, 1);
+        assert_eq!(scheduler.stats().emergency_high_running, 0);
+
+        let emergency = enqueue(&mut scheduler, ScanPriority::High, 2);
+        assert_eq!(
+            dispatched(&emergency),
+            vec![(2, ScanPriority::High, "emergency_high")]
+        );
+    }
+
+    #[test]
+    fn test_cancel_queued_tasks_preserves_priority_order() {
+        let mut scheduler = scheduler(0, 0, 4);
+        assert!(enqueue(&mut scheduler, ScanPriority::Low, 1).is_empty());
+        assert!(enqueue(&mut scheduler, ScanPriority::Low, 0).is_empty());
+        assert!(enqueue(&mut scheduler, ScanPriority::High, 3).is_empty());
+        assert!(enqueue(&mut scheduler, ScanPriority::High, 0).is_empty());
+
+        assert_eq!(scheduler.remove_cancelled_queued(), 2);
         assert_eq!(scheduler.stats().admitted(), 2);
 
-        let tasks = scheduler.reconfigure(2, 0, 4);
+        let tasks = into_tasks(scheduler.reconfigure(2, 0, 4));
         assert_eq!(
             dispatched(&tasks),
             vec![
@@ -461,7 +552,7 @@ mod tests {
 
     #[test]
     fn test_zero_emergency_slots_disable_active_scan_expansion() {
-        let mut scheduler = ScanScheduler::new(1, 0, 2);
+        let mut scheduler = scheduler(1, 0, 2);
         let running = enqueue(&mut scheduler, ScanPriority::Low, 1);
         assert!(enqueue(&mut scheduler, ScanPriority::High, 2).is_empty());
 
@@ -472,29 +563,34 @@ mod tests {
 
     #[test]
     fn test_shrinking_limits_waits_for_running_tasks_to_complete() {
-        let mut scheduler = ScanScheduler::new(2, 1, 4);
+        let mut scheduler = scheduler(2, 1, 4);
         let mut normal = enqueue(&mut scheduler, ScanPriority::Low, 1);
         normal.extend(enqueue(&mut scheduler, ScanPriority::Low, 2));
         let emergency = enqueue(&mut scheduler, ScanPriority::High, 3);
 
-        assert!(scheduler.reconfigure(1, 0, 4).is_empty());
+        assert!(scheduler.reconfigure(1, 0, 4).tasks.is_empty());
         assert!(enqueue(&mut scheduler, ScanPriority::High, 4).is_empty());
         assert!(complete(&mut scheduler, emergency).is_empty());
-        assert!(scheduler.complete(normal.pop().unwrap().permit).is_empty());
-        let tasks = scheduler.complete(normal.pop().unwrap().permit);
+        assert!(
+            scheduler
+                .complete(normal.pop().unwrap().permit)
+                .tasks
+                .is_empty()
+        );
+        let tasks = into_tasks(scheduler.complete(normal.pop().unwrap().permit));
 
         assert_eq!(dispatched(&tasks), vec![(4, ScanPriority::High, "normal")]);
     }
 
     #[test]
     fn test_emergency_slot_waits_when_normal_running_exceeds_shrunk_limit() {
-        let mut scheduler = ScanScheduler::new(2, 0, 3);
+        let mut scheduler = scheduler(2, 0, 3);
         let mut normal = enqueue(&mut scheduler, ScanPriority::Low, 1);
         normal.extend(enqueue(&mut scheduler, ScanPriority::Low, 2));
 
-        assert!(scheduler.reconfigure(1, 1, 3).is_empty());
+        assert!(scheduler.reconfigure(1, 1, 3).tasks.is_empty());
         assert!(enqueue(&mut scheduler, ScanPriority::High, 3).is_empty());
-        let tasks = scheduler.complete(normal.pop().unwrap().permit);
+        let tasks = into_tasks(scheduler.complete(normal.pop().unwrap().permit));
 
         assert_eq!(
             dispatched(&tasks),
@@ -503,8 +599,45 @@ mod tests {
     }
 
     #[test]
+    fn test_reconfigure_does_not_exceed_new_total_slot_limit() {
+        let mut scheduler = scheduler(4, 2, 8);
+        let mut normal = Vec::new();
+        for payload in 1..=4 {
+            normal.extend(enqueue(&mut scheduler, ScanPriority::Low, payload));
+        }
+        let mut emergency = enqueue(&mut scheduler, ScanPriority::High, 5);
+        emergency.extend(enqueue(&mut scheduler, ScanPriority::High, 6));
+        assert!(enqueue(&mut scheduler, ScanPriority::Low, 7).is_empty());
+
+        assert!(scheduler.reconfigure(5, 0, 8).tasks.is_empty());
+        assert_eq!(scheduler.total_running(), 6);
+
+        assert!(
+            scheduler
+                .complete(emergency.pop().unwrap().permit)
+                .tasks
+                .is_empty()
+        );
+        assert_eq!(scheduler.total_running(), 5);
+
+        let batch = scheduler.complete(emergency.pop().unwrap().permit);
+        assert_eq!(
+            dispatched(&batch.tasks),
+            vec![(7, ScanPriority::Low, "normal")]
+        );
+        assert_eq!(scheduler.total_running(), 5);
+    }
+
+    #[test]
+    fn test_total_slots_saturates() {
+        let scheduler = scheduler(usize::MAX, usize::MAX, usize::MAX);
+
+        assert_eq!(scheduler.total_slots(), usize::MAX);
+    }
+
+    #[test]
     fn test_admission_limits_include_emergency_capacity_only_for_high_priority() {
-        let mut scheduler = ScanScheduler::new(0, 1, 1);
+        let mut scheduler = scheduler(0, 1, 1);
         assert!(enqueue(&mut scheduler, ScanPriority::Low, 1).is_empty());
 
         assert!(!scheduler.can_admit(ScanPriority::Low));
@@ -515,7 +648,7 @@ mod tests {
 
     #[test]
     fn test_worker_completion_releases_admission_before_slot() {
-        let mut scheduler = ScanScheduler::new(1, 0, 1);
+        let mut scheduler = scheduler(1, 0, 1);
         let mut running = enqueue(&mut scheduler, ScanPriority::Low, 1);
         let task = running.pop().unwrap();
         let DispatchedScanTask {
@@ -526,7 +659,7 @@ mod tests {
         assert!(scheduler.can_admit(ScanPriority::Low));
         assert!(enqueue(&mut scheduler, ScanPriority::Low, 2).is_empty());
 
-        let tasks = scheduler.complete(permit);
+        let tasks = into_tasks(scheduler.complete(permit));
         assert_eq!(dispatched(&tasks), vec![(2, ScanPriority::Low, "normal")]);
     }
 }
