@@ -68,10 +68,11 @@ use tikv_util::{
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
     time::{Instant, InstantExt, duration_to_sec},
-    warn,
+    txn_debug, warn,
     worker::Scheduler,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteRef, WriteType};
 
@@ -2061,11 +2062,7 @@ impl Applier {
             self.buckets = Some(BucketStat::new(meta, bucket_stats));
         }
         self.term = apply.term;
-        let trace_ctxs = apply
-            .cbs
-            .iter()
-            .map(|cb| (cb.index, cb.trace_ctx.clone()))
-            .collect();
+        let trace_ctxs = Vec::new();
         self.append_proposal(apply.cbs.drain(..));
         self.handle_raft_committed_entries(ctx, &mut apply, trace_ctxs);
         self.snap.take();

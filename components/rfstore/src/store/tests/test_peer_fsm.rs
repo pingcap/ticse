@@ -2133,6 +2133,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 

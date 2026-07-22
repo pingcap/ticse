@@ -27,6 +27,7 @@ use rfengine::{
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
+use trace_event::types::TraceContext;
 
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,

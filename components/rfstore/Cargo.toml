@@ -75,6 +75,7 @@ tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 uuid = { workspace = true }
