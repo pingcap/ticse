@@ -219,6 +219,7 @@ impl std::convert::TryFrom<tipb::FtsQueryInfo> for Query {
 }
 
 pub mod test_util {
+    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, NgramOption};
 
     use super::Query;
 
@@ -226,6 +227,29 @@ pub mod test_util {
     pub const DEFAULT_FTS_COLUMN_ID: i64 = 130;
     pub const DEFAULT_FTS_INDEX_ID: i64 = 42;
     pub const DEFAULT_FTS_TOKENIZER: &str = "STANDARD_V1";
+
+    /// Builds an NGRAM full-text field definition for tests.
+    pub fn ngram_index_field(
+        col_id: i64,
+        min_gram: u64,
+        max_gram: u64,
+        granularity: &str,
+        lower_case: bool,
+        enable_bm25: bool,
+    ) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let option = field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerNgramV1);
+        option.set_enable_bm25(enable_bm25);
+        let mut ngram = NgramOption::new();
+        ngram.set_min_gram(min_gram);
+        ngram.set_max_gram(max_gram);
+        ngram.set_granularity(granularity.to_string());
+        ngram.set_lower_case(lower_case);
+        option.set_ngram(ngram);
+        field
+    }
 
     pub struct PlainFtsQueryInfo {
         pub query: String,

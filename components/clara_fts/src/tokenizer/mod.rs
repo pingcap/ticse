@@ -16,10 +16,12 @@ use lazy_static::lazy_static;
 use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenizerManager};
 
 mod multilingual_v1;
+mod ngram_v1;
 mod path_hierarchy_v1;
 mod standard_v1;
 
 pub use multilingual_v1::*;
+pub use ngram_v1::*;
 pub use path_hierarchy_v1::*;
 pub use standard_v1::*;
 

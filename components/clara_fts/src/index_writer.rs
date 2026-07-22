@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
 use tantivy::{
     directory::{Directory, RamDirectory},
@@ -50,9 +50,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
             FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1".to_string()),
             FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1".to_string()),
             FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1".to_string()),
-            FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
-                bail!("NGRAM_V1 tokenizer options are not supported yet")
-            }
+            FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok(format!("NGRAM_V1_FIELD_{field_idx}")),
             // The tokenizer name is persisted in the Tantivy schema. A field-
             // local name lets one index register different delimiters without
             // colliding in its per-index TokenizerManager.
@@ -101,13 +99,22 @@ impl<D: Directory> TantivyIndexWriter<D> {
                     );
                 }
                 let option = index_field.get_index_field_option();
-                if option.get_analyzer_type() == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
-                    && option.get_path_hierarchy().get_delimiter().is_empty()
-                {
-                    bail!(
-                        "path hierarchy field with col_id {} requires a non-empty delimiter",
-                        index_field.get_col_id()
-                    );
+                let analyzer_type = option.get_analyzer_type();
+                match analyzer_type {
+                    FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
+                        Self::ngram_spec(index_field, field_idx)?;
+                    }
+                    FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
+                        if !option.has_path_hierarchy()
+                            || option.get_path_hierarchy().get_delimiter().is_empty()
+                        {
+                            bail!(
+                                "path hierarchy field with col_id {} requires a non-empty delimiter",
+                                index_field.get_col_id()
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 if option.get_enable_bm25() != field_layout.enable_bm25() {
                     bail!(
@@ -115,9 +122,34 @@ impl<D: Directory> TantivyIndexWriter<D> {
                         index_field.get_col_id()
                     );
                 }
-                Self::analyzer_type_to_tokenizer_name(option.get_analyzer_type(), field_idx)
+                Self::analyzer_type_to_tokenizer_name(analyzer_type, field_idx)
             })
             .collect()
+    }
+
+    fn ngram_spec(
+        index_field: &FullTextIndexFieldDef,
+        field_idx: usize,
+    ) -> Result<crate::tokenizer::NgramV1Spec> {
+        let option = index_field.get_index_field_option();
+        if !option.has_ngram() {
+            bail!(
+                "Ngram fulltext index field {} with col_id {} requires Ngram options",
+                field_idx,
+                index_field.get_col_id()
+            );
+        }
+        let ngram = option.get_ngram();
+        crate::tokenizer::NgramV1Spec::from_option(ngram).with_context(|| {
+            format!(
+                "invalid Ngram options for fulltext index field {} with col_id {}: min_gram={}, max_gram={}, granularity={:?}",
+                field_idx,
+                index_field.get_col_id(),
+                ngram.get_min_gram(),
+                ngram.get_max_gram(),
+                ngram.get_granularity(),
+            )
+        })
     }
 
     fn text_field_indexing(
@@ -140,21 +172,34 @@ impl<D: Directory> TantivyIndexWriter<D> {
         tokenizer_names: &[String],
     ) -> Result<TokenizerManager> {
         let manager = crate::tokenizer::index_tokenizers();
-        for (index_field, tokenizer_name) in index_fields.iter().zip(tokenizer_names) {
+        for (field_idx, (index_field, tokenizer_name)) in
+            index_fields.iter().zip(tokenizer_names).enumerate()
+        {
             let option = index_field.get_index_field_option();
-            if option.get_analyzer_type() == FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 {
-                manager.register(
-                    tokenizer_name,
-                    crate::tokenizer::PathHierarchyTokenizer::new(
-                        option.get_path_hierarchy().get_delimiter(),
-                    )?,
-                );
-            } else if manager.get(tokenizer_name).is_none() {
-                bail!(
-                    "unsupported tokenizer {:?} for fulltext index field with col_id {}",
-                    tokenizer_name,
-                    index_field.get_col_id()
-                );
+            match option.get_analyzer_type() {
+                FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
+                    manager.register(
+                        tokenizer_name,
+                        Self::ngram_spec(index_field, field_idx)?.text_analyzer(),
+                    );
+                }
+                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
+                    manager.register(
+                        tokenizer_name,
+                        crate::tokenizer::PathHierarchyTokenizer::new(
+                            option.get_path_hierarchy().get_delimiter(),
+                        )?,
+                    );
+                }
+                _ => {
+                    if manager.get(tokenizer_name).is_none() {
+                        bail!(
+                            "unsupported tokenizer {:?} for fulltext index field with col_id {}",
+                            tokenizer_name,
+                            index_field.get_col_id()
+                        );
+                    }
+                }
             }
         }
         Ok(manager)
@@ -342,9 +387,14 @@ pub fn index_for_test(docs: &[&str]) -> Result<TantivyIndexWriter<TrackedDirecto
 
 #[cfg(test)]
 mod tests {
-    use tantivy::schema::{Field, FieldType};
+    use tantivy::{
+        DocSet,
+        postings::Postings,
+        schema::{Field, FieldType},
+    };
 
     use super::*;
+    use crate::test_util::ngram_index_field;
 
     fn standard_index_field(enable_bm25: bool) -> FullTextIndexFieldDef {
         let mut index_field = FullTextIndexFieldDef::new();
@@ -370,6 +420,158 @@ mod tests {
                 .set_delimiter(delimiter.to_string());
         }
         index_field
+    }
+
+    #[test]
+    fn test_ngram_tokenizer_names_and_bm25_index_options() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
+        let schema =
+            TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema_with_index_fields(
+                &[
+                    ngram_index_field(10, 3, 3, "WORD", false, true),
+                    ngram_index_field(11, 2, 3, "CHAR", true, false),
+                ],
+                &layout,
+            )?;
+
+        for (field_id, expected_name, expected_bm25) in [
+            (0, "NGRAM_V1_FIELD_0", true),
+            (1, "NGRAM_V1_FIELD_1", false),
+        ] {
+            let FieldType::Str(options) = schema
+                .get_field_entry(Field::from_field_id(field_id))
+                .field_type()
+            else {
+                panic!("expected text field {field_id}");
+            };
+            let indexing = options.get_indexing_options().unwrap();
+            assert_eq!(indexing.tokenizer(), expected_name);
+            assert_eq!(indexing.fieldnorms(), expected_bm25);
+            assert_eq!(
+                indexing.index_option(),
+                if expected_bm25 {
+                    IndexRecordOption::WithFreqsAndPositions
+                } else {
+                    IndexRecordOption::Basic
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ngram_fields_use_independent_specs_in_one_index() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
+            crate::SingleFieldLayout::new_with_field(Field::from_field_id(1), "1"),
+        ]);
+        let mut writer = TantivyIndexWriter::new_in_memory_with_index_fields(
+            &[
+                ngram_index_field(10, 3, 3, "WORD", false, true),
+                ngram_index_field(11, 2, 2, "CHAR", true, true),
+            ],
+            &layout,
+        )?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "Hello world"),
+            (Field::from_field_id(1), "AB C"),
+        ])?;
+        let index = writer.finalize()?;
+        let searcher = index.reader()?.searcher();
+
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_text(
+                Field::from_field_id(0),
+                "Hel"
+            ))?,
+            1
+        );
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_text(
+                Field::from_field_id(0),
+                "hel"
+            ))?,
+            0
+        );
+        for term in ["ab", "b ", " c"] {
+            assert_eq!(
+                searcher.doc_freq(&tantivy::Term::from_field_text(
+                    Field::from_field_id(1),
+                    term
+                ))?,
+                1,
+                "term: {term:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ngram_writer_indexes_frequency_and_positions() -> Result<()> {
+        let field = Field::from_field_id(0);
+        let layout =
+            crate::IndexLayout::new(vec![crate::SingleFieldLayout::new_with_field_and_bm25(
+                field, "0", true,
+            )]);
+        let mut writer = TantivyIndexWriter::new_in_memory_with_index_fields(
+            &[ngram_index_field(10, 3, 3, "WORD", false, true)],
+            &layout,
+        )?;
+        writer.add_document("hello hello")?;
+        let index = writer.finalize()?;
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+        let term = tantivy::Term::from_field_text(field, "hel");
+        let mut postings = inverted_index
+            .read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
+            .unwrap();
+
+        assert_eq!(postings.doc(), 0);
+        assert_eq!(postings.term_freq(), 2);
+        let mut positions = Vec::new();
+        postings.positions(&mut positions);
+        assert_eq!(positions, [0, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ngram_writer_rejects_missing_and_invalid_options() {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+
+        let missing = index_field(FullTextAnalyzerType::FtsAnalyzerNgramV1, true, None);
+        let error = TantivyIndexWriter::new_in_memory_with_index_fields(&[missing], &layout)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("requires Ngram options"), "{error}");
+
+        let invalid = ngram_index_field(42, 1, 3, "CHAR", false, true);
+        let error = TantivyIndexWriter::new_in_memory_with_index_fields(&[invalid], &layout)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("field 0 with col_id 42"), "{error}");
+        assert!(error.contains("min_gram=1"), "{error}");
+
+        let invalid = ngram_index_field(42, 2, 3, "TOKEN", false, true);
+        let error = TantivyIndexWriter::new_in_memory_with_index_fields(&[invalid], &layout)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("granularity=\"TOKEN\""), "{error}");
+    }
+
+    #[test]
+    fn test_legacy_ngram_writer_requires_field_options() {
+        let error = TantivyIndexWriter::new_in_memory("NGRAM_V1")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("requires Ngram options"), "{error}");
     }
 
     #[test]
