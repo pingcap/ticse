@@ -271,12 +271,12 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
         index_id: 2,
         ..Default::default()
     });
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let tracked_layout = index_layouts.get(&(table_id, 2)).unwrap();
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
-        &index_layouts
-            .get(&(table_id, 2))
-            .unwrap()
-            .select_field_layout(8)?,
+        &tracked_layout.index_fields,
+        &tracked_layout.index_layout,
+        &tracked_layout.select_field_layout(8)?,
     )?;
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
@@ -350,12 +350,12 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "STANDARD_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = index_layouts
-        .get(&(table_id, 3))
-        .unwrap()
-        .select_field_layout(7)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let tracked_layout = index_layouts.get(&(table_id, 3)).unwrap();
+    let selected_field_layout = tracked_layout.select_field_layout(7)?;
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
+        &tracked_layout.index_fields,
+        &tracked_layout.index_layout,
         &selected_field_layout,
     )?;
     let mut results = Vec::new();
@@ -369,12 +369,11 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = index_layouts
-        .get(&(table_id, 3))
-        .unwrap()
-        .select_field_layout(8)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let selected_field_layout = tracked_layout.select_field_layout(8)?;
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
+        &tracked_layout.index_fields,
+        &tracked_layout.index_layout,
         &selected_field_layout,
     )?;
     results.clear();
@@ -388,12 +387,11 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = index_layouts
-        .get(&(table_id, 3))
-        .unwrap()
-        .select_field_layout(8)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let selected_field_layout = tracked_layout.select_field_layout(8)?;
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
+        &tracked_layout.index_fields,
+        &tracked_layout.index_layout,
         &selected_field_layout,
     )?;
     results.clear();
