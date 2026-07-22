@@ -156,31 +156,10 @@ pub trait Scanner: Send {
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            match self.next().await {
-                Ok(Some((k, v))) => {
-                    if sample_step > 0 {
-                        row_count += 1;
-                        if (row_count - 1) % sample_step != 0 {
-                            continue;
-                        }
-                    }
-                    results.push(Ok((k.to_raw()?, v)));
-                }
-                Ok(None) => break,
-                Err(
-                    e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked {
-                        ..
-                    }))),
-                ) => {
-                    // If we return key level error, TiDB will assume the key is in order, cause
-                    // DDL skip a table range to build the table index.
-                    // In cloud storage engine, the lock CF is checked first, then a large lock
-                    // cf key maybe returned before write CF.
-                    // So here we return a response level error, TiDB will resolve the lock and
-                    // retry the scan request.
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
+            if collect_scan_next(self.next().await, sample_step, &mut row_count, &mut results)?
+                == ScanNext::Finished
+            {
+                break;
             }
         }
         Ok(results)
@@ -205,6 +184,83 @@ pub trait Scanner: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum ScanNext {
+    VisibleKey,
+    Finished,
+}
+
+/// Collects one canonical Scan result while preserving sampling and error
+/// semantics. Every successful `Some` is reported as a visible key even if it
+/// is later skipped by sampling.
+fn collect_scan_next(
+    next: Result<Option<(Key, Value)>>,
+    sample_step: usize,
+    row_count: &mut usize,
+    results: &mut Vec<Result<KvPair>>,
+) -> Result<ScanNext> {
+    match next {
+        Ok(Some((k, v))) => {
+            if sample_step > 0 {
+                *row_count += 1;
+                if !(*row_count - 1).is_multiple_of(sample_step) {
+                    return Ok(ScanNext::VisibleKey);
+                }
+            }
+            results.push(Ok((k.to_raw()?, v)));
+            Ok(ScanNext::VisibleKey)
+        }
+        Ok(None) => Ok(ScanNext::Finished),
+        Err(e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked { .. })))) => {
+            // If we return key level error, TiDB will assume the key is in order, cause
+            // DDL skip a table range to build the table index.
+            // In cloud storage engine, the lock CF is checked first, then a large lock
+            // cf key maybe returned before write CF.
+            // So here we return a response level error, TiDB will resolve the lock and
+            // retry the scan request.
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs the canonical Scan loop and yields after each configured number of
+/// visible keys when the current fair-CPU permit is exhausted.
+pub(crate) async fn scan_with_fair_cpu_checkpoints_async<S: Scanner>(
+    scanner: &mut S,
+    limit: usize,
+    sample_step: usize,
+    checkpoint_keys: usize,
+    is_sync: bool,
+) -> Result<Vec<Result<KvPair>>> {
+    debug!("scan limit {}", limit);
+    let mut row_count = 0;
+    let mut visible_keys_since_checkpoint = 0;
+    let mut results = Vec::with_capacity(limit);
+    while results.len() < limit {
+        let next = if is_sync {
+            scanner.next()
+        } else {
+            scanner.next_async().await
+        };
+        if collect_scan_next(next, sample_step, &mut row_count, &mut results)? == ScanNext::Finished
+        {
+            break;
+        }
+
+        // The dispatch guard charges the final chunk when the task finishes,
+        // so only yield at checkpoints where more output is still needed.
+        if checkpoint_keys > 0 {
+            visible_keys_since_checkpoint += 1;
+            if visible_keys_since_checkpoint == checkpoint_keys && results.len() < limit {
+                visible_keys_since_checkpoint = 0;
+                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+            }
+        }
+    }
+    Ok(results)
 }
 
 pub trait TxnEntryStore: Send {
