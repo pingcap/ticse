@@ -3430,6 +3430,249 @@ mod tests {
         );
     }
 
+    // The default Storage test engine exposes only a RocksDB snapshot. Wrap it
+    // with a real KVEngine snapshot so these tests execute the CloudStore path.
+    #[derive(Clone)]
+    struct KvReadFairCpuTestSnapshot {
+        snapshot: <RocksEngine as Engine>::Snap,
+        snap: kvengine::SnapAccess,
+    }
+
+    impl Snapshot for KvReadFairCpuTestSnapshot {
+        type Iter = <<RocksEngine as Engine>::Snap as Snapshot>::Iter;
+        type Ext<'a>
+            = <<RocksEngine as Engine>::Snap as Snapshot>::Ext<'a>
+        where
+            Self: 'a;
+
+        fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.snapshot.get(key)
+        }
+
+        fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.snapshot.get_cf(cf, key)
+        }
+
+        fn get_cf_opt(
+            &self,
+            opts: engine_traits::ReadOptions,
+            cf: CfName,
+            key: &Key,
+        ) -> tikv_kv::Result<Option<Value>> {
+            self.snapshot.get_cf_opt(opts, cf, key)
+        }
+
+        fn iter(
+            &self,
+            cf: CfName,
+            iter_opt: engine_traits::IterOptions,
+        ) -> tikv_kv::Result<Self::Iter> {
+            self.snapshot.iter(cf, iter_opt)
+        }
+
+        fn ext(&self) -> Self::Ext<'_> {
+            self.snapshot.ext()
+        }
+
+        fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+            Some(&self.snap)
+        }
+
+        fn is_sync(&self) -> bool {
+            self.snap.is_sync()
+        }
+    }
+
+    #[derive(Clone)]
+    struct KvReadFairCpuTestEngine {
+        engine: RocksEngine,
+        snap: kvengine::SnapAccess,
+        _cloud_engine: Arc<std::sync::Mutex<kvengine::test_engine::TestEngine>>,
+    }
+
+    impl KvReadFairCpuTestEngine {
+        fn new() -> Self {
+            let (cloud_engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+            let snap = cloud_engine.get_shard(1).unwrap().new_snap_access();
+            Self {
+                engine: TestEngineBuilder::new().build().unwrap(),
+                snap,
+                _cloud_engine: Arc::new(std::sync::Mutex::new(cloud_engine)),
+            }
+        }
+    }
+
+    impl Engine for KvReadFairCpuTestEngine {
+        type Snap = KvReadFairCpuTestSnapshot;
+        type Local = <RocksEngine as Engine>::Local;
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            self.engine.kv_engine()
+        }
+
+        type RaftExtension = <RocksEngine as Engine>::RaftExtension;
+        fn raft_extension(&self) -> &Self::RaftExtension {
+            self.engine.raft_extension()
+        }
+
+        fn modify_on_kv_engine(
+            &self,
+            region_modifies: HashMap<u64, Vec<Modify>>,
+        ) -> tikv_kv::Result<()> {
+            self.engine.modify_on_kv_engine(region_modifies)
+        }
+
+        type SnapshotRes = impl Future<Output = tikv_kv::Result<Self::Snap>> + Send;
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            let snapshot = self.engine.async_snapshot(ctx);
+            let snap = self.snap.clone();
+            async move {
+                Ok(KvReadFairCpuTestSnapshot {
+                    snapshot: snapshot.await?,
+                    snap,
+                })
+            }
+        }
+
+        type WriteRes = <RocksEngine as Engine>::WriteRes;
+        fn async_write(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            subscribed: u8,
+            on_applied: Option<OnAppliedCb>,
+            tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            self.engine
+                .async_write(ctx, batch, subscribed, on_applied, tracker)
+        }
+    }
+
+    fn with_production_fair_cpu_gated_storage(
+        test: impl FnOnce(
+            StorageApiV1<KvReadFairCpuTestEngine, MockLockManager>,
+            Arc<resource_control::CpuThrottleManager>,
+        ),
+    ) {
+        const GLOBAL_CPU_US: u64 = 1_000;
+        // Keep the production refill mechanism but stretch its interval so the
+        // blocked state is deterministic and observable in this unit test.
+        const REFILL_INTERVAL_MS: u64 = 100;
+
+        let mut resource_config = resource_control::Config::default();
+        resource_config.enabled = true;
+        resource_config.cpu_throttle.enabled = true;
+        let read_limiter = resource_control::ReadLimiter::new(resource_config);
+        let mut cpu_config = resource_control::CpuThrottleConfig::default();
+        cpu_config.enabled = true;
+        cpu_config.refill_interval_ms = REFILL_INTERVAL_MS;
+        cpu_config.estimated_cpu_per_request_us = GLOBAL_CPU_US;
+        let manager = Arc::new(resource_control::CpuThrottleManager::new(
+            cpu_config,
+            GLOBAL_CPU_US,
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+
+        let engine = KvReadFairCpuTestEngine::new();
+        let read_pool = crate::read_pool::build_yatp_read_pool(
+            &crate::config::UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                max_tasks_per_worker: 10,
+                use_tokio: false,
+                enable_yatp_keyspace_metrics: false,
+                keyspace_fairness: crate::config::FairnessConfig {
+                    enabled: true,
+                    use_wall_time: false,
+                    slice_precharge_us: 0,
+                    max_tasks_per_keyspace: 10,
+                },
+                ..Default::default()
+            },
+            DummyReporter,
+            engine.clone(),
+            Some(read_limiter),
+        );
+        let read_pool_handle = read_pool.handle();
+        assert!(read_pool_handle.uses_fair_global_cpu_gate());
+        let mut storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
+                .build()
+                .unwrap();
+        storage.read_pool = read_pool_handle;
+
+        test(storage, manager);
+    }
+
+    fn exhaust_fair_global_cpu(manager: &resource_control::CpuThrottleManager) {
+        const GLOBAL_CPU_US: u64 = 1_000;
+
+        assert!(!manager.consume_fair_global_cpu(GLOBAL_CPU_US));
+        assert_eq!(manager.global_available(), 0);
+    }
+
+    fn assert_request_waits_for_refill(result_received: impl FnOnce() -> bool) {
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !result_received(),
+            "request bypassed the production fair global CPU gate"
+        );
+    }
+
+    #[test]
+    fn test_get_waits_for_production_fair_cpu_admission() {
+        const KEYSPACE_ID: u32 = 42;
+
+        with_production_fair_cpu_gated_storage(|storage, manager| {
+            exhaust_fair_global_cpu(&manager);
+            let mut ctx = Context::default();
+            ctx.set_keyspace_id(KEYSPACE_ID);
+            let (result_tx, result_rx) = channel();
+            let get_thread = std::thread::spawn(move || {
+                result_tx
+                    .send(block_on(storage.get(
+                        ctx,
+                        Key::from_raw(b"missing"),
+                        1.into(),
+                    )))
+                    .unwrap();
+            });
+
+            assert_request_waits_for_refill(|| result_rx.try_recv().is_ok());
+            let (value, _) = result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(value, None);
+            get_thread.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_batch_get_command_waits_for_production_fair_cpu_admission() {
+        const KEYSPACE_ID: u32 = 43;
+
+        with_production_fair_cpu_gated_storage(|storage, manager| {
+            exhaust_fair_global_cpu(&manager);
+            let mut request = create_get_request(b"missing", 1);
+            request.mut_context().set_keyspace_id(KEYSPACE_ID);
+            let consumer = GetConsumer::new();
+            let result = storage.batch_get_command(
+                KEYSPACE_ID,
+                vec![request],
+                vec![1],
+                vec![INVALID_TRACKER_TOKEN],
+                consumer.clone(),
+                Instant::now(),
+            );
+
+            assert_request_waits_for_refill(|| !consumer.data.lock().unwrap().is_empty());
+            block_on(result).unwrap();
+            assert_eq!(consumer.take_data().remove(0).unwrap(), None);
+        });
+    }
+
     #[derive(Default)]
     struct BatchGetFairCpuTestState {
         pending: AtomicBool,
