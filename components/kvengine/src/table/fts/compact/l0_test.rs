@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
+use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query, ngram_index_field};
 use kvenginepb::fts::{
     FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
 };
+use tantivy::{DocSet, postings::Postings, schema::FieldType};
 use tidb_query_datatype::FieldTypeTp;
 
 use super::{ColumnarToFtsL0Opts, columnar_to_fts_l0};
@@ -398,6 +399,167 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
     results.clear();
     reader.search(&query, &mut results)?;
     assert_eq!(results.len(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_stable_fts_l0_with_ngram_field_options() -> Result<()> {
+    let table_id = 34;
+    let index_id = 5;
+    let index_fields = vec![ngram_index_field(7, 3, 3, "WORD", false, true)];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("Théllo Théllo");
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts = ordinal_index_layouts(&[((table_id, index_id), index_fields)]);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+    let field = layout.index_layout.first_field().field();
+
+    let tantivy_schema = reader.tantivy_index().schema();
+    let FieldType::Str(text_options) = tantivy_schema.get_field_entry(field).field_type() else {
+        panic!("expected text field");
+    };
+    assert_eq!(
+        text_options.get_indexing_options().unwrap().tokenizer(),
+        "NGRAM_V1_FIELD_0"
+    );
+
+    let searcher = reader.tantivy_reader().searcher();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "Thé"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "thé"))?,
+        0
+    );
+    let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+    let mut postings = inverted_index
+        .read_postings(
+            &tantivy::Term::from_field_text(field, "Thé"),
+            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+        )?
+        .unwrap();
+    assert_eq!(postings.doc(), 0);
+    assert_eq!(postings.term_freq(), 2);
+    let mut positions = Vec::new();
+    postings.positions(&mut positions);
+    assert_eq!(positions, [0, 7]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_stable_fts_l0_with_char_lowercase_and_bm25() -> Result<()> {
+    let table_id = 35;
+    let index_id = 6;
+    let index_fields = vec![ngram_index_field(7, 3, 3, "CHAR", true, true)];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("Théllo World");
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts = ordinal_index_layouts(&[((table_id, index_id), index_fields)]);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+    let field = layout.index_layout.first_field().field();
+
+    let tantivy_schema = reader.tantivy_index().schema();
+    let FieldType::Str(text_options) = tantivy_schema.get_field_entry(field).field_type() else {
+        panic!("expected text field");
+    };
+    let indexing_options = text_options.get_indexing_options().unwrap();
+    assert_eq!(indexing_options.tokenizer(), "NGRAM_V1_FIELD_0");
+    assert!(indexing_options.fieldnorms());
+    assert_eq!(
+        indexing_options.index_option(),
+        tantivy::schema::IndexRecordOption::WithFreqsAndPositions
+    );
+
+    let searcher = reader.tantivy_reader().searcher();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "thé"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "Thé"))?,
+        0
+    );
+    let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+    let mut postings = inverted_index
+        .read_postings(
+            &tantivy::Term::from_field_text(field, "o w"),
+            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+        )?
+        .unwrap();
+    assert_eq!(postings.doc(), 0);
+    assert_eq!(postings.term_freq(), 1);
+    let mut positions = Vec::new();
+    postings.positions(&mut positions);
+    assert_eq!(positions, [5]);
 
     Ok(())
 }

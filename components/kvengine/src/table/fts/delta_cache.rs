@@ -497,3 +497,122 @@ async fn build_delta_index(
     let index_reader = lp.read_tantivy_index()?;
     Ok(Some(FtsDeltaCacheEntry { lp, index_reader }))
 }
+
+#[cfg(test)]
+mod tests {
+    use clara_fts::test_util::ngram_index_field;
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
+    use tantivy::{DocSet, postings::Postings, schema::FieldType};
+    use tidb_query_datatype::FieldTypeTp;
+
+    use super::*;
+    use crate::table::fts::{
+        IntPk, new_tracked_index_meta,
+        test_util::{SchemaBuilder, new_write_batch},
+        tracked_index_layout_from_tracked_meta,
+    };
+
+    #[tokio::test]
+    async fn test_delta_cache_builds_ngram_index_from_tracked_field_options() -> Result<()> {
+        let table_id = 40;
+        let index_id = 6;
+        let source_id = 100;
+        let index_fields = vec![ngram_index_field(7, 3, 3, "WORD", false, true)];
+        let mut index_def = FullTextIndexDef {
+            index_id,
+            ..Default::default()
+        };
+        index_def.set_index_fields(index_fields.clone().into());
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(7, FieldTypeTp::String)
+            .fts_index(index_def)
+            .schema();
+        let l0 = new_write_batch()
+            .table::<IntPk>(&schema, |row| {
+                row.v1(0, 1000, |datum| {
+                    datum("Théllo Théllo");
+                });
+            })
+            .finish_as_sst_l0(source_id);
+        let tracked_meta = new_tracked_index_meta(
+            table_id,
+            index_id,
+            index_fields,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta)?;
+        let spec = FtsDeltaBuildSpec {
+            kind: FtsDeltaKind::RowL0,
+            source_id,
+            table_id,
+            index_id,
+            input: FtsDeltaInput::RowL0 {
+                l0,
+                snap_version: SnapVersion::zero(),
+            },
+        };
+        let cache = FtsDeltaCache::new(64 << 20);
+
+        let entry = cache
+            .get_or_build(
+                spec.clone(),
+                schema.clone(),
+                &tracked_layout,
+                Arc::new(HashMap::new()),
+                None,
+            )
+            .await?
+            .unwrap();
+        let cached = cache
+            .get(FtsDeltaKind::RowL0, source_id, table_id, index_id)
+            .unwrap();
+        assert!(Arc::ptr_eq(&entry, &cached));
+        let reused = cache
+            .get_or_build(
+                spec,
+                schema,
+                &tracked_layout,
+                Arc::new(HashMap::new()),
+                None,
+            )
+            .await?
+            .unwrap();
+        assert!(Arc::ptr_eq(&entry, &reused));
+
+        let reader = entry.index_reader();
+        let field = tracked_layout.index_layout.first_field().field();
+        let tantivy_schema = reader.tantivy_index().schema();
+        let FieldType::Str(text_options) = tantivy_schema.get_field_entry(field).field_type()
+        else {
+            panic!("expected text field");
+        };
+        assert_eq!(
+            text_options.get_indexing_options().unwrap().tokenizer(),
+            "NGRAM_V1_FIELD_0"
+        );
+
+        let searcher = reader.tantivy_reader().searcher();
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_text(field, "Thé"))?,
+            1
+        );
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_text(field, "thé"))?,
+            0
+        );
+        let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+        let mut postings = inverted_index
+            .read_postings(
+                &tantivy::Term::from_field_text(field, "Thé"),
+                tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+            )?
+            .unwrap();
+        assert_eq!(postings.doc(), 0);
+        assert_eq!(postings.term_freq(), 2);
+        let mut positions = Vec::new();
+        postings.positions(&mut positions);
+        assert_eq!(positions, [0, 7]);
+
+        Ok(())
+    }
+}
