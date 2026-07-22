@@ -670,6 +670,7 @@ fn test_serde_custom_tikv_config() {
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,
+        batch_get_fairness_checkpoint_keys: 128,
         scheduler_concurrency: 123,
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
@@ -685,6 +686,7 @@ fn test_serde_custom_tikv_config() {
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
+        extra_cf_scan_mode: "legacy".to_owned(),
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,

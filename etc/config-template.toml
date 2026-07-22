@@ -259,6 +259,9 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
+## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
+# batch-get-fairness-checkpoint-keys = 128
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
@@ -293,6 +296,11 @@
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
 ## existing txn-file locks.
 # max-txn-file-locks-per-region = 32
+
+## EXTRA_CF conflict scan mode. `pruned` skips immutable datasets whose max timestamp cannot
+## contain a conflicting write and uses the physical-gap strategy heuristic. Set to `legacy`
+## to restore the pre-pruning ordered full scan and conflict-selection behavior.
+# extra-cf-scan-mode = "pruned"
 
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.

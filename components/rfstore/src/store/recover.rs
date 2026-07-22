@@ -118,13 +118,12 @@ impl BlackList {
 fn defer_encryption_recover(
     tag: impl std::fmt::Display,
     index: u64,
-    err: EncryptionKeyError,
+    _err: EncryptionKeyError,
 ) -> kvengine::Result<()> {
     warn!(
         "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
         tag,
         index;
-        "err" => %err,
     );
     Ok(())
 }
@@ -277,12 +276,11 @@ impl RecoverHandler {
 
         let snap = match shard.try_new_snap_access() {
             Ok(snap) => snap,
-            Err(kvengine::Error::EncryptionKeyUnavailable(err)) => {
+            Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
                 warn!(
                     "[CMEK] {} defer startup recover before building snapshot at raft index {}; live apply will retry until key resolution succeeds",
                     tag,
                     low_idx;
-                    "err" => %err,
                 );
                 return Ok(());
             }
