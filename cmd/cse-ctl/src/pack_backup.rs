@@ -116,6 +116,10 @@ impl PackBackupArgs {
 }
 
 pub fn execute_pack_backup(args: PackBackupArgs) {
+    // cse-ctl runs one command per process, so keep redaction enabled for the
+    // entire pack-backup execution.
+    log_wrappers::set_redact_info_log(true);
+
     if let Err(err) = args.verify() {
         crit!("Failed to verify arguments."; "err" => err);
     }

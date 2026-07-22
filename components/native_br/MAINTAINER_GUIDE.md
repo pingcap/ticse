@@ -756,6 +756,8 @@ keyspace and phase, and the final result. Phase completion logs contain
 `elapsed_ms`; keyspace and final logs contain progress counts and total elapsed
 time. Keep configuration logging field-based because `DFSConfig` contains
 credentials and must not be logged through its `Debug` representation.
+The `cse-ctl pack-backup` entrypoint unconditionally enables process-wide log
+redaction before validating arguments or loading its configuration.
 
 ## Throughput limiter and store file cache
 
