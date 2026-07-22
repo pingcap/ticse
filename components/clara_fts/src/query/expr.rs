@@ -3,6 +3,40 @@
 use std::{collections::HashSet, str};
 
 use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
+
+/// Version of the JSON metadata stored in a match-expression node's `Expr.val`.
+///
+/// An empty `val` means `FtsScoreMode::Inherit`. Version 1 uses this shape:
+/// `{"version":1,"score_mode":"inherit|score|filter"}`. Unknown versions,
+/// fields, and score modes are rejected rather than silently ignored.
+pub const FTS_MATCH_EXPR_METADATA_VERSION: u32 = 1;
+
+/// Controls whether a match-expression subtree contributes to the result score.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FtsScoreMode {
+    /// Inherit the nearest ancestor annotation or the query-level score mode.
+    #[default]
+    Inherit,
+    /// Match and contribute to the result score.
+    Score,
+    /// Match without contributing to the result score.
+    Filter,
+}
+
+#[derive(Deserialize)]
+struct FtsExprMetadataVersion {
+    version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FtsExprMetadataV1 {
+    version: u32,
+    #[serde(default)]
+    score_mode: FtsScoreMode,
+}
 
 /// The FTS matching operation represented by a match-expression leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,16 +53,29 @@ pub struct FtsMatchPredicate {
     pub column_ids: Vec<i64>,
 }
 
-/// A storage-independent representation of `FtsQueryInfo.match_expr`.
+/// A storage-independent node in `FtsQueryInfo.match_expr`.
 ///
 /// Physical field resolution, text analysis, scoring, and conversion into an
 /// execution-engine query are intentionally handled by later stages.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FtsMatchExpr {
+pub struct FtsMatchExpr {
+    /// The node-local score annotation decoded from `tipb::Expr.val`.
+    pub score_mode: FtsScoreMode,
+    pub kind: FtsMatchExprKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FtsMatchExprKind {
     Match(FtsMatchPredicate),
     And(Vec<FtsMatchExpr>),
     Or(Vec<FtsMatchExpr>),
     Not(Box<FtsMatchExpr>),
+}
+
+impl FtsMatchExpr {
+    fn new(score_mode: FtsScoreMode, kind: FtsMatchExprKind) -> Self {
+        Self { score_mode, kind }
+    }
 }
 
 /// Parses the roots in `FtsQueryInfo.match_expr` into one expression tree.
@@ -47,46 +94,68 @@ pub fn parse_match_exprs(expressions: &[tipb::Expr]) -> Result<FtsMatchExpr> {
 }
 
 fn parse_match_expr(expr: &tipb::Expr) -> Result<FtsMatchExpr> {
+    parse_match_expr_with_context(expr, false)
+}
+
+fn parse_match_expr_with_context(
+    expr: &tipb::Expr,
+    inside_filter_subtree: bool,
+) -> Result<FtsMatchExpr> {
     if expr.get_tp() != tipb::ExprType::ScalarFunc {
         bail!("unsupported FTS match_expr type {:?}", expr.get_tp());
     }
 
-    match expr.get_sig() {
+    let score_mode = parse_score_mode(expr)?;
+    if inside_filter_subtree && score_mode == FtsScoreMode::Score {
+        bail!(
+            "FTS match_expr node {:?} cannot enable scoring inside a filter subtree",
+            expr.get_sig()
+        );
+    }
+    let child_inside_filter = inside_filter_subtree || score_mode == FtsScoreMode::Filter;
+
+    let kind = match expr.get_sig() {
         tipb::ScalarFuncSig::UnaryNotInt | tipb::ScalarFuncSig::UnaryNotReal => {
             require_children(expr, 1, "UnaryNot")?;
-            Ok(FtsMatchExpr::Not(Box::new(parse_match_expr(
+            FtsMatchExprKind::Not(Box::new(parse_match_expr_with_context(
                 &expr.get_children()[0],
-            )?)))
+                child_inside_filter,
+            )?))
         }
         tipb::ScalarFuncSig::LogicalAnd => {
             require_children(expr, 2, "LogicalAnd")?;
-            Ok(FtsMatchExpr::And(vec![
-                parse_match_expr(&expr.get_children()[0])?,
-                parse_match_expr(&expr.get_children()[1])?,
-            ]))
+            FtsMatchExprKind::And(vec![
+                parse_match_expr_with_context(&expr.get_children()[0], child_inside_filter)?,
+                parse_match_expr_with_context(&expr.get_children()[1], child_inside_filter)?,
+            ])
         }
         tipb::ScalarFuncSig::LogicalOr => {
             require_children(expr, 2, "LogicalOr")?;
-            Ok(FtsMatchExpr::Or(vec![
-                parse_match_expr(&expr.get_children()[0])?,
-                parse_match_expr(&expr.get_children()[1])?,
-            ]))
+            FtsMatchExprKind::Or(vec![
+                parse_match_expr_with_context(&expr.get_children()[0], child_inside_filter)?,
+                parse_match_expr_with_context(&expr.get_children()[1], child_inside_filter)?,
+            ])
         }
-        tipb::ScalarFuncSig::FtsMatchWord => {
-            parse_match_predicate(expr, FtsMatchType::Word, "FtsMatchWord")
-        }
-        tipb::ScalarFuncSig::FtsMatchPrefix => {
-            parse_match_predicate(expr, FtsMatchType::Prefix, "FtsMatchPrefix")
-        }
+        tipb::ScalarFuncSig::FtsMatchWord => FtsMatchExprKind::Match(parse_match_predicate(
+            expr,
+            FtsMatchType::Word,
+            "FtsMatchWord",
+        )?),
+        tipb::ScalarFuncSig::FtsMatchPrefix => FtsMatchExprKind::Match(parse_match_predicate(
+            expr,
+            FtsMatchType::Prefix,
+            "FtsMatchPrefix",
+        )?),
         sig => bail!("unsupported FTS match_expr scalar function {:?}", sig),
-    }
+    };
+    Ok(FtsMatchExpr::new(score_mode, kind))
 }
 
 fn parse_match_predicate(
     expr: &tipb::Expr,
     match_type: FtsMatchType,
     function_name: &str,
-) -> Result<FtsMatchExpr> {
+) -> Result<FtsMatchPredicate> {
     let children = expr.get_children();
     if children.len() < 2 {
         bail!(
@@ -114,11 +183,44 @@ fn parse_match_predicate(
         column_ids.push(column_id);
     }
 
-    Ok(FtsMatchExpr::Match(FtsMatchPredicate {
+    Ok(FtsMatchPredicate {
         match_type,
         query_text,
         column_ids,
-    }))
+    })
+}
+
+fn parse_score_mode(expr: &tipb::Expr) -> Result<FtsScoreMode> {
+    let value = expr.get_val();
+    if value.is_empty() {
+        return Ok(FtsScoreMode::Inherit);
+    }
+
+    let version = serde_json::from_slice::<FtsExprMetadataVersion>(value).map_err(|err| {
+        anyhow!(
+            "invalid FTS match_expr metadata on {:?}: {}",
+            expr.get_sig(),
+            err
+        )
+    })?;
+    if version.version != FTS_MATCH_EXPR_METADATA_VERSION {
+        bail!(
+            "unsupported FTS match_expr metadata version {} on {:?}",
+            version.version,
+            expr.get_sig()
+        );
+    }
+
+    let metadata = serde_json::from_slice::<FtsExprMetadataV1>(value).map_err(|err| {
+        anyhow!(
+            "invalid FTS match_expr metadata version {} on {:?}: {}",
+            FTS_MATCH_EXPR_METADATA_VERSION,
+            expr.get_sig(),
+            err
+        )
+    })?;
+    debug_assert_eq!(metadata.version, FTS_MATCH_EXPR_METADATA_VERSION);
+    Ok(metadata.score_mode)
 }
 
 fn require_children(expr: &tipb::Expr, expected: usize, function_name: &str) -> Result<()> {
@@ -143,7 +245,7 @@ fn and_or_single(mut expressions: Vec<FtsMatchExpr>) -> FtsMatchExpr {
     if expressions.len() == 1 {
         expressions.pop().unwrap()
     } else {
-        FtsMatchExpr::And(expressions)
+        FtsMatchExpr::new(FtsScoreMode::Inherit, FtsMatchExprKind::And(expressions))
     }
 }
 
@@ -190,12 +292,21 @@ mod tests {
         expr
     }
 
+    fn with_metadata(mut expr: tipb::Expr, metadata: &str) -> tipb::Expr {
+        expr.set_val(metadata.as_bytes().to_vec());
+        expr
+    }
+
+    fn node(kind: FtsMatchExprKind) -> FtsMatchExpr {
+        FtsMatchExpr::new(FtsScoreMode::Inherit, kind)
+    }
+
     fn predicate(match_type: FtsMatchType, query_text: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
-        FtsMatchExpr::Match(FtsMatchPredicate {
+        node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
             query_text: query_text.to_owned(),
             column_ids,
-        })
+        }))
     }
 
     #[test]
@@ -216,17 +327,17 @@ mod tests {
 
         assert_eq!(
             parse_match_exprs(&[expression]).unwrap(),
-            FtsMatchExpr::And(vec![
+            node(FtsMatchExprKind::And(vec![
                 predicate(FtsMatchType::Word, "rust", vec![TITLE_COL_ID]),
-                FtsMatchExpr::Or(vec![
+                node(FtsMatchExprKind::Or(vec![
                     predicate(FtsMatchType::Prefix, "data", vec![BODY_COL_ID]),
-                    FtsMatchExpr::Not(Box::new(predicate(
+                    node(FtsMatchExprKind::Not(Box::new(predicate(
                         FtsMatchType::Word,
                         "draft",
                         vec![TITLE_COL_ID, BODY_COL_ID],
-                    ))),
-                ]),
-            ])
+                    )))),
+                ])),
+            ]))
         );
     }
 
@@ -237,10 +348,95 @@ mod tests {
 
         assert_eq!(
             parse_match_exprs(&[first, second]).unwrap(),
-            FtsMatchExpr::And(vec![
+            node(FtsMatchExprKind::And(vec![
                 predicate(FtsMatchType::Word, "rust", vec![TITLE_COL_ID]),
                 predicate(FtsMatchType::Prefix, "data", vec![BODY_COL_ID]),
-            ])
+            ]))
+        );
+    }
+
+    #[test]
+    fn parses_versioned_score_metadata_on_any_subtree() {
+        let scored = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+            r#"{"version":1,"score_mode":"score"}"#,
+        );
+        let filtered = with_metadata(
+            boolean(
+                tipb::ScalarFuncSig::LogicalOr,
+                match_expr(tipb::ScalarFuncSig::FtsMatchWord, "/src/", &[BODY_COL_ID]),
+                match_expr(tipb::ScalarFuncSig::FtsMatchPrefix, "/src/", &[BODY_COL_ID]),
+            ),
+            r#"{"version":1,"score_mode":"filter"}"#,
+        );
+
+        let parsed =
+            parse_match_exprs(&[boolean(tipb::ScalarFuncSig::LogicalAnd, scored, filtered)])
+                .unwrap();
+        assert_eq!(parsed.score_mode, FtsScoreMode::Inherit);
+        let FtsMatchExprKind::And(children) = parsed.kind else {
+            panic!("expected AND expression");
+        };
+        assert_eq!(children[0].score_mode, FtsScoreMode::Score);
+        assert_eq!(children[1].score_mode, FtsScoreMode::Filter);
+        let FtsMatchExprKind::Or(filter_children) = &children[1].kind else {
+            panic!("expected filter OR expression");
+        };
+        assert!(
+            filter_children
+                .iter()
+                .all(|child| child.score_mode == FtsScoreMode::Inherit)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsupported_metadata() {
+        let make_expression = |metadata: &str| {
+            with_metadata(
+                match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+                metadata,
+            )
+        };
+
+        let err = parse_match_exprs(&[make_expression("{")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid FTS match_expr metadata"));
+
+        let err = parse_match_exprs(&[make_expression(r#"{"version":2,"score_mode":"filter"}"#)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported FTS match_expr metadata version 2"));
+
+        let err = parse_match_exprs(&[make_expression(
+            r#"{"version":1,"score_mode":"filter","boost":2}"#,
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `boost`"));
+
+        let err = parse_match_exprs(&[make_expression(r#"{"version":1,"score_mode":"constant"}"#)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant `constant`"));
+    }
+
+    #[test]
+    fn rejects_score_override_inside_filter_subtree() {
+        let scored_child = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+            r#"{"version":1,"score_mode":"score"}"#,
+        );
+        let filter_root = with_metadata(
+            unary_not(scored_child),
+            r#"{"version":1,"score_mode":"filter"}"#,
+        );
+
+        assert!(
+            parse_match_exprs(&[filter_root])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot enable scoring inside a filter subtree")
         );
     }
 
