@@ -2478,6 +2478,12 @@ pub async fn prefetch_ia_remote_segments(
         debug_assert!(false, "IA must be enabled when snap is async");
         return Ok(None);
     };
+    fail_point!("prefetch_ia_remote_segments_err", |action| {
+        match action.as_deref() {
+            Some("deadline") => Err(Error::DeadlineExceeded),
+            _ => Err(box_err!("injected prefetch segments failure")),
+        }
+    });
 
     let mut segments = vec![];
     let mut total_segments = 0;
