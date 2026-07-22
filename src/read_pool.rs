@@ -498,6 +498,10 @@ impl TaskDispatchProfile {
 
 #[derive(Clone)]
 struct TrackerMetricsObserverState {
+    #[cfg(feature = "testexport")]
+    spawn_task_id: u64,
+    #[cfg(feature = "testexport")]
+    tracker_sync_sequence: Arc<AtomicU64>,
     metrics: PoolTaskMetrics,
     task_start_time: StdInstant,
     last_dispatch_id: Option<StdInstant>,
@@ -509,6 +513,10 @@ struct TrackerMetricsObserverState {
 impl Default for TrackerMetricsObserverState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "testexport")]
+            spawn_task_id: 0,
+            #[cfg(feature = "testexport")]
+            tracker_sync_sequence: Arc::new(AtomicU64::new(0)),
             metrics: PoolTaskMetrics::default(),
             task_start_time: StdInstant::now(),
             last_dispatch_id: None,
@@ -544,6 +552,17 @@ impl TrackerMetricsObserverState {
     #[inline]
     fn sync_to_current_tracker(&self) {
         with_tls_tracker(|tracker| {
+            #[cfg(feature = "testexport")]
+            {
+                let tracker_sync_sequence =
+                    self.tracker_sync_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                test_util::observe_pool_task_metrics_sync(
+                    self.spawn_task_id,
+                    tracker_sync_sequence,
+                    &tracker.req_info,
+                    &self.metrics,
+                );
+            }
             tracker.metrics.read_pool.clone_from(&self.metrics);
         });
     }
@@ -619,6 +638,98 @@ impl TrackerMetricsObserverState {
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
         }
+    }
+}
+
+#[cfg(feature = "testexport")]
+pub mod test_util {
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use tracker::{PoolTaskMetrics, RequestInfo};
+
+    type PoolTaskMetricsSyncObserver =
+        Arc<dyn Fn(u64, u64, &RequestInfo, &PoolTaskMetrics) + Send + Sync>;
+    type SpawnIdMock = Arc<dyn Fn(&[u8], u64) -> Option<u64> + Send + Sync>;
+
+    lazy_static::lazy_static! {
+        static ref POOL_TASK_METRICS_SYNC_OBSERVER: RwLock<Option<PoolTaskMetricsSyncObserver>> =
+            RwLock::new(None);
+        static ref SPAWN_TASK_ID_MOCK: RwLock<Option<SpawnIdMock>> = RwLock::new(None);
+    }
+
+    /// Keeps a process-wide read-pool metrics sync observer installed until
+    /// the guard is dropped.
+    pub struct PoolTaskMetricsSyncObserverGuard;
+
+    impl Drop for PoolTaskMetricsSyncObserverGuard {
+        fn drop(&mut self) {
+            *POOL_TASK_METRICS_SYNC_OBSERVER.write() = None;
+        }
+    }
+
+    /// Installs an observer at the boundary where one read-pool task copies
+    /// its metrics into the tracker selected by the current TLS token.
+    ///
+    /// `spawn_task_id` belongs to the read-pool future and is captured before
+    /// dispatch. `tracker_sync_sequence` identifies a publication to a tracker
+    /// from a shared task, such as one child in `batch_get_command`.
+    /// `request_info` belongs to the destination tracker, so tests can detect
+    /// both selecting the wrong tracker and syncing the right task metrics into
+    /// the wrong tracker.
+    pub fn set_pool_task_metrics_sync_observer<F>(observer: F) -> PoolTaskMetricsSyncObserverGuard
+    where
+        F: Fn(u64, u64, &RequestInfo, &PoolTaskMetrics) + Send + Sync + 'static,
+    {
+        let mut current = POOL_TASK_METRICS_SYNC_OBSERVER.write();
+        assert!(
+            current.is_none(),
+            "read-pool task metrics sync observer already set"
+        );
+        *current = Some(Arc::new(observer));
+        PoolTaskMetricsSyncObserverGuard
+    }
+
+    pub(super) fn observe_pool_task_metrics_sync(
+        spawn_task_id: u64,
+        tracker_sync_sequence: u64,
+        request_info: &RequestInfo,
+        metrics: &PoolTaskMetrics,
+    ) {
+        let observer = POOL_TASK_METRICS_SYNC_OBSERVER.read().clone();
+        if let Some(observer) = observer {
+            observer(spawn_task_id, tracker_sync_sequence, request_info, metrics);
+        }
+    }
+
+    /// Keeps a process-wide read-pool spawn ID mock installed until the guard
+    /// is dropped.
+    pub struct SpawnIdMockGuard;
+
+    impl Drop for SpawnIdMockGuard {
+        fn drop(&mut self) {
+            *SPAWN_TASK_ID_MOCK.write() = None;
+        }
+    }
+
+    /// Installs a mock that can provide the ID passed to a read-pool spawn.
+    ///
+    /// The callback receives a request's resource-group tag and region ID.
+    /// Returning `None` leaves that request's original spawn ID unchanged.
+    pub fn set_spawn_task_id_mock<F>(mock_spawn_task_id: F) -> SpawnIdMockGuard
+    where
+        F: Fn(&[u8], u64) -> Option<u64> + Send + Sync + 'static,
+    {
+        let mut current = SPAWN_TASK_ID_MOCK.write();
+        assert!(current.is_none(), "read-pool spawn ID mock already set");
+        *current = Some(Arc::new(mock_spawn_task_id));
+        SpawnIdMockGuard
+    }
+
+    pub(crate) fn mock_spawn_task_id(resource_group_tag: &[u8], region_id: u64) -> Option<u64> {
+        let mock_spawn_task_id = SPAWN_TASK_ID_MOCK.read().clone();
+        mock_spawn_task_id
+            .and_then(|mock_spawn_task_id| mock_spawn_task_id(resource_group_tag, region_id))
     }
 }
 
@@ -821,6 +932,16 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     }
 
     #[inline]
+    #[cfg(feature = "testexport")]
+    fn set_req_tracker_spawn_task_id(&mut self, spawn_task_id: u64) {
+        self.req_tracker_observer
+            .state
+            .as_mut()
+            .expect("read-pool tracker metrics state must exist before polling")
+            .spawn_task_id = spawn_task_id;
+    }
+
+    #[inline]
     fn set_extra_tracker_observer(
         &mut self,
         observer: Option<Box<dyn YatpPollEventTracker + Send>>,
@@ -868,7 +989,6 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         // Charge this poll to the keyspace's virtual time. The resulting charge
         // affects which keyspace the fair queue dispatches next.
         let fairness_recorder = this.fairness_recorder.as_ref();
-        fairness_recorder.inspect(|r| r.precharge());
 
         // Accumulate actual poll CPU time for CPU-token reconciliation and
         // keyspace resource-usage publishing when the task finishes.
@@ -885,6 +1005,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             cx,
             this.req_tracker_observer,
             |req_tracker_observer, cpu_timer, wall_timer| {
+                fairness_recorder.inspect(|r| r.precharge());
                 // Capture the request's queue, wake, and poll breakdown in TLS-backed
                 // RequestMetrics for per-request diagnostics.
                 if req_tracker_observer.enabled() {
@@ -1051,6 +1172,8 @@ impl ReadPoolHandle {
             poll_tracker_observer,
         } = options;
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
+        #[cfg(feature = "testexport")]
+        f.set_req_tracker_spawn_task_id(task_id);
         f.set_poll_cpu_recorder(poll_cpu_recorder);
         f.set_extra_tracker_observer(poll_tracker_observer);
         match self {
