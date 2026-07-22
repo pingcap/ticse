@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values(tikv_cpu_token_wait_duration_seconds_count{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -2947,6 +2947,30 @@ def LocalReader() -> RowPanel:
 
 def UnifiedReadPool() -> RowPanel:
     layout = Layout(title="Unified Read Pool")
+    yatp_keyspace_label_selectors = [
+        'name=~"unified-read.*"',
+        'keyspace_id=~"$keyspace_id"',
+    ]
+    yatp_keyspace_by_labels = ["keyspace_id"]
+
+    def keyspace_task_time_per_slice_expr(metric: str):
+        return expr_operator(
+            expr_operator(
+                expr_sum_rate(
+                    metric,
+                    label_selectors=yatp_keyspace_label_selectors,
+                    by_labels=yatp_keyspace_by_labels,
+                ),
+                "/",
+                expr_sum_rate(
+                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
+                    label_selectors=yatp_keyspace_label_selectors,
+                    by_labels=yatp_keyspace_by_labels,
+                ),
+            ),
+            "*",
+            "1000",
+        )
 
     # Row 1: Wait/Schedule Duration + Running Tasks
     layout.row(
@@ -3059,6 +3083,108 @@ def UnifiedReadPool() -> RowPanel:
                             label_selectors=['name="unified-read-pool"'],
                         ),
                         legend_format="tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    layout.row(
+        [
+            graph_panel(
+                title="Keyspace Task CPU / Wall Time Rate",
+                description="CPU and wall time consumed by YATP read-pool task polls for each keyspace. 1.0 means one second per second.",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format="cpu-KSID-{{keyspace_id}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_yatp_pool_keyspace_task_wall_seconds_total",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format="wall-KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Keyspace Fair Queue Slice Wait Duration",
+                description="Duration from pushing a task slice into the YATP keyspace fair queue to popping it for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Fair Queue Length",
+                description="Per-keyspace queued task slices in the YATP keyspace fair queue before a task slice is pushed.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="tikv_yatp_pool_keyspace_fair_queue_length",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            heatmap_panel(
+                title="Keyspace Fair Queue Task Slice Waits",
+                description="Number of successful task-slice pops after a task slice is pushed and before it is popped from the YATP keyspace fair queue. Multiple selected keyspaces are aggregated in this heatmap.",
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket",
+                label_selectors=yatp_keyspace_label_selectors,
+                yaxis=yaxis(format=UNITS.SHORT),
+                decimals=0,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Keyspace Avg Task CPU / Wall Time Per Slice",
+                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
+                targets=[
+                    target(
+                        expr=keyspace_task_time_per_slice_expr(
+                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total"
+                        ),
+                        legend_format="cpu-KSID-{{keyspace_id}}",
+                    ),
+                    target(
+                        expr=keyspace_task_time_per_slice_expr(
+                            "tikv_yatp_pool_keyspace_task_wall_seconds_total"
+                        ),
+                        legend_format="wall-KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Active Fair Keyspace Groups",
+                description="Current number of keyspace groups in the YATP keyspace fair queue.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_yatp_pool_keyspace_fair_queue_group_count",
+                            label_selectors=['name=~"unified-read.*"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
                     ),
                 ],
             ),
@@ -3338,38 +3464,6 @@ def FlowControl() -> RowPanel:
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Txn command throttled duration",
-                description="Throttle time for txn storage commands in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Non-txn command throttled duration",
-                description="Throttle time for non-txn related processing like analyze or dag in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_non_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
             ),
         ]
     )
@@ -9234,7 +9328,7 @@ def ResourceControl() -> RowPanel:
         [
             graph_panel(
                 title="Low-Priority DAG Wait Duration",
-                description="Success-path low-priority DAG wait duration split by total wait and keyspace wait",
+                description="Success-path low-priority DAG total wait duration",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -9253,21 +9347,6 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance"],
                         ),
                         legend_format="total-p99-{{ instance }}",
-                    ),
-                    target(
-                        expr=expr_histogram_avg(
-                            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="keyspace-avg-{{ instance }}",
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="keyspace-p99-{{ instance }}",
                     ),
                 ],
             ),

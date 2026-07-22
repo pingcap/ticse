@@ -115,7 +115,6 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
@@ -179,6 +178,7 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
+async-channel = { workspace = true }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
@@ -188,6 +188,11 @@ test_sst_importer = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true }
 zipf = { workspace = true }
+
+[[bench]]
+name = "yatp_fair_pool"
+path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
+test = true
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
@@ -265,7 +270,6 @@ members = [
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
-    "components/overload_protector",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -308,6 +312,7 @@ members = [
     "fuzz/fuzzer-honggfuzz",
     "fuzz/fuzzer-libfuzzer",
     "tests",
+    "tools/yatp-sim",
     "workspace-hack",
 ]
 default-members = ["cmd/tikv-server", "cmd/cse-ctl", "cmd/tikv-worker"]
@@ -360,7 +365,6 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
-overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }

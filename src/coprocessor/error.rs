@@ -27,9 +27,6 @@ pub enum Error {
     #[error("Coprocessor task canceled due to exceeding max pending tasks")]
     MaxPendingTasksExceeded,
 
-    #[error("Overload protection due to {0}")]
-    OverloadProtection(String),
-
     #[error("Remote coprocessor network error {0:?}")]
     RemoteNetwork(String),
 
@@ -154,7 +151,6 @@ impl ErrorCodeExt for Error {
             Error::Locked(_) => error_code::coprocessor::LOCKED,
             Error::DeadlineExceeded => error_code::coprocessor::DEADLINE_EXCEEDED,
             Error::MaxPendingTasksExceeded => error_code::coprocessor::MAX_PENDING_TASKS_EXCEEDED,
-            Error::OverloadProtection(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::RemoteNetwork(_) => error_code::coprocessor::REMOTE_NETWORK,
             Error::RemoteServiceUnavailable(_) => {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE

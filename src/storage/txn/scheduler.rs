@@ -34,10 +34,11 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::CF_LOCK;
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvproto::{
     deadlock::WaitForEntry,
@@ -60,7 +61,6 @@ use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
     deadline::Deadline,
-    quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
@@ -140,12 +140,18 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
-    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -377,8 +383,6 @@ struct SchedulerInner<L: LockManager> {
 
     lock_wait_queues: LockWaitQueues<L>,
 
-    quota_limiter: Arc<QuotaLimiter>,
-
     feature_gate: FeatureGate,
 
     region_info_accessor: Option<RegionInfoAccessor>,
@@ -609,7 +613,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         flow_controller: Arc<FlowController>,
         _reporter: R,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
         scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
@@ -670,7 +673,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             flow_controller,
             resource_tag_factory,
             lock_wait_queues,
-            quota_limiter,
             feature_gate,
             region_info_accessor,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
@@ -943,6 +945,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     },
+                    // This is an internal error completion task. It is not
+                    // associated with a request context that should affect
+                    // keyspace fairness.
+                    DEFAULT_KEYSPACE_ID,
                     cid,
                 );
             }
@@ -1004,24 +1010,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, keyspace_id, cid) {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, keyspace_id, cid)
             .unwrap()
     }
 
@@ -1036,6 +1042,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
@@ -1101,6 +1108,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }),
             pri,
+            keyspace_id,
             cid,
             tag,
         );
@@ -1458,10 +1466,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 );
                             }
                         },
+                        // This is an internal delayed wakeup task. The resumed
+                        // lock, if any, will be rescheduled later with its own
+                        // command context.
+                        DEFAULT_KEYSPACE_ID,
                         0,
                     );
                 }
             },
+            // This legacy wakeup task only synthesizes callbacks and schedules
+            // follow-up work; it is not itself tenant request work.
+            DEFAULT_KEYSPACE_ID,
             0,
         );
     }
@@ -1584,13 +1599,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         tikv_util::set_current_region(region_id);
-        let write_bytes = task.cmd.write_bytes();
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
         let scheduler = self.clone();
-        let quota_limiter = self.inner.quota_limiter.clone();
-        let mut sample = quota_limiter.new_sample(true);
         let pessimistic_lock_mode = self.pessimistic_lock_mode();
         let pipelined =
             task.cmd.can_be_pipelined() && pessimistic_lock_mode == PessimisticLockMode::Pipelined;
@@ -1609,29 +1621,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
-            let res = command_process_write!(task.cmd, snapshot, context, sample)
-                .map_err(StorageError::from);
+            let res =
+                command_process_write!(task.cmd, snapshot, context).map_err(StorageError::from);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
             res
         };
-
-        if write_result.is_ok() {
-            // TODO: write bytes can be a bit inaccurate due to error requests or in-memory
-            // pessimistic locks.
-            sample.add_write_bytes(write_bytes);
-        }
-        let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
-            + statistics.cf_statistics(CF_WRITE).flow_stats.read_bytes;
-        sample.add_read_bytes(read_bytes);
-        let quota_delay = quota_limiter.consume_sample(sample, true).await;
-        if !quota_delay.is_zero() {
-            TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                .get(tag)
-                .inc_by(quota_delay.as_micros() as u64);
-        }
 
         let WriteResult {
             ctx,
@@ -2256,6 +2252,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
@@ -2363,6 +2360,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
+            keyspace_id,
             cid,
         );
     }
@@ -2459,7 +2457,6 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2496,7 +2493,6 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
@@ -2550,7 +2546,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2621,7 +2616,6 @@ mod tests {
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
                 ResourceTagFactory::new_for_test(),
-                Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
                 SchedulerPool::Merged(read_pool),
                 None,
@@ -2802,7 +2796,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2912,7 +2905,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -2926,6 +2918,7 @@ mod tests {
             .spawn(
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 1,
             )
             .unwrap();
@@ -2980,7 +2973,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3052,7 +3044,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
@@ -3252,7 +3243,6 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,

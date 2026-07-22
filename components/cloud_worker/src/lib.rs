@@ -66,7 +66,6 @@ use tikv_util::{
     AsyncSafeRuntime,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
-    quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
         SysQuota,
@@ -460,7 +459,6 @@ fn start_server_impl(
         txn_chunk_handler,
         master_key,
         encryption_key_manager,
-        quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
         columnar_meta_cache,
