@@ -17,7 +17,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    ToEncryptionState, master_key_encryption_context,
+    ToEncryptionState, ciphertext_derived_data_key_id, master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -345,6 +345,21 @@ fn regenerate_encryption_meta(
     // safely publish another, newer copy without introducing a new data key.
     meta.mut_current().set_file_id(new_file_id);
     Ok(meta)
+}
+
+fn requires_explicit_data_key_id(meta: &pb::EncryptionMeta) -> bool {
+    meta.get_data_keys()
+        .iter()
+        .any(|(id, key)| Some(*id) != ciphertext_derived_data_key_id(key.get_ciphertext()))
+}
+
+fn is_incompatible_202510_version(version: &str) -> bool {
+    version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .strip_prefix("8.5.4-nextgen.202510.")
+        .and_then(|build| build.parse::<u64>().ok())
+        .is_some_and(|build| build < 33)
 }
 
 fn validate_target_encryption_for_restore(
@@ -3081,40 +3096,48 @@ impl BackupCluster {
             })?;
         let manager =
             EncryptionConfChangeManager::new(self.pd_client.clone(), OwnerCheckMode::Disabled);
-        let target_status = manager
+        let (next_file_id, target_cmek_enabled) = match manager
             .load_keyspace_encryption_status_from_pd(self.target_keyspace_id)
-            .map_err(|err| {
-                Error::Other(box_err!(
+        {
+            Ok(status) => (
+                status.meta_state.next_file_id,
+                status
+                    .encryption_config
+                    .as_ref()
+                    .is_some_and(|config| config.enabled),
+            ),
+            Err(err) if err.is_keyspace_not_found() && cfg!(feature = "testexport") => {
+                warn!(
+                    "test-only: target keyspace is absent from PD keyspace metadata; continue restore using region encryption metadata";
+                    "target_keyspace_id" => self.target_keyspace_id,
+                    "error" => %err,
+                );
+                (0, false)
+            }
+            Err(err) => {
+                return Err(Error::Other(box_err!(
                     "failed to load target keyspace {} CMEK state from PD: {}",
                     self.target_keyspace_id,
                     err
-                ))
-            })?;
-        let target_has_cmek = target_status
-            .encryption_config
-            .as_ref()
-            .is_some_and(|config| {
-                config.enabled
-                    && config.cmek_id.as_ref().is_some_and(|id| !id.is_empty())
-                    && config
-                        .vendor
-                        .as_ref()
-                        .is_some_and(|vendor| !vendor.is_empty())
-            });
-        let target_meta = if source_meta.is_some()
-            && target_has_cmek
-            && target_status.meta_state.next_file_id == 0
-        {
-            Some(
-                runtime
-                    .block_on(manager.load_current_encryption_meta(self.target_keyspace_id))
-                    .map_err(|err| {
-                        Error::RejectRestoreEncryptionState(format!(
-                            "failed to load target keyspace {} CMEK metadata: {}",
-                            self.target_keyspace_id, err
-                        ))
-                    })?,
-            )
+                )));
+            }
+        };
+        let target_meta = if source_meta.is_some() && next_file_id == 0 {
+            let target_meta = runtime
+                .block_on(manager.load_current_encryption_meta(self.target_keyspace_id))
+                .map_err(|err| {
+                    Error::RejectRestoreEncryptionState(format!(
+                        "failed to load target keyspace {} CMEK metadata: {}",
+                        self.target_keyspace_id, err
+                    ))
+                })?;
+            if target_meta.is_none() && target_cmek_enabled {
+                return Err(Error::RejectRestoreEncryptionState(format!(
+                    "target keyspace {} has encryption enabled in PD but its first region has no current encryption meta",
+                    self.target_keyspace_id
+                )));
+            }
+            target_meta
         } else {
             None
         };
@@ -3122,12 +3145,38 @@ impl BackupCluster {
             source_meta.as_ref(),
             target_meta.as_ref(),
             self.target_keyspace_id,
-            target_status.meta_state.next_file_id,
+            next_file_id,
         )?;
 
         let Some(source_meta) = source_meta else {
             return Ok(());
         };
+
+        if requires_explicit_data_key_id(&source_meta) {
+            let (target_start, target_end) =
+                ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+            let target_store_ids = runtime
+                .block_on(get_target_regions(
+                    self.pd_client.as_ref(),
+                    &target_start,
+                    &target_end,
+                ))?
+                .into_iter()
+                .flat_map(|region| region.peers)
+                .map(|peer| peer.store_id)
+                .collect::<HashSet<_>>();
+            for store in get_all_stores_except_tiflash(self.pd_client.as_ref())? {
+                if target_store_ids.contains(&store.get_id())
+                    && is_incompatible_202510_version(store.get_version())
+                {
+                    return Err(Error::RejectRestoreEncryptionState(format!(
+                        "target TiKV store {} version {} cannot restore CMEK metadata with explicit data key IDs; version 8.5.4-nextgen.202510.33 or newer is required",
+                        store.get_id(),
+                        store.get_version()
+                    )));
+                }
+            }
+        }
 
         let new_file_id = runtime
             .block_on(self.pd_client.batch_get_tso(1))?
@@ -3972,7 +4021,7 @@ mod tests {
         master_key.set_ciphertext(vec![1, 2, 3]);
 
         let mut data_key = pb::DataKey::default();
-        data_key.set_ciphertext(vec![4, 5, 6]);
+        data_key.set_ciphertext(vec![cloud_encryption::KEY_TYPE_AES_256_CTR, 4, 5, 6]);
 
         let mut meta = pb::EncryptionMeta::default();
         meta.set_keyspace_id(keyspace_id);
@@ -4008,6 +4057,20 @@ mod tests {
 
         regenerate_encryption_meta(&source, 100).unwrap_err();
         regenerate_encryption_meta(&source, 99).unwrap_err();
+    }
+
+    #[test]
+    fn test_restore_encryption_meta_version_guard() {
+        assert!(is_incompatible_202510_version("v8.5.4-nextgen.202510.32"));
+        assert!(!is_incompatible_202510_version("8.5.4-nextgen.202510.33"));
+        assert!(!is_incompatible_202510_version("v26.3.4"));
+
+        let mut source = new_test_encryption_meta(1, 100, 7);
+        assert!(requires_explicit_data_key_id(&source));
+        let data_key = source.mut_data_keys().remove(&7).unwrap();
+        let data_key_id = ciphertext_derived_data_key_id(data_key.get_ciphertext()).unwrap();
+        source.mut_data_keys().insert(data_key_id, data_key);
+        assert!(!requires_explicit_data_key_id(&source));
     }
 
     #[test]

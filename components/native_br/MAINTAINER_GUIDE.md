@@ -335,14 +335,21 @@ For metadata-based CMEK, cross-keyspace restore republishes the source
 encryption meta under a new file ID allocated by the target PD before sending
 snapshots. The keyspace lineage and key material are unchanged; only the meta
 file ID advances beyond the source meta. Before publishing, restore rejects a
-pending target CMEK transition. When the target already has CMEK metadata, BR
-also rejects a rotated or previously restored target and source/target metas
-with overlapping data-key IDs. Non-in-place restore requires the source meta's
-embedded keyspace ID to differ from the target keyspace ID. After snapshots are
-retained, only the target CMEK config is synchronized; BR does not modify PD's
-rotation state. This avoids an ordering conflict when an empty target was
-created with CMEK already enabled while preserving compatibility with existing
-TiKV restore detection.
+pending target CMEK transition reported by PD. Missing target keyspace metadata
+in PD is tolerated only in `testexport` builds for the random-test environment;
+production restore rejects it. The first target region remains the source of
+truth for its current encryption meta; missing meta is rejected if PD says CMEK
+is enabled. BR rejects a rotated or previously restored target and source/target
+metas with overlapping data-key IDs. Non-in-place restore requires the source
+meta's embedded keyspace ID to differ from the target keyspace ID. Before
+uploading the regenerated meta, BR also rejects target TiKV builds older than
+`8.5.4-nextgen.202510.33` when the source metadata contains logical data-key
+IDs that differ from the legacy ciphertext hash. Other version formats and
+legacy-compatible metadata are unaffected. After snapshots are retained, only
+the target CMEK config is synchronized; BR does not modify PD's rotation
+state. This avoids an ordering conflict when an empty
+target was created with CMEK already enabled while preserving compatibility
+with existing TiKV restore detection.
 
 ### BackupCluster: shared state and invariants
 
