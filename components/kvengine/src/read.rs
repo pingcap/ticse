@@ -65,7 +65,7 @@ use crate::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
             FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
+        memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -147,6 +147,37 @@ pub struct AccessPath {
     pub mem_table: u8,
     pub l0: u8,
     pub ln: u8,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TsFilterStats {
+    pub candidate_memtables: usize,
+    pub candidate_l0s: usize,
+    pub candidate_stables: usize,
+    pub pruned_memtables_by_max_ts: usize,
+    pub pruned_l0s_by_max_ts: usize,
+    pub pruned_stables_by_max_ts: usize,
+    pub surviving_memtables: usize,
+    pub surviving_l0s: usize,
+    pub surviving_stables: usize,
+}
+
+/// Timestamp-filtered iterators grouped by their I/O behavior.
+///
+/// Memtable and L0 iterators are always synchronous. Keeping them separate
+/// from stable-level iterators allows async consumers to merge all synchronous
+/// sources behind one always-sync child.
+#[derive(Default)]
+struct TsFilteredCfIters {
+    sync_iters: Vec<Box<dyn table::Iterator>>,
+    stable_iters: Vec<Box<dyn table::Iterator>>,
+}
+
+impl TsFilteredCfIters {
+    fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
+        self.sync_iters.append(&mut self.stable_iters);
+        self.sync_iters
+    }
 }
 
 #[derive(Clone)]
@@ -865,48 +896,150 @@ impl SnapAccessCore {
     #[maybe_async::both]
     pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         self.check_sync(WRITE_CF).await;
-        let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-            for mem_tbl in &self.data.mem_tbls {
-                if mem_tbl.data_max_ts() > since_ts {
-                    iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
+        let mut stats = TsFilterStats::default();
+        let TsFilteredCfIters {
+            sync_iters,
+            stable_iters,
+        } = self.collect_cf_iters_above_ts(
+            WRITE_CF,
+            since_ts,
+            None,
+            true,
+            |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
+            &mut stats,
+        );
+
+        let sync_merge_iter: Box<dyn table::Iterator> =
+            Box::new(AsyncMergeIterator::new(sync_iters, false, true));
+        let mut iters = Vec::with_capacity(stable_iters.len() + 1);
+        iters.push(sync_merge_iter);
+        iters.extend(stable_iters);
+        Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    /// Build a key-bound EXTRA_CF iterator over records whose value version
+    /// may be greater than `threshold`.
+    ///
+    /// `threshold` is an exclusive lower bound in EXTRA_CF value-version space:
+    /// normal records use `commit_ts`; rollback records use `start_ts`.
+    pub fn build_pruned_extra_cf_iter(
+        &self,
+        raw_key: &[u8],
+        threshold: u64,
+        fill_cache: bool,
+        stats: &mut TsFilterStats,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(EXTRA_CF);
+
+        let prefix_bound = ExtraCfPrefixBound::new(raw_key);
+        let data_bound = prefix_bound.as_data_bound();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                threshold,
+                Some(&data_bound),
+                fill_cache,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                stats,
+            )
+            .into_iters();
+        table::new_merge_iterator(iters, false)
+    }
+
+    fn collect_cf_iters_above_ts(
+        &self,
+        cf: usize,
+        ts_threshold: u64,
+        key_bound: Option<&DataBound<'_>>,
+        fill_cache: bool,
+        make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
+        stats: &mut TsFilterStats,
+    ) -> TsFilteredCfIters {
+        let mut iters = TsFilteredCfIters::default();
+
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let cf_skl = mem_tbl.get_cf(cf);
+            if cf_skl.is_empty() {
+                continue;
+            }
+            stats.candidate_memtables += 1;
+            // The writable memtable (index 0) is never pruned: `data_max_ts`
+            // is updated after entries are inserted into the skiplist, so a
+            // concurrent reader could observe a stale upper bound.  Frozen
+            // memtables (index > 0) are immutable and safe to prune.
+            if i > 0 && cf_skl.data_max_ts() <= ts_threshold {
+                stats.pruned_memtables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_memtables += 1;
+            iters.sync_iters.push(make_mem_iter(cf_skl, ts_threshold));
+        }
+
+        for l0 in &self.data.l0_tbls {
+            let Some(tbl) = l0.get_cf(cf) else {
+                continue;
+            };
+            if let Some(bound) = key_bound {
+                let bound =
+                    DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
+                if !tbl.data_bound().overlap_bound(bound) {
+                    continue;
                 }
             }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                    if tbl.max_ts > since_ts {
-                        iters.push(tbl.new_iterator(false, true));
-                    }
-                }
+            stats.candidate_l0s += 1;
+            if tbl.max_ts <= ts_threshold {
+                stats.pruned_l0s_by_max_ts += 1;
+                continue;
             }
-            Box::new(AsyncMergeIterator::new(iters, false, true)) as _
-        };
+            stats.surviving_l0s += 1;
+            iters.sync_iters.push(tbl.new_iterator(false, fill_cache));
+        }
 
-        let mut iters = vec![sync_merge_iter];
-
-        let scf = self.data.get_cf(WRITE_CF);
+        let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.is_empty() || lh.max_ts <= since_ts {
+            if lh.tables.is_empty() {
                 continue;
             }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(false, true));
+            let (left, right) = if let Some(bound) = key_bound {
+                bound.get_overlap_data_sets(&lh.tables)
+            } else {
+                (0, lh.tables.len())
+            };
+            if left == right {
                 continue;
             }
-            let tables = lh
-                .tables
-                .iter()
-                .filter(|x| x.max_ts > since_ts)
-                .cloned()
-                .collect::<Vec<_>>();
-            debug_assert!(!tables.is_empty()); // Should not be empty.
-            if !tables.is_empty() {
-                iters.push(Box::new(ConcatIterator::new_with_tables(
-                    tables, false, true,
-                )));
+            if lh.max_ts <= ts_threshold {
+                let overlap_count = right - left;
+                stats.candidate_stables += overlap_count;
+                stats.pruned_stables_by_max_ts += overlap_count;
+                continue;
+            }
+            let mut level_tables = Vec::with_capacity(right.saturating_sub(left));
+            for tbl in &lh.tables[left..right] {
+                stats.candidate_stables += 1;
+                if tbl.max_ts <= ts_threshold {
+                    stats.pruned_stables_by_max_ts += 1;
+                    continue;
+                }
+                stats.surviving_stables += 1;
+                level_tables.push(tbl.clone());
+            }
+            match level_tables.len() {
+                0 => {}
+                1 => iters
+                    .stable_iters
+                    .push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
+                _ => iters
+                    .stable_iters
+                    .push(Box::new(ConcatIterator::new_with_tables(
+                        level_tables,
+                        false,
+                        fill_cache,
+                    ))),
             }
         }
-        Box::new(AsyncMergeIterator::new(iters, false, false))
+
+        iters
     }
 
     pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
@@ -2525,6 +2658,33 @@ impl SnapAccessCore {
 
     #[inline]
     async fn check_sync_async(&self, _: usize) {}
+}
+
+struct ExtraCfPrefixBound {
+    lower: OwnedInnerKey,
+    upper: OwnedInnerKey,
+}
+
+impl ExtraCfPrefixBound {
+    // This helper accepts the raw user key, not the full EXTRA_CF key.
+    // EXTRA_CF physical keys are encoded as `raw_key + !start_ts`,
+    // so pruning by key prefix needs the timestamp-free raw key to cover
+    // all status records for the same user key.
+    // `OwnedInnerKey::new` normalizes the raw outer key into the table-layer inner
+    // key before comparing it with table data bounds. This relies on TiDB
+    // mem-comparable keys being prefix-free.
+    fn new(raw_key: &[u8]) -> Self {
+        let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
+        let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
+        upper_buf.extend_from_slice(raw_key);
+        upper_buf.resize(raw_key.len() + U64_SIZE, 0xFF);
+        let upper = OwnedInnerKey::new(Bytes::from(upper_buf));
+        Self { lower, upper }
+    }
+
+    fn as_data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower.as_ref(), self.upper.as_ref(), true)
+    }
 }
 
 pub struct Iterator {
