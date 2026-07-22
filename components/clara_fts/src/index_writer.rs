@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Context, Result, bail};
-use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
+use anyhow::Result;
+use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     directory::{Directory, RamDirectory},
-    schema::{IndexRecordOption, Schema, TextFieldIndexing, document::TantivyDocument},
-    tokenizer::TokenizerManager,
+    schema::document::TantivyDocument,
 };
 
 use crate::TrackedDirectory;
@@ -29,242 +28,6 @@ pub struct TantivyIndexWriter<D: Directory> {
 }
 
 impl<D: Directory> TantivyIndexWriter<D> {
-    fn legacy_tokenizer_name_to_analyzer_type(
-        tokenizer_name: &str,
-    ) -> Result<FullTextAnalyzerType> {
-        match tokenizer_name {
-            "EXACT_VALUE_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerExactValueV1),
-            "STANDARD_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerStandardV1),
-            "MULTILINGUAL_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerMultilingualV1),
-            "NGRAM_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerNgramV1),
-            "PATH_HIERARCHY_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1),
-            _ => bail!("unsupported tokenizer {}", tokenizer_name),
-        }
-    }
-
-    fn analyzer_type_to_tokenizer_name(
-        analyzer_type: FullTextAnalyzerType,
-        field_idx: usize,
-    ) -> Result<String> {
-        match analyzer_type {
-            FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1".to_string()),
-            FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1".to_string()),
-            FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1".to_string()),
-            FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok(format!("NGRAM_V1_FIELD_{field_idx}")),
-            // The tokenizer name is persisted in the Tantivy schema. A field-
-            // local name lets one index register different delimiters without
-            // colliding in its per-index TokenizerManager.
-            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-                Ok(format!("PATH_HIERARCHY_V1_FIELD_{field_idx}"))
-            }
-            FullTextAnalyzerType::FtsAnalyzerUnspecified => {
-                bail!("missing analyzer type for fulltext index field")
-            }
-        }
-    }
-
-    fn legacy_index_field(tokenizer_name: &str) -> Result<FullTextIndexFieldDef> {
-        let mut index_field = FullTextIndexFieldDef::new();
-        let mut index_field_option = FullTextIndexFieldOption::new();
-        index_field_option.set_analyzer_type(Self::legacy_tokenizer_name_to_analyzer_type(
-            tokenizer_name,
-        )?);
-        index_field_option.set_enable_bm25(true);
-        index_field.set_index_field_option(index_field_option);
-        Ok(index_field)
-    }
-
-    fn validate_index_fields(
-        index_fields: &[FullTextIndexFieldDef],
-        layout: &crate::IndexLayout,
-    ) -> Result<Vec<String>> {
-        if index_fields.len() != layout.fields().len() {
-            bail!(
-                "index field count {} does not match layout field count {}",
-                index_fields.len(),
-                layout.fields().len()
-            );
-        }
-
-        layout
-            .fields()
-            .iter()
-            .zip(index_fields)
-            .enumerate()
-            .map(|(field_idx, (field_layout, index_field))| {
-                if !index_field.has_index_field_option() {
-                    bail!(
-                        "missing index_field_option for fulltext index field with col_id {}",
-                        index_field.get_col_id()
-                    );
-                }
-                let option = index_field.get_index_field_option();
-                let analyzer_type = option.get_analyzer_type();
-                match analyzer_type {
-                    FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
-                        Self::ngram_spec(index_field, field_idx)?;
-                    }
-                    FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-                        if !option.has_path_hierarchy()
-                            || option.get_path_hierarchy().get_delimiter().is_empty()
-                        {
-                            bail!(
-                                "path hierarchy field with col_id {} requires a non-empty delimiter",
-                                index_field.get_col_id()
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-                if option.get_enable_bm25() != field_layout.enable_bm25() {
-                    bail!(
-                        "BM25 option for column {} does not match physical text layout",
-                        index_field.get_col_id()
-                    );
-                }
-                Self::analyzer_type_to_tokenizer_name(analyzer_type, field_idx)
-            })
-            .collect()
-    }
-
-    fn ngram_spec(
-        index_field: &FullTextIndexFieldDef,
-        field_idx: usize,
-    ) -> Result<crate::tokenizer::NgramV1Spec> {
-        let option = index_field.get_index_field_option();
-        if !option.has_ngram() {
-            bail!(
-                "Ngram fulltext index field {} with col_id {} requires Ngram options",
-                field_idx,
-                index_field.get_col_id()
-            );
-        }
-        let ngram = option.get_ngram();
-        crate::tokenizer::NgramV1Spec::from_option(ngram).with_context(|| {
-            format!(
-                "invalid Ngram options for fulltext index field {} with col_id {}: min_gram={}, max_gram={}, granularity={:?}",
-                field_idx,
-                index_field.get_col_id(),
-                ngram.get_min_gram(),
-                ngram.get_max_gram(),
-                ngram.get_granularity(),
-            )
-        })
-    }
-
-    fn text_field_indexing(
-        index_field_option: &FullTextIndexFieldOption,
-        tokenizer_name: &str,
-    ) -> TextFieldIndexing {
-        let index_option = if index_field_option.get_enable_bm25() {
-            IndexRecordOption::WithFreqsAndPositions
-        } else {
-            IndexRecordOption::Basic
-        };
-        TextFieldIndexing::default()
-            .set_tokenizer(tokenizer_name)
-            .set_fieldnorms(index_field_option.get_enable_bm25())
-            .set_index_option(index_option)
-    }
-
-    fn index_tokenizers_from_index_fields(
-        index_fields: &[FullTextIndexFieldDef],
-        tokenizer_names: &[String],
-    ) -> Result<TokenizerManager> {
-        let manager = crate::tokenizer::index_tokenizers();
-        for (field_idx, (index_field, tokenizer_name)) in
-            index_fields.iter().zip(tokenizer_names).enumerate()
-        {
-            let option = index_field.get_index_field_option();
-            match option.get_analyzer_type() {
-                FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
-                    manager.register(
-                        tokenizer_name,
-                        Self::ngram_spec(index_field, field_idx)?.text_analyzer(),
-                    );
-                }
-                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-                    manager.register(
-                        tokenizer_name,
-                        crate::tokenizer::PathHierarchyTokenizer::new(
-                            option.get_path_hierarchy().get_delimiter(),
-                        )?,
-                    );
-                }
-                _ => {
-                    if manager.get(tokenizer_name).is_none() {
-                        bail!(
-                            "unsupported tokenizer {:?} for fulltext index field with col_id {}",
-                            tokenizer_name,
-                            index_field.get_col_id()
-                        );
-                    }
-                }
-            }
-        }
-        Ok(manager)
-    }
-
-    fn build_schema_with_validated_index_fields(
-        index_fields: &[FullTextIndexFieldDef],
-        layout: &crate::IndexLayout,
-        tokenizer_names: &[String],
-    ) -> Result<Schema> {
-        let mut schema_builder = Schema::builder();
-        for ((field_layout, index_field), tokenizer_name) in layout
-            .fields()
-            .iter()
-            .zip(index_fields)
-            .zip(tokenizer_names)
-        {
-            let option = index_field.get_index_field_option();
-            let field = schema_builder.add_text_field(
-                field_layout.field_name(),
-                // All analyzers use Tantivy text terms. Filter fields use
-                // Basic postings and are kept out of scoring by the query AST.
-                tantivy::schema::TextOptions::default()
-                    .set_indexing_options(Self::text_field_indexing(option, tokenizer_name)),
-            );
-            if field != field_layout.field() {
-                bail!(
-                    "unexpected field id for index layout {:?}",
-                    field_layout.field_name()
-                );
-            }
-        }
-        Ok(schema_builder.build())
-    }
-
-    pub fn build_schema_with_index_fields(
-        index_fields: &[FullTextIndexFieldDef],
-        layout: &crate::IndexLayout,
-    ) -> Result<Schema> {
-        let tokenizer_names = Self::validate_index_fields(index_fields, layout)?;
-        Self::build_schema_with_validated_index_fields(index_fields, layout, &tokenizer_names)
-    }
-
-    pub fn build_schema_with_field_tokenizers<I, S>(
-        tokenizer_names: I,
-        layout: &crate::IndexLayout,
-    ) -> Result<Schema>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let index_fields = tokenizer_names
-            .into_iter()
-            .map(|tokenizer_name| Self::legacy_index_field(tokenizer_name.as_ref()))
-            .collect::<Result<Vec<_>>>()?;
-        Self::build_schema_with_index_fields(&index_fields, layout)
-    }
-
-    pub fn build_schema(tokenizer_name: &str, layout: &crate::IndexLayout) -> Result<Schema> {
-        Self::build_schema_with_field_tokenizers(
-            std::iter::repeat_n(tokenizer_name, layout.fields().len()),
-            layout,
-        )
-    }
-
     fn new(tokenizer_name: &str, dir: D, layout: &crate::IndexLayout) -> Result<Self> {
         Self::new_with_field_tokenizers(
             std::iter::repeat_n(tokenizer_name, layout.fields().len()),
@@ -278,10 +41,9 @@ impl<D: Directory> TantivyIndexWriter<D> {
         dir: D,
         layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        let tokenizer_names = Self::validate_index_fields(index_fields, layout)?;
-        let schema =
-            Self::build_schema_with_validated_index_fields(index_fields, layout, &tokenizer_names)?;
-        let tokenizers = Self::index_tokenizers_from_index_fields(index_fields, &tokenizer_names)?;
+        let analysis =
+            crate::physical_index_analysis::build_physical_index_analysis(index_fields, layout)?;
+        let (schema, tokenizers) = analysis.into_parts();
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(tokenizers)
             .schema(schema)
@@ -305,7 +67,9 @@ impl<D: Directory> TantivyIndexWriter<D> {
     {
         let index_fields = tokenizer_names
             .into_iter()
-            .map(|tokenizer_name| Self::legacy_index_field(tokenizer_name.as_ref()))
+            .map(|tokenizer_name| {
+                crate::physical_index_analysis::legacy_index_field(tokenizer_name.as_ref())
+            })
             .collect::<Result<Vec<_>>>()?;
         Self::new_with_index_fields(&index_fields, dir, layout)
     }
@@ -315,10 +79,16 @@ impl<D: Directory> TantivyIndexWriter<D> {
         Ok(())
     }
 
-    pub fn add_document_fields<'a, I>(&mut self, fields: I) -> Result<()>
-    where
-        I: IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
-    {
+    pub fn add_null(&mut self) -> Result<()> {
+        let doc = TantivyDocument::new();
+        self.index_writer.add_document(doc)?;
+        Ok(())
+    }
+
+    pub fn add_document_fields<'a>(
+        &mut self,
+        fields: impl IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
+    ) -> Result<()> {
         let mut doc = TantivyDocument::new();
         for (field, text) in fields {
             doc.add_text(field, text);
@@ -327,13 +97,9 @@ impl<D: Directory> TantivyIndexWriter<D> {
         Ok(())
     }
 
-    pub fn add_null(&mut self) -> Result<()> {
-        self.index_writer.add_document(tantivy::doc!())?;
-        Ok(())
-    }
-
     pub fn finalize(self) -> Result<tantivy::Index> {
-        Ok(self.index_writer.finalize()?)
+        self.index_writer.finalize()?;
+        Ok(tantivy::Index::open(self.dir)?)
     }
 
     pub fn finalize_as_dir(self) -> Result<D> {
@@ -390,23 +156,42 @@ mod tests {
     use tantivy::{
         DocSet,
         postings::Postings,
-        schema::{Field, FieldType},
+        schema::{Field, FieldType, IndexRecordOption, Schema},
     };
 
     use super::*;
     use crate::test_util::ngram_index_field;
 
+    fn build_schema_with_index_fields(
+        index_fields: &[FullTextIndexFieldDef],
+        layout: &crate::IndexLayout,
+    ) -> Result<Schema> {
+        Ok(
+            crate::physical_index_analysis::build_physical_index_analysis(index_fields, layout)?
+                .into_parts()
+                .0,
+        )
+    }
+
+    fn build_schema(tokenizer_name: &str, layout: &crate::IndexLayout) -> Result<Schema> {
+        let index_fields = std::iter::repeat_n(tokenizer_name, layout.fields().len())
+            .map(crate::physical_index_analysis::legacy_index_field)
+            .collect::<Result<Vec<_>>>()?;
+        build_schema_with_index_fields(&index_fields, layout)
+    }
+
     fn standard_index_field(enable_bm25: bool) -> FullTextIndexFieldDef {
         let mut index_field = FullTextIndexFieldDef::new();
-        let mut index_field_option = FullTextIndexFieldOption::new();
-        index_field_option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        let mut index_field_option = kvenginepb::fts::FullTextIndexFieldOption::new();
+        index_field_option
+            .set_analyzer_type(kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerStandardV1);
         index_field_option.set_enable_bm25(enable_bm25);
         index_field.set_index_field_option(index_field_option);
         index_field
     }
 
     fn index_field(
-        analyzer_type: FullTextAnalyzerType,
+        analyzer_type: kvenginepb::fts::FullTextAnalyzerType,
         enable_bm25: bool,
         delimiter: Option<&str>,
     ) -> FullTextIndexFieldDef {
@@ -428,14 +213,13 @@ mod tests {
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", true),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
         ]);
-        let schema =
-            TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema_with_index_fields(
-                &[
-                    ngram_index_field(10, 3, 3, "WORD", false, true),
-                    ngram_index_field(11, 2, 3, "CHAR", true, false),
-                ],
-                &layout,
-            )?;
+        let schema = build_schema_with_index_fields(
+            &[
+                ngram_index_field(10, 3, 3, "WORD", false, true),
+                ngram_index_field(11, 2, 3, "CHAR", true, false),
+            ],
+            &layout,
+        )?;
 
         for (field_id, expected_name, expected_bm25) in [
             (0, "NGRAM_V1_FIELD_0", true),
@@ -542,7 +326,11 @@ mod tests {
     fn test_ngram_writer_rejects_missing_and_invalid_options() {
         let layout = crate::IndexLayout::from_field_names(["0"]);
 
-        let missing = index_field(FullTextAnalyzerType::FtsAnalyzerNgramV1, true, None);
+        let missing = index_field(
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerNgramV1,
+            true,
+            None,
+        );
         let error = TantivyIndexWriter::new_in_memory_with_index_fields(&[missing], &layout)
             .err()
             .unwrap()
@@ -582,11 +370,7 @@ mod tests {
                 "0",
                 false,
             )]);
-        let schema =
-            TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema_with_index_fields(
-                &[standard_index_field(false)],
-                &layout,
-            )?;
+        let schema = build_schema_with_index_fields(&[standard_index_field(false)], &layout)?;
         let field_entry = schema.get_field_entry(layout.first_field().field());
         let FieldType::Str(text_options) = field_entry.field_type() else {
             panic!("expected text field");
@@ -630,18 +414,21 @@ mod tests {
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
         ]);
-        let exact_field = index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, false, None);
+        let exact_field = index_field(
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        );
         let path_field = index_field(
-            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
             false,
             Some("/"),
         );
 
-        let schema =
-            TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema_with_index_fields(
-                &[standard_index_field(true), exact_field, path_field],
-                &layout,
-            )?;
+        let schema = build_schema_with_index_fields(
+            &[standard_index_field(true), exact_field, path_field],
+            &layout,
+        )?;
 
         layout.validate_schema(&schema)?;
         for field_id in 0..3 {
@@ -683,14 +470,18 @@ mod tests {
         ]);
         let index_fields = [
             standard_index_field(true),
-            index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, false, None),
             index_field(
-                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+                kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+                false,
+                None,
+            ),
+            index_field(
+                kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
                 false,
                 Some("/"),
             ),
             index_field(
-                FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+                kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
                 true,
                 Some("::"),
             ),
@@ -752,10 +543,7 @@ mod tests {
     #[test]
     fn test_build_schema_legacy_tokenizer_keeps_bm25_enabled() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
-        let schema = TantivyIndexWriter::<TrackedDirectory<RamDirectory>>::build_schema(
-            "STANDARD_V1",
-            &layout,
-        )?;
+        let schema = build_schema("STANDARD_V1", &layout)?;
         let field_entry = schema.get_field_entry(layout.first_field().field());
         let FieldType::Str(text_options) = field_entry.field_type() else {
             panic!("expected text field");
