@@ -162,6 +162,24 @@ pub struct TsFilterStats {
     pub surviving_stables: usize,
 }
 
+/// Timestamp-filtered iterators grouped by their I/O behavior.
+///
+/// Memtable and L0 iterators are always synchronous. Keeping them separate
+/// from stable-level iterators allows async consumers to merge all synchronous
+/// sources behind one always-sync child.
+#[derive(Default)]
+struct TsFilteredCfIters {
+    sync_iters: Vec<Box<dyn table::Iterator>>,
+    stable_iters: Vec<Box<dyn table::Iterator>>,
+}
+
+impl TsFilteredCfIters {
+    fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
+        self.sync_iters.append(&mut self.stable_iters);
+        self.sync_iters
+    }
+}
+
 pub type ExtraCfPrunedIterStats = TsFilterStats;
 
 #[derive(Clone)]
@@ -881,7 +899,10 @@ impl SnapAccessCore {
     pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         self.check_sync(WRITE_CF).await;
         let mut stats = TsFilterStats::default();
-        let iters = self.collect_cf_iters_above_ts(
+        let TsFilteredCfIters {
+            sync_iters,
+            stable_iters,
+        } = self.collect_cf_iters_above_ts(
             WRITE_CF,
             since_ts,
             None,
@@ -889,6 +910,12 @@ impl SnapAccessCore {
             |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
             &mut stats,
         );
+
+        let sync_merge_iter: Box<dyn table::Iterator> =
+            Box::new(AsyncMergeIterator::new(sync_iters, false, true));
+        let mut iters = Vec::with_capacity(stable_iters.len() + 1);
+        iters.push(sync_merge_iter);
+        iters.extend(stable_iters);
         Box::new(AsyncMergeIterator::new(iters, false, false))
     }
 
@@ -908,14 +935,16 @@ impl SnapAccessCore {
 
         let prefix_bound = ExtraCfPrefixBound::new(raw_key);
         let data_bound = prefix_bound.as_data_bound();
-        let iters = self.collect_cf_iters_above_ts(
-            EXTRA_CF,
-            threshold,
-            Some(&data_bound),
-            fill_cache,
-            |skl: &SkipListExt, _| skl.new_iterator(false),
-            stats,
-        );
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                threshold,
+                Some(&data_bound),
+                fill_cache,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                stats,
+            )
+            .into_iters();
         table::new_merge_iterator(iters, false)
     }
 
@@ -927,8 +956,8 @@ impl SnapAccessCore {
         fill_cache: bool,
         make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
         stats: &mut TsFilterStats,
-    ) -> Vec<Box<dyn table::Iterator>> {
-        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+    ) -> TsFilteredCfIters {
+        let mut iters = TsFilteredCfIters::default();
 
         for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
             let cf_skl = mem_tbl.get_cf(cf);
@@ -945,7 +974,7 @@ impl SnapAccessCore {
                 continue;
             }
             stats.surviving_memtables += 1;
-            iters.push(make_mem_iter(cf_skl, ts_threshold));
+            iters.sync_iters.push(make_mem_iter(cf_skl, ts_threshold));
         }
 
         for l0 in &self.data.l0_tbls {
@@ -965,7 +994,7 @@ impl SnapAccessCore {
                 continue;
             }
             stats.surviving_l0s += 1;
-            iters.push(tbl.new_iterator(false, fill_cache));
+            iters.sync_iters.push(tbl.new_iterator(false, fill_cache));
         }
 
         let scf = self.data.get_cf(cf);
@@ -999,12 +1028,16 @@ impl SnapAccessCore {
             }
             match level_tables.len() {
                 0 => {}
-                1 => iters.push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
-                _ => iters.push(Box::new(ConcatIterator::new_with_tables(
-                    level_tables,
-                    false,
-                    fill_cache,
-                ))),
+                1 => iters
+                    .stable_iters
+                    .push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
+                _ => iters
+                    .stable_iters
+                    .push(Box::new(ConcatIterator::new_with_tables(
+                        level_tables,
+                        false,
+                        fill_cache,
+                    ))),
             }
         }
 

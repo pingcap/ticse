@@ -486,11 +486,17 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- WRITE_CF delta scans group memtable and L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with stable-level
+  iterators in the outer async merge.
 
 Why:
 
 - Async is needed when reads can block on remote fetches;
 - Dual-mode traits reuse the same logic in both paths.
+- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
+  by the number of stable levels plus one, instead of the number of memtables,
+  L0s, and stable levels combined.
 
 ## 10. LSM Layout And File Types
 
