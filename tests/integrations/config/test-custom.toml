@@ -109,6 +109,7 @@ max-txn-file-locks-per-region = 0
 reserve-space = "10GB"
 reserve-raft-space = "2GB"
 enable-ttl = true
+extra-cf-scan-mode = "legacy"
 ttl-check-poll-interval = "0s"
 low-space-threshold = "10%"
 txn-status-cache-capacity = 1000
