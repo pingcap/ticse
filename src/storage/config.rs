@@ -351,11 +351,6 @@ impl Config {
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
             .expect("storage.extra_cf_scan_mode should be validated before use")
     }
-
-    #[inline]
-    pub fn extra_cf_pruning_enabled(&self) -> bool {
-        matches!(self.extra_cf_scan_mode(), ExtraCfScanMode::Pruned)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -701,7 +696,6 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
-        assert!(!cfg.extra_cf_pruning_enabled());
         cfg.validate().unwrap();
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota();
@@ -758,14 +752,6 @@ mod tests {
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
-    }
-
-    #[test]
-    fn test_extra_cf_scan_mode_both_is_not_pruned_only() {
-        let mut cfg = Config::default();
-        cfg.extra_cf_scan_mode = "both".to_owned();
-        assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
-        assert!(!cfg.extra_cf_pruning_enabled());
     }
 
     #[test]

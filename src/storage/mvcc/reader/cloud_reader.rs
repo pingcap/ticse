@@ -85,19 +85,6 @@ impl CloudReader {
         }
     }
 
-    pub fn new_with_pruning_enabled(
-        snapshot: kvengine::SnapAccess,
-        fill_cache: bool,
-        extra_cf_pruning_enabled: bool,
-    ) -> Self {
-        let mode = if extra_cf_pruning_enabled {
-            ExtraCfScanMode::Pruned
-        } else {
-            ExtraCfScanMode::Legacy
-        };
-        Self::new_with_scan_mode(snapshot, fill_cache, mode)
-    }
-
     #[inline]
     fn extra_cf_mode_label(mode: ExtraCfScanMode) -> ExtraCfScanModeKind {
         match mode {
@@ -172,15 +159,13 @@ impl CloudReader {
         strategy: ExtraCfScanStrategyKind,
     ) -> Result<Option<UserMeta>> {
         match self.extra_cf_scan_mode {
-            ExtraCfScanMode::Legacy => {
-                self.scan_extra_cf_for_write_conflict_full(raw_key, params, true)
-            }
+            ExtraCfScanMode::Legacy => self.scan_extra_cf_for_write_conflict_full(raw_key, params),
             ExtraCfScanMode::Pruned => {
-                self.scan_extra_cf_for_write_conflict_pruned(raw_key, params, true)
+                self.scan_extra_cf_for_write_conflict_pruned(raw_key, params)
             }
             ExtraCfScanMode::Both => {
-                let full = self.scan_extra_cf_for_write_conflict_full(raw_key, params, true)?;
-                let pruned = self.scan_extra_cf_for_write_conflict_pruned(raw_key, params, true)?;
+                let full = self.scan_extra_cf_for_write_conflict_full(raw_key, params)?;
+                let pruned = self.scan_extra_cf_for_write_conflict_pruned(raw_key, params)?;
                 Ok(Self::compare_both_mode_results(strategy, full, pruned))
             }
         }
@@ -510,7 +495,6 @@ impl CloudReader {
         &mut self,
         raw_key: &[u8],
         params: &ScanParams,
-        observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let conflict_threshold = params.conflict_threshold.into_inner();
         let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
@@ -549,9 +533,7 @@ impl CloudReader {
             }
             extra_iter.next();
         }
-        if observe_metrics {
-            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Legacy, iterations);
-        }
+        Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Legacy, iterations);
         self.cached_extra_cf_iter = Some(extra_iter);
         Ok(result)
     }
@@ -562,7 +544,6 @@ impl CloudReader {
         &mut self,
         raw_key: &[u8],
         params: &ScanParams,
-        observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let raw_inner_key = InnerKey::from_outer_key(raw_key);
         let conflict_threshold = params.conflict_threshold.into_inner();
@@ -573,16 +554,12 @@ impl CloudReader {
             self.fill_cache,
             &mut prune_stats,
         );
-        if observe_metrics {
-            Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
-        }
+        Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
 
         extra_iter.seek(raw_inner_key);
 
         if !extra_iter.valid() {
-            if observe_metrics {
-                Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
-            }
+            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
             return Ok(None);
         }
 
@@ -604,29 +581,20 @@ impl CloudReader {
 
             if let Some(self_start_ts) = params.detect_self_rollback {
                 if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
-                    if observe_metrics {
-                        Self::observe_extra_cf_scan_examined_entries(
-                            ExtraCfScanMode::Pruned,
-                            iterations,
-                        );
-                    }
-                    return Ok(Some(um));
-                }
-            }
-            if !um.is_rollback() && um.commit_ts > conflict_threshold {
-                if observe_metrics {
                     Self::observe_extra_cf_scan_examined_entries(
                         ExtraCfScanMode::Pruned,
                         iterations,
                     );
+                    return Ok(Some(um));
                 }
+            }
+            if !um.is_rollback() && um.commit_ts > conflict_threshold {
+                Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
                 return Ok(Some(um));
             }
             extra_iter.next();
         }
-        if observe_metrics {
-            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
-        }
+        Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
         Ok(None)
     }
 

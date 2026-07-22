@@ -164,7 +164,7 @@ lazy_static! {
     pub static ref EXTRA_CF_SCAN_EXAMINED_ENTRIES: ExtraCfScanExaminedEntriesVec =
         register_static_histogram_vec!(
             ExtraCfScanExaminedEntriesVec,
-            "tikv_storage_extra_cf_scan_examined_entries",
+            "tikv_storage_extra_cf_scan_iterations",
             "Number of EXTRA_CF entries examined during conflict checks",
             &["mode"],
             exponential_buckets(1.0, 2.0, 25).unwrap()

@@ -1605,7 +1605,7 @@ fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
     shard.set_data(builder.build());
 
     let snap = shard.new_snap_access();
-    let mut stats = read::ExtraCfPrunedIterStats::default();
+    let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 30, true, &mut stats);
 
     assert_eq!(stats.candidate_memtables, 1);
@@ -1683,7 +1683,7 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     shard.set_data(builder.build());
 
     let snap = shard.new_snap_access();
-    let mut stats = read::ExtraCfPrunedIterStats::default();
+    let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 250, true, &mut stats);
 
     assert_eq!(stats.candidate_memtables, 2);
@@ -1869,8 +1869,8 @@ fn collect_pruned_extra_cf_user_metas(
     snap: &SnapAccess,
     raw_key: &[u8],
     threshold: u64,
-) -> (read::ExtraCfPrunedIterStats, Vec<UserMeta>) {
-    let mut stats = read::ExtraCfPrunedIterStats::default();
+) -> (read::TsFilterStats, Vec<UserMeta>) {
+    let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
     iter.seek(InnerKey::from_inner_buf(raw_key));
     if !iter.valid() {
@@ -2109,7 +2109,7 @@ fn collect_pruned_extra_cf_conflicts(
     raw_key: &[u8],
     threshold: u64,
 ) -> Vec<(u64, u64)> {
-    let mut stats = read::ExtraCfPrunedIterStats::default();
+    let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
     iter.seek(InnerKey::from_inner_buf(raw_key));
     if !iter.valid() {

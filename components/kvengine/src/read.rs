@@ -180,8 +180,6 @@ impl TsFilteredCfIters {
     }
 }
 
-pub type ExtraCfPrunedIterStats = TsFilterStats;
-
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,

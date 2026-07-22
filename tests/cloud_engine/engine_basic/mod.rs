@@ -256,7 +256,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_self_rollback() {
     client.kv_rollback(muts, start_ts).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let user_meta = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), start_ts, txn_types::TimeStamp::max())
         .unwrap()
@@ -283,7 +283,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_newer_lock_conflict()
     client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let probe_ts = client.get_ts();
     let user_meta = reader
         .find_extra_cf_conflict_record(
@@ -315,7 +315,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_all_candida
     client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), probe_ts, commit_ts)
@@ -334,7 +334,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_for_exact_non_ro
     let start_ts = commit_single_extra_cf_record(&mut client, &key, Op::Lock);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), start_ts, txn_types::TimeStamp::max())
         .unwrap();
@@ -362,7 +362,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_surviving_s
     assert!(other_commit_ts > target_commit_ts);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(
@@ -394,7 +394,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_ignores_commit_ts_equal_to_th
     assert!(other_commit_ts > target_commit_ts);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&target_key), probe_ts, target_commit_ts)
@@ -422,7 +422,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_legacy_mode_returns_newer_loc
     client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, false);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Legacy);
     let probe_ts = client.get_ts();
     let user_meta = reader
         .find_extra_cf_conflict_record(
