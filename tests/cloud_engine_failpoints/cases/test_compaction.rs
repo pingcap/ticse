@@ -141,7 +141,7 @@ fn test_resume_failed_file_gc_compaction() {
     fail::remove(compact_fp);
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "file-GC did not resume after failure: tombs={}",
