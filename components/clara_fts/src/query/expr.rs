@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, anyhow, bail};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 
 /// Version of the JSON metadata stored in a match-expression node's `Expr.val`.
 ///
@@ -50,34 +50,12 @@ pub enum FtsScoreMode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FtsMatchFieldMetadata {
-    col_id: i64,
-    index_field: String,
-}
-
-#[derive(Deserialize)]
-struct FtsExprMetadataVersion {
+struct FtsExprMetadataV1 {
     version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FtsLogicalMetadataV1 {
-    #[serde(rename = "version")]
-    _version: u32,
     #[serde(default)]
     score_mode: FtsScoreMode,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FtsMatchMetadataV1 {
-    #[serde(rename = "version")]
-    _version: u32,
-    #[serde(default)]
-    score_mode: FtsScoreMode,
-    query_text: String,
-    fields: Vec<FtsMatchFieldMetadata>,
+    query_text: Option<String>,
+    fields: Option<Vec<FtsMatchFieldRef>>,
 }
 
 /// The FTS matching operation represented by a match-expression leaf.
@@ -90,7 +68,8 @@ pub enum FtsMatchType {
 }
 
 /// One logical query target identified by a column ID and index field name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FtsMatchFieldRef {
     /// Logical TiDB column ID.
     pub col_id: i64,
@@ -223,9 +202,11 @@ fn parse_match_expr(
         bail!("unsupported FTS match_expr type {:?}", expr.get_tp());
     }
 
+    let metadata = parse_expr_metadata(expr)?;
+    let score_mode = metadata.score_mode;
     let (score_mode, kind) = match expr.get_sig() {
         tipb::ScalarFuncSig::UnaryNotInt | tipb::ScalarFuncSig::UnaryNotReal => {
-            parse_expr_metadata::<FtsLogicalMetadataV1>(expr)?;
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 1, "UnaryNot")?;
             (
                 FtsScoreMode::Filter,
@@ -237,10 +218,10 @@ fn parse_match_expr(
             )
         }
         tipb::ScalarFuncSig::LogicalAnd => {
-            let metadata = parse_expr_metadata::<FtsLogicalMetadataV1>(expr)?;
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 2, "LogicalAnd")?;
             (
-                metadata.score_mode,
+                score_mode,
                 FtsMatchExprKind::And(vec![
                     parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
                     parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
@@ -248,72 +229,71 @@ fn parse_match_expr(
             )
         }
         tipb::ScalarFuncSig::LogicalOr => {
-            let metadata = parse_expr_metadata::<FtsLogicalMetadataV1>(expr)?;
+            validate_logical_node_metadata(expr, &metadata)?;
             require_children(expr, 2, "LogicalOr")?;
             (
-                metadata.score_mode,
+                score_mode,
                 FtsMatchExprKind::Or(vec![
                     parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
                     parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
                 ]),
             )
         }
-        tipb::ScalarFuncSig::FtsMatchWord => {
-            let metadata = parse_expr_metadata::<FtsMatchMetadataV1>(expr)?;
-            (
-                metadata.score_mode,
-                FtsMatchExprKind::Match(parse_match_predicate(
-                    FtsMatchType::Word,
-                    "FtsMatchWord",
-                    metadata,
-                )?),
-            )
-        }
-        tipb::ScalarFuncSig::FtsMatchPrefix => {
-            let metadata = parse_expr_metadata::<FtsMatchMetadataV1>(expr)?;
-            (
-                metadata.score_mode,
-                FtsMatchExprKind::Match(parse_match_predicate(
-                    FtsMatchType::Prefix,
-                    "FtsMatchPrefix",
-                    metadata,
-                )?),
-            )
-        }
+        tipb::ScalarFuncSig::FtsMatchWord => (
+            score_mode,
+            FtsMatchExprKind::Match(parse_match_predicate(
+                FtsMatchType::Word,
+                "FtsMatchWord",
+                metadata,
+            )?),
+        ),
+        tipb::ScalarFuncSig::FtsMatchPrefix => (
+            score_mode,
+            FtsMatchExprKind::Match(parse_match_predicate(
+                FtsMatchType::Prefix,
+                "FtsMatchPrefix",
+                metadata,
+            )?),
+        ),
         sig => bail!("unsupported FTS match_expr scalar function {:?}", sig),
     };
     Ok(FtsMatchExpr::new(score_mode, kind))
 }
 
+fn validate_logical_node_metadata(expr: &tipb::Expr, metadata: &FtsExprMetadataV1) -> Result<()> {
+    if metadata.query_text.is_some() || metadata.fields.is_some() {
+        bail!(
+            "FTS match_expr node {:?} contains leaf-only metadata",
+            expr.get_sig()
+        );
+    }
+    Ok(())
+}
+
 fn parse_match_predicate(
     match_type: FtsMatchType,
     function_name: &str,
-    metadata: FtsMatchMetadataV1,
+    metadata: FtsExprMetadataV1,
 ) -> Result<FtsMatchPredicate> {
-    if metadata.fields.is_empty() {
+    let query_text = metadata
+        .query_text
+        .ok_or_else(|| anyhow!("{} requires query_text metadata", function_name))?;
+    let fields = metadata
+        .fields
+        .ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
+    if fields.is_empty() {
         bail!("{} metadata fields must not be empty", function_name);
     }
 
-    let fields = metadata
-        .fields
-        .into_iter()
-        .map(|field| {
-            if field.index_field.is_empty() {
-                bail!(
-                    "{} metadata index_field must not be empty for column {}",
-                    function_name,
-                    field.col_id
-                );
-            }
-            Ok(FtsMatchFieldRef {
-                col_id: field.col_id,
-                index_field: field.index_field,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
     let mut seen_fields = HashSet::with_capacity(fields.len());
     for field in &fields {
+        if field.index_field.is_empty() {
+            bail!(
+                "{} metadata index_field must not be empty for column {}",
+                function_name,
+                field.col_id
+            );
+        }
         if !seen_fields.insert((field.col_id, field.index_field.clone())) {
             bail!(
                 "{} contains duplicate field for column {}",
@@ -325,43 +305,32 @@ fn parse_match_predicate(
 
     Ok(FtsMatchPredicate {
         match_type,
-        query_text: metadata.query_text,
+        query_text,
         fields,
     })
 }
 
-fn parse_expr_metadata<T>(expr: &tipb::Expr) -> Result<T>
-where
-    T: DeserializeOwned,
-{
+fn parse_expr_metadata(expr: &tipb::Expr) -> Result<FtsExprMetadataV1> {
     let value = expr.get_val();
     if value.is_empty() {
         bail!("missing FTS match_expr metadata on {:?}", expr.get_sig());
     }
 
-    let version = serde_json::from_slice::<FtsExprMetadataVersion>(value).map_err(|err| {
+    let metadata = serde_json::from_slice::<FtsExprMetadataV1>(value).map_err(|err| {
         anyhow!(
             "invalid FTS match_expr metadata on {:?}: {}",
             expr.get_sig(),
             err
         )
     })?;
-    if version.version != FTS_MATCH_EXPR_METADATA_VERSION {
+    if metadata.version != FTS_MATCH_EXPR_METADATA_VERSION {
         bail!(
             "unsupported FTS match_expr metadata version {} on {:?}",
-            version.version,
+            metadata.version,
             expr.get_sig()
         );
     }
-
-    serde_json::from_slice::<T>(value).map_err(|err| {
-        anyhow!(
-            "invalid FTS match_expr metadata version {} on {:?}: {}",
-            FTS_MATCH_EXPR_METADATA_VERSION,
-            expr.get_sig(),
-            err
-        )
-    })
+    Ok(metadata)
 }
 
 fn require_children(expr: &tipb::Expr, expected: usize, function_name: &str) -> Result<()> {
@@ -689,7 +658,7 @@ mod tests {
             parse_match_exprs(&[field_on_logical_node])
                 .unwrap_err()
                 .to_string()
-                .contains("unknown field `fields`")
+                .contains("contains leaf-only metadata")
         );
 
         let empty_fields = with_metadata(
@@ -734,19 +703,19 @@ mod tests {
         )])
         .unwrap_err()
         .to_string();
-        assert!(err.contains("invalid type: null"));
+        assert!(err.contains("requires fields metadata"));
 
         let err = parse_match_exprs(&[make_expression(
             r#"{"version":1,"fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
         )])
         .unwrap_err()
         .to_string();
-        assert!(err.contains("missing field `query_text`"));
+        assert!(err.contains("requires query_text metadata"));
 
         let err = parse_match_exprs(&[make_expression(r#"{"version":1,"query_text":"rust"}"#)])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("missing field `fields`"));
+        assert!(err.contains("requires fields metadata"));
 
         let err = parse_match_exprs(&[make_expression(r#"{"version":2,"score_mode":"filter"}"#)])
             .unwrap_err()
