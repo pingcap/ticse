@@ -1477,6 +1477,7 @@ impl TikvServer {
     )> {
         let kv_engine_path = Self::kv_engine_path(conf);
         let mut kv_opts = kvengine::Options::default();
+        kv_opts.cluster_id = conf.server.cluster_id;
         let total_mem = SysQuota::memory_limit_in_bytes();
         let capacity = match conf.storage.block_cache.capacity {
             None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,

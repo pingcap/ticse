@@ -36,7 +36,7 @@ use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
     deadline::Deadline,
-    http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
+    http::{CONTENT_TYPE_PROTOBUF, HeaderExt, TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header},
     memory::HeapSize,
     retry::sleep_async,
 };
@@ -153,10 +153,12 @@ pub async fn remote_request(
         .uri(remote_addr)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
+        .header(TIKV_CLUSTER_ID_HEADER, remote_ctx.cluster_id.to_string())
         .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
     let client = remote_ctx.client.clone();
+    let cluster_id = remote_ctx.cluster_id;
     remote_ctx
         .runtime
         .spawn(async move {
@@ -165,6 +167,7 @@ pub async fn remote_request(
                     .request(req)
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                validate_remote_worker_identity(response.headers(), cluster_id)?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
                 let body = hyper::body::to_bytes(response.into_body())
@@ -186,6 +189,11 @@ pub async fn remote_request(
         })
         .await
         .map_err(|err| Error::Other(format!("{tag} join remote request task failed: {err:?}")))?
+}
+
+fn validate_remote_worker_identity(headers: &http::HeaderMap, cluster_id: u64) -> Result<()> {
+    validate_cluster_id_header(headers, cluster_id)
+        .map_err(|err| Error::Other(format!("remote worker identity validation failed: {err}")))
 }
 
 pub async fn remote_handle_request(
@@ -269,6 +277,7 @@ pub struct RemoteContextCore {
     #[cfg(test)]
     total_cpu_ratio_override: std::sync::RwLock<Option<Option<f64>>>,
     status_addr: String,
+    cluster_id: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,6 +336,7 @@ impl RemoteContext {
         runtime: tokio::runtime::Handle,
         total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
         status_addr: String,
+        cluster_id: u64,
     ) -> Self {
         let client = security_mgr
             .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
@@ -358,6 +368,7 @@ impl RemoteContext {
                 #[cfg(test)]
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
+                cluster_id,
             }),
         }
     }
@@ -1401,6 +1412,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_validate_remote_worker_identity() {
+        let mut headers = http::HeaderMap::new();
+        tikv_util::http::set_cluster_id_header(&mut headers, 7);
+        validate_remote_worker_identity(&headers, 7).unwrap();
+
+        let err = validate_remote_worker_identity(&headers, 8).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("remote worker identity validation failed: cluster ID mismatch")
+        );
+    }
+
     struct OkRequestHandler {
         calls: Arc<AtomicUsize>,
     }
@@ -1811,6 +1835,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
         let make_key_range = |start: u8, end: u8| KeyRange {
             start: vec![start],
@@ -1934,6 +1959,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
@@ -1997,6 +2023,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
@@ -2037,6 +2064,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
         no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
@@ -2069,6 +2097,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
@@ -2102,6 +2131,7 @@ mod tests {
             runtime.handle().clone(),
             Some(resource_controller.total_cpu_monitor()),
             String::new(),
+            0,
         );
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),
@@ -2207,6 +2237,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
 
         let req_ctx = ReqContext::default_for_test();
@@ -2260,6 +2291,7 @@ mod tests {
             runtime.handle().clone(),
             None,
             String::new(),
+            0,
         );
         let mut select_dag = DagRequest::default();
         select_dag

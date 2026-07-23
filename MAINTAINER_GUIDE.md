@@ -554,6 +554,11 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
+The HTTP path requires a bidirectional `x-tikv-cluster-id` contract. TiKV sends
+the cluster ID it obtained from PD, the worker rejects a missing or mismatched
+identity before executing the request, and TiKV validates the echoed response
+identity before accepting query results.
+
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
@@ -579,6 +584,9 @@ Why this design exists:
 Remote compaction is initiated by stores but executed by cloud_worker.
 The worker uses DFS and local caches to produce compaction outputs.
 The resulting ChangeSet is replicated through Raft for all replicas.
+The HTTP request and response both carry the startup PD cluster ID, and each
+side validates it before work or response decoding. This prevents an
+accidentally cross-cluster Service endpoint from contributing a ChangeSet.
 
 Why remote compaction exists:
 - It offloads heavy IO and CPU from CSE nodes.

@@ -359,6 +359,18 @@ Errors are mapped to:
   both prefetch and processing errors; a prefetch deadline error becomes
   a `server_is_busy` region error so tidb-server retries it.
 
+### Cluster identity validation
+
+The HTTP `/coprocessor` boundary requires `x-tikv-cluster-id` on every
+request. The value must match the worker's cluster ID obtained from PD at
+startup. The worker echoes its cluster ID in every response, and TiKV validates
+that response header before accepting the status or protobuf body. Missing or
+malformed request identity returns `400`; a mismatch returns `403` before
+snapshot construction or coprocessor execution.
+
+This check protects against accidental cross-cluster Service routing. It does
+not replace TLS peer authentication or authorization.
+
 ### Observability
 
 Key metrics:
@@ -480,6 +492,13 @@ Error semantics:
 - Custom error code (`INCOMPATIBLE_COMPACTOR_ERROR_CODE`)
   for incompatible compactor version.
 - `500` for other failures.
+
+The HTTP `/compact` boundary uses the same required
+`x-tikv-cluster-id` request/response contract as `/coprocessor`. Validation
+happens before JSON parsing and admission control. TiKV never decodes a
+`ChangeSet` until the response proves the expected cluster ID; identity errors
+therefore follow existing remote-compaction retry and safe local-fallback
+behavior without applying foreign output.
 
 --------------------------------------------------------------------------
 ## Load Data Manager

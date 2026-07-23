@@ -52,7 +52,10 @@ use tikv::{
 use tikv_util::{
     deadline::Deadline,
     defer, error,
-    http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
+    http::{
+        CONTENT_TYPE_PROTOBUF, ClusterIdHeaderError, HeaderExt, set_cluster_id_header,
+        validate_cluster_id_header,
+    },
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
@@ -252,6 +255,19 @@ async fn handle_compaction(
     ctx: Arc<Context>,
     req: Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
+    let cluster_id = ctx.cluster_id;
+    let resp = handle_compaction_impl(ctx, req).await?;
+    Ok(with_cluster_id_header(resp, cluster_id))
+}
+
+async fn handle_compaction_impl(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    if let Err(err) = validate_cluster_id_header(req.headers(), ctx.cluster_id) {
+        warn!("reject remote compaction request: {}", err);
+        return http_response!(cluster_id_error_status(&err), err.to_string());
+    }
     // Parse the request body to get the compaction request.
     let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
     let result: Result<CompactionRequest, _> = serde_json::from_slice(&body_bytes);
@@ -483,6 +499,19 @@ async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let cluster_id = ctx.cluster_id;
+    let resp = handle_coprocessor_impl(ctx, req).await?;
+    Ok(with_cluster_id_header(resp, cluster_id))
+}
+
+async fn handle_coprocessor_impl(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if let Err(err) = validate_cluster_id_header(req.headers(), ctx.cluster_id) {
+        warn!("reject remote coprocessor request: {}", err);
+        return http_response!(cluster_id_error_status(&err), err.to_string());
+    }
     let (parts, body) = req.into_parts();
     let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
@@ -490,6 +519,18 @@ async fn handle_coprocessor(
         handle_remote_coprocessor(ctx, parts, body),
     )
     .await
+}
+
+fn cluster_id_error_status(err: &ClusterIdHeaderError) -> StatusCode {
+    match err {
+        ClusterIdHeaderError::Mismatch { .. } => StatusCode::FORBIDDEN,
+        ClusterIdHeaderError::Missing | ClusterIdHeaderError::Invalid => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn with_cluster_id_header(mut resp: Response<Body>, cluster_id: u64) -> Response<Body> {
+    set_cluster_id_header(resp.headers_mut(), cluster_id);
+    resp
 }
 
 async fn handle_load_data(
@@ -916,4 +957,34 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 // `coprocessor::Error`.
 fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cluster_id_error_status() {
+        assert_eq!(
+            cluster_id_error_status(&ClusterIdHeaderError::Missing),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            cluster_id_error_status(&ClusterIdHeaderError::Invalid),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            cluster_id_error_status(&ClusterIdHeaderError::Mismatch {
+                expected: 1,
+                actual: 2,
+            }),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn test_with_cluster_id_header() {
+        let resp = with_cluster_id_header(Response::new(Body::empty()), 42);
+        validate_cluster_id_header(resp.headers(), 42).unwrap();
+    }
 }
