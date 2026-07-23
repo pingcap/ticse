@@ -665,6 +665,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_match_leaf_without_argument_children() {
+        let mut expression = match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]);
+        expression.clear_children();
+
+        assert_eq!(
+            parse_match_exprs(&[expression]).unwrap(),
+            predicate(FtsMatchType::Word, "rust", vec![TITLE_COL_ID])
+        );
+    }
+
+    #[test]
     fn rejects_invalid_field_metadata() {
         let field_on_logical_node = with_metadata(
             boolean(
