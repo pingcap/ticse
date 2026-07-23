@@ -79,10 +79,10 @@ impl<D: Directory> TantivyIndexWriter<D> {
         Ok(())
     }
 
-    pub fn add_document_fields<'a>(
-        &mut self,
-        fields: impl IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
-    ) -> Result<()> {
+    pub fn add_document_fields<'a, I>(&mut self, fields: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
+    {
         let mut doc = TantivyDocument::new();
         for (field, text) in fields {
             doc.add_text(field, text);
@@ -97,8 +97,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
     }
 
     pub fn finalize(self) -> Result<tantivy::Index> {
-        self.index_writer.finalize()?;
-        Ok(tantivy::Index::open(self.dir)?)
+        Ok(self.index_writer.finalize()?)
     }
 
     pub fn finalize_as_dir(self) -> Result<D> {
