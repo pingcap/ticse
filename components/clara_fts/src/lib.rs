@@ -46,5 +46,8 @@ pub use tokenizer::*;
 mod brute_searcher;
 pub use brute_searcher::*;
 
+mod brute_query_evaluator;
+pub use brute_query_evaluator::*;
+
 /// Legacy alias for the single text field id.
 pub const FIELD_BODY: tantivy::schema::Field = SINGLE_TEXT_FIELD;
