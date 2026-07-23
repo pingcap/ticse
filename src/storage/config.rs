@@ -24,7 +24,6 @@ pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 128;
-const DEFAULT_SCAN_FAIRNESS_CHECKPOINT_ENTRIES: usize = 512;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
@@ -149,9 +148,6 @@ pub struct Config {
     /// Maximum BatchGet keys processed between fair CPU checkpoints. Zero
     /// disables checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Maximum merged MVCC entries scanned between fair CPU checkpoints. Zero
-    /// disables checkpoints.
-    pub scan_fairness_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -222,7 +218,6 @@ impl Default for Config {
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
-            scan_fairness_checkpoint_entries: DEFAULT_SCAN_FAIRNESS_CHECKPOINT_ENTRIES,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,

@@ -961,7 +961,6 @@ impl TikvServer {
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
                 storage.get_batch_get_fairness_checkpoint_keys(),
-                storage.get_scan_fairness_checkpoint_entries(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );

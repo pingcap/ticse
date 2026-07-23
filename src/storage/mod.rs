@@ -197,7 +197,6 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     // Fields below are storage configurations.
     max_key_size: usize,
     batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
-    scan_fairness_checkpoint_entries: Arc<atomic::AtomicUsize>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -229,7 +228,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
             batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
-            scan_fairness_checkpoint_entries: self.scan_fairness_checkpoint_entries.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -320,9 +318,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
                 config.batch_get_fairness_checkpoint_keys,
             )),
-            scan_fairness_checkpoint_entries: Arc::new(atomic::AtomicUsize::new(
-                config.scan_fairness_checkpoint_entries,
-            )),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -346,11 +341,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     /// Returns the online BatchGet fairness checkpoint setting.
     pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
         self.batch_get_fairness_checkpoint_keys.clone()
-    }
-
-    /// Returns the online Scan fairness checkpoint entry setting.
-    pub fn get_scan_fairness_checkpoint_entries(&self) -> Arc<atomic::AtomicUsize> {
-        self.scan_fairness_checkpoint_entries.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -1285,11 +1275,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        // Capture the online value once so one request keeps a stable
-        // checkpoint interval while it is running.
-        let scan_checkpoint_entries = self
-            .scan_fairness_checkpoint_entries
-            .load(Ordering::Relaxed);
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
@@ -1406,14 +1391,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
                             .await?
                     };
-                    let res = txn::scan_with_fair_cpu_checkpoints_async(
-                        &mut scanner,
-                        limit,
-                        sample_step,
-                        scan_checkpoint_entries,
-                        is_sync,
-                    )
-                    .await;
+                    let res = scanner.scan_async(limit, sample_step).await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -3828,7 +3806,7 @@ mod tests {
     fn test_scan_fair_cpu_debt_yields_after_scanned_entries() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 2;
-        const CHECKPOINT_ENTRIES: usize = 2;
+        const SCANNED_ENTRIES_PER_NEXT: usize = 513;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3872,7 +3850,7 @@ mod tests {
         );
         let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
         // Model multiple underlying MVCC entries visited for each visible key.
-        scanner.set_scanned_mvcc_entries_per_next(CHECKPOINT_ENTRIES + 1);
+        scanner.set_scanned_mvcc_entries_per_next(SCANNED_ENTRIES_PER_NEXT);
         let (result_tx, result_rx) = channel();
 
         // The first visible key crosses the entry checkpoint. The task must
@@ -3887,14 +3865,7 @@ mod tests {
                     }
                 }
                 let mut scanner = scanner;
-                let results = txn::scan_with_fair_cpu_checkpoints_async(
-                    &mut scanner,
-                    2,
-                    2,
-                    CHECKPOINT_ENTRIES,
-                    true,
-                )
-                .await;
+                let results = scanner.scan_async(2, 2).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,

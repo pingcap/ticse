@@ -77,6 +77,18 @@ pub(crate) fn nextgen_scanned_bytes(stats: &Statistics) -> usize {
     stats.total_size.max(stats.processed_size)
 }
 
+const SCAN_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+
+// `maybe_async` removes the await for synchronous Scan and appends `_async`
+// for asynchronous Scan. Production fair-CPU Scan always uses the latter.
+#[inline]
+fn scan_fair_cpu_checkpoint() {}
+
+#[inline]
+async fn scan_fair_cpu_checkpoint_async() {
+    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+}
+
 #[maybe_async::async_trait]
 pub trait Store: Send {
     /// The scanner type returned by `scanner()`.
@@ -147,6 +159,17 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
 
+    /// Whether the async Scan driver can call the synchronous `next` method.
+    fn is_sync(&self) -> bool;
+
+    /// Returns the cumulative number of MVCC entries visited by this scanner.
+    ///
+    /// The default disables entry-based checkpoints for scanners that do not
+    /// expose this accounting.
+    fn scanned_mvcc_entries(&self) -> usize {
+        0
+    }
+
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
@@ -154,12 +177,35 @@ pub trait Scanner: Send {
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let mut row_count = 0;
+        let mut entries_at_last_checkpoint = self.scanned_mvcc_entries();
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            if collect_scan_next(self.next().await, sample_step, &mut row_count, &mut results)?
+            // The synchronous macro expansion turns both branches into
+            // `next()`, while the async expansion must retain this distinction.
+            #[allow(clippy::if_same_then_else)]
+            let next = if self.is_sync() {
+                self.next()
+            } else {
+                self.next_async().await
+            };
+            if collect_scan_next(next, sample_step, &mut row_count, &mut results)?
                 == ScanNext::Finished
             {
                 break;
+            }
+
+            // The dispatch guard charges the final chunk when the task
+            // finishes, so only yield while more output is needed. This check
+            // happens after `next` returns; interrupting a single heavy
+            // iterator traversal requires lower-level cooperative checkpoints.
+            if results.len() < limit {
+                let scanned_entries = self.scanned_mvcc_entries();
+                if scanned_entries.saturating_sub(entries_at_last_checkpoint)
+                    >= SCAN_FAIR_CPU_CHECKPOINT_ENTRIES
+                {
+                    entries_at_last_checkpoint = scanned_entries;
+                    scan_fair_cpu_checkpoint().await;
+                }
             }
         }
         Ok(results)
@@ -184,12 +230,6 @@ pub trait Scanner: Send {
     ) -> Result<bool> {
         Ok(false)
     }
-}
-
-/// Reports cumulative engine work used to place cooperative Scan checkpoints.
-pub(crate) trait ScanWork {
-    /// Returns the number of merged MVCC entries visited by the scanner.
-    fn scanned_mvcc_entries(&self) -> usize;
 }
 
 #[derive(PartialEq, Eq)]
@@ -230,47 +270,6 @@ fn collect_scan_next(
         }
         Err(e) => Err(e),
     }
-}
-
-/// Runs the canonical Scan loop and yields after each configured number of
-/// visited MVCC entries when the current fair-CPU permit is exhausted.
-pub(crate) async fn scan_with_fair_cpu_checkpoints_async<S: Scanner + ScanWork>(
-    scanner: &mut S,
-    limit: usize,
-    sample_step: usize,
-    checkpoint_entries: usize,
-    is_sync: bool,
-) -> Result<Vec<Result<KvPair>>> {
-    debug!("scan limit {}", limit);
-    let mut row_count = 0;
-    let mut entries_at_last_checkpoint = if checkpoint_entries > 0 {
-        scanner.scanned_mvcc_entries()
-    } else {
-        0
-    };
-    let mut results = Vec::with_capacity(limit);
-    while results.len() < limit {
-        let next = if is_sync {
-            scanner.next()
-        } else {
-            scanner.next_async().await
-        };
-        if collect_scan_next(next, sample_step, &mut row_count, &mut results)? == ScanNext::Finished
-        {
-            break;
-        }
-
-        // The dispatch guard charges the final chunk when the task finishes,
-        // so only yield at checkpoints where more output is still needed.
-        if checkpoint_entries > 0 && results.len() < limit {
-            let scanned_entries = scanner.scanned_mvcc_entries();
-            if scanned_entries.saturating_sub(entries_at_last_checkpoint) >= checkpoint_entries {
-                entries_at_last_checkpoint = scanned_entries;
-                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
-            }
-        }
-    }
-    Ok(results)
 }
 
 pub trait TxnEntryStore: Send {
@@ -659,6 +658,16 @@ impl Scanner for FixtureStoreScanner {
     }
 
     #[inline]
+    fn is_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn scanned_mvcc_entries(&self) -> usize {
+        self.scanned_mvcc_entries
+    }
+
+    #[inline]
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
         NewerTsCheckState::Unknown
     }
@@ -678,12 +687,6 @@ impl Scanner for FixtureStoreScanner {
 impl FixtureStoreScanner {
     pub(crate) fn set_scanned_mvcc_entries_per_next(&mut self, entries: usize) {
         self.scanned_mvcc_entries_per_next = entries;
-    }
-}
-
-impl ScanWork for FixtureStoreScanner {
-    fn scanned_mvcc_entries(&self) -> usize {
-        self.scanned_mvcc_entries
     }
 }
 
