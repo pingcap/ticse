@@ -1119,7 +1119,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         );
                         let mut stats = Statistics::default();
                         let res = snap_store
-                            .batch_get_async(
+                            .batch_get(
                                 &keys,
                                 &mut statistics,
                                 Some(batch_get_checkpoint_keys),
@@ -1391,7 +1391,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
                             .await?
                     };
-                    let res = scanner.scan_async(limit, sample_step).await;
+                    let res = scanner.scan(limit, sample_step).await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -3663,7 +3663,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
+    fn test_batch_get_without_fair_cpu_dispatch_preserves_results() {
         const CHECKPOINT_KEYS: usize = 2;
 
         let snap_store = FixtureStore::new(
@@ -3681,6 +3681,8 @@ mod tests {
                 _ => Key::from_raw(b"a"),
             })
             .collect();
+        // Without an active fair-CPU dispatch, the configured checkpoint
+        // interval is intentionally inert.
         for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
             let mut statistics = Vec::new();
             let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
@@ -3865,7 +3867,7 @@ mod tests {
                     }
                 }
                 let mut scanner = scanner;
-                let results = scanner.scan_async(2, 2).await;
+                let results = scanner.scan(2, 2).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,

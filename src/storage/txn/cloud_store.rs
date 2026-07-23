@@ -128,7 +128,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         NewerTsCheckState::Unknown
     }
 
-    #[maybe_async]
     async fn batch_get(
         &self,
         keys: &[Key],
@@ -136,7 +135,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
-        let res_vec = super::store::batch_get_with_fair_cpu_checkpoints(
+        let res_vec = super::store::batch_get_with_fair_cpu_checkpoints_async(
             self,
             keys,
             statistics,
