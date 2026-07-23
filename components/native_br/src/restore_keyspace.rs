@@ -311,6 +311,8 @@ async fn patch_target_keyspace_encryption_from_exported_meta(
     Ok(true)
 }
 
+/// Republishes source encryption metadata under a newer file ID without
+/// changing its key lineage or key material.
 fn regenerate_encryption_meta(
     source_meta: &pb::EncryptionMeta,
     new_file_id: u64,
