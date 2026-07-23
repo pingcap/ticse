@@ -32,6 +32,8 @@ pub use query::*;
 mod field_layout;
 pub use field_layout::*;
 
+mod physical_index_analysis;
+
 mod directory;
 pub use directory::*;
 mod index_writer;
