@@ -622,6 +622,8 @@ The scaler adds extra PVC templates:
 ### Tracking and cleanup logic
 
 The scaler tracks each task in memory using `WorkerPod`:
+- `creating` distinguishes an active creation attempt from a retained
+  placeholder that is waiting for retry or stale cleanup.
 - `started_at` is set when the pod becomes Ready.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
@@ -655,10 +657,16 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
-- Stale StatefulSet/Service cleanup after a `409 AlreadyExists` path is only
-  attempted after a pod-ready wait timeout. A single transient Kubernetes
-  `get pod` error only clears local placeholders and resources created by this
-  scaler attempt.
+- Ambiguous StatefulSet/Service create errors are reconciled with a GET before
+  the scaler decides whether the resource is missing or can be reused.
+- Transient Kubernetes errors retain the local placeholder and Kubernetes
+  resources so a later request or background loop can recover the worker.
+- Stale cleanup runs only when the worker pod is not Running and every existing
+  StatefulSet/Service is older than the stale threshold. A fresh or Ready
+  resource blocks cleanup of the whole pair.
+- Stale StatefulSet, Service, and PVC deletes include UID and resource-version
+  preconditions. If a resource changed or deletion failed, the local task state
+  is retained so cleanup can be retried without deleting a replacement object.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder

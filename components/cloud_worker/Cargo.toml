@@ -77,3 +77,4 @@ kvengine = { workspace = true, features = ["testexport"] }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
+tower = { version = "0.4", features = ["util"] }
