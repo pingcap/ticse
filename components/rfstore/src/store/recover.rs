@@ -27,7 +27,6 @@ use rfengine::{
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
-use trace_event::types::TraceContext;
 
 use crate::store::{
     Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
@@ -342,12 +341,7 @@ impl RecoverHandler {
                     None
                 };
                 if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
-                    match applier.exec_custom_log_may_pause(
-                        ctx,
-                        TraceContext::default(),
-                        &custom,
-                        cs,
-                    ) {
+                    match applier.exec_custom_log_may_pause(ctx, &custom, cs) {
                         Ok(_) => {}
                         Err(ApplyLogError::EncryptionPause(_)) => {
                             warn!(

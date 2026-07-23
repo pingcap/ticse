@@ -68,11 +68,10 @@ use tikv_util::{
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
     time::{Instant, InstantExt, duration_to_sec},
-    txn_debug, warn,
+    warn,
     worker::Scheduler,
 };
 use time::Timespec;
-use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteRef, WriteType};
 
@@ -1106,7 +1105,7 @@ impl Applier {
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
     ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra)> {
-        match self.exec_custom_log_may_pause(ctx, TraceContext::default(), cl, cs) {
+        match self.exec_custom_log_may_pause(ctx, cl, cs) {
             Ok(res) => Ok(res),
             Err(ApplyLogError::Error(err)) => Err(err),
             Err(ApplyLogError::EncryptionPause(_)) => Err(box_err!(
@@ -1120,7 +1119,6 @@ impl Applier {
     pub(crate) fn exec_custom_log_may_pause(
         &mut self,
         ctx: &mut ApplyContext,
-        trace_ctx: TraceContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
     ) -> std::result::Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra), ApplyLogError>
@@ -1137,16 +1135,6 @@ impl Applier {
         }
         let log_type = cl.get_type();
         inc_apply_custom_log_metric(log_type);
-        txn_debug!(trace_ctx: trace_ctx, trace_event::types::Category::WriteDetails,
-            "Applier::exec_custom_log called";
-            "region_id" => self.region_id(),
-            "region_ver" => self.region.get_region_epoch().version,
-            "region_conf_ver" => self.region.get_region_epoch().conf_ver,
-            "term" => self.term,
-            "log_index" => log_index,
-            "log_type" => ?log_type,
-            "log" => format!("{}", cl)
-        );
         let timer = Instant::now();
         let mut sync_encryption_meta = false;
         let mut encryption_pause = None;
@@ -1364,7 +1352,6 @@ impl Applier {
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
-        trace_ctx: TraceContext,
         mut req: RaftCmdRequest,
         index: u64,
         term: u64,
@@ -1391,7 +1378,7 @@ impl Applier {
             }
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
-            match self.exec_custom_log_may_pause(ctx, trace_ctx, &custom, None) {
+            match self.exec_custom_log_may_pause(ctx, &custom, None) {
                 Ok((resp, res, requests, cdc_extra_out)) => {
                     req.set_requests(requests.into());
                     cdc_extra = cdc_extra_out;
@@ -1517,7 +1504,6 @@ impl Applier {
     fn handle_raft_entry_normal(
         &mut self,
         ctx: &mut ApplyContext,
-        trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
     ) -> std::result::Result<ApplyResult, EncryptionApplyPause> {
         // fail_point!(
@@ -1539,7 +1525,7 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result) = self.apply_raft_log(ctx, trace_ctx, cmd, index, term)?;
+            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term)?;
             self.handle_apply_result(ctx, resp, &result, false);
             return Ok(result);
         }
@@ -1665,7 +1651,6 @@ impl Applier {
     fn handle_raft_entry_conf_change(
         &mut self,
         ctx: &mut ApplyContext,
-        trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
     ) -> ApplyResult {
         // Although conf change can't yield in normal case, it is convenient to
@@ -1677,7 +1662,7 @@ impl Applier {
         let term = entry.get_term();
         let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
         let (resp, result) = self
-            .apply_raft_log(ctx, trace_ctx, cmd, index, term)
+            .apply_raft_log(ctx, cmd, index, term)
             .unwrap_or_else(|pause| {
                 panic!(
                     "{} unexpected encryption apply pause on conf change at index {}, pause {:?}",
@@ -1899,12 +1884,7 @@ impl Applier {
 
     /// Handles all the committed entries in `apply`, namely, applies the
     /// entries.
-    fn handle_raft_committed_entries(
-        &mut self,
-        ctx: &mut ApplyContext,
-        apply: &mut MsgApply,
-        trace_ctxs: Vec<(u64, TraceContext)>,
-    ) {
+    fn handle_raft_committed_entries(&mut self, ctx: &mut ApplyContext, apply: &mut MsgApply) {
         if apply.entries.is_empty() {
             return;
         }
@@ -1917,25 +1897,9 @@ impl Applier {
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
-        let mut trace_ctxs = trace_ctxs.into_iter().peekable();
         let mut applied_count = 0usize;
         let mut encryption_pause = None;
         for (pos, entry) in apply.entries.iter().enumerate() {
-            let mut trace_ctx = None;
-            while let Some(next_trace_ctx) = trace_ctxs.peek() {
-                // Defensive logic for the case that trance_ctxs containing redundant elements.
-                if next_trace_ctx.0 < entry.get_index() {
-                    trace_ctxs.next();
-                    continue;
-                }
-
-                if next_trace_ctx.0 == entry.get_index() {
-                    trace_ctx = trace_ctxs.next().map(|(_, trace_ctx)| trace_ctx);
-                }
-                break;
-            }
-            let trace_ctx = trace_ctx.unwrap_or_default();
-
             if self.pending_remove {
                 // This peer is about to be destroyed, skip everything.
                 break;
@@ -1953,7 +1917,7 @@ impl Applier {
             ctx.exec_log_term = entry.term;
             let result = match entry.get_entry_type() {
                 eraftpb::EntryType::EntryNormal => {
-                    match self.handle_raft_entry_normal(ctx, trace_ctx, entry) {
+                    match self.handle_raft_entry_normal(ctx, entry) {
                         Ok(res) => res,
                         Err(pause) => {
                             encryption_pause = Some(pause);
@@ -1962,7 +1926,7 @@ impl Applier {
                     }
                 }
                 eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
-                    self.handle_raft_entry_conf_change(ctx, trace_ctx, entry)
+                    self.handle_raft_entry_conf_change(ctx, entry)
                 }
             };
             match result {
@@ -2062,9 +2026,8 @@ impl Applier {
             self.buckets = Some(BucketStat::new(meta, bucket_stats));
         }
         self.term = apply.term;
-        let trace_ctxs = Vec::new();
         self.append_proposal(apply.cbs.drain(..));
-        self.handle_raft_committed_entries(ctx, &mut apply, trace_ctxs);
+        self.handle_raft_committed_entries(ctx, &mut apply);
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(state);
