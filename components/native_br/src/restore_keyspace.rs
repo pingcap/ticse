@@ -16,8 +16,9 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    ToEncryptionState, ciphertext_derived_data_key_id, master_key_encryption_context,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState,
+    KeyspaceEncryptionConfig, MasterKey, ToEncryptionState, ciphertext_derived_data_key_id,
+    master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -365,6 +366,7 @@ fn is_incompatible_202510_version(version: &str) -> bool {
 fn validate_target_encryption_for_restore(
     source_meta: Option<&pb::EncryptionMeta>,
     target_meta: Option<&pb::EncryptionMeta>,
+    target_encryption_method: Option<EncryptionMethod>,
     target_keyspace_id: u32,
     next_file_id: u64,
 ) -> Result<()> {
@@ -375,12 +377,32 @@ fn validate_target_encryption_for_restore(
         )));
     }
 
+    if target_encryption_method == Some(EncryptionMethod::Metadata) && source_meta.is_none() {
+        return Err(Error::RejectRestoreEncryptionState(format!(
+            "target keyspace {} uses metadata CMEK but the source keyspace does not",
+            target_keyspace_id
+        )));
+    }
+    if source_meta.is_some() && target_encryption_method == Some(EncryptionMethod::Legacy) {
+        return Err(Error::RejectRestoreEncryptionState(format!(
+            "source keyspace uses metadata CMEK but target keyspace {} uses legacy encryption",
+            target_keyspace_id
+        )));
+    }
+
     let Some(source_meta) = source_meta else {
         return Ok(());
     };
     if source_meta.get_keyspace_id() == target_keyspace_id {
         return Err(Error::RejectRestoreEncryptionState(format!(
             "restore requires a target keyspace ID different from source keyspace ID {}",
+            target_keyspace_id
+        )));
+    }
+
+    if target_encryption_method == Some(EncryptionMethod::Metadata) && target_meta.is_none() {
+        return Err(Error::RejectRestoreEncryptionState(format!(
+            "target keyspace {} uses metadata CMEK but its first region has no current encryption meta",
             target_keyspace_id
         )));
     }
@@ -3096,23 +3118,24 @@ impl BackupCluster {
             })?;
         let manager =
             EncryptionConfChangeManager::new(self.pd_client.clone(), OwnerCheckMode::Disabled);
-        let (next_file_id, target_cmek_enabled) = match manager
+        let (next_file_id, target_encryption_config) = match manager
             .load_keyspace_encryption_status_from_pd(self.target_keyspace_id)
         {
             Ok(status) => (
                 status.meta_state.next_file_id,
-                status
-                    .encryption_config
-                    .as_ref()
-                    .is_some_and(|config| config.enabled),
+                status.encryption_config.unwrap_or_default(),
             ),
             Err(err) if err.is_keyspace_not_found() && cfg!(feature = "testexport") => {
                 warn!(
-                    "test-only: target keyspace is absent from PD keyspace metadata; continue restore using region encryption metadata";
+                    "test-only: target keyspace is absent from PD keyspace metadata; continue restore using the test PD encryption config";
                     "target_keyspace_id" => self.target_keyspace_id,
                     "error" => %err,
                 );
-                (0, false)
+                (
+                    0,
+                    self.pd_client
+                        .get_keyspace_encryption(self.target_keyspace_id)?,
+                )
             }
             Err(err) => {
                 return Err(Error::Other(box_err!(
@@ -3122,28 +3145,31 @@ impl BackupCluster {
                 )));
             }
         };
+        let target_encryption_method = target_encryption_config
+            .intended_encryption_method()
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "invalid target keyspace {} encryption config: {}",
+                    self.target_keyspace_id,
+                    err
+                ))
+            })?;
         let target_meta = if source_meta.is_some() && next_file_id == 0 {
-            let target_meta = runtime
+            runtime
                 .block_on(manager.load_current_encryption_meta(self.target_keyspace_id))
                 .map_err(|err| {
                     Error::RejectRestoreEncryptionState(format!(
                         "failed to load target keyspace {} CMEK metadata: {}",
                         self.target_keyspace_id, err
                     ))
-                })?;
-            if target_meta.is_none() && target_cmek_enabled {
-                return Err(Error::RejectRestoreEncryptionState(format!(
-                    "target keyspace {} has encryption enabled in PD but its first region has no current encryption meta",
-                    self.target_keyspace_id
-                )));
-            }
-            target_meta
+                })?
         } else {
             None
         };
         validate_target_encryption_for_restore(
             source_meta.as_ref(),
             target_meta.as_ref(),
+            target_encryption_method,
             self.target_keyspace_id,
             next_file_id,
         )?;
@@ -4087,44 +4113,118 @@ mod tests {
         let mut same_keyspace_source = source.clone();
         same_keyspace_source.set_keyspace_id(2);
 
-        let check = |source, target, next, expected: Option<&str>| {
-            let result = validate_target_encryption_for_restore(source, target, 2, next);
+        let check = |name, source, target, method, next, expected: Option<&str>| {
+            let result = validate_target_encryption_for_restore(source, target, method, 2, next);
             match (result, expected) {
                 (Ok(()), None) => {}
                 (Err(Error::RejectRestoreEncryptionState(msg)), Some(expected)) => {
-                    assert!(msg.contains(expected), "unexpected rejection: {msg}");
+                    assert!(
+                        msg.contains(expected),
+                        "{name}: unexpected rejection: {msg}"
+                    );
                 }
                 (result, expected) => {
-                    panic!("unexpected result {result:?}, expected rejection: {expected:?}")
+                    panic!("{name}: unexpected result {result:?}, expected rejection: {expected:?}")
                 }
             }
         };
 
-        check(Some(&source), Some(&target), 0, None);
-        check(Some(&source), None, 0, None);
-        check(None, None, 0, None);
-        check(None, None, 11, Some("pending CMEK transition"));
+        let matrix = [
+            ("unencrypted -> unencrypted", None, None, None, None),
+            (
+                "unencrypted -> metadata",
+                None,
+                None,
+                Some(EncryptionMethod::Metadata),
+                Some("source keyspace does not"),
+            ),
+            (
+                "unencrypted -> legacy",
+                None,
+                None,
+                Some(EncryptionMethod::Legacy),
+                None,
+            ),
+            ("metadata -> unencrypted", Some(&source), None, None, None),
+            (
+                "metadata -> metadata",
+                Some(&source),
+                Some(&target),
+                Some(EncryptionMethod::Metadata),
+                None,
+            ),
+            (
+                "metadata -> legacy",
+                Some(&source),
+                None,
+                Some(EncryptionMethod::Legacy),
+                Some("uses legacy encryption"),
+            ),
+            ("legacy -> unencrypted", None, None, None, None),
+            (
+                "legacy -> metadata",
+                None,
+                None,
+                Some(EncryptionMethod::Metadata),
+                Some("source keyspace does not"),
+            ),
+            (
+                "legacy -> legacy",
+                None,
+                None,
+                Some(EncryptionMethod::Legacy),
+                None,
+            ),
+        ];
+        for (name, source, target, method, expected) in matrix {
+            check(name, source, target, method, 0, expected);
+        }
+
         check(
+            "pending transition",
+            None,
+            None,
+            None,
+            11,
+            Some("pending CMEK transition"),
+        );
+        check(
+            "metadata target missing meta",
+            Some(&source),
+            None,
+            Some(EncryptionMethod::Metadata),
+            0,
+            Some("has no current encryption meta"),
+        );
+        check(
+            "previously restored target",
             Some(&source),
             Some(&restored_target),
+            Some(EncryptionMethod::Metadata),
             0,
             Some("has already been restored once"),
         );
         check(
+            "rotated target",
             Some(&source),
             Some(&rotated_target),
+            Some(EncryptionMethod::Metadata),
             0,
             Some("has rotated CMEK metadata"),
         );
         check(
+            "conflicting data key",
             Some(&source),
             Some(&conflicting_target),
+            Some(EncryptionMethod::Metadata),
             0,
             Some("data key ID 7 conflicts"),
         );
         check(
+            "same source and target keyspace ID",
             Some(&same_keyspace_source),
             Some(&target),
+            Some(EncryptionMethod::Metadata),
             0,
             Some("target keyspace ID different from source keyspace ID"),
         );
