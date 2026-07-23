@@ -79,12 +79,6 @@ impl<D: Directory> TantivyIndexWriter<D> {
         Ok(())
     }
 
-    pub fn add_null(&mut self) -> Result<()> {
-        let doc = TantivyDocument::new();
-        self.index_writer.add_document(doc)?;
-        Ok(())
-    }
-
     pub fn add_document_fields<'a>(
         &mut self,
         fields: impl IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
@@ -94,6 +88,11 @@ impl<D: Directory> TantivyIndexWriter<D> {
             doc.add_text(field, text);
         }
         self.index_writer.add_document(doc)?;
+        Ok(())
+    }
+
+    pub fn add_null(&mut self) -> Result<()> {
+        self.index_writer.add_document(tantivy::doc!())?;
         Ok(())
     }
 
