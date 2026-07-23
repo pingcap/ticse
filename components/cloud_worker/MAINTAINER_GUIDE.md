@@ -355,7 +355,9 @@ Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
 - If the client accepted protobuf, error responses are serialized
-  in protobuf format to avoid client-side parsing issues.
+  in protobuf format to avoid client-side parsing issues. This covers
+  both prefetch and processing errors; a prefetch deadline error becomes
+  a `server_is_busy` region error so tidb-server retries it.
 
 ### Observability
 

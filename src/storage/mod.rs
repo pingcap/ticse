@@ -73,7 +73,7 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, DATA_CFS};
@@ -121,12 +121,13 @@ pub use self::{
     },
 };
 use self::{
-    kv::SnapContext,
-    metrics::{tls_maybe_take_read_stats, tls_merge_read_stats},
-    test_util::latest_feature_gate,
+    kv::SnapContext, metrics::tls_maybe_take_sync_read_stats, test_util::latest_feature_gate,
 };
 use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
+    read_pool::{
+        FairCpuTaskType, ReadPool, ReadPoolHandle, ReadPoolTaskOptions,
+        sync_read_pool_metrics_to_current_tracker,
+    },
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -142,6 +143,12 @@ use crate::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
+
+#[inline]
+fn force_get_read_pool() -> bool {
+    fail_point!("force_get_read_pool", |_| true);
+    false
+}
 
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
@@ -177,6 +184,9 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     /// The thread pool used to run most read operations.
     read_pool: ReadPoolHandle,
 
+    /// Whether synchronous transactional point gets run on `read_pool`.
+    enable_get_in_read_pool: bool,
+
     concurrency_manager: ConcurrencyManager,
 
     /// How many strong references. Thread pool and workers will be stopped
@@ -186,8 +196,11 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
+    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
 
     resource_tag_factory: ResourceTagFactory,
+
+    sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync>,
 
     api_version: ApiVersion, // TODO: remove this. Use `Api` instead.
 
@@ -211,11 +224,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             engine: self.engine.clone(),
             sched: self.sched.clone(),
             read_pool: self.read_pool.clone(),
+            enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
+            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
+            sync_read_stats_reporter: self.sync_read_stats_reporter.clone(),
             _phantom: PhantomData,
         }
     }
@@ -271,6 +287,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
+        let sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync> = {
+            let reporter = reporter.clone();
+            Arc::new(move |read_stats| reporter.report_read_stats(read_stats))
+        };
         let sched = TxnScheduler::new(
             engine.clone(),
             lock_mgr,
@@ -291,11 +311,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             engine,
             sched,
             read_pool,
+            enable_get_in_read_pool: config.enable_get_in_read_pool,
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
+            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
+                config.batch_get_fairness_checkpoint_keys,
+            )),
             api_version: config.api_version(),
             resource_tag_factory,
+            sync_read_stats_reporter,
             _phantom: PhantomData,
         })
     }
@@ -311,6 +336,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
     pub fn get_concurrency_manager(&self) -> ConcurrencyManager {
         self.concurrency_manager.clone()
+    }
+
+    /// Returns the online BatchGet fairness checkpoint setting.
+    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
+        self.batch_get_fairness_checkpoint_keys.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -596,15 +626,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
-        tls_collect_query(
-            ctx.get_region_id(),
-            ctx.get_peer(),
-            key.as_encoded(),
-            key.as_encoded(),
-            false,
-            QueryKind::Get,
-        );
-        self.maybe_flush_read_stats();
+        self.maybe_report_sync_read_stats();
 
         KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
         SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -612,33 +634,70 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .inc();
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
+        let enable_get_in_read_pool = self.enable_get_in_read_pool;
         let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
         async move {
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
 
-            Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
+            let snapshot_result = async {
+                Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
-            let command_duration = Instant::now();
+                let command_duration = Instant::now();
 
-            // The bypass_locks and access_locks set will be checked at most once.
-            // `TsSet::vec` is more efficient here.
-            let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+                // The bypass_locks and access_locks set will be checked at most once.
+                // `TsSet::vec` is more efficient here.
+                let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
 
-            let snap_ctx = prepare_snap_ctx(
-                &ctx,
-                iter::once(&key),
-                start_ts,
-                &bypass_locks,
-                &concurrency_manager,
-                CMD,
-            )?;
-            let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
-            let is_sync = snapshot.is_sync();
+                let snap_ctx = prepare_snap_ctx(
+                    &ctx,
+                    iter::once(&key),
+                    start_ts,
+                    &bypass_locks,
+                    &concurrency_manager,
+                    CMD,
+                )?;
+                let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
+                Ok::<_, Error>((snapshot, bypass_locks, command_duration))
+            }
+            .await;
+            let (snapshot, bypass_locks, command_duration) = match snapshot_result {
+                Ok(result) => result,
+                Err(err) => {
+                    tls_collect_query(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        key.as_encoded(),
+                        key.as_encoded(),
+                        false,
+                        QueryKind::Get,
+                    );
+                    return Err(err);
+                }
+            };
+            // A fully local snapshot normally completes inline. Tests can
+            // force only the scheduling choice so the same Get implementation
+            // is exercised through the read pool without requiring remote IA
+            // files.
+            let is_sync = snapshot.is_sync() && !force_get_read_pool();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
+                tls_collect_query(
+                    ctx.get_region_id(),
+                    ctx.get_peer(),
+                    key.as_encoded(),
+                    key.as_encoded(),
+                    false,
+                    QueryKind::Get,
+                );
                 let begin_instant = Instant::now();
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();
@@ -722,16 +781,18 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     },
                 ))
             };
-            if is_sync {
+            if is_sync && !enable_get_in_read_pool && !read_pool.uses_fair_global_cpu_gate() {
                 task(None).in_resource_metering_tag(resource_tag).await
             } else {
                 let stage_scheduled_ts = Instant::now();
                 read_pool
-                    .spawn_handle(
+                    .spawn_handle_with_options(
                         task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
                         priority,
                         keyspace_id,
                         task_id,
+                        ReadPoolTaskOptions::default()
+                            .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
                     .await?
@@ -739,28 +800,20 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
-    fn maybe_flush_read_stats(&self) {
-        if let Some(read_stats) = tls_maybe_take_read_stats() {
-            let _ = self.read_pool.spawn(
-                async move {
-                    tls_merge_read_stats(read_stats);
-                },
-                CommandPri::Normal,
-                // This is a background TLS stats flush, not work for any
-                // specific request keyspace.
-                DEFAULT_KEYSPACE_ID,
-                thread_rng().next_u64(),
-            );
+    fn maybe_report_sync_read_stats(&self) {
+        if let Some(read_stats) = tls_maybe_take_sync_read_stats() {
+            (self.sync_read_stats_reporter)(read_stats);
         }
     }
 
-    /// Get values of a set of keys with separate context from a snapshot,
-    /// return a list of `Result`s.
+    /// Executes a batch of single-key Get requests from one keyspace.
     ///
-    /// Only writes that are committed before their respective `start_ts` are
-    /// visible.
+    /// Each request has its own context and `start_ts`. Only writes committed
+    /// before that request's `start_ts` are visible, and results are returned
+    /// through `consumer`.
     pub fn batch_get_command<P: 'static + ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)>>(
         &self,
+        keyspace_id: u32,
         requests: Vec<GetRequest>,
         ids: Vec<u64>,
         trackers: Vec<TrackerToken>,
@@ -769,8 +822,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
-        let priority = requests[0].get_context().get_priority();
-        let keyspace_id = requests[0].get_context().get_keyspace_id();
+        let first_ctx = requests[0].get_context();
+        let priority = first_ctx.get_priority();
+        assert!(
+            requests
+                .iter()
+                .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
+            "batch_get_command requests must belong to one keyspace"
+        );
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            first_ctx.get_resource_group_tag(),
+            first_ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -786,7 +852,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
@@ -796,6 +862,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
                 let mut req_snaps = vec![];
+                // `remaining_responses == 0` indicates that the request currently being handled
+                // is the last one in the batch. When handling the last request, perform cleanup
+                // such as stopping pool-metrics tracking.
+                let mut remaining_responses = requests.len();
 
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
@@ -841,6 +911,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
+                            // Snapshot preparation failed, so publish this
+                            // request's error response immediately.
+                            remaining_responses -= 1;
+                            sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                             continue;
                         }
@@ -862,6 +936,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ));
                 }
                 for req_snap in req_snaps {
+                    remaining_responses -= 1;
                     let (
                         snap,
                         key,
@@ -898,6 +973,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     .map_or(0, |v| v.as_ref().map_or(0, |v1| v1.len()) as u64);
                                 record_network_out_bytes(value_size);
                                 record_logical_read_bytes(stat.processed_size as u64);
+                                // `get_async` can yield, so restore this child's tracker before
+                                // publishing metrics at its response boundary. These metrics are
+                                // the cumulative latency of the shared pool task up to this child,
+                                // not this child's exclusive resource usage. Work for earlier
+                                // children delays this response and is intentionally included.
+                                set_tls_tracker_token(tracker);
+                                sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                                 consumer.consume(
                                     id,
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
@@ -909,6 +991,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             }
                         }
                         Err(e) => {
+                            sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
                     }
@@ -923,7 +1006,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvBatchGetCommand, None),
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -964,7 +1049,19 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let res = self.read_pool.spawn_handle(
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
+        // Capture the online value once so one request keeps a stable
+        // checkpoint interval while it is running.
+        let batch_get_checkpoint_keys = self
+            .batch_get_fairness_checkpoint_keys
+            .load(Ordering::Relaxed);
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
                 let mut key_ranges = vec![];
@@ -1021,11 +1118,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let res = if snap_store.is_sync() {
-                            snap_store.batch_get(&keys, &mut statistics)
-                        } else {
-                            snap_store.batch_get_async(&keys, &mut statistics).await
-                        };
+                        let res = snap_store
+                            .batch_get_async(
+                                &keys,
+                                &mut statistics,
+                                Some(batch_get_checkpoint_keys),
+                            )
+                            .await;
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
                                 .into_iter()
@@ -1117,7 +1216,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
 
         async move {
@@ -1404,6 +1505,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
         let keyspace_id = ctx.get_keyspace_id();
+        let task_id = thread_rng().next_u64();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            ctx.get_resource_group_tag(),
+            ctx.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let res = self.read_pool.spawn_handle(
             async move {
                 if let Some(start_key) = &start_key {
@@ -1555,7 +1663,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             keyspace_id,
-            thread_rng().next_u64(),
+            task_id,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -2453,7 +2561,7 @@ mod tests {
         iter::Iterator,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             mpsc::{Sender, channel},
         },
         time::Duration,
@@ -2461,6 +2569,7 @@ mod tests {
 
     use api_version::ApiV2;
     use collections::HashMap;
+    use cpu_time::ThreadTime;
     use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
@@ -2471,7 +2580,14 @@ mod tests {
         metapb::RegionEpoch,
     };
     use parking_lot::Mutex;
-    use tikv_util::config::ReadableSize;
+    use prometheus::IntGauge;
+    use tikv_util::{
+        config::ReadableSize,
+        yatp_pool::{
+            DefaultTicker, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit,
+            FairQueueAdmissionController, FairQueueAdmissionResult, YatpPoolBuilder,
+        },
+    };
     use tracker::INVALID_TRACKER_TOKEN;
     use txn_types::{Mutation, PessimisticLock, WriteType};
 
@@ -2494,7 +2610,7 @@ mod tests {
             },
             mvcc::LockType,
             txn::{
-                Error as TxnError, ErrorInner as TxnErrorInner, commands,
+                Error as TxnError, ErrorInner as TxnErrorInner, FixtureStore, commands,
                 commands::{AcquirePessimisticLock, Prewrite},
                 tests::must_rollback,
                 txn_status_cache::TxnStatusCache,
@@ -2502,6 +2618,184 @@ mod tests {
             types::{PessimisticLockKeyResult, PessimisticLockResults},
         },
     };
+
+    #[derive(Clone, Default)]
+    struct ReadStatsRecorder {
+        read_stats: Arc<Mutex<Vec<ReadStats>>>,
+    }
+
+    impl FlowStatsReporter for ReadStatsRecorder {
+        fn report_read_stats(&self, read_stats: ReadStats) {
+            self.read_stats.lock().push(read_stats);
+        }
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
+    #[derive(Clone)]
+    struct GetThreadRecorderEngine<E> {
+        engine: E,
+        snap_access: kvengine::SnapAccess,
+        observed_threads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<E: Engine> Engine for GetThreadRecorderEngine<E> {
+        type Snap = GetThreadRecorderSnapshot<E::Snap>;
+        type Local = E::Local;
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            self.engine.kv_engine()
+        }
+
+        fn modify_on_kv_engine(
+            &self,
+            region_modifies: HashMap<u64, Vec<Modify>>,
+        ) -> tikv_kv::Result<()> {
+            self.engine.modify_on_kv_engine(region_modifies)
+        }
+
+        type SnapshotRes = impl Future<Output = tikv_kv::Result<Self::Snap>> + Send;
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            let snapshot = self.engine.async_snapshot(ctx);
+            let snap_access = self.snap_access.clone();
+            let observed_threads = self.observed_threads.clone();
+            async move {
+                Ok(GetThreadRecorderSnapshot {
+                    snapshot: snapshot.await?,
+                    snap_access,
+                    observed_threads,
+                })
+            }
+        }
+
+        type WriteRes = E::WriteRes;
+        fn async_write(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            subscribed: u8,
+            on_applied: Option<OnAppliedCb>,
+            tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            self.engine
+                .async_write(ctx, batch, subscribed, on_applied, tracker)
+        }
+    }
+
+    #[derive(Clone)]
+    struct GetThreadRecorderSnapshot<S> {
+        snapshot: S,
+        snap_access: kvengine::SnapAccess,
+        observed_threads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: Snapshot> GetThreadRecorderSnapshot<S> {
+        fn record_thread(&self) {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            self.observed_threads.lock().push(name);
+        }
+    }
+
+    impl<S: Snapshot> Snapshot for GetThreadRecorderSnapshot<S> {
+        type Iter = S::Iter;
+        type Ext<'a>
+            = S::Ext<'a>
+        where
+            S: 'a;
+
+        fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get(key)
+        }
+
+        fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get_cf(cf, key)
+        }
+
+        fn get_cf_opt(
+            &self,
+            opts: engine_traits::ReadOptions,
+            cf: CfName,
+            key: &Key,
+        ) -> tikv_kv::Result<Option<Value>> {
+            self.record_thread();
+            self.snapshot.get_cf_opt(opts, cf, key)
+        }
+
+        fn iter(
+            &self,
+            cf: CfName,
+            iter_opt: engine_traits::IterOptions,
+        ) -> tikv_kv::Result<Self::Iter> {
+            self.record_thread();
+            self.snapshot.iter(cf, iter_opt)
+        }
+
+        fn ext(&self) -> Self::Ext<'_> {
+            self.snapshot.ext()
+        }
+
+        fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+            // `CloudStore::new` calls this immediately before executing the
+            // point read, so it observes the executor selected by `Storage::get`.
+            self.record_thread();
+            Some(&self.snap_access)
+        }
+    }
+
+    fn assert_get_read_pool_routing(enable_get_in_read_pool: bool, expected_on_read_pool: bool) {
+        let observed_threads = Arc::new(Mutex::new(Vec::new()));
+        let engine = TestEngineBuilder::new()
+            .api_version(ApiVersion::V1)
+            .build()
+            .unwrap();
+        let (kv_engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+        let shard = kv_engine.get_shard(1).unwrap();
+        let engine = GetThreadRecorderEngine {
+            engine,
+            snap_access: kvengine::SnapAccess::new(&shard),
+            observed_threads: observed_threads.clone(),
+        };
+        let mut config = Config::default();
+        config.enable_get_in_read_pool = enable_get_in_read_pool;
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
+                .config(config)
+                .build()
+                .unwrap();
+
+        let result = block_on(storage.get(
+            Context::default(),
+            Key::from_raw(b"missing-key"),
+            100.into(),
+        ))
+        .unwrap();
+        assert!(result.0.is_none());
+
+        let observed_threads = observed_threads.lock();
+        assert!(!observed_threads.is_empty());
+        let ran_on_read_pool = observed_threads
+            .iter()
+            .all(|name| name.starts_with("store-read-normal"));
+        assert_eq!(
+            ran_on_read_pool, expected_on_read_pool,
+            "unexpected point-get execution threads: {observed_threads:?}"
+        );
+    }
+
+    #[test]
+    fn test_get_runs_on_request_thread_by_default() {
+        assert_get_read_pool_routing(false, false);
+    }
+
+    #[test]
+    fn test_get_runs_on_read_pool_when_enabled() {
+        assert_get_read_pool_routing(true, true);
+    }
 
     #[test]
     fn test_prewrite_blocks_read() {
@@ -2525,6 +2819,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: storage.concurrency_manager.clone(),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -2601,6 +2896,44 @@ mod tests {
     }
 
     #[test]
+    fn test_get_api_version_error_collects_query_stats() {
+        metrics::tls_flush(&DummyReporter);
+
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let mut peer = kvproto::metapb::Peer::default();
+        peer.set_id(7);
+        peer.set_store_id(8);
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V2);
+        ctx.set_region_id(42);
+        ctx.set_peer(peer.clone());
+        let key = Key::from_raw(b"key");
+        let encoded_key = key.as_encoded().to_vec();
+
+        let err = block_on(storage.get(ctx, key, 10.into())).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            error_code::storage::API_VERSION_NOT_MATCHED
+        );
+
+        let reporter = ReadStatsRecorder::default();
+        metrics::tls_flush(&reporter);
+        let read_stats = reporter.read_stats.lock();
+        assert_eq!(read_stats.len(), 1);
+        let region_info = &read_stats[0].region_infos[&42];
+        assert_eq!(region_info.query_stats.get_read_query_num(), 1);
+        assert_eq!(region_info.peer, peer);
+        assert_eq!(
+            region_info.key_ranges,
+            vec![build_key_range(&encoded_key, &encoded_key, false)]
+        );
+        assert_eq!(region_info.flow.read_keys, 0);
+        assert_eq!(region_info.flow.read_bytes, 0);
+    }
+
+    #[test]
     fn test_cf_error() {
         // New engine lacks normal column families.
         let engine = TestEngineBuilder::new()
@@ -2674,6 +3007,7 @@ mod tests {
         );
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![create_get_request(b"c", 1), create_get_request(b"d", 1)],
             vec![1, 2],
             vec![INVALID_TRACKER_TOKEN; 2],
@@ -3267,6 +3601,207 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct BatchGetFairCpuTestState {
+        pending: AtomicBool,
+        yielded: AtomicBool,
+        pending_prechecks: AtomicUsize,
+        admissions: AtomicUsize,
+    }
+
+    struct BatchGetFairCpuTestPermit {
+        state: Arc<BatchGetFairCpuTestState>,
+    }
+
+    impl FairCpuPermit for BatchGetFairCpuTestPermit {
+        fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+            if cpu_delta_us == 0 || self.state.yielded.swap(true, Ordering::SeqCst) {
+                return FairCpuBudgetAction::Continue;
+            }
+            self.state.pending.store(true, Ordering::SeqCst);
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    struct BatchGetFairCpuTestController {
+        state: Arc<BatchGetFairCpuTestState>,
+    }
+
+    impl FairQueueAdmissionController for BatchGetFairCpuTestController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            if self.state.pending.load(Ordering::SeqCst) {
+                self.state.pending_prechecks.fetch_add(1, Ordering::SeqCst);
+                return FairQueueAdmissionResult::Pending {
+                    retry_at: std::time::Instant::now() + Duration::from_millis(1),
+                };
+            }
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            self.state.admissions.fetch_add(1, Ordering::SeqCst);
+            FairAdmitOutcome::Admitted(Box::new(BatchGetFairCpuTestPermit {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    fn wait_for_batch_get_fair_cpu_state(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for batch-get fair CPU state"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
+        const CHECKPOINT_KEYS: usize = 2;
+
+        let snap_store = FixtureStore::new(
+            vec![
+                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
+                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
+            .map(|index| match index % 3 {
+                0 => Key::from_raw(b"b"),
+                1 => Key::from_raw(b"missing"),
+                _ => Key::from_raw(b"a"),
+            })
+            .collect();
+        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
+            let mut statistics = Vec::new();
+            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
+                &snap_store,
+                &keys,
+                &mut statistics,
+                checkpoint_keys,
+            ))
+            .unwrap();
+
+            assert_eq!(results.len(), keys.len());
+            assert_eq!(statistics.len(), keys.len());
+            for (index, result) in results.iter().enumerate() {
+                let expected = match index % 3 {
+                    0 => Some(b"bb".as_slice()),
+                    1 => None,
+                    _ => Some(b"aa".as_slice()),
+                };
+                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
+        const KEYSPACE_ID: u32 = 42;
+        const TASK_ID: u64 = 1;
+        const CHECKPOINT_KEYS: usize = 2;
+        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
+
+        let state = Arc::new(BatchGetFairCpuTestState::default());
+        let controller = Arc::new(BatchGetFairCpuTestController {
+            state: state.clone(),
+        });
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("batch-get-fair-cpu-test")
+            .thread_count(1, 1, 1);
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "batch_get_fair_cpu_test_running_tasks",
+                "BatchGet fair CPU test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "batch_get_fair_cpu_test_running_threads",
+                "BatchGet fair CPU test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let snap_store = FixtureStore::new(
+            vec![(Key::from_raw(b"a"), Ok(b"aa".to_vec()))]
+                .into_iter()
+                .collect(),
+        );
+        let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
+        let (result_tx, result_rx) = channel();
+
+        // Start a batch with one key left after the first checkpoint.
+        let spawned = read_pool.spawn_handle_with_options(
+            async move {
+                // Keep the checkpoint delta above the thread CPU timer resolution.
+                {
+                    let timer = ThreadTime::now();
+                    while timer.elapsed() < Duration::from_micros(20) {
+                        std::hint::black_box(());
+                    }
+                }
+                let mut statistics = Vec::new();
+                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
+                    &snap_store,
+                    &keys,
+                    &mut statistics,
+                    CHECKPOINT_KEYS,
+                )
+                .await;
+                result_tx.send((results, statistics)).unwrap();
+            },
+            CommandPri::Normal,
+            KEYSPACE_ID,
+            TASK_ID,
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
+        );
+
+        // Debt must return the task to the fair queue before the remaining key
+        // can run. Releasing the controller then requires a second admission.
+        wait_for_batch_get_fair_cpu_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        assert!(state.yielded.load(Ordering::SeqCst));
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        state.pending.store(false, Ordering::SeqCst);
+        block_on(spawned).unwrap();
+        let (results, statistics) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let results = results.unwrap();
+
+        assert_eq!(results.len(), KEY_COUNT);
+        assert_eq!(statistics.len(), KEY_COUNT);
+        assert!(
+            results
+                .iter()
+                .all(|result| { result.as_ref().unwrap().as_deref() == Some(b"aa".as_slice()) })
+        );
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn test_batch_get() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
@@ -3345,6 +3880,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "batch_get_command requests must belong to one keyspace")]
+    fn test_batch_get_command_rejects_mismatched_keyspace() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let consumer = GetConsumer::new();
+
+        drop(storage.batch_get_command(
+            1,
+            vec![create_get_request(b"key", 1)],
+            vec![1],
+            vec![INVALID_TRACKER_TOKEN],
+            consumer,
+            Instant::now(),
+        ));
+    }
+
+    #[test]
     fn test_batch_get_command() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -3367,6 +3920,7 @@ mod tests {
         rx.recv().unwrap();
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![create_get_request(b"c", 2), create_get_request(b"d", 2)],
             vec![1, 2],
             vec![INVALID_TRACKER_TOKEN; 2],
@@ -3405,6 +3959,7 @@ mod tests {
         rx.recv().unwrap();
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            0,
             vec![
                 create_get_request(b"c", 5),
                 create_get_request(b"x", 5),
@@ -6519,6 +7074,7 @@ mod tests {
         let batch_get_command = |req2| {
             let consumer = GetConsumer::new();
             block_on(storage.batch_get_command(
+                req1.get_context().get_keyspace_id(),
                 vec![req1.clone(), req2],
                 vec![1, 2],
                 vec![INVALID_TRACKER_TOKEN; 2],
@@ -6596,6 +7152,7 @@ mod tests {
         req.set_version(110);
         let consumer = GetConsumer::new();
         block_on(storage.batch_get_command(
+            ctx.get_keyspace_id(),
             vec![req],
             vec![1],
             vec![INVALID_TRACKER_TOKEN],

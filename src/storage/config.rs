@@ -23,6 +23,7 @@ use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
+const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 128;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
@@ -53,6 +54,85 @@ const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
 const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
+#[cfg(any(test, feature = "testexport"))]
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "both";
+#[cfg(not(any(test, feature = "testexport")))]
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraCfScanMode {
+    Legacy = 0,
+    Pruned = 1,
+    Both = 2,
+}
+
+impl Default for ExtraCfScanMode {
+    fn default() -> Self {
+        if cfg!(any(test, feature = "testexport")) {
+            Self::Both
+        } else {
+            Self::Pruned
+        }
+    }
+}
+
+impl ExtraCfScanMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Pruned => "pruned",
+            Self::Both => "both",
+        }
+    }
+
+    fn both_allowed_by_build() -> bool {
+        cfg!(any(test, feature = "testexport"))
+    }
+}
+
+impl TryFrom<&str> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "pruned" => Ok(Self::Pruned),
+            "both" if Self::both_allowed_by_build() => Ok(Self::Both),
+            "both" => Err(
+                "storage.extra-cf-scan-mode=both is only allowed in test/testexport builds".into(),
+            ),
+            _ => {
+                let allowed = if Self::both_allowed_by_build() {
+                    "\"legacy\", \"pruned\", or \"both\""
+                } else {
+                    "\"legacy\" or \"pruned\""
+                };
+                Err(
+                    format!("storage.extra-cf-scan-mode must be one of {allowed}, got {value}")
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+impl TryFrom<String> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+
+fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
+    // For example, a 16-core TiDB X machine reserves one core for sidecars,
+    // leaving a 15-core quota for TiKV.
+    const RESERVED_CPU_CORES: f64 = 1.0;
+
+    // TiDB X reserves one machine core for sidecars. Add it back before applying
+    // the original floor-based worker calculation.
+    (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).clamp(1, 8)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -65,6 +145,9 @@ pub struct Config {
     pub gc_ratio_threshold: f64,
     #[online_config(skip)]
     pub max_key_size: usize,
+    /// Maximum BatchGet keys processed between fair CPU checkpoints. Zero
+    /// disables checkpoints.
+    pub batch_get_fairness_checkpoint_keys: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -78,6 +161,12 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Runs transactional point-get value reads on the storage read pool.
+    ///
+    /// Snapshot acquisition remains on the request executor. Enabling this
+    /// option isolates the potentially blocking value read from gRPC threads.
+    #[online_config(skip)]
+    pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -100,6 +189,7 @@ pub struct Config {
     pub api_version: u8,
     #[online_config(skip)]
     pub enable_ttl: bool,
+    pub extra_cf_scan_mode: String,
     #[online_config(skip)]
     pub background_error_recovery_window: ReadableDuration,
     // Deprecated for nextgen.
@@ -127,13 +217,15 @@ impl Default for Config {
             data_dir: DEFAULT_DATA_DIR.to_owned(),
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
+            batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
-            scheduler_worker_pool_size: (cpu_num / 2.).clamp(1., 8.) as usize,
+            scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
             scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -143,6 +235,7 @@ impl Default for Config {
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
+            extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
@@ -155,6 +248,28 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        let limit = std::cmp::max(SCHED_MIN_WORKER_POOL_SIZE, cpu_cores_quota as usize);
+        if self.scheduler_worker_pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-worker-pool-size",
+                "configured" => self.scheduler_worker_pool_size,
+                "limit" => limit,
+            );
+            self.scheduler_worker_pool_size = limit;
+        }
+        if self.scheduler_background_worker_pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-background-worker-pool-size",
+                "configured" => self.scheduler_background_worker_pool_size,
+                "limit" => limit,
+            );
+            self.scheduler_background_worker_pool_size = limit;
+        }
+    }
+
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         if self.data_dir != DEFAULT_DATA_DIR {
             self.data_dir = config::canonicalize_path(&self.data_dir)?
@@ -170,6 +285,7 @@ impl Config {
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
@@ -235,6 +351,12 @@ impl Config {
                 self.enable_ttl = true;
             }
         }
+    }
+
+    #[inline]
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
+            .expect("storage.extra_cf_scan_mode should be validated before use")
     }
 }
 
@@ -579,17 +701,64 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
+        assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();
 
-        let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let max_pool_size = std::cmp::max(4, cpu_cores_quota as usize);
         cfg.scheduler_worker_pool_size = max_pool_size;
         cfg.validate().unwrap();
 
         cfg.scheduler_worker_pool_size = 0;
         cfg.validate().unwrap_err();
 
-        cfg.scheduler_worker_pool_size = max_pool_size + 1;
+        let mut cfg = Config {
+            scheduler_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
         cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_worker_pool_size, max_pool_size);
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: 0,
+            ..Default::default()
+        };
+        cfg.validate().unwrap_err();
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
+        cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_background_worker_pool_size, max_pool_size);
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "legacy".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "pruned".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "both".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.extra_cf_scan_mode = "invalid".to_owned();
+        cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_scheduler_pool_size() {
+        assert_eq!(default_scheduler_worker_pool_size(7.0), 4);
+        assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
+        assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
+        assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
     }
 
     #[test]

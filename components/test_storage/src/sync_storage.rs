@@ -118,6 +118,7 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
         keys: &[&[u8]],
         start_ts: u64,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        let keyspace_id = ctx.get_keyspace_id();
         let mut ids = vec![];
         let requests: Vec<GetRequest> = keys
             .iter()
@@ -133,10 +134,14 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             .collect();
         let trackers = keys.iter().map(|_| INVALID_TRACKER_TOKEN).collect();
         let p = GetConsumer::new();
-        block_on(
-            self.store
-                .batch_get_command(requests, ids, trackers, p.clone(), Instant::now()),
-        )?;
+        block_on(self.store.batch_get_command(
+            keyspace_id,
+            requests,
+            ids,
+            trackers,
+            p.clone(),
+            Instant::now(),
+        ))?;
         let mut values = vec![];
         for value in p.take_data().into_iter() {
             values.push(value?);

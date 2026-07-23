@@ -1,0 +1,1 @@
+SET GLOBAL tidb_cloud_storage_uri = 's3://tidbcloud-local-global-sort/global-sort?access-key=minioadmin&secret-access-key=minioadmin&endpoint=http%3A%2F%2Fminio%3A9000&force-path-style=true&region=us-west-2';
