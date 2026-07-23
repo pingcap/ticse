@@ -318,21 +318,7 @@ fn regenerate_encryption_meta(
     new_file_id: u64,
 ) -> Result<pb::EncryptionMeta> {
     let mut meta = source_meta.clone();
-    if !meta.has_current() || !meta.has_master_key() {
-        return Err(Error::Other(box_err!(
-            "exported ENCRYPTION_META_KEY is missing current epoch or master key"
-        )));
-    }
     let current = meta.get_current();
-    if current.get_file_id() == 0
-        || !meta
-            .get_data_keys()
-            .contains_key(&current.get_data_key_id())
-    {
-        return Err(Error::Other(box_err!(
-            "exported ENCRYPTION_META_KEY has an invalid current epoch"
-        )));
-    }
     if new_file_id <= current.get_file_id() {
         return Err(Error::Other(box_err!(
             "target PD allocated encryption meta file_id {} which is not newer than source file_id {}",
