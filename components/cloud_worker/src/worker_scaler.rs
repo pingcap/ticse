@@ -330,19 +330,30 @@ impl WorkerPod {
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
         self.name = pod.name_any();
-        if let Some(status) = &pod.status {
-            if let Some(conditions) = &status.conditions {
-                if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
-                    if ready_condition.status == "True" {
-                        if let Some(t) = &ready_condition.last_transition_time {
-                            self.started_at = t.0.timestamp();
-                            self.updated_at = t.0.timestamp();
-                            self.svc_name = new_worker_svc_name(task_id);
-                        }
-                    }
-                }
-            }
+        if !is_worker_pod_ready(pod) {
+            return;
         }
+        let ready_at = pod
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.as_ref())
+            .and_then(|conditions| {
+                conditions
+                    .iter()
+                    .find(|condition| condition.type_ == "Ready" && condition.status == "True")
+            })
+            .and_then(|condition| condition.last_transition_time.as_ref())
+            .or_else(|| {
+                pod.status
+                    .as_ref()
+                    .and_then(|status| status.start_time.as_ref())
+            })
+            .or(pod.metadata.creation_timestamp.as_ref())
+            .map(|time| time.0.timestamp())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.started_at = ready_at;
+        self.updated_at = ready_at;
+        self.svc_name = new_worker_svc_name(task_id);
     }
 
     fn next_operation_token(&mut self) -> WorkerOperationToken {
@@ -1226,6 +1237,31 @@ impl WorkerScaler {
                 }
             }
         }
+        let sts_uid = match self.worker_sts_uid(task_id).await {
+            Ok(Some(uid)) => uid,
+            Ok(None) => {
+                let err_msg = format!("worker sts {} is missing or being deleted", sts_name);
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    &worker_pod,
+                    creation_token,
+                    WorkerCreationCleanupMode::RetainResources,
+                )
+                .await;
+                return Err(Error::CheckError(err_msg));
+            }
+            Err(err) => {
+                let err_msg = format!("get worker sts {} identity failed: {}", sts_name, err);
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    &worker_pod,
+                    creation_token,
+                    WorkerCreationCleanupMode::RetainResources,
+                )
+                .await;
+                return Err(Error::K8sError(err_msg));
+            }
+        };
 
         match self
             .create_svc(
@@ -1267,7 +1303,11 @@ impl WorkerScaler {
         info!("created sts {:?} with svc {:?}", sts_name, svc_name);
 
         match self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
+            .wait_worker_pod_ready(
+                task_id,
+                &sts_uid,
+                Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+            )
             .await
         {
             Ok(pod) => {
@@ -1287,11 +1327,15 @@ impl WorkerScaler {
                         task_id
                     )));
                 }
-                if worker_pod.started_at == 0 {
+                if worker_pod.svc_name.is_empty() {
                     worker_pod.init(task_id, &pod);
                 }
-                if !worker_pod.svc_name.is_empty() {
-                    worker_pod.mark_creation_finished(creation_token);
+                worker_pod.mark_creation_finished(creation_token);
+                if worker_pod.svc_name.is_empty() {
+                    return Err(Error::CheckError(format!(
+                        "worker {} ready state is incomplete",
+                        task_id
+                    )));
                 }
                 Ok(())
             }
@@ -1321,6 +1365,9 @@ impl WorkerScaler {
         let cleanup_requested = {
             let mut worker_pod = worker_pod.write().await;
             if worker_pod.cleanup {
+                if cleanup_mode != WorkerCreationCleanupMode::RemovePlaceholder {
+                    worker_pod.defer_stale_cleanup();
+                }
                 worker_pod.mark_creation_finished(creation_token);
                 true
             } else {
@@ -1398,6 +1445,22 @@ impl WorkerScaler {
             }
         }
 
+        let pod_name = new_worker_pod_name(task_id);
+        match self.pod_api.get(&pod_name).await {
+            Ok(_) => {
+                return Err(WorkerCreationPreflightError::stale_resources(format!(
+                    "worker pod {} still exists while sts is missing",
+                    pod_name
+                )));
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => {}
+            Err(err) => {
+                return Err(WorkerCreationPreflightError::uncertain(Error::K8sError(
+                    format!("check existing pod {} failed: {}", pod_name, err),
+                )));
+            }
+        }
+
         let svc_name = new_worker_svc_name(task_id);
         match self.svc_api.get(&svc_name).await {
             Ok(_) => {
@@ -1427,6 +1490,16 @@ impl WorkerScaler {
             )));
         }
         Ok(())
+    }
+
+    async fn worker_sts_uid(&self, task_id: &str) -> kube::Result<Option<String>> {
+        let sts_name = new_worker_sts_name(task_id);
+        match self.sts_api.get(&sts_name).await {
+            Ok(sts) if sts.metadata.deletion_timestamp.is_none() => Ok(sts.metadata.uid),
+            Ok(_) => Ok(None),
+            Err(kube::Error::Api(err)) if err.code == 404 => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn maybe_clean_up_stale_worker_resources(
@@ -1874,6 +1947,7 @@ impl WorkerScaler {
     async fn wait_worker_pod_ready(
         &self,
         task_id: &str,
+        sts_uid: &str,
         timeout: Duration,
     ) -> std::result::Result<Pod, WaitWorkerPodReadyError> {
         let start = Instant::now();
@@ -1894,7 +1968,7 @@ impl WorkerScaler {
                 }
                 Err(err) => return Err(WaitWorkerPodReadyError::K8s(err)),
             };
-            if is_worker_pod_ready(&pod) {
+            if is_worker_pod_ready(&pod) && is_worker_pod_owned_by_sts(&pod, sts_uid) {
                 return Ok(pod);
             }
         }
@@ -1972,10 +2046,18 @@ impl WorkerScaler {
                 )
             }
         } else {
-            matches!(
-                lookup_worker_resource(&self.sts_api, "sts", &new_worker_sts_name(task_id)).await,
-                WorkerResourceLookup::Missing
-            )
+            match lookup_worker_resource(&self.sts_api, "sts", &new_worker_sts_name(task_id)).await
+            {
+                WorkerResourceLookup::Present => {
+                    warn!(
+                        "{} preserve sts that appeared after cleanup captured it as missing",
+                        task_id
+                    );
+                    return WorkerResourceCleanupResult::Complete;
+                }
+                WorkerResourceLookup::Missing => true,
+                WorkerResourceLookup::Uncertain => false,
+            }
         };
         if !sts_absent {
             return WorkerResourceCleanupResult::Retry;
@@ -2197,11 +2279,33 @@ impl WorkerScaler {
             .status
             .as_ref()
             .and_then(|status| status.phase.as_deref())
-            == Some("Running");
+            == Some("Running")
+            && pod.metadata.deletion_timestamp.is_none();
         if !is_running {
             warn!("{} is not running", pod_name);
             self.maybe_retry_failed_worker_creation_cleanup(task_id, &locked_worker_pod)
                 .await;
+            return;
+        }
+        let sts_uid = match self.worker_sts_uid(task_id).await {
+            Ok(Some(uid)) => uid,
+            Ok(None) => {
+                warn!(
+                    "{} current sts is missing or being deleted, skip pod reconciliation",
+                    task_id
+                );
+                return;
+            }
+            Err(err) => {
+                warn!("{} get current sts identity err {:?}", task_id, err);
+                return;
+            }
+        };
+        if !is_worker_pod_owned_by_sts(&pod, &sts_uid) {
+            warn!(
+                "{} pod {} is not owned by current sts uid {}",
+                task_id, pod_name, sts_uid
+            );
             return;
         }
 
@@ -2210,9 +2314,6 @@ impl WorkerScaler {
         match self.svc_api.get(&svc_name).await {
             Ok(_) => {}
             Err(kube::Error::Api(err)) if err.code == 404 => {
-                if !self.worker_sts_allows_service_recovery(task_id).await {
-                    return;
-                }
                 let recovery_token = {
                     let mut worker_pod = locked_worker_pod.write().await;
                     if worker_pod.cleanup || worker_pod.is_creating() || worker_pod.is_cleaning() {
@@ -2307,21 +2408,6 @@ impl WorkerScaler {
         );
     }
 
-    async fn worker_sts_allows_service_recovery(&self, task_id: &str) -> bool {
-        let sts_name = new_worker_sts_name(task_id);
-        match self.sts_api.get(&sts_name).await {
-            Ok(sts) => sts.metadata.deletion_timestamp.is_none(),
-            Err(kube::Error::Api(err)) if err.code == 404 => false,
-            Err(err) => {
-                warn!(
-                    "check sts {} before recovering worker service err {:?}",
-                    sts_name, err
-                );
-                false
-            }
-        }
-    }
-
     async fn maybe_retry_failed_worker_creation_cleanup(
         &self,
         task_id: &str,
@@ -2376,6 +2462,11 @@ impl WorkerScaler {
         let (existing_targets, cleanup_token) = {
             let mut worker_pod = worker_pod.write().await;
             worker_pod.cleanup = true;
+            if worker_pod.started_at == 0
+                && !worker_pod.allows_stale_cleanup(chrono::Utc::now().timestamp())
+            {
+                return;
+            }
             let Some(cleanup_token) = worker_pod.try_mark_cleanup_started() else {
                 return;
             };
@@ -2565,8 +2656,8 @@ impl WorkerScaler {
     }
 
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
-        if let Some(addr) = self.get_dedicated_worker_addr_by_task_id(task_id).await {
-            return Some(addr);
+        if self.pods_map.contains_key(task_id) {
+            return self.get_dedicated_worker_addr_by_task_id(task_id).await;
         }
         if self.config.shared_pool_enabled {
             return self.get_shared_worker_addr_by_task_id(task_id).await;
@@ -2975,13 +3066,28 @@ fn is_resource_older_than(
 }
 
 fn is_worker_pod_ready(pod: &Pod) -> bool {
-    pod.status
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.as_ref())
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+            })
+}
+
+fn is_worker_pod_owned_by_sts(pod: &Pod, sts_uid: &str) -> bool {
+    pod.metadata
+        .owner_references
         .as_ref()
-        .and_then(|status| status.conditions.as_ref())
-        .is_some_and(|conditions| {
-            conditions
-                .iter()
-                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        .is_some_and(|owner_references| {
+            owner_references.iter().any(|owner_reference| {
+                owner_reference.controller == Some(true)
+                    && owner_reference.kind == "StatefulSet"
+                    && owner_reference.uid == sts_uid
+            })
         })
 }
 
@@ -3482,14 +3588,30 @@ mod tests {
     }
 
     fn running_pod_json_with_name(pod_name: &str) -> Value {
+        running_pod_json_with_name_and_sts_uid(pod_name, "sts-uid")
+    }
+
+    fn running_pod_json_with_name_and_sts_uid(pod_name: &str, sts_uid: &str) -> Value {
+        let sts_name = pod_name.strip_suffix("-0").unwrap_or(pod_name);
         json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
                 "name": pod_name,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "controller": true,
+                    "kind": "StatefulSet",
+                    "name": sts_name,
+                    "uid": sts_uid,
+                }],
             },
             "status": {
                 "phase": "Running",
+                "conditions": [{
+                    "status": "True",
+                    "type": "Ready",
+                }],
             },
         })
     }
@@ -3669,6 +3791,21 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.cleanup);
+    }
+
+    #[test]
+    fn test_worker_pod_init_ready_without_transition_time() {
+        let task_id = "1-task-ready-without-time-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let pod: Pod = serde_json::from_value(running_pod_json_with_name(&pod_name)).unwrap();
+        let before_init = chrono::Utc::now().timestamp();
+        let mut worker_pod = WorkerPod::new(pod_name);
+
+        worker_pod.init(task_id, &pod);
+
+        assert!(worker_pod.started_at >= before_init);
+        assert_eq!(worker_pod.updated_at, worker_pod.started_at);
+        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
     }
 
     #[test]
@@ -3900,6 +4037,9 @@ mod tests {
 
         pod.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = "True".to_string();
         assert!(is_worker_pod_ready(&pod));
+
+        pod.metadata.deletion_timestamp = Some(Time(chrono::Utc::now()));
+        assert!(!is_worker_pod_ready(&pod));
     }
 
     #[tokio::test]
@@ -4049,6 +4189,37 @@ mod tests {
         worker_scaler.maybe_clean_up(task_id).await;
 
         assert!(worker_pod.read().await.is_creating_with(creation_token));
+    }
+
+    #[tokio::test]
+    async fn test_background_reconciliation_rejects_pod_from_old_sts_generation() {
+        let task_id = "1-task-0-5";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => json_response(
+                    StatusCode::OK,
+                    running_pod_json_with_name_and_sts_uid(&pod_name, "old-sts-uid"),
+                ),
+                Method::GET if request.uri.contains("/statefulsets/") => json_response(
+                    StatusCode::OK,
+                    stale_sts_json(task_id, "current-sts-uid", "sts-rv"),
+                ),
+                _ => panic!("unexpected request: {:?}", request),
+            });
+        worker_scaler.pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::new(new_worker_pod_name(task_id)))),
+        );
+
+        worker_scaler.maybe_clean_up(task_id).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| {
+            !request.uri.contains("/services/") && request.method != Method::POST
+        }));
     }
 
     #[tokio::test]
@@ -4356,6 +4527,48 @@ mod tests {
                 && (request.uri.contains("/services/")
                     || request.uri.contains("/persistentvolumeclaims/"))
         }));
+    }
+
+    #[tokio::test]
+    async fn test_normal_cleanup_preserves_sts_appearing_after_missing_capture() {
+        let task_id = "1-task-2-4-missing";
+        let sts_get_count = Arc::new(AtomicUsize::new(0));
+        let responder_sts_get_count = sts_get_count.clone();
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(move |request| match request.method {
+                Method::GET if request.uri.contains("/statefulsets/") => {
+                    if responder_sts_get_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        error_status_response(StatusCode::NOT_FOUND)
+                    } else {
+                        json_response(
+                            StatusCode::OK,
+                            stale_sts_json(task_id, "replacement-sts-uid", "replacement-sts-rv"),
+                        )
+                    }
+                }
+                Method::GET if request.uri.contains("/services/") => {
+                    error_status_response(StatusCode::NOT_FOUND)
+                }
+                Method::GET if request.uri.contains("/persistentvolumeclaims") => {
+                    json_response(StatusCode::OK, pvc_list_json(vec![]))
+                }
+                _ => panic!("unexpected request: {:?}", request),
+            });
+        let worker_pod = Arc::new(RwLock::new(WorkerPod::new(new_worker_pod_name(task_id))));
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), worker_pod);
+
+        worker_scaler.clean_up_task(task_id).await;
+
+        assert!(!worker_scaler.pods_map.contains_key(task_id));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.method != Method::DELETE)
+        );
     }
 
     #[tokio::test]
@@ -4746,6 +4959,9 @@ mod tests {
                 Method::GET if request.uri.contains("/statefulsets/") => {
                     error_status_response(StatusCode::NOT_FOUND)
                 }
+                Method::GET if request.uri.contains("/pods/") => {
+                    error_status_response(StatusCode::NOT_FOUND)
+                }
                 Method::GET if request.uri.contains("/services/") => json_response(
                     StatusCode::OK,
                     service_json(task_id, "svc-uid", "svc-rv", chrono::Duration::seconds(601)),
@@ -4769,10 +4985,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sts_creation_waits_for_old_pod_cleanup() {
+        let task_id = "1-task-3-4-pod";
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(move |request| match request.method {
+                Method::GET if request.uri.contains("/statefulsets/") => {
+                    error_status_response(StatusCode::NOT_FOUND)
+                }
+                Method::GET if request.uri.contains("/pods/") => {
+                    json_response(StatusCode::OK, running_pod_json(task_id))
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+
+        assert!(
+            worker_scaler
+                .ensure_worker_resources_allow_sts_creation(task_id)
+                .await
+                .is_err()
+        );
+        assert!(requests.lock().unwrap().iter().all(|request| {
+            !request.uri.contains("/services/") && !request.uri.contains("/persistentvolumeclaims")
+        }));
+    }
+
+    #[tokio::test]
     async fn test_sts_creation_waits_for_orphan_pvc_cleanup() {
         let task_id = "1-task-3-5";
         let (worker_scaler, _) = new_mock_worker_scaler(move |request| match request.method {
             Method::GET if request.uri.contains("/statefulsets/") => {
+                error_status_response(StatusCode::NOT_FOUND)
+            }
+            Method::GET if request.uri.contains("/pods/") => {
                 error_status_response(StatusCode::NOT_FOUND)
             }
             Method::GET if request.uri.contains("/services/") => {
@@ -4826,6 +5070,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ambiguous_creation_cleanup_waits_for_stale_grace() {
+        let task_id = "1-task-4-0-cleanup";
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(|request| panic!("unexpected request: {:?}", request));
+        let mut worker_pod = WorkerPod::new(new_worker_pod_name(task_id));
+        let creation_token = worker_pod.mark_creation_started();
+        worker_pod.cleanup = true;
+        let worker_pod = Arc::new(RwLock::new(worker_pod));
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), worker_pod.clone());
+
+        worker_scaler
+            .clean_up_failed_worker_creation(
+                task_id,
+                &worker_pod,
+                creation_token,
+                WorkerCreationCleanupMode::RetainResources,
+            )
+            .await;
+
+        assert!(worker_scaler.is_current_worker(task_id, &worker_pod));
+        let worker_pod = worker_pod.read().await;
+        assert!(worker_pod.cleanup);
+        assert!(!worker_pod.is_creating());
+        assert!(worker_pod.stale_cleanup_after > chrono::Utc::now().timestamp());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_worker_being_cleaned_up_is_not_reused() {
         let task_id = "1-task-4-1";
         let (worker_scaler, _) =
@@ -4864,6 +5138,17 @@ mod tests {
         worker_scaler.pods_map.insert(
             task_id.to_string(),
             Arc::new(RwLock::new(WorkerPod::new(new_worker_pod_name(task_id)))),
+        );
+        let shared_pod_name = "ldw-shared-0";
+        worker_scaler
+            .shared_task_map
+            .insert(task_id.to_string(), shared_pod_name.to_string());
+        worker_scaler.shared_pods.insert(
+            shared_pod_name.to_string(),
+            Arc::new(RwLock::new(SharedWorkerPod {
+                is_running: true,
+                ..Default::default()
+            })),
         );
 
         worker_scaler

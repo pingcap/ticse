@@ -82,7 +82,9 @@ The worker-scaler periodically checks the per-task `load-data-worker` pods, if t
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
 
 If task-specific worker creation returns an ambiguous Kubernetes error, the scaler checks whether the named resource exists and retains
-local assignment state for retry. A replacement StatefulSet is not created while an old Service or PVC still exists. Stale cleanup only
+local assignment state for retry. Cleanup requested during an ambiguous create waits for the same stale-resource grace period so late
+Kubernetes commits can become visible. A replacement StatefulSet is not created while an old Pod, Service, or PVC still exists. A worker
+Pod is accepted only when it is not terminating and its controller owner UID matches the current StatefulSet. Stale cleanup only
 runs while the pod is not Running and all existing task resources are old enough; deletes use captured Kubernetes UID and
 resource-version preconditions and recheck StatefulSet absence before deleting dependent resources. Orphan PVC cleanup also requires
 the PVC to be old, claims the task against concurrent creation, and confirms that both the task StatefulSet and matching Pod are absent.

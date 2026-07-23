@@ -626,8 +626,11 @@ The scaler tracks each task in memory using `WorkerPod`:
   each task. Every claim has a token, and only the matching operation can release
   it. A retained placeholder is idle until one operation claims it.
 - `stale_cleanup_after` keeps an ambiguous create placeholder long enough for a
-  late Kubernetes commit to become observable before background cleanup.
-- `started_at` is set when the pod becomes Ready.
+  late Kubernetes commit to become observable before background or explicitly
+  requested cleanup.
+- `started_at` is set when the pod becomes Ready. If Kubernetes omits the Ready
+  transition time, initialization falls back to pod start/creation time and then
+  local time.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
@@ -671,10 +674,13 @@ Reasoning:
   resources so a later request or background loop can recover the worker.
   A missing resource after a transport, timeout, rate-limit, or server error
   does not immediately remove the placeholder.
-- When a StatefulSet is absent, creation waits for any old Service and PVCs to
-  disappear. Since normal cleanup deletes the Service last, this prevents
+- When a StatefulSet is absent, creation waits for any old Pod, Service, and PVCs
+  to disappear. Since normal cleanup deletes the Service last, this prevents
   another scaler from creating a replacement StatefulSet that reuses PVCs still
   owned by the cleanup generation.
+- A pod is usable only when it is not being deleted and its controller owner UID
+  matches the current StatefulSet UID. This prevents a terminating pod from an
+  older generation from satisfying creation or background reconciliation.
 - Stale cleanup runs only when the worker pod is not Running and every existing
   StatefulSet/Service is older than the stale threshold. A fresh or Ready
   resource blocks cleanup of the whole pair.
@@ -691,7 +697,7 @@ Reasoning:
 - A missing Service is repaired for any tracked Running worker that is not being
   created or cleaned up.
 - A tracked dedicated placeholder must be reconciled as dedicated and cannot
-  fall back to the shared pool.
+  fall back to the shared pool, even if a stale shared-task mapping also exists.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
