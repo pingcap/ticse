@@ -120,7 +120,8 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
         let fm = make_file_meta(file_type);
-        let ia_file = IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone()).unwrap();
+        let ia_file =
+            IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone(), true).unwrap();
 
         let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
         assert_eq!(seg, user_data);
@@ -324,7 +325,7 @@ fn test_abnormal_local_file() {
             .unwrap();
             let table_meta_file = InMemFile::new(file_id, table_meta_data);
             let ia_file =
-                IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone()).unwrap();
+                IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone(), true).unwrap();
             let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
             assert_eq!(seg, user_data);
         }
@@ -822,7 +823,8 @@ fn test_mmap_range(#[case] ia_capacity: IaCapacity) {
 
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
         let fm = make_file_meta(file_type);
-        let ia_file = IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone()).unwrap();
+        let ia_file =
+            IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone(), true).unwrap();
 
         info!("Test setup complete"; "user_data_len" => user_data.len());
 
@@ -993,7 +995,8 @@ fn test_mmap_source_validity() {
 
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
         let fm = make_file_meta(file_type);
-        let ia_file = IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone()).unwrap();
+        let ia_file =
+            IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone(), true).unwrap();
 
         info!("Testing IaMmapSource validity transitions");
 

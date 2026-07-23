@@ -4,7 +4,10 @@
 
 use std::{
     convert::TryInto,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use concurrency_manager::ConcurrencyManager;
@@ -14,13 +17,18 @@ use strum::IntoEnumIterator;
 use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::storage::{TxnScheduler, config::BlockCacheConfig, lock_manager::LockManager};
+use crate::storage::{
+    TxnScheduler,
+    config::{BlockCacheConfig, ExtraCfScanMode},
+    lock_manager::LockManager,
+};
 
 pub struct StorageConfigManager<E: Engine, L: LockManager> {
     engine: Mutex<E>,
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
     scheduler: Mutex<TxnScheduler<E, L>>,
+    batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
     // whether scheduler worker pool shares unified read pool.
     use_separated_scheduler_pool: bool,
 }
@@ -31,6 +39,7 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
+        batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
         use_separated_scheduler_pool: bool,
     ) -> Self {
         StorageConfigManager {
@@ -38,6 +47,7 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
             concurrency_manager,
             io_rate_limiter,
             scheduler: Mutex::new(scheduler),
+            batch_get_fairness_checkpoint_keys,
             use_separated_scheduler_pool,
         }
     }
@@ -105,6 +115,11 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 .unwrap()
                 .set_async_resolve_lock_batch_interval(interval.0);
         }
+        if let Some(v) = change.remove("batch_get_fairness_checkpoint_keys") {
+            let checkpoint_keys: usize = v.into();
+            self.batch_get_fairness_checkpoint_keys
+                .store(checkpoint_keys, Ordering::Relaxed);
+        }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {
                 let str_v: String = v.into();
@@ -117,6 +132,10 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 self.concurrency_manager.set_max_ts_drift_allowance(dur_v.0);
             }
         }
+        if let Some(v) = change.remove("extra_cf_scan_mode") {
+            let mode: ExtraCfScanMode = String::from(v).try_into()?;
+            self.scheduler.lock().unwrap().set_extra_cf_scan_mode(mode);
+        }
 
         Ok(())
     }
@@ -127,11 +146,67 @@ mod tests {
     use super::*;
     use crate::{
         config::{ConfigController, Module, TikvConfig},
-        storage::{TestEngineBuilder, TestStorageBuilderApiV1, lock_manager::MockLockManager},
+        storage::{
+            TestEngineBuilder, TestStorageBuilderApiV1,
+            config::{Config, ExtraCfScanMode},
+            lock_manager::MockLockManager,
+        },
     };
 
     #[test]
-    fn test_storage_cfg_update_block_cache_capacity() {
+    fn test_dispatch_updates_only_its_scheduler_extra_cf_scan_mode() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(Config::default())
+            .build()
+            .unwrap();
+        let scheduler = storage.get_scheduler();
+        let other_storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(Config::default())
+            .build()
+            .unwrap();
+        let other_scheduler = other_storage.get_scheduler();
+        let mut mgr = StorageConfigManager::new(
+            storage.get_engine(),
+            storage.get_concurrency_manager(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            scheduler.clone(),
+            storage.get_batch_get_fairness_checkpoint_keys(),
+            false,
+        );
+
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("pruned".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Pruned);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("both".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("legacy".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
+        assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+    }
+
+    #[test]
+    fn test_storage_cfg_update_block_cache_and_batch_get_fairness() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.storage.block_cache.capacity = Some(ReadableSize::kb(1024));
         cfg.validate().unwrap();
@@ -154,9 +229,17 @@ mod tests {
                 storage.get_concurrency_manager(),
                 Arc::new(IoRateLimiter::new_for_test()),
                 scheduler.clone(),
+                storage.get_batch_get_fairness_checkpoint_keys(),
                 use_separated_scheduler_pool,
             )),
         );
+
+        let checkpoint_keys = storage.get_batch_get_fairness_checkpoint_keys();
+        assert_eq!(checkpoint_keys.load(Ordering::Relaxed), 128);
+        cfg_controller
+            .update_config("storage.batch-get-fairness-checkpoint-keys", "0")
+            .unwrap();
+        assert_eq!(checkpoint_keys.load(Ordering::Relaxed), 0);
 
         if let Some(kvengine) = storage.get_engine().get_kvengine() {
             assert_eq!(kvengine.block_cache_capacity(), Some(1024 * 1024));

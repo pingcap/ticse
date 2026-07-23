@@ -18,7 +18,7 @@ use kvengine::{
 use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
         PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
@@ -627,6 +627,19 @@ impl tikv_util::worker::Runnable for TestPdRunner {
     }
 }
 
+// A test PD runner that captures the scheduled task for assertions.
+struct CapturePdTaskRunner {
+    sender: tikv_util::mpsc::Sender<PdTask>,
+}
+
+impl tikv_util::worker::Runnable for CapturePdTaskRunner {
+    type Task = PdTask;
+
+    fn run(&mut self, task: Self::Task) {
+        self.sender.send(task).unwrap()
+    }
+}
+
 fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCmdRequest {
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -650,6 +663,57 @@ fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCm
 
 fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
     build_engine_meta_change_request(fsm, kvengine::ENCRYPTION_META_KEY)
+}
+
+#[test]
+fn test_split_source_schedules_expected_reason() {
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let cases = [
+        (SplitSource::Load, SplitReason::Load),
+        (SplitSource::Schema, SplitReason::Admin),
+        (SplitSource::Pd("test"), SplitReason::Admin),
+        (
+            SplitSource::Peer("127.0.0.1:20160".to_owned()),
+            SplitReason::Admin,
+        ),
+    ];
+
+    for (source, expected_reason) in cases {
+        let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: region.get_region_epoch().clone(),
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source,
+        });
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let mut msgs = vec![Box::new(msg)];
+        handler.handle_msgs(&mut msgs);
+
+        wait_for_task_completion(&pd_scheduler);
+        let task = rx
+            .recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected split task scheduled");
+        match task {
+            PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, expected_reason),
+            other => panic!("expected AskBatchSplit task, got {}", other),
+        }
+    }
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -719,7 +783,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
@@ -740,7 +804,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
@@ -757,7 +821,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(
@@ -788,7 +852,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         // A split key is found,
@@ -825,7 +889,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -840,7 +904,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -863,7 +927,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -2357,6 +2421,108 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
+}
+
+#[test]
+fn test_pending_encryption_state_parses_entry_after_restore_meta_replacement() {
+    ::test_util::init_log_for_test();
+
+    let target_keyspace_id = 57u32;
+    let source_keyspace_id = 75u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target_meta = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            target_keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let restored_meta = loop {
+        let meta = rt
+            .block_on(crate::store::worker::build_encryption_meta(
+                source_keyspace_id,
+                11,
+                &cfg,
+                &rt,
+            ))
+            .unwrap();
+        if meta.get_current().get_data_key_id() != target_meta.get_current().get_data_key_id() {
+            break meta;
+        }
+    };
+    let target_meta_bytes = target_meta.write_to_bytes().unwrap();
+    let restored_meta_bytes = restored_meta.write_to_bytes().unwrap();
+
+    let encryption_key = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        &target_meta_bytes,
+        None,
+    )
+    .unwrap();
+
+    let mut req = RaftCmdRequest::default();
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.append_lock(b"issue-5571-key", b"issue-5571-value");
+    req.set_custom_request(custom_builder.build());
+
+    let tag = PeerTag::new(1, RegionIdVer::new(123, 1));
+    let index = 7;
+    let mut plain_text = vec![];
+    req.write_to_vec(&mut plain_text).unwrap();
+    let mut encrypted_data =
+        Vec::with_capacity(4 + plain_text.len() + encryption_key.encryption_block_size());
+    encrypted_data.extend_from_slice(&encryption_key.encryption_header().to_be_bytes());
+    encryption_key.encrypt(
+        &plain_text,
+        tag.id_ver.id(),
+        index as u32,
+        &mut encrypted_data,
+    );
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(1);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+    entry.set_data(encrypted_data.into());
+
+    let key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+    let mut pending_state = cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager.clone(),
+        &target_meta_bytes,
+        None,
+    );
+    cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager,
+        &restored_meta_bytes,
+        Some(target_keyspace_id),
+    );
+
+    let parsed = crate::store::util::try_parse_raft_cmd_with_encryption_state(
+        tag,
+        &entry,
+        &mut pending_state,
+        &mut vec![],
+    )
+    .expect("pending state should resolve from retained metadata after restore meta replacement");
+    assert_eq!(
+        parsed.write_to_bytes().unwrap(),
+        req.write_to_bytes().unwrap()
+    );
+    assert_eq!(
+        pending_state.data_key_id(),
+        Some(target_meta.get_current().get_data_key_id())
+    );
+    assert!(matches!(
+        pending_state,
+        cloud_encryption::EncryptionState::Ready(_)
+    ));
 }
 
 #[test]

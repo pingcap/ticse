@@ -27,12 +27,16 @@ use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
 use itertools::{Either, Itertools};
-use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
+use kvenginepb::{
+    self as pb, ColumnarCreate,
+    fts::{FtsFieldLayout, FtsTrackedIndexMeta, TableIndexId},
+};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
-use protobuf::Message;
+use protobuf::{Message, ProtobufEnum};
 use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
+    SchemaOutOfDateInfo,
     columnar::{ColumnarFile, ColumnarTableReader},
     schema_file::Schema,
 };
@@ -59,7 +63,11 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
-    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
+    metrics::{
+        ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
+        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
+        ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
+    },
     shard::DeletePrefixes,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
@@ -79,8 +87,9 @@ use crate::{
             ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
-            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
-            rewrite_packed_file,
+            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
+            rewrite_dedicated_file, rewrite_packed_file, tracked_index_layout_from_tracked_meta,
+            tracked_index_meta_from_index_def,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -101,6 +110,119 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
+
+fn tracked_meta_from_schema_for_new_index(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+    use_legacy_field_layout: bool,
+) -> pb::fts::FtsTrackedIndexMeta {
+    schema_file
+        .get_table(table_id)
+        .and_then(|schema| {
+            schema
+                .fulltext_indexes
+                .iter()
+                .find(|index_def| index_def.get_index_id() == index_id)
+        })
+        .map(|index_def| {
+            let has_index_cols = !index_def.col_ids.is_empty() || index_def.col_id != 0;
+            let field_layout = if use_legacy_field_layout || !has_index_cols {
+                FtsFieldLayout::FtsFieldLayoutLegacyBody
+            } else {
+                FtsFieldLayout::FtsFieldLayoutColIdString
+            };
+            tracked_index_meta_from_index_def(table_id, index_def, field_layout)
+        })
+        .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
+}
+
+fn legacy_tracked_meta_from_schema(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+) -> pb::fts::FtsTrackedIndexMeta {
+    tracked_meta_from_schema_for_new_index(schema_file, table_id, index_id, true)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct TrackedFtsIndexMetaUpdate {
+    table_id: i64,
+    index_id: i64,
+    col_ids: Vec<i64>,
+    field_layout: i32,
+}
+
+impl From<FtsTrackedIndexMeta> for TrackedFtsIndexMetaUpdate {
+    fn from(meta: FtsTrackedIndexMeta) -> Self {
+        Self {
+            table_id: meta.get_table_id(),
+            index_id: meta.get_index_id(),
+            col_ids: meta.get_col_ids().to_vec(),
+            field_layout: meta.get_field_layout().value(),
+        }
+    }
+}
+
+impl From<&FtsTrackedIndexMeta> for TrackedFtsIndexMetaUpdate {
+    fn from(meta: &FtsTrackedIndexMeta) -> Self {
+        Self {
+            table_id: meta.get_table_id(),
+            index_id: meta.get_index_id(),
+            col_ids: meta.get_col_ids().to_vec(),
+            field_layout: meta.get_field_layout().value(),
+        }
+    }
+}
+
+impl TrackedFtsIndexMetaUpdate {
+    fn to_pb(&self) -> FtsTrackedIndexMeta {
+        crate::table::fts::new_tracked_index_meta(
+            self.table_id,
+            self.index_id,
+            self.col_ids.clone(),
+            FtsFieldLayout::from_i32(self.field_layout)
+                .unwrap_or(FtsFieldLayout::FtsFieldLayoutUnspecified),
+        )
+    }
+}
+
+fn tracked_index_meta_update_from_request_or_legacy_schema(
+    schema_file: &SchemaFile,
+    updates: &HashMap<(i64, i64), &TrackedFtsIndexMetaUpdate>,
+    table_id: i64,
+    index_id: i64,
+) -> FtsTrackedIndexMeta {
+    updates
+        .get(&(table_id, index_id))
+        .map(|meta| meta.to_pb())
+        .unwrap_or_else(|| legacy_tracked_meta_from_schema(schema_file, table_id, index_id))
+}
+
+fn tracked_index_layouts_from_request_or_legacy_schema(
+    schema_file: &SchemaFile,
+    index_pairs: &[(i64, i64)],
+    tracked_index_metas: &[TrackedFtsIndexMetaUpdate],
+) -> Result<HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout>> {
+    let tracked_index_metas = tracked_index_metas
+        .iter()
+        .map(|meta| ((meta.table_id, meta.index_id), meta))
+        .collect::<HashMap<_, _>>();
+    index_pairs
+        .iter()
+        .map(|&(table_id, index_id)| {
+            let pb_meta = tracked_index_meta_update_from_request_or_legacy_schema(
+                schema_file,
+                &tracked_index_metas,
+                table_id,
+                index_id,
+            );
+            tracked_index_layout_from_tracked_meta(&pb_meta)
+                .map(|layout| ((table_id, index_id), layout))
+                .map_err(|e| Error::Other(e.to_string().into()))
+        })
+        .collect()
+}
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -313,6 +435,16 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
+                        if matches!(e, TableError(table::Error::SchemaOutOfDate(_))) {
+                            error!(
+                                "{} remote compaction failed without retry: {:?}", tag, e;
+                                "req" => ?req,
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                            // No need retry in SchemaOutOfDate error, wait a new schema file
+                            // install to shard.
+                            break Err(e);
+                        }
                         if matches!(e, RemoteCompactorIsBusy(_)) {
                             warn!(
                                 "{} remote compactor is busy: {:?}", tag, e;
@@ -376,16 +508,7 @@ impl CompactionClient {
         let body = hyper::body::to_bytes(response.into_body()).await?;
         if !status.is_success() {
             let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-            return if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE {
-                Err(IncompatibleRemoteCompactor {
-                    url: remote_url.to_string(),
-                    msg: err_msg,
-                })
-            } else if status == StatusCode::SERVICE_UNAVAILABLE {
-                Err(RemoteCompactorIsBusy(err_msg))
-            } else {
-                Err(RemoteCompaction(err_msg))
-            };
+            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
         }
         let mut cs = pb::ChangeSet::new();
         if let Err(err) = cs.merge_from_bytes(&body) {
@@ -401,8 +524,37 @@ impl CompactionClient {
 pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
+pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+fn decode_remote_compaction_error(
+    status: StatusCode,
+    err_msg: String,
+    remote_url: &str,
+) -> crate::Error {
+    if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE {
+        IncompatibleRemoteCompactor {
+            url: remote_url.to_string(),
+            msg: err_msg,
+        }
+    } else if status == StatusCode::SERVICE_UNAVAILABLE {
+        RemoteCompactorIsBusy(err_msg)
+    } else if status == SCHEMA_OUT_OF_DATE_ERROR_CODE {
+        let info = match serde_json::from_str::<SchemaOutOfDateInfo>(&err_msg) {
+            Ok(info) => info,
+            Err(_) => SchemaOutOfDateInfo {
+                schema_ver: 0,
+                table_id: 0,
+                column_id: 0,
+                detail: err_msg,
+            },
+        };
+        TableError(table::Error::SchemaOutOfDate(info))
+    } else {
+        RemoteCompaction(err_msg)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CompactionRequest {
@@ -430,6 +582,32 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+}
+
+impl std::fmt::Debug for CompactionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionRequest")
+            .field("engine_id", &self.engine_id)
+            .field("shard_id", &self.shard_id)
+            .field("shard_ver", &self.shard_ver)
+            .field("outer_start", &log_wrappers::Value::key(&self.outer_start))
+            .field("outer_end", &log_wrappers::Value::key(&self.outer_end))
+            .field("inner_key_off", &self.inner_key_off)
+            .field("file_ids", &self.file_ids)
+            .field("compaction_tp", &self.compaction_tp)
+            .field("compactor_version", &self.compactor_version)
+            .field("gc_safe_point", &self.gc_safe_point)
+            .field(
+                "exported_encryption_key",
+                &hex::encode(&self.exported_encryption_key),
+            )
+            .field(
+                "exported_encryption_meta",
+                &hex::encode(&self.exported_encryption_meta),
+            )
+            .field("input_size", &self.input_size)
+            .finish()
+    }
 }
 
 impl CompactionRequest {
@@ -477,6 +655,10 @@ pub struct L0Compaction {
     multi_cf_l1_tables: Vec<Vec<u64>>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `l0` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -490,35 +672,91 @@ pub struct L1PlusCompaction {
     upper_level: Vec<u64>,
     lower_level: Vec<u64>,
     sst_config: TableBuilderOptions,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `l1_plus` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
+/// Intra-columnar leveled compaction.
+///
+/// Merges columnar files across levels within the columnar LSM tree. Input
+/// sources are mutually exclusive:
+/// - `source_row_files` non-empty → row-to-columnar conversion via
+///   `RowToColumnarReader`, output to level 0.
+/// - `source_columnar_files` non-empty → columnar merge + GC via
+///   `ColumnarMergeReader` + `ColumnarCompactReader`, with level progression:
+///   - level = 0 → target level = 1
+///   - level = 1 → target level = 2 (L1 + overlapping L2 → new L2)
+///   - level = 2 → target level = 2 (all-level columnar major compaction)
+///
+/// Unlike `ColumnarMajorCompaction`, this operates on a single format and a
+/// single source level — no cross-format full rebuild is involved.
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarCompaction {
+    /// Source level in the columnar LSM tree (0 → 1 → 2).
     level: u32,
     #[serde(alias = "safe_ts", alias = "safe-ts", alias = "gc-safe-point")]
     gc_safe_point: u64,
+    /// `snap_version` assigned to the newly created columnar files.
     snap_version: SnapVersion,
-    source_row_files: Vec<(u32, u64)>,      // (level, id)
+    /// Row-format source files (L0 only). Mutually exclusive with
+    /// `source_columnar_files`.
+    source_row_files: Vec<(u32, u64)>, // (level, id)
+    /// Columnar-format source files. Mutually exclusive with
+    /// `source_row_files`.
     source_columnar_files: Vec<(u32, u64)>, // (level, id)
     schema_file_id: u64,
     columnar_table_ids: Vec<i64>,
     columnar_config: ColumnarTableBuildOptions,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `columnar` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
+/// Cross-format full columnar rebuild (Columnar Major Compaction).
+///
+/// Triggered by schema changes (ALTER TABLE add/remove tiflash replica) or
+/// manual major compaction. Converts row-format SSTs, Ln SSTs, and Blob files
+/// into columnar format in bulk, while optionally clearing columnar tables that
+/// are no longer needed. The input is a mixed-format superset:
+/// - `l0_tables` + `ln_tables` + `blob_tables`: row-format inputs, filtered by
+///   `table_ids.0` to pick tables that need columnar addition, then
+///   batch-converted via `transform_for_columnar`.
+/// - `old_columnar_tables`: existing columnar files, filtered by `table_ids.1`
+///   to identify tables to remove — remaining tables are rewritten in-place to
+///   new columnar files.
+///
+/// When `snap_version.is_zero()`, it indicates a full columnar clear (the
+/// `ColumnarClear` path): all old columnar files are deleted directly.
+///
+/// Unlike `ColumnarCompaction`, this handles mixed-format inputs for full
+/// rebuild; `ColumnarCompaction` handles single-format, single-level merging.
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarMajorCompaction {
     #[serde(alias = "safe_ts", alias = "safe-ts", alias = "gc-safe-point")]
     gc_safe_point: u64,
+    /// Row-format L0 SST file IDs.
     l0_tables: Vec<u64>,
-    ln_tables: Vec<(usize /* level */, Vec<u64> /* file ids */)>,
+    /// Row-format L1..Ln SST files.
+    ln_tables: Vec<(usize /* level */, Vec<u64> /* file_ids */)>,
+    /// Blob table file IDs.
     blob_tables: Vec<u64>,
-    old_columnar_tables: Vec<(usize /* level */, u64 /* file id */)>,
+    /// Existing columnar files to read from or clear.
+    old_columnar_tables: Vec<(usize /* level */, u64 /* file_id */)>,
     schema_file_id: u64,
-    table_ids: (Vec<i64>, Vec<i64>), /* (table ids that need to add columnar, table ids that
-                                      * need to clear columnar) */
+    /// `(table_ids to add columnar, table_ids to clear columnar)`.
+    table_ids: (Vec<i64>, Vec<i64>),
     columnar_config: ColumnarTableBuildOptions,
     snap_version: SnapVersion,
-    target_level: u32, // target level for columnar tables create
+    /// Target level for newly created columnar files. Typically 2; degrades to
+    /// 1 when the to-add tables overlap with existing L2 columnar files.
+    target_level: u32,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `columnar_major` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -770,6 +1008,9 @@ impl VectorIndexUpdate {
 pub struct FtsCreateL0Update {
     /// The effective indexes we should care about
     fts_indexes: Vec<(i64 /* table_id */, i64 /* index_id */)>,
+    /// Physical layout metadata for each tracked index in `fts_indexes`.
+    #[serde(default)]
+    tracked_index_metas: Vec<TrackedFtsIndexMetaUpdate>,
     /// The schema file
     schema_file_id: u64,
     /// The source columnar L0 files to create FTS L0
@@ -786,6 +1027,9 @@ pub struct FtsCreateL0Update {
 pub struct FtsAddIndexUpdate {
     /// New FTS indexes to build from historical data
     fts_indexes_to_add: Vec<(i64 /* table_id */, i64 /* index_id */)>,
+    /// Physical layout metadata to install for the new tracked indexes.
+    #[serde(default)]
+    tracked_index_metas_to_add: Vec<TrackedFtsIndexMetaUpdate>,
     /// The schema file
     schema_file_id: u64,
     /// Columnar files to process: { L0 <= current_snap_version, L1, L2 }
@@ -1045,10 +1289,7 @@ impl Engine {
         )));
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
-                let label = match file_candidate {
-                    Some(_) => "l0_file_gc",
-                    None => "l0",
-                };
+                let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
@@ -1057,22 +1298,14 @@ impl Engine {
             Some(CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
             }) => {
-                let label = if file_gc {
-                    let bottommost_level = shard
-                        .get_data()
-                        .get_cf(cf as usize)
-                        .levels
-                        .last()
-                        .unwrap()
-                        .level;
-                    if level == bottommost_level {
-                        "l1_plus_file_gc_l3"
-                    } else {
-                        "l1_plus_file_gc"
-                    }
-                } else {
-                    "l1_plus"
-                };
+                let bottommost_level = shard
+                    .get_data()
+                    .get_cf(cf as usize)
+                    .levels
+                    .last()
+                    .unwrap()
+                    .level;
+                let label = l1_plus_compaction_metrics_type(file_gc, level, bottommost_level);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
@@ -1081,25 +1314,25 @@ impl Engine {
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["major"])
+                    .with_label_values(&[COMPACTION_TYPE_MAJOR])
                     .inc();
                 self.trigger_major_compaction(&shard, is_manual).await
             }
             Some(CompactionPriority::DestroyRange) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["destroy_range"])
+                    .with_label_values(&[COMPACTION_TYPE_DESTROY_RANGE])
                     .inc();
                 self.destroy_range(&shard).await.transpose()
             }
             Some(CompactionPriority::TruncateTs) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["truncate_ts"])
+                    .with_label_values(&[COMPACTION_TYPE_TRUNCATE_TS])
                     .inc();
                 self.truncate_ts(&shard).await.transpose()
             }
             Some(CompactionPriority::TrimOverBound) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["trim_over_bound"])
+                    .with_label_values(&[COMPACTION_TYPE_TRIM_OVER_BOUND])
                     .inc();
                 self.trim_over_bound(&shard).await.transpose()
             }
@@ -1112,19 +1345,19 @@ impl Engine {
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
             Some(CompactionPriority::L0ToColumnar) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l0_to_columnar"])
+                    .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
                 self.trigger_l0_to_columnar(&shard).await
             }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_l0"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L0])
                     .inc();
                 self.trigger_columnar_l0_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_l1"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L1])
                     .inc();
                 self.trigger_columnar_l1_compaction(&shard).await
             }
@@ -1136,13 +1369,13 @@ impl Engine {
             }) => {
                 if is_manual {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
-                        .with_label_values(&["columnar_major_from_col"])
+                        .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
                     self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
-                        .with_label_values(&["columnar_major_from_sst"])
+                        .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST])
                         .inc();
                     self.trigger_columnar_major_compaction_from_sst(
                         &shard,
@@ -1154,7 +1387,7 @@ impl Engine {
             }
             Some(CompactionPriority::ColumnarClear) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_clear"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_CLEAR])
                     .inc();
                 self.trigger_remove_columnar_compaction(&shard).await
             }
@@ -1285,6 +1518,7 @@ impl Engine {
     }
 
     async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+        let mut direct_destroy_stats = CompactionFileStats::default();
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -1302,6 +1536,8 @@ impl Engine {
         let mut total_size = 0;
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                direct_destroy_stats.input_kv_from_sst += t.kv_size();
+                direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1320,6 +1556,8 @@ impl Engine {
             for lh in &scf.levels {
                 for t in lh.tables.as_slice() {
                     if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                        direct_destroy_stats.input_kv_from_sst += t.kv_size;
+                        direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                         let mut delete = pb::TableDelete::default();
                         delete.set_id(t.id());
                         delete.set_level(lh.level as u32);
@@ -1340,6 +1578,8 @@ impl Engine {
         data.for_each_columnar_level(|cl| {
             for t in cl.files.iter() {
                 if del_prefixes.cover_range(t.get_smallest(), t.get_biggest()) {
+                    direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -1383,6 +1623,7 @@ impl Engine {
 
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
+            direct_destroy_stats.observe(COMPACTION_TYPE_DESTROY_RANGE);
             let mut cs = pb::ChangeSet::default();
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs.mut_destroy_range()
@@ -1410,6 +1651,7 @@ impl Engine {
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
             let mut cs = self.comp_client.compact(req).await?;
+            direct_destroy_stats.observe(COMPACTION_TYPE_DESTROY_RANGE);
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
             columnar_deletes.extend(dr.take_columnar_deletes().into_iter());
@@ -1535,10 +1777,13 @@ impl Engine {
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
         let mut total_size = 0;
+        let mut direct_destroy_stats = CompactionFileStats::default();
         let shard_bound = shard.data_bound();
         for t in &data.l0_tbls {
             let table_bound = t.data_bound();
             if !shard_bound.overlap_bound(table_bound) {
+                direct_destroy_stats.input_kv_from_sst += t.kv_size();
+                direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1553,6 +1798,8 @@ impl Engine {
             for t in lh.tables.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
+                    direct_destroy_stats.input_kv_from_sst += t.kv_size;
+                    direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(lh.level as u32);
@@ -1572,6 +1819,8 @@ impl Engine {
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
+                    direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -1600,6 +1849,7 @@ impl Engine {
 
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
+            direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
             let mut cs = pb::ChangeSet::default();
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs.mut_trim_over_bound()
@@ -1626,6 +1876,7 @@ impl Engine {
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
             let mut cs = self.comp_client.compact(req).await?;
+            direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             columnar_deletes.extend(tc.take_columnar_deletes().into_iter());
@@ -2082,6 +2333,7 @@ impl Engine {
             multi_cf_l1_tables: multi_cfs_l1_tbls,
             sst_config,
             bt_config,
+            metrics_type: l0_compaction_metrics_type(candidate).to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
@@ -2309,6 +2561,8 @@ impl Engine {
             upper_level: req_upper_ids,
             lower_level: req_lower_ids,
             sst_config,
+            metrics_type: l1_plus_compaction_metrics_type(file_gc, level, bottommost_level)
+                .to_string(),
         };
         shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
         req.input_size = upper_size + lower_size;
@@ -2630,6 +2884,7 @@ impl Engine {
             snap_version: SnapVersion::zero(),
             columnar_config: self.opts.columnar_build_options,
             target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
+            metrics_type: COMPACTION_TYPE_COLUMNAR_CLEAR.to_string(),
         };
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
@@ -2677,6 +2932,7 @@ impl Engine {
             schema_file_id: schema_file.get_file_id(),
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
+            metrics_type: COMPACTION_TYPE_L0_TO_COLUMNAR.to_string(),
         };
         shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -2718,6 +2974,19 @@ impl Engine {
         let l0_watermark = data.fts_levels.l0_snap_version;
         let n_col_files = col_file_ids.len();
         let n_fts_indexes = active_tracked_indexes.len();
+        let tracked_index_metas = active_tracked_indexes
+            .iter()
+            .map(|&(table_id, index_id)| {
+                data.fts_levels
+                    .tracked_index_meta(table_id, index_id)
+                    .map(TrackedFtsIndexMetaUpdate::from)
+                    .unwrap_or_else(|| {
+                        TrackedFtsIndexMetaUpdate::from(new_legacy_tracked_index_meta(
+                            table_id, index_id,
+                        ))
+                    })
+            })
+            .collect();
         let id_set: HashSet<u64> = col_file_ids.iter().copied().collect();
         let total_size: u64 = data.col_levels.levels[0]
             .files
@@ -2732,6 +3001,7 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::FtsCreateL0(FtsCreateL0Update {
             fts_indexes: active_tracked_indexes,
+            tracked_index_metas,
             schema_file_id: schema_file.get_file_id(),
             col_l0_file_ids: col_file_ids,
             snap_version,
@@ -2826,9 +3096,17 @@ impl Engine {
                 index_id_msg.set_table_id(table_id);
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
+                fts_update.mut_add_tracked_index_metas().push(
+                    tracked_meta_from_schema_for_new_index(
+                        &schema_file,
+                        table_id,
+                        index_id,
+                        self.opts.fts_new_index_use_legacy_field_layout(),
+                    ),
+                );
             }
 
-            let num_indexes = fts_update.get_add_tracked_indexes().len();
+            let num_indexes = fts_update.get_add_tracked_index_metas().len();
 
             // Updating tracked index is a small metadata update, so no need to go through
             // the full remote compaction path.
@@ -2848,12 +3126,24 @@ impl Engine {
         // Store count before moving col_file_ids
         let n_col_files = col_file_ids.len();
         let n_fts_indexes = new_indexes.len();
+        let tracked_index_metas_to_add = new_indexes
+            .iter()
+            .map(|&(table_id, index_id)| {
+                TrackedFtsIndexMetaUpdate::from(tracked_meta_from_schema_for_new_index(
+                    &schema_file,
+                    table_id,
+                    index_id,
+                    self.opts.fts_new_index_use_legacy_field_layout(),
+                ))
+            })
+            .collect();
 
         // Create compaction request
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
         req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate {
             fts_indexes_to_add: new_indexes,
+            tracked_index_metas_to_add,
             schema_file_id: schema_file.get_file_id(),
             col_file_ids,
             current_snap_version: current_fts_snap_version,
@@ -2975,7 +3265,7 @@ impl Engine {
         let tracked_indexes: Vec<(i64, i64)> = levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
 
@@ -3349,6 +3639,7 @@ impl Engine {
             columnar_config,
             snap_version,
             target_level,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
         };
         shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -3442,6 +3733,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL.to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
@@ -3537,6 +3829,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L0.to_string(),
         };
         shard.record_max_used_gc_safe_point(col_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -3629,6 +3922,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L1.to_string(),
         };
         shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -4295,6 +4589,164 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
     }
 }
 
+/// In-place compaction: rewrite row SSTs, columnar tables, and FTS files
+/// to filter out data matching the operation spec (destroy range, truncate
+/// timestamp, or trim over-bound). Each file is opened, filtered entry by
+/// entry, and written back at the same level — no cross-file merging.
+async fn inplace_compact(
+    ctx: &CompactionCtx,
+    inplace: &InPlaceCompactionCtx,
+    cs: &mut pb::ChangeSet,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<()> {
+    let mut columnar_stats = CompactionFileStats::default();
+    let result: Result<()> = async {
+        match &inplace.spec {
+            InPlaceCompaction::DestroyRange(del_prefix) => {
+                let row_tb = if !inplace.file_ids.is_empty() {
+                    compact_destroy_range(
+                        ctx,
+                        inplace.block_size,
+                        &inplace.file_ids,
+                        id_allocator,
+                        del_prefix,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !inplace.col_file_ids.is_empty() {
+                    compact_destroy_range_for_columnar(
+                        ctx,
+                        &inplace.columnar_build_opts,
+                        &inplace.col_file_ids,
+                        id_allocator,
+                        inplace.schema_file_id,
+                        &inplace.columnar_table_ids,
+                        del_prefix,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_destroy_range(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    &inplace.spec,
+                    &inplace.fts_tasks,
+                    &inplace.fts_packed_build_opts,
+                    &inplace.fts_dedicated_build_opts,
+                    id_allocator,
+                )
+                .await?;
+                append_fts_update(cs, update);
+            }
+            InPlaceCompaction::TrimOverBound => {
+                let row_tb = if !inplace.file_ids.is_empty() {
+                    compact_trim_over_bound(
+                        ctx,
+                        inplace.block_size,
+                        &inplace.file_ids,
+                        id_allocator,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !inplace.col_file_ids.is_empty() {
+                    compact_trim_over_bound_for_columnar(
+                        ctx,
+                        &inplace.columnar_build_opts,
+                        &inplace.col_file_ids,
+                        id_allocator,
+                        inplace.schema_file_id,
+                        &inplace.columnar_table_ids,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_trim_over_bound(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    &inplace.spec,
+                    &inplace.fts_tasks,
+                    &inplace.fts_packed_build_opts,
+                    &inplace.fts_dedicated_build_opts,
+                    id_allocator,
+                )
+                .await?;
+                append_fts_update(cs, update);
+            }
+            InPlaceCompaction::TruncateTs(truncate_ts) => {
+                let row_tb = if !inplace.file_ids.is_empty() {
+                    compact_truncate_ts(
+                        ctx,
+                        inplace.block_size,
+                        &inplace.file_ids,
+                        id_allocator,
+                        *truncate_ts,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !inplace.col_file_ids.is_empty() {
+                    compact_truncate_ts_for_columnar(
+                        ctx,
+                        &inplace.columnar_build_opts,
+                        &inplace.col_file_ids,
+                        id_allocator,
+                        inplace.schema_file_id,
+                        &inplace.columnar_table_ids,
+                        *truncate_ts,
+                        &mut columnar_stats,
+                    )
+                    .await?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_truncate_ts(merge_table_change(row_tb, col_tb));
+                let update = compact_fts_inplace(
+                    ctx,
+                    &inplace.spec,
+                    &inplace.fts_tasks,
+                    &inplace.fts_packed_build_opts,
+                    &inplace.fts_dedicated_build_opts,
+                    id_allocator,
+                )
+                .await?;
+                append_fts_update(cs, update);
+            }
+            InPlaceCompaction::Unknown => unreachable!(),
+        }
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            /// Map an `InPlaceCompaction` variant to its metric type label.
+            fn inplace_spec_type(spec: &InPlaceCompaction) -> &'static str {
+                match spec {
+                    InPlaceCompaction::DestroyRange(_) => COMPACTION_TYPE_DESTROY_RANGE,
+                    InPlaceCompaction::TruncateTs(_) => COMPACTION_TYPE_TRUNCATE_TS,
+                    InPlaceCompaction::TrimOverBound => COMPACTION_TYPE_TRIM_OVER_BOUND,
+                    InPlaceCompaction::Unknown => unreachable!(),
+                }
+            }
+            columnar_stats.observe(inplace_spec_type(&inplace.spec));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
@@ -4310,117 +4762,9 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     info!("start compaction for {}, req {:?}", tag, req);
     let mut id_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), req.file_ids.clone());
     match &req.compaction_tp {
-        CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
-            file_ids,
-            col_file_ids,
-            block_size,
-            columnar_build_opts,
-            schema_file_id,
-            columnar_table_ids,
-            fts_tasks,
-            fts_packed_build_opts,
-            fts_dedicated_build_opts,
-            spec,
-        }) => match spec {
-            InPlaceCompaction::DestroyRange(del_prefix) => {
-                let row_tb = if !file_ids.is_empty() {
-                    compact_destroy_range(ctx, *block_size, file_ids, &mut id_allocator, del_prefix)
-                        .await?
-                } else {
-                    pb::TableChange::new()
-                };
-                let col_tb = if !col_file_ids.is_empty() {
-                    compact_destroy_range_for_columnar(
-                        ctx,
-                        columnar_build_opts,
-                        col_file_ids,
-                        &mut id_allocator,
-                        *schema_file_id,
-                        columnar_table_ids,
-                        del_prefix,
-                    )
-                    .await?
-                } else {
-                    pb::TableChange::new()
-                };
-                cs.set_destroy_range(merge_table_change(row_tb, col_tb));
-                let update = compact_fts_inplace(
-                    ctx,
-                    spec,
-                    fts_tasks,
-                    fts_packed_build_opts,
-                    fts_dedicated_build_opts,
-                    &mut id_allocator,
-                )
-                .await?;
-                append_fts_update(&mut cs, update);
-            }
-            InPlaceCompaction::TrimOverBound => {
-                let row_tb = if !file_ids.is_empty() {
-                    compact_trim_over_bound(ctx, *block_size, file_ids, &mut id_allocator).await?
-                } else {
-                    pb::TableChange::new()
-                };
-                let col_tb = if !col_file_ids.is_empty() {
-                    compact_trim_over_bound_for_columnar(
-                        ctx,
-                        columnar_build_opts,
-                        col_file_ids,
-                        &mut id_allocator,
-                        *schema_file_id,
-                        columnar_table_ids,
-                    )
-                    .await?
-                } else {
-                    pb::TableChange::new()
-                };
-                cs.set_trim_over_bound(merge_table_change(row_tb, col_tb));
-                let update = compact_fts_inplace(
-                    ctx,
-                    spec,
-                    fts_tasks,
-                    fts_packed_build_opts,
-                    fts_dedicated_build_opts,
-                    &mut id_allocator,
-                )
-                .await?;
-                append_fts_update(&mut cs, update);
-            }
-            InPlaceCompaction::TruncateTs(truncate_ts) => {
-                let row_tb = if !file_ids.is_empty() {
-                    compact_truncate_ts(ctx, *block_size, file_ids, &mut id_allocator, *truncate_ts)
-                        .await?
-                } else {
-                    pb::TableChange::new()
-                };
-                let col_tb = if !col_file_ids.is_empty() {
-                    compact_truncate_ts_for_columnar(
-                        ctx,
-                        columnar_build_opts,
-                        col_file_ids,
-                        &mut id_allocator,
-                        *schema_file_id,
-                        columnar_table_ids,
-                        *truncate_ts,
-                    )
-                    .await?
-                } else {
-                    pb::TableChange::new()
-                };
-                cs.set_truncate_ts(merge_table_change(row_tb, col_tb));
-                let update = compact_fts_inplace(
-                    ctx,
-                    spec,
-                    fts_tasks,
-                    fts_packed_build_opts,
-                    fts_dedicated_build_opts,
-                    &mut id_allocator,
-                )
-                .await?;
-                append_fts_update(&mut cs, update);
-            }
-            InPlaceCompaction::Unknown => unreachable!(),
-        },
+        CompactionType::InPlaceWithColumnar(inplace) => {
+            inplace_compact(ctx, inplace, &mut cs, &mut id_allocator).await?;
+        }
         CompactionType::L0(l0_compaction) => {
             cs.set_compaction(l0_compact(ctx, l0_compaction, &mut id_allocator).await?);
         }
@@ -4660,6 +5004,7 @@ async fn compact_destroy_range(
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
     del_prefix: &[u8],
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -4687,6 +5032,7 @@ async fn compact_destroy_range(
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -4699,6 +5045,8 @@ async fn compact_destroy_range(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4717,6 +5065,7 @@ async fn compact_destroy_range(
                         }
                         if !del_prefixes.cover_prefix(key) {
                             builder.add(cf, key, &iter.value(), None)?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                     }
@@ -4730,6 +5079,8 @@ async fn compact_destroy_range(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4747,6 +5098,7 @@ async fn compact_destroy_range(
                 }
                 if !del_prefixes.cover_prefix(key) {
                     builder.add(key, &iter.value(), None)?;
+                    output_rows += 1;
                 }
                 iter.next_all_version();
             }
@@ -4757,6 +5109,8 @@ async fn compact_destroy_range(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -4804,6 +5158,7 @@ async fn compact_destroy_range_for_columnar(
     schema_file_id: Option<u64>,
     columnar_table_ids: &[i64],
     del_prefix: &[u8],
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -4855,6 +5210,8 @@ async fn compact_destroy_range_for_columnar(
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -4902,12 +5259,22 @@ async fn compact_destroy_range_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                stats,
+                CompactionBytesSource::Columnar,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                stats,
+                CompactionBytesSource::Columnar,
+            );
         }
     }
     let mut errors = vec![];
@@ -4934,6 +5301,7 @@ async fn compact_truncate_ts(
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
     truncate_ts: u64,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -4959,6 +5327,7 @@ async fn compact_truncate_ts(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
@@ -4972,6 +5341,8 @@ async fn compact_truncate_ts(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4990,6 +5361,7 @@ async fn compact_truncate_ts(
                         // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
                             builder.add(cf, key, &value, None)?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                     }
@@ -5003,6 +5375,8 @@ async fn compact_truncate_ts(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5020,6 +5394,7 @@ async fn compact_truncate_ts(
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
                     builder.add(key, &value, None)?;
+                    output_rows += 1;
                 }
                 iter.next_all_version();
             }
@@ -5030,7 +5405,8 @@ async fn compact_truncate_ts(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
-
+        stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5067,6 +5443,7 @@ async fn compact_truncate_ts_for_columnar(
     schema_file_id: Option<u64>,
     columnar_table_ids: &[i64],
     truncate_ts: u64,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -5116,6 +5493,8 @@ async fn compact_truncate_ts_for_columnar(
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5153,12 +5532,22 @@ async fn compact_truncate_ts_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                stats,
+                CompactionBytesSource::Columnar,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                stats,
+                CompactionBytesSource::Columnar,
+            );
         }
     }
     let mut errors = vec![];
@@ -5189,6 +5578,7 @@ async fn compact_trim_over_bound(
     block_size: usize,
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -5215,6 +5605,7 @@ async fn compact_trim_over_bound(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
 
@@ -5229,6 +5620,8 @@ async fn compact_trim_over_bound(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -5246,6 +5639,7 @@ async fn compact_trim_over_bound(
                             break;
                         }
                         builder.add(cf, key, &iter.value(), None)?;
+                        output_rows += 1;
                         iter.next_all_version();
                     }
                 }
@@ -5258,6 +5652,8 @@ async fn compact_trim_over_bound(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5274,6 +5670,7 @@ async fn compact_trim_over_bound(
                     break;
                 }
                 builder.add(key, &iter.value(), None)?;
+                output_rows += 1;
                 iter.next_all_version();
             }
             if builder.is_empty() {
@@ -5283,6 +5680,8 @@ async fn compact_trim_over_bound(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5318,6 +5717,7 @@ async fn compact_trim_over_bound_for_columnar(
     id_allocator: &mut LocalIdAllocator,
     schema_file_id: Option<u64>,
     columnar_table_ids: &[i64],
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -5368,6 +5768,8 @@ async fn compact_trim_over_bound_for_columnar(
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5456,12 +5858,22 @@ async fn compact_trim_over_bound_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                stats,
+                CompactionBytesSource::Columnar,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                stats,
+                CompactionBytesSource::Columnar,
+            );
         }
     }
 
@@ -5501,6 +5913,7 @@ fn persist_sst(
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    output_compressed_bytes: &mut u64,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = match builder.finish(0, &mut buf) {
@@ -5519,6 +5932,7 @@ fn persist_sst(
             return;
         }
     };
+    *output_compressed_bytes += buf.len() as u64;
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,
@@ -5568,15 +5982,195 @@ fn persist_blob_table(
     });
 }
 
+const COMPACTION_TYPE_L0: &str = "l0";
+const COMPACTION_TYPE_L0_FILE_GC: &str = "l0_file_gc";
+const COMPACTION_TYPE_L1_PLUS: &str = "l1_plus";
+const COMPACTION_TYPE_L1_PLUS_FILE_GC: &str = "l1_plus_file_gc";
+const COMPACTION_TYPE_L1_PLUS_FILE_GC_L3: &str = "l1_plus_file_gc_l3";
+const COMPACTION_TYPE_MAJOR: &str = "major";
+const COMPACTION_TYPE_COLUMNAR_MAJOR: &str = "columnar_major";
+const COMPACTION_TYPE_COLUMNAR: &str = "columnar";
+const COMPACTION_TYPE_L0_TO_COLUMNAR: &str = "l0_to_columnar";
+const COMPACTION_TYPE_COLUMNAR_L0: &str = "columnar_l0";
+const COMPACTION_TYPE_COLUMNAR_L1: &str = "columnar_l1";
+const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL: &str = "columnar_major_from_col";
+const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST: &str = "columnar_major_from_sst";
+const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
+const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";
+const COMPACTION_TYPE_TRUNCATE_TS: &str = "truncate_ts";
+const COMPACTION_TYPE_TRIM_OVER_BOUND: &str = "trim_over_bound";
+
+fn l0_compaction_metrics_type(file_candidate: Option<u64>) -> &'static str {
+    if file_candidate.is_some() {
+        COMPACTION_TYPE_L0_FILE_GC
+    } else {
+        COMPACTION_TYPE_L0
+    }
+}
+
+fn l1_plus_compaction_metrics_type(
+    file_gc: bool,
+    level: usize,
+    bottommost_level: usize,
+) -> &'static str {
+    if file_gc {
+        if level == bottommost_level {
+            COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
+        } else {
+            COMPACTION_TYPE_L1_PLUS_FILE_GC
+        }
+    } else {
+        COMPACTION_TYPE_L1_PLUS
+    }
+}
+
+/// Per-task compaction I/O statistics.
+///
+/// Accumulates input KV size and output compressed size, split by source
+/// (SST row-format vs columnar-format).
+struct CompactionFileStats {
+    /// Wall-clock instant when this stats accumulator was created.
+    start: Instant,
+    /// Sum of `kv_size` from source SST (row-format) tables.
+    input_kv_from_sst: u64,
+    /// Sum of estimated KV size from source columnar tables.
+    input_kv_from_columnar: u64,
+    /// Compressed bytes of output files produced from SST-sourced data.
+    output_compressed_from_sst: u64,
+    /// Compressed bytes of output files produced from columnar-sourced data.
+    output_compressed_from_columnar: u64,
+    /// Sum of `entries` from source SST (row-format) tables.
+    input_rows_from_sst: u64,
+    /// Sum of estimated rows from source columnar tables.
+    input_rows_from_columnar: u64,
+    /// Rows written to output SST files.
+    output_rows_from_sst: u64,
+    /// Rows written to output columnar files.
+    output_rows_from_columnar: u64,
+}
+
+impl Default for CompactionFileStats {
+    fn default() -> Self {
+        Self {
+            // sets `start` to `Instant::now()` so that elapsed is captured
+            // automatically without the caller managing a separate timer.
+            start: Instant::now(),
+            input_kv_from_sst: 0,
+            input_kv_from_columnar: 0,
+            output_compressed_from_sst: 0,
+            output_compressed_from_columnar: 0,
+            input_rows_from_sst: 0,
+            input_rows_from_columnar: 0,
+            output_rows_from_sst: 0,
+            output_rows_from_columnar: 0,
+        }
+    }
+}
+
+/// Which input format a particular output file originated from.
+///
+/// Used by `CompactionFileStats::record_source` so that compressed output
+/// bytes are attributed to the correct `format` label in
+/// `ENGINE_COMPACTION_PROCESS_BYTES_TOTAL`.
+#[derive(Clone, Copy)]
+enum CompactionBytesSource {
+    /// Output was produced from row-format SST tables.
+    Sst,
+    /// Output was produced from columnar-format tables.
+    Columnar,
+}
+
+impl CompactionFileStats {
+    /// Accumulate compressed output bytes, tagged with the input source they
+    /// originated from.
+    fn record_source(&mut self, source: CompactionBytesSource, bytes: u64) {
+        match source {
+            CompactionBytesSource::Sst => self.output_compressed_from_sst += bytes,
+            CompactionBytesSource::Columnar => self.output_compressed_from_columnar += bytes,
+        }
+    }
+
+    /// Report accumulated input/output bytes and task throughput to the global
+    /// metrics. Elapsed time is computed from `self.start` automatically.
+    fn observe(&self, compaction_type: &str) {
+        if self.input_kv_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_BYTES_TOTAL
+                .with_label_values(&[compaction_type, "input_kv", "sst"])
+                .inc_by(self.input_kv_from_sst);
+        }
+        if self.input_kv_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_BYTES_TOTAL
+                .with_label_values(&[compaction_type, "input_kv", "columnar"])
+                .inc_by(self.input_kv_from_columnar);
+        }
+        if self.output_compressed_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_BYTES_TOTAL
+                .with_label_values(&[compaction_type, "output_compressed", "sst"])
+                .inc_by(self.output_compressed_from_sst);
+        }
+        if self.output_compressed_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_BYTES_TOTAL
+                .with_label_values(&[compaction_type, "output_compressed", "columnar"])
+                .inc_by(self.output_compressed_from_columnar);
+        }
+
+        if self.input_rows_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "input_row", "sst"])
+                .inc_by(self.input_rows_from_sst);
+        }
+        if self.input_rows_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "input_row", "columnar"])
+                .inc_by(self.input_rows_from_columnar);
+        }
+        if self.output_rows_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "output_row", "sst"])
+                .inc_by(self.output_rows_from_sst);
+        }
+        if self.output_rows_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "output_row", "columnar"])
+                .inc_by(self.output_rows_from_columnar);
+        }
+
+        // input bytes (uncompressed)
+        let input_kv_bytes = self.input_kv_from_sst + self.input_kv_from_columnar;
+        if input_kv_bytes == 0 {
+            return;
+        }
+        let elapsed = self.start.saturating_elapsed();
+        if elapsed.is_zero() {
+            return;
+        }
+        let throughput = input_kv_bytes as f64 / elapsed.as_secs_f64();
+        ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT
+            .with_label_values(&[compaction_type])
+            .observe(throughput);
+
+        let input_rows = self.input_rows_from_sst + self.input_rows_from_columnar;
+        if input_rows > 0 {
+            let throughput = input_rows as f64 / elapsed.as_secs_f64();
+            ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT
+                .with_label_values(&[compaction_type])
+                .observe(throughput);
+        }
+    }
+}
+
 fn persist_columnar_file(
     target_lvl: u32,
     builder: &mut ColumnarFileBuilder,
     tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    output_stats: &mut CompactionFileStats,
+    bytes_source: CompactionBytesSource,
 ) {
     let id = builder.file_id;
     let (buf, meta_offset) = builder.build();
+    output_stats.record_source(bytes_source, buf.len() as u64);
     let columnar_create = new_columnar_create_pb(
         id,
         target_lvl,
@@ -5611,6 +6205,7 @@ async fn compact_for_cf(
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
@@ -5633,7 +6228,7 @@ async fn compact_for_cf(
         sst_builder.set_is_lock_cf();
     }
     let mut cur_blob_table_id = 0;
-    // Owns the decompressed blob value while reading from the orginal blob
+    // Owns the decompressed blob value while reading from the original blob
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
@@ -5655,6 +6250,8 @@ async fn compact_for_cf(
         None
     };
     let mut cnt = 0;
+    let mut output_compressed_bytes: u64 = 0;
+    let mut output_rows: u64 = 0;
     let mut last_key = BytesMut::new();
     // Whether to skip the entry if it has the same key as the last entry iterated.
     // This will be set to true when:
@@ -5694,6 +6291,7 @@ async fn compact_for_cf(
                         tx.clone(),
                         fs.clone(),
                         opts,
+                        &mut output_compressed_bytes,
                     );
                     cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
@@ -5742,6 +6340,7 @@ async fn compact_for_cf(
                                 &table::Value::new_tombstone(val.version),
                                 None,
                             )?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                         continue;
@@ -5758,6 +6357,7 @@ async fn compact_for_cf(
             if val.is_blob_ref() {
                 if blob_tables.is_empty() {
                     sst_builder.add(key, &val, None)?;
+                    output_rows += 1;
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
@@ -5804,17 +6404,21 @@ async fn compact_for_cf(
                             already_compressed,
                         )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
+                        output_rows += 1;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
                         sst_builder.add(key, &val, None)?;
+                        output_rows += 1;
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
                 let blob_ref = bt_builder.add(key, &val)?;
                 val.set_blob_ref();
                 sst_builder.add(key, &val, Some(blob_ref))?;
+                output_rows += 1;
             } else {
                 sst_builder.add(key, &val, None)?;
+                output_rows += 1;
             }
         } else {
             // If we are not building blob tables, we can still convert blob refs to inline
@@ -5840,6 +6444,7 @@ async fn compact_for_cf(
                 val.fill_in_blob(blob);
             }
             sst_builder.add(key, &val, None)?;
+            output_rows += 1;
         }
         iter.next_all_version();
     }
@@ -5853,6 +6458,7 @@ async fn compact_for_cf(
             tx.clone(),
             fs.clone(),
             opts,
+            &mut output_compressed_bytes,
         );
     }
     if let Some((_, bt_builder)) = &mut blob_table_builder {
@@ -5884,6 +6490,8 @@ async fn compact_for_cf(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    stats.output_compressed_from_sst += output_compressed_bytes;
+    stats.output_rows_from_sst += output_rows;
     Ok((sst_creates, blob_table_creates))
 }
 
@@ -5892,6 +6500,7 @@ async fn l0_compact(
     l0_compaction: &L0Compaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::Compaction> {
+    let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -5905,6 +6514,15 @@ async fn l0_compact(
     .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
+    // Track input kv_size from source L0 tables.
+    for l0_tbl in &l0_tbls {
+        for cf in 0..NUM_CFS {
+            if let Some(tbl) = l0_tbl.get_cf(cf) {
+                stats.input_kv_from_sst += tbl.kv_size;
+                stats.input_rows_from_sst += tbl.entries as u64;
+            }
+        }
+    }
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l0_compaction.l0_tables.clone());
     comp.set_level(0_u32);
@@ -5930,6 +6548,11 @@ async fn l0_compact(
         .await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+        // Track input from L1 tables that participate in the merge.
+        for t in &l1_tbls {
+            stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
+        }
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
@@ -5955,6 +6578,7 @@ async fn l0_compact(
             true,
             &HashMap::new(),
             id_allocator,
+            &mut stats,
         )
         .await?;
         all_sst_creates.extend(sst_creates);
@@ -5962,6 +6586,12 @@ async fn l0_compact(
     }
     comp.set_table_creates(all_sst_creates.into());
     comp.set_blob_tables(all_bt_creates.into());
+    let metrics_type = if l0_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_L0
+    } else {
+        l0_compaction.metrics_type.as_str()
+    };
+    stats.observe(metrics_type);
     Ok(comp)
 }
 
@@ -5970,6 +6600,7 @@ async fn l1_plus_compact(
     l1_plus_compaction: &L1PlusCompaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::Compaction> {
+    let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -5993,6 +6624,11 @@ async fn l1_plus_compact(
     .await?;
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+    // Track input kv_size from source tables.
+    stats.input_kv_from_sst = upper_tables.iter().map(|t| t.kv_size).sum::<u64>()
+        + lower_tables.iter().map(|t| t.kv_size).sum::<u64>();
+    stats.input_rows_from_sst = upper_tables.iter().map(|t| t.entries as u64).sum::<u64>()
+        + lower_tables.iter().map(|t| t.entries as u64).sum::<u64>();
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
@@ -6009,6 +6645,7 @@ async fn l1_plus_compact(
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
+        &mut stats,
     )
     .await?;
     let mut comp = pb::Compaction::new();
@@ -6017,6 +6654,12 @@ async fn l1_plus_compact(
     comp.set_level(l1_plus_compaction.level as u32);
     comp.set_table_creates(sst_creates.into());
     comp.set_bottom_deletes(l1_plus_compaction.lower_level.clone());
+    let metrics_type = if l1_plus_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_L1_PLUS
+    } else {
+        l1_plus_compaction.metrics_type.as_str()
+    };
+    stats.observe(metrics_type);
     Ok(comp)
 }
 
@@ -6025,6 +6668,7 @@ async fn major_compact(
     major_compaction: &MajorCompaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::MajorCompaction> {
+    let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -6046,6 +6690,15 @@ async fn major_compact(
     .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
+    // Track input kv_size from source L0 tables (sum across all CFs).
+    for l0_tbl in &l0_tbls {
+        for cf in 0..NUM_CFS {
+            if let Some(tbl) = l0_tbl.get_cf(cf) {
+                stats.input_kv_from_sst += tbl.kv_size;
+                stats.input_rows_from_sst += tbl.entries as u64;
+            }
+        }
+    }
     l0_tbls.iter().for_each(|tbl| {
         let mut tbl_delete = pb::TableDelete::new();
         tbl_delete.set_id(tbl.id());
@@ -6081,6 +6734,9 @@ async fn major_compact(
                 )
                 .await?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+                // Track input kv_size from source Ln tables.
+                stats.input_kv_from_sst += tables.iter().map(|t| t.kv_size).sum::<u64>();
+                stats.input_rows_from_sst += tables.iter().map(|t| t.entries as u64).sum::<u64>();
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -6103,6 +6759,7 @@ async fn major_compact(
             false,
             &blob_tables,
             id_allocator,
+            &mut stats,
         )
         .await?;
         for sst_create in sst_creates {
@@ -6114,6 +6771,7 @@ async fn major_compact(
             ret.mut_new_blob_tables().push(blob_table_create);
         }
     }
+    stats.observe(COMPACTION_TYPE_MAJOR);
     Ok(ret)
 }
 
@@ -6127,6 +6785,8 @@ async fn compact_table_for_columnar(
     tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     columnar_config: &ColumnarTableBuildOptions,
     id_allocator: &mut LocalIdAllocator,
+    output_stats: &mut CompactionFileStats,
+    bytes_source: CompactionBytesSource,
 ) -> Result<()> {
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
@@ -6148,9 +6808,18 @@ async fn compact_table_for_columnar(
         block_offset = tbl_builder.append_block(&block, block_offset);
         let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
         if estimated_size > columnar_config.max_columnar_table_size {
+            output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
             file_builder.add_table(tbl_builder);
             *cnt += 1;
-            persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
+            persist_columnar_file(
+                target_lvl,
+                file_builder,
+                tx.clone(),
+                fs.clone(),
+                opts,
+                output_stats,
+                bytes_source,
+            );
             file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
@@ -6171,6 +6840,7 @@ async fn compact_table_for_columnar(
         }
     }
     if !tbl_builder.is_empty() {
+        output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
         file_builder.add_table(tbl_builder);
     }
     Ok(())
@@ -6186,6 +6856,7 @@ async fn transform_for_columnar(
     snap_version: Option<SnapVersion>,
     columnar_config: &ColumnarTableBuildOptions,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<Vec<ColumnarCreate>> {
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
@@ -6216,6 +6887,7 @@ async fn transform_for_columnar(
             blob_tbls.clone(),
             true,
             ctx.encryption_key.clone(),
+            schema_file.get_version(),
             ctx.req.gc_safe_point,
             target_lvl,
         )?;
@@ -6230,12 +6902,22 @@ async fn transform_for_columnar(
             tx.clone(),
             columnar_config,
             id_allocator,
+            stats,
+            CompactionBytesSource::Sst,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(target_lvl, &mut file_builder, tx, fs.clone(), opts);
+        persist_columnar_file(
+            target_lvl,
+            &mut file_builder,
+            tx,
+            fs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Sst,
+        );
     }
     let mut errors = vec![];
     let mut columnar_creates = Vec::with_capacity(cnt);
@@ -6261,6 +6943,7 @@ async fn columnar_major_compact_for_add_tables(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
     schema_file: SchemaFile,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
@@ -6301,6 +6984,8 @@ async fn columnar_major_compact_for_add_tables(
     if tbls.is_empty() {
         return Ok(table_changes);
     }
+    stats.input_kv_from_sst = tbls.iter().map(|t| t.kv_size).sum();
+    stats.input_rows_from_sst = tbls.iter().map(|t| t.entries as u64).sum();
     let snap_version = if major_compaction.target_level == 2 {
         None
     } else {
@@ -6321,6 +7006,7 @@ async fn columnar_major_compact_for_add_tables(
         snap_version,
         &major_compaction.columnar_config,
         id_allocator,
+        stats,
     )
     .await?;
     for columnar_create in columnar_creates {
@@ -6334,6 +7020,7 @@ async fn columnar_major_compact_for_clear_tables(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
     schema_file: SchemaFile,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
@@ -6371,6 +7058,8 @@ async fn columnar_major_compact_for_clear_tables(
 
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
+        stats.input_kv_from_columnar += columnar_table.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_table.estimated_rows() as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -6412,6 +7101,8 @@ async fn columnar_major_compact_for_clear_tables(
                 tx.clone(),
                 &major_compaction.columnar_config,
                 id_allocator,
+                stats,
+                CompactionBytesSource::Columnar,
             )
             .await?;
         }
@@ -6423,6 +7114,8 @@ async fn columnar_major_compact_for_clear_tables(
                 tx.clone(),
                 ctx.dfs.clone(),
                 opts,
+                stats,
+                CompactionBytesSource::Columnar,
             );
         }
     }
@@ -6449,6 +7142,7 @@ async fn columnar_major_compact(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
+    let mut stats = CompactionFileStats::default();
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version.into_inner());
     ret.set_target_level(major_compaction.target_level);
@@ -6493,19 +7187,25 @@ async fn columnar_major_compact(
             major_compaction,
             id_allocator,
             schema_file.clone(),
+            &mut stats,
         )
         .await?
     } else {
         pb::TableChange::new()
     };
-    let mut clear_table_changes = if !table_ids_to_clear.is_empty()
-        && !major_compaction.old_columnar_tables.is_empty()
-    {
-        columnar_major_compact_for_clear_tables(ctx, major_compaction, id_allocator, schema_file)
+    let mut clear_table_changes =
+        if !table_ids_to_clear.is_empty() && !major_compaction.old_columnar_tables.is_empty() {
+            columnar_major_compact_for_clear_tables(
+                ctx,
+                major_compaction,
+                id_allocator,
+                schema_file,
+                &mut stats,
+            )
             .await?
-    } else {
-        pb::TableChange::new()
-    };
+        } else {
+            pb::TableChange::new()
+        };
 
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
@@ -6518,6 +7218,11 @@ async fn columnar_major_compact(
         "{} columnar_major_compaction, tbl_changes: {:?}",
         tag, columnar_changes
     );
+    stats.observe(if major_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_COLUMNAR_MAJOR
+    } else {
+        major_compaction.metrics_type.as_str()
+    });
     Ok(ret)
 }
 
@@ -6526,10 +7231,27 @@ async fn columnar_compact(
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
-    if !columnar_compaction.source_row_files.is_empty() {
-        convert_row_file_to_columnar_file(ctx, columnar_compaction, id_allocator).await
-    } else {
-        compact_columnar_files(ctx, columnar_compaction, id_allocator).await
+    let mut stats = CompactionFileStats::default();
+    let result = async {
+        if !columnar_compaction.source_row_files.is_empty() {
+            convert_row_file_to_columnar_file(ctx, columnar_compaction, id_allocator, &mut stats)
+                .await
+        } else {
+            compact_columnar_files(ctx, columnar_compaction, id_allocator, &mut stats).await
+        }
+    }
+    .await;
+    match result {
+        Ok(ret) => {
+            let metrics_type = if columnar_compaction.metrics_type.is_empty() {
+                COMPACTION_TYPE_COLUMNAR
+            } else {
+                columnar_compaction.metrics_type.as_str()
+            };
+            stats.observe(metrics_type);
+            Ok(ret)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -6537,6 +7259,7 @@ async fn convert_row_file_to_columnar_file(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
@@ -6577,6 +7300,12 @@ async fn convert_row_file_to_columnar_file(
     )
     .await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    for l0_tbl in &l0_tbls {
+        if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
+            stats.input_kv_from_sst += tbl.kv_size;
+            stats.input_rows_from_sst += tbl.entries as u64;
+        }
+    }
     if columnar_compaction.columnar_table_ids.is_empty() {
         return Ok(ret);
     }
@@ -6612,6 +7341,7 @@ async fn convert_row_file_to_columnar_file(
             None,
             true,
             ctx.encryption_key.clone(),
+            schema_file.get_version(),
             ctx.req.gc_safe_point,
             0,
         )?;
@@ -6626,12 +7356,22 @@ async fn convert_row_file_to_columnar_file(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            stats,
+            CompactionBytesSource::Sst,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(
+            0,
+            &mut file_builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Sst,
+        );
     }
     let change = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6653,11 +7393,12 @@ async fn compact_columnar_files(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::ColumnarCompaction> {
     match columnar_compaction.level {
-        0 => compact_columnar_l0_files(ctx, columnar_compaction, id_allocator).await,
-        1 => compact_columnar_l1_files(ctx, columnar_compaction, id_allocator).await,
-        2 => compact_all_columnar_files(ctx, columnar_compaction, id_allocator).await,
+        0 => compact_columnar_l0_files(ctx, columnar_compaction, id_allocator, stats).await,
+        1 => compact_columnar_l1_files(ctx, columnar_compaction, id_allocator, stats).await,
+        2 => compact_all_columnar_files(ctx, columnar_compaction, id_allocator, stats).await,
         _ => unreachable!(),
     }
 }
@@ -6666,6 +7407,7 @@ async fn compact_columnar_l0_files(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
@@ -6713,6 +7455,10 @@ async fn compact_columnar_l0_files(
     )
     .await?;
     let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
+    for col_tbl in &col_tbls {
+        stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+    }
     let snap_version = col_tbls
         .iter()
         .map(|f| f.get_snap_version().unwrap())
@@ -6765,12 +7511,22 @@ async fn compact_columnar_l0_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            stats,
+            CompactionBytesSource::Columnar,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(
+            1,
+            &mut file_builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Columnar,
+        );
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6796,6 +7552,7 @@ async fn compact_columnar_l1_files(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
@@ -6860,6 +7617,10 @@ async fn compact_columnar_l1_files(
     .await?;
     let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone());
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
+    for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
+        stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+    }
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
         biggest = biggest.max(tbl.get_biggest());
@@ -6924,12 +7685,22 @@ async fn compact_columnar_l1_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            stats,
+            CompactionBytesSource::Columnar,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(
+            2,
+            &mut file_builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Columnar,
+        );
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6956,6 +7727,7 @@ async fn compact_all_columnar_files(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
@@ -7009,6 +7781,12 @@ async fn compact_all_columnar_files(
         }
         all_col_tbls.insert(level, tbls);
     }
+    for tbls in all_col_tbls.values() {
+        for col_tbl in tbls {
+            stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+            stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+        }
+    }
     // TODO: remove the sort here after tikv-server upgraded.
     let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
     columnar_table_ids.sort();
@@ -7054,12 +7832,22 @@ async fn compact_all_columnar_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            stats,
+            CompactionBytesSource::Columnar,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(
+            2,
+            &mut file_builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Columnar,
+        );
     }
 
     let tbl_changes = ret.mut_columnar_change();
@@ -7225,6 +8013,11 @@ async fn fts_create_l0_update(
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
+    let index_layouts = tracked_index_layouts_from_request_or_legacy_schema(
+        &schema_file,
+        &req.fts_indexes,
+        &req.tracked_index_metas,
+    )?;
 
     // Load columnar files
     let opts = dfs::Options::default()
@@ -7251,6 +8044,7 @@ async fn fts_create_l0_update(
         columnar_files: &columnar_files,
         schema_file,
         index_pairs: &req.fts_indexes,
+        index_layouts: &index_layouts,
         encryption_key: ctx.encryption_key.clone(),
         snap_version: req.snap_version,
         l0_file_max_size: req.build_options.l0_file_max_size.0,
@@ -7312,6 +8106,11 @@ async fn fts_add_index_update(
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
+    let index_layouts = tracked_index_layouts_from_request_or_legacy_schema(
+        &schema_file,
+        &req.fts_indexes_to_add,
+        &req.tracked_index_metas_to_add,
+    )?;
 
     // Load columnar files
     let opts = dfs::Options::default()
@@ -7338,8 +8137,9 @@ async fn fts_add_index_update(
     // Process each new index separately to ensure proper partitioning
     let conversion_opts = ColumnarToFtsL0Opts {
         columnar_files: &columnar_files,
-        schema_file,
+        schema_file: schema_file.clone(),
         index_pairs: &req.fts_indexes_to_add,
+        index_layouts: &index_layouts,
         encryption_key: ctx.encryption_key.clone(),
         snap_version: req.current_snap_version,
         l0_file_max_size: req.build_options.l0_file_max_size.0,
@@ -7351,8 +8151,7 @@ async fn fts_add_index_update(
             box_err!("Failed to convert historical columnar to FTS: {:?}", e)
         })?;
 
-    // Create result protobuf message
-    // FtsAddIndex sets add_tracked_indexes with the new indexes being added
+    // Create result protobuf message.
     let mut ret = pb::FtsUpdate::default();
     // NOTE: Do NOT touch `pending_columnar_l0_ids` here.
     //
@@ -7366,11 +8165,24 @@ async fn fts_add_index_update(
     // indexes, so emitting `pending_columnar_l0_remove_files` here can
     // incorrectly clear pending work and permanently hide unindexed data from
     // reads.
-    for info in &req.fts_indexes_to_add {
-        let mut index_id = TableIndexId::new();
-        index_id.set_table_id(info.0);
-        index_id.set_index_id(info.1);
-        ret.mut_add_tracked_indexes().push(index_id);
+    let tracked_index_meta_updates = req
+        .tracked_index_metas_to_add
+        .iter()
+        .map(|meta| ((meta.table_id, meta.index_id), meta))
+        .collect::<HashMap<_, _>>();
+    for &(table_id, index_id) in &req.fts_indexes_to_add {
+        let mut table_index_id = TableIndexId::new();
+        table_index_id.set_table_id(table_id);
+        table_index_id.set_index_id(index_id);
+        ret.mut_add_tracked_indexes().push(table_index_id);
+        ret.mut_add_tracked_index_metas().push(
+            tracked_index_meta_update_from_request_or_legacy_schema(
+                &schema_file,
+                &tracked_index_meta_updates,
+                table_id,
+                index_id,
+            ),
+        );
     }
 
     if convert_outputs.is_empty() {
@@ -7667,6 +8479,11 @@ pub(crate) enum CompactMsg {
     Stop,
 }
 
+struct RunningCompaction {
+    task_id: u64,
+    obsolete: bool,
+}
+
 pub(crate) struct CompactRunner {
     engine: Engine,
     rx: tikv_util::mpsc::Receiver<CompactMsg>,
@@ -7677,8 +8494,10 @@ pub(crate) struct CompactRunner {
     /// may arrive and conflict with the new tasks. So we use task_id to
     /// detect and discard obsolete tasks.
     task_id: u64,
-    /// `running` contains shards' running compaction `task_id`s.
-    running: HashMap<IdVer, u64 /* task_id */>,
+    /// `running` contains spawned compaction tasks that still occupy compaction
+    /// concurrency. A task can become obsolete after `Clear`, but it must keep
+    /// its slot until `Finish` because the spawned future is still executing.
+    running: HashMap<IdVer, RunningCompaction>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
@@ -7795,7 +8614,13 @@ impl CompactRunner {
 
         self.task_id += 1;
         let task_id = self.task_id;
-        self.running.insert(id_ver, task_id);
+        self.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id,
+                obsolete: false,
+            },
+        );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
         self.thread_pool
@@ -7817,19 +8642,25 @@ impl CompactRunner {
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        if self
-            .running
-            .get(&id_ver)
-            .map(|id| *id != task_id)
-            .unwrap_or(true)
-        {
+        let obsolete = match self.running.get(&id_ver) {
+            Some(running) if running.task_id == task_id => running.obsolete,
+            _ => {
+                info!(
+                    "shard {} discard old term compaction result {:?}",
+                    tag, result
+                );
+                return;
+            }
+        };
+        self.running.remove(&id_ver);
+        if obsolete {
             info!(
-                "shard {} discard old term compaction result {:?}",
+                "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            self.schedule_pending_compaction();
             return;
         }
-        self.running.remove(&id_ver);
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
@@ -7855,16 +8686,18 @@ impl CompactRunner {
                 error!("shard {} compaction failed {}, not retryable", tag, e);
                 true
             }
-            Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
+            Some(Err(TableError(table::Error::SchemaOutOfDate(info)))) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["schema_out_of_date"])
                     .inc();
-                error!("shard {} decode row to columnar failed {}", tag, e);
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if let Some(schema_file) = shard.get_schema_file() {
-                        shard.set_outdated_schema_ver(schema_file.get_version());
+                error!("shard {} decode row to columnar failed {}", tag, info);
+                if info.schema_ver > 0 {
+                    if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                        shard.set_outdated_schema_ver(info.schema_ver);
+                        self.engine.refresh_shard_states(&shard);
                     }
                 }
+                self.schedule_pending_compaction();
                 true
             }
             Some(Err(e)) => {
@@ -7910,7 +8743,9 @@ impl CompactRunner {
     }
 
     fn clear(&mut self, id_ver: IdVer) {
-        self.running.remove(&id_ver);
+        if let Some(running) = self.running.get_mut(&id_ver) {
+            running.obsolete = true;
+        }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
         self.schedule_pending_compaction()
@@ -7995,8 +8830,14 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
+    use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
+    use crate::table::fts::{
+        IntPk, new_tracked_index_meta,
+        test_util::{SchemaBuilder, new_schema_file},
+    };
 
     // The leftward expansion must stop once folding in the next same-level
     // neighbor would push the merge past `max_expand_size`, mirroring the
@@ -8038,6 +8879,100 @@ mod tests {
             "left expansion must stop at the size cap; got {}",
             pick.upper_left_idx
         );
+    }
+
+    #[test]
+    fn test_l0_compaction_metrics_type() {
+        assert_eq!(l0_compaction_metrics_type(None), COMPACTION_TYPE_L0);
+        assert_eq!(
+            l0_compaction_metrics_type(Some(42)),
+            COMPACTION_TYPE_L0_FILE_GC
+        );
+    }
+
+    #[test]
+    fn test_l1_plus_compaction_metrics_type() {
+        assert_eq!(
+            l1_plus_compaction_metrics_type(false, 2, 3),
+            COMPACTION_TYPE_L1_PLUS
+        );
+        assert_eq!(
+            l1_plus_compaction_metrics_type(true, 2, 3),
+            COMPACTION_TYPE_L1_PLUS_FILE_GC
+        );
+        assert_eq!(
+            l1_plus_compaction_metrics_type(true, 3, 3),
+            COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
+        );
+    }
+
+    #[test]
+    fn test_l0_compaction_metrics_type_serde() {
+        let with_type = L0Compaction {
+            metrics_type: COMPACTION_TYPE_L0_FILE_GC.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: L0Compaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_L0_FILE_GC);
+
+        let without_type: L0Compaction =
+            serde_json::from_str(r#"{"gc_safe_point":0,"l0_tables":[],"multi_cf_l1_tables":[],"sst_config":{"block_size":0,"max_table_size":0,"compression_tps":[0,0,0],"compression_lvl":0,"flush_split_l0":false},"bt_config":null}"#).unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_l1_plus_compaction_metrics_type_serde() {
+        let with_type = L1PlusCompaction {
+            metrics_type: COMPACTION_TYPE_L1_PLUS_FILE_GC_L3.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: L1PlusCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_L1_PLUS_FILE_GC_L3);
+
+        let without_type: L1PlusCompaction = serde_json::from_str(
+            r#"{"cf":0,"level":0,"gc_safe_point":0,"keep_latest_obsolete_tombstone":false,"upper_level":[],"lower_level":[],"sst_config":{"block_size":0,"max_table_size":0,"compression_tps":[0,0,0],"compression_lvl":0,"flush_split_l0":false}}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_columnar_compaction_metrics_type_serde() {
+        let with_type = ColumnarCompaction {
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L0.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: ColumnarCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_COLUMNAR_L0);
+
+        let without_type: ColumnarCompaction = serde_json::from_str(
+            r#"{"level":0,"gc_safe_point":0,"snap_version":0,"source_row_files":[],"source_columnar_files":[],"schema_file_id":0,"columnar_table_ids":[],"columnar_config":{"max_columnar_table_size":0,"pack_max_row_count":0,"pack_max_size":0}}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_columnar_major_compaction_metrics_type_serde() {
+        let with_type = ColumnarMajorCompaction {
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: ColumnarMajorCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.metrics_type,
+            COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST
+        );
+
+        let without_type: ColumnarMajorCompaction = serde_json::from_str(
+            r#"{"gc_safe_point":0,"l0_tables":[],"ln_tables":[],"blob_tables":[],"old_columnar_tables":[],"schema_file_id":0,"table_ids":[[],[]],"columnar_config":{"max_columnar_table_size":0,"pack_max_row_count":0,"pack_max_size":0},"snap_version":0,"target_level":2}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
     }
 
     #[test]
@@ -8087,6 +9022,35 @@ mod tests {
             "unexpected error: {}",
             err_msg
         );
+    }
+
+    #[test]
+    fn test_clear_keeps_running_slot_until_finish() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let id_ver = IdVer::new(42, 7);
+
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        assert!(runner.is_full());
+
+        runner.clear(id_ver);
+        assert!(runner.is_full());
+        assert!(runner.running.get(&id_ver).unwrap().obsolete);
+
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        assert!(!runner.is_full());
+        assert!(!runner.running.contains_key(&id_ver));
+        assert!(!runner.notified.contains(&id_ver));
     }
 
     #[test]
@@ -8279,5 +9243,198 @@ mod tests {
             }
             other => panic!("unexpected compaction type: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_decode_remote_compaction_error() {
+        let encoded = serde_json::to_string(&SchemaOutOfDateInfo {
+            schema_ver: 148,
+            table_id: 119,
+            column_id: 5,
+            detail: "null_in_not_null".to_owned(),
+        })
+        .unwrap();
+        let err =
+            decode_remote_compaction_error(SCHEMA_OUT_OF_DATE_ERROR_CODE, encoded, "http://worker");
+        assert!(matches!(
+            err,
+            TableError(table::Error::SchemaOutOfDate(SchemaOutOfDateInfo {
+                schema_ver: 148,
+                table_id: 119,
+                column_id: 5,
+                ref detail,
+            })) if detail == "null_in_not_null"
+        ));
+
+        let err = decode_remote_compaction_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(err, RemoteCompactorIsBusy(ref msg) if msg == "busy"));
+    }
+
+    #[test]
+    fn test_decode_remote_compaction_error_legacy_payload() {
+        let err = decode_remote_compaction_error(
+            SCHEMA_OUT_OF_DATE_ERROR_CODE,
+            "tbl:119 col:5".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(
+            err,
+            TableError(table::Error::SchemaOutOfDate(SchemaOutOfDateInfo {
+                schema_ver: 0,
+                table_id: 0,
+                column_id: 0,
+                ref detail,
+            })) if detail == "tbl:119 col:5"
+        ));
+    }
+
+    #[test]
+    fn test_fts_request_layout_fields_serde_backward_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::FtsCreateL0(FtsCreateL0Update::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let create_l0_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("FtsCreateL0"))
+            .and_then(|v| v.as_object_mut())
+            .expect("FtsCreateL0 JSON object");
+
+        assert!(create_l0_obj.contains_key("tracked_index_metas"));
+        create_l0_obj.remove("tracked_index_metas");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::FtsCreateL0(ctx) => {
+                assert!(ctx.tracked_index_metas.is_empty());
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
+
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let add_index_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("FtsAddIndex"))
+            .and_then(|v| v.as_object_mut())
+            .expect("FtsAddIndex JSON object");
+
+        assert!(add_index_obj.contains_key("tracked_index_metas_to_add"));
+        add_index_obj.remove("tracked_index_metas_to_add");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::FtsAddIndex(ctx) => {
+                assert!(ctx.tracked_index_metas_to_add.is_empty());
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_tracked_meta_from_schema_for_new_index_respects_configured_layout() {
+        let mut single_col_index = FullTextIndexDef::new();
+        single_col_index.set_index_id(7);
+        single_col_index.set_col_id(101);
+
+        let single_col_schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .fts_index(single_col_index)
+            .schema();
+        let single_col_schema_file = new_schema_file(&[&single_col_schema]);
+
+        let single_col_legacy_meta =
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true);
+        assert_eq!(single_col_legacy_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            single_col_legacy_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+
+        let single_col_meta =
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false);
+        assert_eq!(single_col_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            single_col_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+
+        let mut multi_col_index = FullTextIndexDef::new();
+        multi_col_index.set_index_id(8);
+        multi_col_index.set_col_id(101);
+        multi_col_index.set_col_ids(vec![202, 101]);
+
+        let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .column(202, FieldTypeTp::String)
+            .fts_index(multi_col_index)
+            .schema();
+        let multi_col_schema_file = new_schema_file(&[&multi_col_schema]);
+
+        let multi_col_legacy_meta =
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true);
+        assert_eq!(multi_col_legacy_meta.get_col_ids(), &[202]);
+        assert_eq!(
+            multi_col_legacy_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+
+        let multi_col_meta =
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false);
+        assert_eq!(multi_col_meta.get_col_ids(), &[101, 202]);
+        assert_eq!(
+            multi_col_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+    }
+
+    #[test]
+    fn test_tracked_index_layouts_from_request_or_legacy_schema_falls_back_to_legacy() {
+        let mut index = FullTextIndexDef::new();
+        index.set_index_id(8);
+        index.set_col_id(101);
+        index.set_col_ids(vec![202, 101]);
+
+        let schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .column(202, FieldTypeTp::String)
+            .fts_index(index)
+            .schema();
+        let schema_file = new_schema_file(&[&schema]);
+
+        let layouts =
+            tracked_index_layouts_from_request_or_legacy_schema(&schema_file, &[(11, 8)], &[])
+                .unwrap();
+        let legacy_layout = layouts.get(&(11, 8)).unwrap();
+        assert_eq!(
+            legacy_layout.select_field_layout(101).unwrap().field_name(),
+            "body"
+        );
+
+        let request_meta = TrackedFtsIndexMetaUpdate::from(new_tracked_index_meta(
+            11,
+            8,
+            vec![101, 202],
+            FtsFieldLayout::FtsFieldLayoutColIdString,
+        ));
+        let layouts = tracked_index_layouts_from_request_or_legacy_schema(
+            &schema_file,
+            &[(11, 8)],
+            &[request_meta],
+        )
+        .unwrap();
+        let col_id_layout = layouts.get(&(11, 8)).unwrap();
+        assert_eq!(
+            col_id_layout.select_field_layout(202).unwrap().field_name(),
+            "202"
+        );
     }
 }

@@ -108,6 +108,17 @@ pub(crate) fn post_init_downstream(s: &AtomicCell<DownstreamState>) -> bool {
 }
 
 impl DownstreamState {
+    /// Returns whether a removed downstream may still own a queued scan.
+    ///
+    /// A queued scan is uninitialized, while lock-scan validation can mark it
+    /// stopped before deregistration removes the downstream.
+    fn may_have_queued_scan(self) -> bool {
+        match self {
+            DownstreamState::Uninitialized | DownstreamState::Stopped => true,
+            DownstreamState::Initializing | DownstreamState::Normal => false,
+        }
+    }
+
     pub fn ready_for_change_events(&self) -> bool {
         match *self {
             DownstreamState::Uninitialized | DownstreamState::Stopped => false,
@@ -124,6 +135,12 @@ impl DownstreamState {
             | DownstreamState::Initializing => false,
         }
     }
+}
+
+/// State needed by the endpoint after removing one downstream.
+pub(crate) struct UnsubscribeResult {
+    pub(crate) delegate_empty: bool,
+    pub(crate) may_have_queued_scan: bool,
 }
 
 pub struct Downstream {
@@ -529,8 +546,19 @@ impl Delegate {
     /// Let downstream unsubscribe the delegate.
     /// Return whether the delegate is empty or not.
     pub fn unsubscribe(&mut self, id: DownstreamId, err: Option<Error>) -> bool {
+        self.unsubscribe_with_scan_cleanup(id, err).delegate_empty
+    }
+
+    /// Unsubscribes one downstream and reports whether scan queue cleanup may
+    /// be needed.
+    pub(crate) fn unsubscribe_with_scan_cleanup(
+        &mut self,
+        id: DownstreamId,
+        err: Option<Error>,
+    ) -> UnsubscribeResult {
         let error_event = err.map(|err| err.into_error_event(self.region_id));
         let region_id = self.region_id;
+        let mut may_have_queued_scan = false;
         if let Some(d) = self.remove_downstream(id) {
             if let Some(error_event) = error_event {
                 info!("cdc unsubscribes downstream due to error";
@@ -544,9 +572,15 @@ impl Delegate {
                         "request_id" => ?d.req_id, "region_id" => region_id, "conn_id" => ?d.conn_id);
                 }
             }
-            d.state.store(DownstreamState::Stopped);
+            may_have_queued_scan = d
+                .state
+                .swap(DownstreamState::Stopped)
+                .may_have_queued_scan();
         }
-        self.downstreams().is_empty()
+        UnsubscribeResult {
+            delegate_empty: self.downstreams().is_empty(),
+            may_have_queued_scan,
+        }
     }
 
     pub fn mark_failed(&mut self) {
@@ -562,12 +596,22 @@ impl Delegate {
     /// This means the region has met an unrecoverable error for CDC.
     /// It broadcasts errors to all downstream and stops.
     pub fn stop(&mut self, err: Error) {
+        self.stop_with_scan_cleanup(err);
+    }
+
+    /// Stops all downstreams and reports whether scan queue cleanup may be
+    /// needed.
+    pub(crate) fn stop_with_scan_cleanup(&mut self, err: Error) -> bool {
         self.mark_failed();
         self.stop_observing();
         let region_id = self.region_id;
         let error = err.into_error_event(self.region_id);
-        let send = move |downstream: &Downstream| {
-            downstream.state.store(DownstreamState::Stopped);
+        let mut may_have_queued_scan = false;
+        let mut send = |downstream: &Downstream| {
+            may_have_queued_scan |= downstream
+                .state
+                .swap(DownstreamState::Stopped)
+                .may_have_queued_scan();
             let error_event = error.clone();
             if let Err(err) = downstream.sink_error_event(region_id, error_event) {
                 warn!("cdc send region error failed";
@@ -585,6 +629,7 @@ impl Delegate {
         for downstream in &self.downstreams {
             send(downstream);
         }
+        may_have_queued_scan
     }
 
     /// `txn_extra_op` returns a shared flag which is accessed in TiKV's
@@ -1905,7 +1950,7 @@ mod tests {
 
         let mut err_header = ErrorHeader::default();
         err_header.set_not_leader(Default::default());
-        delegate.stop(Error::request(err_header));
+        assert!(delegate.stop_with_scan_cleanup(Error::request(err_header)));
         let err = receive_error();
         assert!(err.has_not_leader());
         // Observing is disabled by any error.
@@ -2038,7 +2083,9 @@ mod tests {
                 .unwrap();
             assert_eq!(failures.len(), 1);
             let id = failures[0].0.id;
-            delegate.unsubscribe(id, None);
+            let result = delegate.unsubscribe_with_scan_cleanup(id, None);
+            assert!(result.may_have_queued_scan);
+            assert!(!result.delegate_empty);
             assert_eq!(delegate.downstreams().len(), 1);
         }
         assert_eq!(txn_extra_op.load(), TxnExtraOp::ReadOldValue);

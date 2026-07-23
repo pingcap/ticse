@@ -2260,7 +2260,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "papaya",
  "paste",
  "pd_client",
@@ -5615,7 +5614,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#a15c348f8713e5c492b6dfb41224c464b5824979"
+source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6958,20 +6957,6 @@ name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
-
-[[package]]
-name = "overload_protector"
-version = "0.1.0"
-dependencies = [
- "online_config",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "tikv_util",
- "txn_types",
- "workspace-hack",
-]
 
 [[package]]
 name = "ownedbytes"
@@ -8463,6 +8448,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "arc-swap 1.7.1",
+ "async-trait",
  "byteorder",
  "bytes",
  "chrono",
@@ -11109,7 +11095,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -11156,6 +11141,7 @@ version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-channel",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -11230,7 +11216,6 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
- "overload_protector",
  "panic_hook",
  "papaya",
  "parking_lot 0.12.5",
@@ -13022,6 +13007,27 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "libc",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
 ]
 
 [[package]]

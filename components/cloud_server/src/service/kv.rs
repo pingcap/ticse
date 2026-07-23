@@ -37,7 +37,7 @@ use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer, SplitSource},
 };
 use tikv::{
     coprocessor::Endpoint,
@@ -737,7 +737,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             region_epoch: req.take_context().take_region_epoch(),
             split_keys,
             callback: Callback::write(cb),
-            source: ctx.peer().into(),
+            source: SplitSource::Peer(ctx.peer()),
         };
 
         self.ch.send_casual_msg(region_id, req);
@@ -1923,6 +1923,12 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
@@ -2085,6 +2091,12 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2133,6 +2145,12 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })

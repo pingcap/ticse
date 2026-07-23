@@ -3,7 +3,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
@@ -17,7 +17,11 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    table::{DataBound, InnerKey, schema_file::SchemaFile},
+    table::{
+        DataBound, InnerKey,
+        fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
+        schema_file::SchemaFile,
+    },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
 use kvproto::{
@@ -35,7 +39,7 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, util};
+use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -61,7 +65,8 @@ use crate::{
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -85,6 +90,48 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for idx in snapshot.get_fts_index_metas() {
+        let meta = idx.clone();
+        tracked_indexes
+            .entry(meta.get_table_id())
+            .or_default()
+            .insert(meta.get_index_id(), meta);
+    }
+    for idx in snapshot.get_fts_indexes() {
+        tracked_indexes
+            .entry(idx.get_table_id())
+            .or_default()
+            .entry(idx.get_index_id())
+            .or_insert_with(|| {
+                new_legacy_tracked_index_meta(idx.get_table_id(), idx.get_index_id())
+            });
+    }
+    tracked_indexes
+}
+
+fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for indexes in shard_meta.fts_index_metas.values() {
+        for meta in indexes.values() {
+            let meta = meta.clone();
+            tracked_indexes
+                .entry(meta.get_table_id())
+                .or_default()
+                .insert(meta.get_index_id(), meta);
+        }
+    }
+    for &(table_id, index_id) in &shard_meta.fts_indexes {
+        tracked_indexes
+            .entry(table_id)
+            .or_default()
+            .entry(index_id)
+            .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
+    }
+    tracked_indexes
+}
 
 fn new_read_index_request(
     region_id: u64,
@@ -341,7 +388,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
                 source,
             } => {
-                self.on_prepare_split_region(region_epoch, split_keys, callback, &source);
+                self.on_prepare_split_region(region_epoch, split_keys, callback, source);
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
@@ -1338,31 +1385,14 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
-            let source_fts_indexes = {
-                let mut source_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for idx in source_meta_cs.get_snapshot().get_fts_indexes() {
-                    source_fts_indexes
-                        .entry(idx.get_table_id())
-                        .or_default()
-                        .insert(idx.get_index_id());
-                }
-                source_fts_indexes
-            };
+            let source_fts_indexes =
+                tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
             let Some(target_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() else {
                 return Ok(());
             };
 
-            let target_fts_indexes = {
-                let mut target_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for &(table_id, index_id) in &target_meta.fts_indexes {
-                    target_fts_indexes
-                        .entry(table_id)
-                        .or_default()
-                        .insert(index_id);
-                }
-                target_fts_indexes
-            };
+            let target_fts_indexes = tracked_fts_indexes_from_shard_meta(target_meta);
 
             let source_snap = source_meta_cs.get_snapshot();
             let source_data_bound = DataBound::new(
@@ -1634,14 +1664,14 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
-        source: &str,
+        source: SplitSource,
     ) {
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "policy" => ?policy,
-            "source" => source,
+            "source" => %source,
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1853,7 +1883,17 @@ impl<'a> PeerMsgHandler<'a> {
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
-        let snap = shard.new_snap_access();
+        let snap = match shard.try_new_snap_access() {
+            Ok(snap) => snap,
+            Err(err) => {
+                warn!(
+                    "{} skip split by iterate because snapshot access is unavailable",
+                    self.peer.tag();
+                    "err" => ?err,
+                );
+                return;
+            }
+        };
         let mut iter = snap.new_iterator(0, false, false, None, true);
         iter.rewind();
         let mut i = 0;
@@ -1895,17 +1935,21 @@ impl<'a> PeerMsgHandler<'a> {
         region_epoch: metapb::RegionEpoch,
         split_keys: Vec<Vec<u8>>,
         cb: Callback,
-        source: &str,
+        source: SplitSource,
     ) {
+        let is_load_split = source == SplitSource::Load;
         if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
             info!(
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-                "source" => source,
+                "source" => %source,
                 "error" => ?e,
             );
+            if is_load_split {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            }
             let (resp, key_errs) = new_with_key_error(e);
             cb.invoke_with_response_ext(resp, key_errs);
             return;
@@ -1915,15 +1959,22 @@ impl<'a> PeerMsgHandler<'a> {
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-            "source" => source,
+            "source" => %source,
         );
+        // Only load-based split should be tagged as Load. Other explicit split
+        // requests are admin splits and must not be blocked by PD's auto-split
+        // disable signal, which applies to Size/Load automatic split only.
+        let reason = match &source {
+            SplitSource::Load => SplitReason::Load,
+            SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
+        };
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1934,6 +1985,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             let err = e.to_string();
             if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                if is_load_split {
+                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                }
                 let schedule_err: Box<dyn std::error::Error + Send + Sync> =
                     box_err!("failed to schedule ask batch split: {}", err);
                 callback.invoke_with_response(message_error(schedule_err));
@@ -3943,6 +3997,9 @@ fn should_refresh_file_gc_hint(
 
 #[cfg(test)]
 mod tests {
+    use kvengine::table::fts::new_tracked_index_meta;
+    use kvenginepb::fts::FtsFieldLayout;
+
     use super::*;
 
     // Across the whole window each shard refreshes exactly once, on the tick
@@ -4003,5 +4060,43 @@ mod tests {
                 shard_id, after, changed_at, tick_ns
             ));
         }
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_preserves_explicit_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        shard_meta.fts_index_metas.entry(7).or_default().insert(
+            9,
+            new_tracked_index_meta(7, 9, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString),
+        );
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_backfills_legacy_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert!(tracked_meta.get_col_ids().is_empty());
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
     }
 }
