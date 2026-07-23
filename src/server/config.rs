@@ -1,13 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{
-    cmp,
-    net::{SocketAddr, ToSocketAddrs},
-    ops::Mul,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp, ops::Mul, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -21,44 +15,13 @@ use tikv_util::{
 };
 
 use super::Result;
-use crate::server::metrics::{
-    ADVERTISE_ADDR_PROBE_FAILURE_COUNTER, GRPC_COMPRESSION_TYPE_FOR_MSG,
-    GRPC_COMPRESSION_TYPE_FOR_RAFT,
-};
+use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
 pub use crate::storage::config::Config as StorageConfig;
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
 pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
 const DEFAULT_ADVERTISE_LISTENING_ADDR: &str = "";
 const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
-
-#[derive(Debug, PartialEq)]
-enum AdvertiseAddrProbe {
-    Resolved,
-    Loopback(SocketAddr),
-    Unresolved(String),
-}
-
-/// Resolves an advertised address and identifies loopback-only hazards.
-fn probe_advertise_addr(addr: &str) -> AdvertiseAddrProbe {
-    match addr.to_socket_addrs() {
-        Ok(addrs) => {
-            let mut resolved = false;
-            for addr in addrs {
-                resolved = true;
-                if addr.ip().is_loopback() {
-                    return AdvertiseAddrProbe::Loopback(addr);
-                }
-            }
-            if resolved {
-                AdvertiseAddrProbe::Resolved
-            } else {
-                AdvertiseAddrProbe::Unresolved("DNS returned no addresses".to_owned())
-            }
-        }
-        Err(err) => AdvertiseAddrProbe::Unresolved(err.to_string()),
-    }
-}
 
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
@@ -427,31 +390,6 @@ impl Config {
                 self.advertise_addr
             ));
         }
-        match probe_advertise_addr(&self.advertise_addr) {
-            AdvertiseAddrProbe::Resolved => {}
-            AdvertiseAddrProbe::Loopback(resolved_addr) => {
-                ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
-                    .with_label_values(&["store", "loopback"])
-                    .inc();
-                warn!(
-                    "advertise-addr resolves to a loopback address; remote cluster components \
-                    cannot reach this TiKV through that address";
-                    "advertise_addr" => %self.advertise_addr,
-                    "resolved_addr" => %resolved_addr,
-                );
-            }
-            AdvertiseAddrProbe::Unresolved(err) => {
-                ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
-                    .with_label_values(&["store", "unresolved"])
-                    .inc();
-                warn!(
-                    "failed to resolve advertise-addr; cluster components may be unable to \
-                    reach this TiKV";
-                    "advertise_addr" => %self.advertise_addr,
-                    "err" => %err,
-                );
-            }
-        }
         if self.status_addr.is_empty() && !self.advertise_status_addr.is_empty() {
             return Err(box_err!("status-addr can not be empty"));
         }
@@ -476,33 +414,6 @@ impl Config {
                     status-addr because it is invalid as advertise-status-addr";
                     "status-addr" => %self.status_addr
                 );
-            }
-        }
-        if !self.advertise_status_addr.is_empty() {
-            match probe_advertise_addr(&self.advertise_status_addr) {
-                AdvertiseAddrProbe::Resolved => {}
-                AdvertiseAddrProbe::Loopback(resolved_addr) => {
-                    ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
-                        .with_label_values(&["status", "loopback"])
-                        .inc();
-                    warn!(
-                        "advertise-status-addr resolves to a loopback address; remote cluster \
-                        components cannot reach this TiKV status endpoint through that address";
-                        "advertise_status_addr" => %self.advertise_status_addr,
-                        "resolved_addr" => %resolved_addr,
-                    );
-                }
-                AdvertiseAddrProbe::Unresolved(err) => {
-                    ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
-                        .with_label_values(&["status", "unresolved"])
-                        .inc();
-                    warn!(
-                        "failed to resolve advertise-status-addr; cluster components may be \
-                        unable to reach this TiKV status endpoint";
-                        "advertise_status_addr" => %self.advertise_status_addr,
-                        "err" => %err,
-                    );
-                }
             }
         }
         if self.advertise_status_addr == self.advertise_addr {
@@ -688,53 +599,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_probe_advertise_addr() {
-        assert!(matches!(
-            probe_advertise_addr("127.0.0.1:20160"),
-            AdvertiseAddrProbe::Loopback(_)
-        ));
-        assert!(matches!(
-            probe_advertise_addr("[::1]:20160"),
-            AdvertiseAddrProbe::Loopback(_)
-        ));
-        assert_eq!(
-            probe_advertise_addr("192.0.2.1:20160"),
-            AdvertiseAddrProbe::Resolved
-        );
-        assert!(matches!(
-            probe_advertise_addr("unresolvable.invalid:20160"),
-            AdvertiseAddrProbe::Unresolved(_)
-        ));
-    }
+    fn test_config_validate_does_not_record_addr_probe_failures() {
+        use crate::server::metrics::ADVERTISE_ADDR_PROBE_FAILURE_COUNTER;
 
-    #[test]
-    fn test_record_advertise_addr_probe_failures() {
-        let labels = [
-            ["store", "loopback"],
-            ["store", "unresolved"],
-            ["status", "loopback"],
-            ["status", "unresolved"],
-        ];
+        let labels = [["store", "unresolved"], ["status", "unresolved"]];
         let before = labels.map(|labels| {
             ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
                 .with_label_values(&labels)
                 .get()
         });
 
-        let mut loopback = Config::default();
-        loopback.validate().unwrap();
-
-        let mut unresolved = Config::default();
-        unresolved.advertise_addr = "store.invalid:20160".to_owned();
-        unresolved.advertise_status_addr = "status.invalid:20180".to_owned();
-        unresolved.validate().unwrap();
+        let mut cfg = Config::default();
+        cfg.advertise_addr = "store.invalid:20160".to_owned();
+        cfg.advertise_status_addr = "status.invalid:20180".to_owned();
+        cfg.validate().unwrap();
 
         for (labels, before) in labels.iter().zip(before) {
-            assert!(
+            assert_eq!(
                 ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
                     .with_label_values(labels)
-                    .get()
-                    > before
+                    .get(),
+                before
             );
         }
     }

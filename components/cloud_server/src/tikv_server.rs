@@ -123,7 +123,10 @@ use crate::{
     resolve,
     server::Server,
     service::{DiagnosticsService, ImportSstService},
-    setup::{initial_logger, initial_metric, validate_and_persist_config},
+    setup::{
+        initial_logger, initial_metric, report_advertise_addr_probe_failures,
+        validate_and_persist_config,
+    },
     status_server::StatusServer,
     transport::ServerTransport,
     txn_file_lock_resolver::TxnFileLockResolverRunner,
@@ -320,6 +323,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let mut config = cfg_controller.get_current();
+        report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(
             IoRateLimitMode::WriteOnly,

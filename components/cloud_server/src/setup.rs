@@ -4,6 +4,7 @@
 use std::{
     borrow::ToOwned,
     io,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     num::ParseIntError,
     path::{Path, PathBuf},
     sync::{
@@ -15,8 +16,12 @@ use std::{
 use chrono::Local;
 use clap::ArgMatches;
 use collections::HashMap;
-use tikv::config::{
-    MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config, persist_config,
+use tikv::{
+    config::{
+        MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
+        persist_config,
+    },
+    server::metrics::ADVERTISE_ADDR_PROBE_FAILURE_COUNTER,
 };
 use tikv_util::{
     self, config,
@@ -389,6 +394,77 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum AdvertiseAddrProbe {
+    Resolved,
+    Loopback(SocketAddr),
+    Unresolved(String),
+}
+
+fn probe_advertise_addr(addr: &str) -> AdvertiseAddrProbe {
+    match addr.to_socket_addrs() {
+        Ok(addrs) => {
+            let mut resolved = false;
+            for addr in addrs {
+                resolved = true;
+                let is_loopback = match addr.ip() {
+                    IpAddr::V4(ip) => ip.is_loopback(),
+                    IpAddr::V6(ip) => ip
+                        .to_ipv4_mapped()
+                        .map_or_else(|| ip.is_loopback(), |ip| ip.is_loopback()),
+                };
+                if is_loopback {
+                    return AdvertiseAddrProbe::Loopback(addr);
+                }
+            }
+            if resolved {
+                AdvertiseAddrProbe::Resolved
+            } else {
+                AdvertiseAddrProbe::Unresolved("DNS returned no addresses".to_owned())
+            }
+        }
+        Err(err) => AdvertiseAddrProbe::Unresolved(err.to_string()),
+    }
+}
+
+fn report_advertise_addr_probe(endpoint: &str, addr: &str) {
+    match probe_advertise_addr(addr) {
+        AdvertiseAddrProbe::Resolved => {}
+        AdvertiseAddrProbe::Loopback(resolved_addr) => {
+            ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                .with_label_values(&[endpoint, "loopback"])
+                .inc();
+            warn!(
+                "advertised address resolves to a loopback address; remote cluster components \
+                cannot reach this TiKV endpoint through that address";
+                "endpoint" => endpoint,
+                "advertise_addr" => addr,
+                "resolved_addr" => %resolved_addr,
+            );
+        }
+        AdvertiseAddrProbe::Unresolved(err) => {
+            ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                .with_label_values(&[endpoint, "unresolved"])
+                .inc();
+            warn!(
+                "failed to resolve advertised address; cluster components may be unable to \
+                reach this TiKV endpoint";
+                "endpoint" => endpoint,
+                "advertise_addr" => addr,
+                "err" => %err,
+            );
+        }
+    }
+}
+
+/// Probes and reports the advertised addresses of the live server config.
+pub(crate) fn report_advertise_addr_probe_failures(config: &TikvConfig) {
+    report_advertise_addr_probe("store", &config.server.advertise_addr);
+    if !config.server.advertise_status_addr.is_empty() {
+        report_advertise_addr_probe("status", &config.server.advertise_status_addr);
+    }
+}
+
 pub fn ensure_no_unrecognized_config(unrecognized_keys: &[String]) {
     if !unrecognized_keys.is_empty() {
         fatal!(
@@ -416,6 +492,64 @@ mod tests {
 
     struct MemoryUsageThrottlingLevelResetGuard {
         throttling_level: u64,
+    }
+
+    #[test]
+    fn test_probe_advertise_addr() {
+        assert!(matches!(
+            probe_advertise_addr("127.0.0.1:20160"),
+            AdvertiseAddrProbe::Loopback(_)
+        ));
+        assert!(matches!(
+            probe_advertise_addr("[::1]:20160"),
+            AdvertiseAddrProbe::Loopback(_)
+        ));
+        assert!(matches!(
+            probe_advertise_addr("[::ffff:127.0.0.1]:20160"),
+            AdvertiseAddrProbe::Loopback(_)
+        ));
+        assert_eq!(
+            probe_advertise_addr("192.0.2.1:20160"),
+            AdvertiseAddrProbe::Resolved
+        );
+        assert!(matches!(
+            probe_advertise_addr("unresolvable.invalid:20160"),
+            AdvertiseAddrProbe::Unresolved(_)
+        ));
+    }
+
+    #[test]
+    fn test_report_advertise_addr_probe_failures() {
+        let labels = [
+            ["store", "loopback"],
+            ["store", "unresolved"],
+            ["status", "loopback"],
+            ["status", "unresolved"],
+        ];
+        let before = labels.map(|labels| {
+            ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                .with_label_values(&labels)
+                .get()
+        });
+
+        let mut loopback = TikvConfig::default();
+        loopback.server.advertise_addr = "127.0.0.1:20160".to_owned();
+        loopback.server.advertise_status_addr = "[::ffff:127.0.0.1]:20180".to_owned();
+        report_advertise_addr_probe_failures(&loopback);
+
+        let mut unresolved = TikvConfig::default();
+        unresolved.server.advertise_addr = "store.invalid:20160".to_owned();
+        unresolved.server.advertise_status_addr = "status.invalid:20180".to_owned();
+        report_advertise_addr_probe_failures(&unresolved);
+
+        for (labels, before) in labels.iter().zip(before) {
+            assert!(
+                ADVERTISE_ADDR_PROBE_FAILURE_COUNTER
+                    .with_label_values(labels)
+                    .get()
+                    > before
+            );
+        }
     }
 
     impl Drop for MemoryUsageThrottlingLevelResetGuard {
