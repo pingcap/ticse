@@ -26,8 +26,8 @@ use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{
-    backoff::ExponentialBackoff, defer, info, metrics::CRITICAL_ERROR, stream::RetryError,
-    time::Instant, warn, AsyncSafeRuntime,
+    backoff::ExponentialBackoff, defer, info, metrics::CRITICAL_ERROR, time::Instant, warn,
+    AsyncSafeRuntime,
 };
 use tokio::sync::watch;
 use zeroize::Zeroize;
@@ -100,11 +100,10 @@ pub enum EncryptionKeyError {
 
 impl EncryptionKeyError {
     pub fn is_retryable(&self) -> bool {
-        match self {
-            EncryptionKeyError::Cloud(err) => err.is_retryable(),
-            EncryptionKeyError::MasterKeyUnavailable(_) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
+        )
     }
 
     fn reason_label(&self) -> &'static str {
@@ -1828,6 +1827,12 @@ impl KeyspaceEncryptionEntry {
     /// If the decrypted master key is already cached, it is returned directly.
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
+        if !m.has_master_key() {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "missing master key in keyspace {}",
+                m.keyspace_id
+            )));
+        }
         let master_key_config = Self::build_master_key_config(m);
 
         // The mutex single-flights the first foreground KMS attempt. Retry

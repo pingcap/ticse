@@ -43,6 +43,7 @@ use tidb_query_datatype::codec::{
 use tikv_util::{
     codec::number::{decode_i64, decode_u64},
     error, info,
+    memory::MemoryLimiter,
 };
 use txn_types::KvPair;
 
@@ -645,12 +646,14 @@ impl BackupReader {
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("backup_reader_{}", meta.tag());
-        let snap = runtime
-            .block_on(SnapAccess::from_change_set(
+        let snapshot = meta.marshal();
+        let (snap, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
                 &tag,
                 &self.snap_ctx,
-                meta.to_change_set(),
-                true,
+                &[],
+                &snapshot,
+                MemoryLimiter::new(u64::MAX, None),
             ))
             .unwrap();
         let mut guard = self.snap_cache.lock().unwrap();
