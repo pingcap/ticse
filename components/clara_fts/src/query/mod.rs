@@ -15,6 +15,11 @@ use tantivy::{
 
 mod bm25;
 pub use bm25::{Bm25Stats, PreparedBm25Stats};
+mod expr;
+pub use expr::{
+    FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
+    FtsMatchPredicate, FtsMatchType, FtsScoreMode, parse_match_exprs,
+};
 
 /// Represent a Full Text Query. It is the parsed form of a query from the user.
 #[derive(Clone)]

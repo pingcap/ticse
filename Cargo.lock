@@ -2145,6 +2145,7 @@ dependencies = [
  "paste",
  "prost 0.13.5",
  "prost-build 0.13.5",
+ "serde",
  "serde_json",
  "stable_deref_trait",
  "tantivy",
