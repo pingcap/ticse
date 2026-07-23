@@ -711,7 +711,12 @@ mod tests {
             || Ok(BytesMut::new().writer()),
         )
         .await;
-        assert!(matches!(res, Err(Error::HyperError(_))));
+        assert!(matches!(
+            res,
+            Err(Error::SecurityHttpClientError(
+                security::HttpClientError::Hyper(_)
+            ))
+        ));
     }
 
     #[rstest::rstest]

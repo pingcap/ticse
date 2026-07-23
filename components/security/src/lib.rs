@@ -2,7 +2,10 @@
 
 mod http;
 mod metrics;
-pub use crate::http::{Error as HttpClientError, HttpClient, RestfulClient, Result as HttpResult};
+pub use crate::http::{
+    Error as HttpClientError, HttpClient, HttpClientOptions, RestfulClient, Result as HttpResult,
+    TlsAcceptor, TlsStream,
+};
 
 #[macro_use]
 extern crate serde_derive;

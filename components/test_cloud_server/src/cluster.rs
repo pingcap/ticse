@@ -1222,7 +1222,7 @@ impl ServerCluster {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|err: hyper::Error| {
+        .unwrap_or_else(|err: security::HttpClientError| {
             panic!("request major compaction failed: {:?}: {:?}", query, err);
         });
     }

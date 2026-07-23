@@ -135,7 +135,7 @@ pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]
-    Http(String /* uri */, hyper::Error),
+    Http(String /* uri */, security::HttpClientError),
 }
 
 impl From<dfs::Error> for Error {

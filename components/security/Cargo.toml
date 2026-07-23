@@ -14,10 +14,16 @@ cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 encryption = { workspace = true }
+futures-util = { workspace = true }
 grpcio = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+http1 = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+hyper1 = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 prometheus = { workspace = true }
@@ -32,7 +38,9 @@ tencentcloud = { workspace = true }
 thiserror = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+rcgen = "0.11"
 tempfile = { workspace = true }

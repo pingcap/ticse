@@ -8,7 +8,7 @@ use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
 use merged_engine::ForceStop;
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
-use tikv_util::{box_err, future::paired_future_callback, info};
+use tikv_util::{box_err, error, future::paired_future_callback, info};
 
 use crate::{CdcMsg, Error};
 
@@ -210,7 +210,14 @@ impl ReplicationScheduler {
             let req = http::Request::delete(remove_cdc_task_uri)
                 .body(hyper::Body::empty())
                 .unwrap();
-            self.http_client.request(req).await?;
+            if let Err(err) = self.http_client.request(req).await {
+                error!("delete changefeed from TiCDC failed"; "err" => ?err);
+                return Ok(Self::error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("forward request to TiCDC failed: {err}"),
+                    "CDC:ErrForwardTiCDC",
+                ));
+            }
             let (cb, fut) = paired_future_callback();
             self.schedule(CdcMsg::RemoveTask {
                 keyspace_id,
@@ -275,7 +282,17 @@ impl ReplicationScheduler {
 
         let req = req_builder.body(body).unwrap();
 
-        self.http_client.request(req).await
+        match self.http_client.request(req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                error!("forward request to TiCDC failed"; "err" => ?err);
+                Ok(Self::error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("forward request to TiCDC failed: {err}"),
+                    "CDC:ErrForwardTiCDC",
+                ))
+            }
+        }
     }
 
     async fn handle_create_changefeed(&self, keyspace_id: u32, body: Bytes) -> Response<Body> {
