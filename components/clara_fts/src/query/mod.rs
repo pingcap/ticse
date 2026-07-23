@@ -10,7 +10,7 @@ use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
     schema::{Field, Schema},
-    tokenizer::TextAnalyzer,
+    tokenizer::{TextAnalyzer, TokenizerManager},
 };
 
 mod bm25;
@@ -54,6 +54,10 @@ struct QueryCore {
     /// prefix may be supplied as an exact path string.
     document_tokenizer: TextAnalyzer,
 
+    /// Complete physical tokenizer registry used to prepare external Tantivy
+    /// documents with the same indexing pipeline as persisted documents.
+    document_tokenizers: TokenizerManager,
+
     /// For brute-force batch evaluation:
     /// Pre-tokenized query terms with their indices (deduplicated order of
     /// appearance).
@@ -89,11 +93,13 @@ impl Query {
             &layout,
         )?;
         let document_tokenizer = analysis.document_tokenizer(&selected_field)?;
+        let (evaluation_schema, document_tokenizers) = analysis.into_parts();
         Self::new_with_schema(
             info,
             selected_field.field(),
-            analysis.into_schema(),
+            evaluation_schema,
             document_tokenizer,
+            document_tokenizers,
         )
     }
 
@@ -113,11 +119,13 @@ impl Query {
             index_layout,
         )?;
         let document_tokenizer = analysis.document_tokenizer(selected_field)?;
+        let (evaluation_schema, document_tokenizers) = analysis.into_parts();
         Self::new_with_schema(
             info,
             selected_field.field(),
-            analysis.into_schema(),
+            evaluation_schema,
             document_tokenizer,
+            document_tokenizers,
         )
     }
 
@@ -144,6 +152,7 @@ impl Query {
         field: Field,
         evaluation_schema: Schema,
         document_tokenizer: TextAnalyzer,
+        document_tokenizers: TokenizerManager,
     ) -> Result<Self> {
         // Query text and document text follow different analyzer contracts:
         // query_tokenizer comes from the request; document_tokenizer comes from
@@ -194,6 +203,7 @@ impl Query {
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
             query_tokenizer: tokenizer,
             document_tokenizer,
+            document_tokenizers,
             query_tokens,
             query_terms_by_token_idx,
             prepared_bm25: OnceLock::new(),
@@ -214,6 +224,11 @@ impl Query {
     #[inline]
     pub fn document_tokenizer(&self) -> &TextAnalyzer {
         &self.0.document_tokenizer
+    }
+
+    #[inline]
+    pub(crate) fn document_tokenizers(&self) -> &TokenizerManager {
+        &self.0.document_tokenizers
     }
 
     #[inline]

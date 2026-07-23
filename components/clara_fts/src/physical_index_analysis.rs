@@ -38,10 +38,6 @@ impl PhysicalIndexAnalysis {
         })
     }
 
-    pub(crate) fn into_schema(self) -> Schema {
-        self.schema
-    }
-
     pub(crate) fn into_parts(self) -> (Schema, TokenizerManager) {
         (self.schema, self.tokenizers)
     }

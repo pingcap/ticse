@@ -21,7 +21,7 @@ use tantivy::{
         Bm25StatisticsProvider, DocumentEvaluation, SingleDocument,
         SingleDocumentEvaluationContext, SingleDocumentEvaluator, SingleDocumentTermInfo,
     },
-    schema::Field,
+    schema::{Field, document::TantivyDocument},
     tokenizer::{MAX_TOKEN_LEN, TextAnalyzer},
 };
 
@@ -234,16 +234,16 @@ impl BruteQueryEvaluator {
     /// Tokenizes and evaluates one external text value.
     pub fn evaluate_document(&mut self, body: &str) -> Result<DocumentEvaluation> {
         self.ensure_evaluator()?;
-        let document_length = self.collector.collect(
-            body,
-            self.query.query_tokens(),
-            &mut self.document.term_frequencies,
-        )?;
-        self.document.fieldnorm_id = crate::fieldnorm_to_id(document_length);
+        let mut document = TantivyDocument::new();
+        document.add_text(self.query.field(), body);
         self.evaluator
             .as_mut()
             .unwrap()
-            .evaluate(&self.document)
+            .evaluate_document(
+                &document,
+                self.query.evaluation_schema(),
+                self.query.document_tokenizers(),
+            )
             .map_err(Into::into)
     }
 
