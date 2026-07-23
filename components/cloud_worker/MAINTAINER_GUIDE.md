@@ -622,12 +622,14 @@ The scaler adds extra PVC templates:
 ### Tracking and cleanup logic
 
 The scaler tracks each task in memory using `WorkerPod`:
-- `creating` distinguishes an active creation attempt from a retained
-  placeholder that is waiting for retry or stale cleanup.
+- `operation` serializes creation, background reconciliation, and cleanup for
+  each task. A retained placeholder is idle until one operation claims it.
 - `started_at` is set when the pod becomes Ready.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
+- Cleanup captures the target StatefulSet, Service, and PVC UIDs once and keeps
+  them across retries, so a retry never adopts a replacement resource.
 
 A task is cleaned up when:
 - The worker reports no tasks (GCed by worker).
@@ -667,6 +669,8 @@ Reasoning:
 - Stale StatefulSet, Service, and PVC deletes include UID and resource-version
   preconditions. If a resource changed or deletion failed, the local task state
   is retained so cleanup can be retried without deleting a replacement object.
+- Normal task cleanup is single-flight. It confirms the target StatefulSet is
+  absent before deleting captured PVCs, then deletes the captured Service.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
