@@ -277,6 +277,10 @@
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
 
+## Whether to run transactional point-get value reads on the storage read pool. Enabling this
+## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+# enable-get-in-read-pool = false
+
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
 
