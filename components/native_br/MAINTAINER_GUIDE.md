@@ -331,26 +331,16 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
-For metadata-based CMEK, cross-keyspace restore republishes the source
-encryption meta under a new file ID allocated by the target PD before sending
-snapshots. The keyspace lineage and key material are unchanged; only the meta
-file ID advances beyond the source meta. Before publishing, restore rejects a
-pending target CMEK transition reported by PD. Missing target keyspace metadata
-in PD is tolerated only in `testexport` builds for the random-test environment;
-production restore rejects it. Test builds fall back to the encryption config
-kept by the test PD client when keyspace metadata is absent or omits that config.
-Restore rejects mixing metadata CMEK with legacy
-encryption and rejects restoring a non-metadata source into a metadata-CMEK
-target. Legacy and unencrypted combinations keep their existing behavior, while
-a metadata-CMEK source can still restore into an unencrypted target. For a
-metadata-to-metadata restore, the first target region remains the source of
-truth for its current encryption meta; missing meta is rejected. BR also rejects
-a rotated or previously restored target and source/target metas with overlapping
-data-key IDs. Non-in-place restore requires the source meta's embedded keyspace
-ID to differ from the target keyspace ID. After snapshots are retained, only the
-target CMEK config is synchronized; BR does not modify PD's rotation state. This
-avoids an ordering conflict when an empty target was created with CMEK already
-enabled while preserving compatibility with existing TiKV restore detection.
+For metadata-based CMEK, restore outside the same-cluster in-place path
+republishes the source encryption meta under a new file ID allocated by the
+target PD before sending snapshots.
+The keyspace lineage and key material are unchanged; only the current meta file
+ID advances. This keeps the restored file ID newer than metadata previously
+allocated by the target PD, which preserves TiFlash's monotonic file-ID
+expectation when an empty target was initialized with CMEK before restore.
+Target lifecycle and encryption-mode compatibility remain control-plane
+responsibilities. After snapshots are retained, the existing restore flow
+synchronizes the target CMEK config from the republished metadata.
 
 ### BackupCluster: shared state and invariants
 

@@ -414,21 +414,15 @@ impl EncryptionConfChangeManager {
                 )));
             }
 
-            let current_meta = self
+            effective_current_file_id = self
                 .request_get_region_meta(
                     security_mgr,
                     http_client,
                     &first_region.store_status_addr,
+                    status.keyspace_id,
                     first_region.region_id,
                 )
-                .await?
-                .ok_or_else(|| {
-                    EncryptionConfChangeError::failed(format!(
-                        "keyspace {} has encryption enabled in PD but region {} has no current encryption meta",
-                        status.keyspace_id, first_region.region_id
-                    ))
-                })?;
-            effective_current_file_id = current_meta.get_current().get_file_id();
+                .await?;
         }
 
         Ok(effective_current_file_id)
@@ -516,8 +510,9 @@ impl EncryptionConfChangeManager {
         security_mgr: &SecurityManager,
         http_client: &HttpClient,
         store_status_addr: &str,
+        keyspace_id: u32,
         region_id: u64,
-    ) -> Result<Option<EncryptionMeta>, EncryptionConfChangeError> {
+    ) -> Result<u64, EncryptionConfChangeError> {
         let uri = build_uri(
             security_mgr,
             store_status_addr,
@@ -536,10 +531,11 @@ impl EncryptionConfChangeManager {
             EncryptionConfChangeError::failed(format!("failed to read response body: {}", e))
         })?;
 
-        // NO_CONTENT only describes the region response. Callers that know
-        // CMEK is enabled in PD must reject a missing region meta.
         if status == StatusCode::NO_CONTENT {
-            return Ok(None);
+            return Err(EncryptionConfChangeError::failed(format!(
+                "keyspace {} has encryption enabled in PD but region {} has no current encryption meta",
+                keyspace_id, region_id
+            )));
         }
         if !status.is_success() {
             return Err(EncryptionConfChangeError::failed(format!(
@@ -563,27 +559,7 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        Ok(Some(meta))
-    }
-
-    /// Loads the current encryption metadata from the first region of a
-    /// keyspace. Returns `None` when the region has no metadata encryption
-    /// property; callers must validate that against the keyspace's PD config.
-    pub async fn load_current_encryption_meta(
-        &self,
-        keyspace_id: u32,
-    ) -> Result<Option<EncryptionMeta>, EncryptionConfChangeError> {
-        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
-        let first_region = self
-            .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
-            .await?;
-        self.request_get_region_meta(
-            security_mgr.as_ref(),
-            &http_client,
-            &first_region.store_status_addr,
-            first_region.region_id,
-        )
-        .await
+        Ok(meta.get_current().get_file_id())
     }
 
     async fn apply_gen_meta_to_pd(

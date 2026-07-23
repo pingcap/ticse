@@ -22,7 +22,6 @@ cloud_server = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 dashmap = { workspace = true }
-encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
 etcd-client = { workspace = true }
 fail = { workspace = true }

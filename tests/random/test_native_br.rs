@@ -320,13 +320,6 @@ pub(crate) fn spawn_restore_keyspace(
                         warn!("{} backup is rejected for replay restore, retry", tag);
                         continue 'next_restore;
                     }
-                    Err(Error::RejectRestoreEncryptionState(err)) => {
-                        warn!(
-                            "{} restore is rejected by encryption preflight: {}",
-                            tag, err
-                        );
-                        continue 'next_restore;
-                    }
                     Err(Error::RfengineHttpRequestError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of
