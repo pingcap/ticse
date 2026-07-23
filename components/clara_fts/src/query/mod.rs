@@ -40,20 +40,6 @@ struct QueryCore {
     /// be reused to tokenize document text.
     query_tokenizer: TextAnalyzer,
 
-    /// Physical analyzer for the selected index field, derived from tracked
-    /// `FullTextIndexFieldDef` (or the legacy layout fallback).
-    ///
-    /// Indexed documents are tokenized at write time and are not re-tokenized
-    /// on read. This analyzer is used for external/unindexed rows so their
-    /// term frequencies match the indexed corpus.
-    ///
-    /// The two tokenizers diverge for non-standard analyzers. For example, an
-    /// NGRAM index stores n-gram tokens from `"Hello"`, while the query `"hel"`
-    /// may arrive already as a single term via `EXACT_VALUE_V1` or
-    /// `STANDARD_V1`; a PATH index stores hierarchy prefixes, while the query
-    /// prefix may be supplied as an exact path string.
-    document_tokenizer: TextAnalyzer,
-
     /// Complete physical tokenizer registry used to prepare external Tantivy
     /// documents with the same indexing pipeline as persisted documents.
     document_tokenizers: TokenizerManager,
@@ -92,13 +78,11 @@ impl Query {
             info.get_query_tokenizer(),
             &layout,
         )?;
-        let document_tokenizer = analysis.document_tokenizer(&selected_field)?;
         let (evaluation_schema, document_tokenizers) = analysis.into_parts();
         Self::new_with_schema(
             info,
             selected_field.field(),
             evaluation_schema,
-            document_tokenizer,
             document_tokenizers,
         )
     }
@@ -118,13 +102,11 @@ impl Query {
             index_fields,
             index_layout,
         )?;
-        let document_tokenizer = analysis.document_tokenizer(selected_field)?;
         let (evaluation_schema, document_tokenizers) = analysis.into_parts();
         Self::new_with_schema(
             info,
             selected_field.field(),
             evaluation_schema,
-            document_tokenizer,
             document_tokenizers,
         )
     }
@@ -151,12 +133,11 @@ impl Query {
         info: tipb::FtsQueryInfo,
         field: Field,
         evaluation_schema: Schema,
-        document_tokenizer: TextAnalyzer,
         document_tokenizers: TokenizerManager,
     ) -> Result<Self> {
         // Query text and document text follow different analyzer contracts:
-        // query_tokenizer comes from the request; document_tokenizer comes from
-        // the physical index definition of the selected field.
+        // query_tokenizer comes from the request; document_tokenizers comes
+        // from the physical index definition.
         let mut tokenizer = crate::TOKENIZERS
             .get(info.get_query_tokenizer())
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
@@ -202,7 +183,6 @@ impl Query {
             evaluation_schema,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
             query_tokenizer: tokenizer,
-            document_tokenizer,
             document_tokenizers,
             query_tokens,
             query_terms_by_token_idx,
@@ -214,16 +194,6 @@ impl Query {
     #[inline]
     pub fn tokenizer(&self) -> &TextAnalyzer {
         &self.0.query_tokenizer
-    }
-
-    /// Returns the physical index analyzer for the selected field.
-    ///
-    /// Use this to tokenize external/unindexed document text. Matching is done
-    /// by comparing these document tokens against the terms produced by
-    /// [`Self::tokenizer`].
-    #[inline]
-    pub fn document_tokenizer(&self) -> &TextAnalyzer {
-        &self.0.document_tokenizer
     }
 
     #[inline]

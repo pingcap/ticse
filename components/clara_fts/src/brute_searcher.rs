@@ -18,105 +18,11 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     TantivyError, Term,
     query::{
-        Bm25StatisticsProvider, DocumentEvaluation, SingleDocument,
-        SingleDocumentEvaluationContext, SingleDocumentEvaluator, SingleDocumentTermInfo,
+        Bm25StatisticsProvider, DocumentEvaluation, PreparedSingleDocument, SingleDocument,
+        SingleDocumentEvaluationContext, SingleDocumentEvaluator,
     },
     schema::{Field, document::TantivyDocument},
-    tokenizer::{MAX_TOKEN_LEN, TextAnalyzer},
 };
-
-#[inline]
-fn is_indexed_token(token_text: &str) -> bool {
-    token_text.len() <= MAX_TOKEN_LEN
-}
-
-/// Collects the document length and query-term frequencies using the selected
-/// physical field's analyzer.
-///
-/// Both single-document and batch evaluation use this collector so token
-/// filtering and frequency accounting cannot drift between the two modes.
-struct DocumentTermCollector {
-    text_tokenizer: TextAnalyzer,
-}
-
-impl DocumentTermCollector {
-    fn new(query: &crate::Query) -> Self {
-        Self {
-            text_tokenizer: query.document_tokenizer().clone(),
-        }
-    }
-
-    fn collect(
-        &mut self,
-        body: &str,
-        query_tokens: &HashMap<String, usize>,
-        term_frequencies: &mut [u32],
-    ) -> Result<u32> {
-        debug_assert_eq!(term_frequencies.len(), query_tokens.len());
-        term_frequencies.fill(0);
-
-        let mut document_length = 0u32;
-        let mut token_stream = self.text_tokenizer.token_stream(body);
-        while token_stream.advance() {
-            let token = token_stream.token();
-            if !is_indexed_token(&token.text) {
-                continue;
-            }
-            document_length = document_length
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("document token count exceeds u32::MAX"))?;
-            if let Some(&index) = query_tokens.get(token.text.as_str()) {
-                term_frequencies[index] = term_frequencies[index]
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("term frequency exceeds u32::MAX"))?;
-            }
-        }
-        Ok(document_length)
-    }
-}
-
-struct ClaraSingleDocument {
-    field: Field,
-    term_to_index: HashMap<Term, usize>,
-    term_frequencies: Vec<u32>,
-    fieldnorm_id: u8,
-}
-
-impl ClaraSingleDocument {
-    fn new(query: &crate::Query) -> Self {
-        let term_to_index = query
-            .query_terms_by_token_idx()
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(index, term)| (term, index))
-            .collect();
-        Self {
-            field: query.field(),
-            term_to_index,
-            term_frequencies: vec![0; query.query_terms_by_token_idx().len()],
-            fieldnorm_id: 0,
-        }
-    }
-}
-
-impl SingleDocument for ClaraSingleDocument {
-    fn term_info(&self, term: &Term) -> Option<SingleDocumentTermInfo<'_>> {
-        let index = *self.term_to_index.get(term)?;
-        let term_freq = self.term_frequencies[index];
-        if term_freq == 0 {
-            return None;
-        }
-        Some(SingleDocumentTermInfo {
-            term_freq,
-            positions: None,
-        })
-    }
-
-    fn fieldnorm_id(&self, field: Field) -> Option<u8> {
-        (field == self.field).then_some(self.fieldnorm_id)
-    }
-}
 
 /// Reusable evaluator for evaluating external documents without an index.
 ///
@@ -126,22 +32,20 @@ impl SingleDocument for ClaraSingleDocument {
 /// statistics by deriving BM25 statistics from the collected batch. Both modes
 /// use Tantivy's single-document evaluator for matching and scoring.
 pub struct BruteQueryEvaluator {
-    collector: DocumentTermCollector,
     query: crate::Query,
     evaluator: Option<Box<dyn SingleDocumentEvaluator>>,
-    document: ClaraSingleDocument,
+    term_to_index: HashMap<Term, usize>,
     batch: DocumentBatch,
 }
 
 struct DocumentBatch {
-    /// Fieldnorm id for each collected row.
-    per_row_fieldnorm_id: Vec<u8>,
+    /// Prepared documents aligned with input rows. `None` is a NULL
+    /// placeholder.
+    documents: Vec<Option<PreparedSingleDocument>>,
     /// Exact token count across all non-NULL documents.
-    total_tokens: u32,
-    /// Query-term frequencies laid out as `[Row0Term0, Row0Term1, ...]`.
-    per_row_term_frequencies: Vec<u32>,
+    total_tokens: u64,
     /// Number of documents containing each query term.
-    per_term_doc_frequencies: Vec<u32>,
+    per_term_doc_frequencies: Vec<u64>,
 }
 
 struct BatchBm25Statistics<'a> {
@@ -149,7 +53,7 @@ struct BatchBm25Statistics<'a> {
     term_to_index: &'a HashMap<Term, usize>,
     total_docs: u64,
     total_tokens: u64,
-    doc_frequencies: &'a [u32],
+    doc_frequencies: &'a [u64],
 }
 
 impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
@@ -173,22 +77,27 @@ impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
         Ok(self
             .term_to_index
             .get(term)
-            .map_or(0, |&index| u64::from(self.doc_frequencies[index])))
+            .map_or(0, |&index| self.doc_frequencies[index]))
     }
 }
 
 impl BruteQueryEvaluator {
     /// Creates an evaluator whose Tantivy query is compiled lazily.
     pub fn new(query: &crate::Query) -> Self {
+        let term_to_index = query
+            .query_terms_by_token_idx()
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, term)| (term, index))
+            .collect();
         Self {
-            collector: DocumentTermCollector::new(query),
             query: query.clone(),
             evaluator: None,
-            document: ClaraSingleDocument::new(query),
+            term_to_index,
             batch: DocumentBatch {
-                per_row_fieldnorm_id: Vec::new(),
+                documents: Vec::new(),
                 total_tokens: 0,
-                per_row_term_frequencies: Vec::new(),
                 per_term_doc_frequencies: vec![0; query.query_tokens().len()],
             },
         }
@@ -231,19 +140,24 @@ impl BruteQueryEvaluator {
         Ok(())
     }
 
+    fn prepare_document(&self, body: &str) -> Result<PreparedSingleDocument> {
+        let mut document = TantivyDocument::new();
+        document.add_text(self.query.field(), body);
+        Ok(PreparedSingleDocument::from_document(
+            &document,
+            self.query.evaluation_schema(),
+            self.query.document_tokenizers(),
+        )?)
+    }
+
     /// Tokenizes and evaluates one external text value.
     pub fn evaluate_document(&mut self, body: &str) -> Result<DocumentEvaluation> {
         self.ensure_evaluator()?;
-        let mut document = TantivyDocument::new();
-        document.add_text(self.query.field(), body);
+        let document = self.prepare_document(body)?;
         self.evaluator
             .as_mut()
             .unwrap()
-            .evaluate_document(
-                &document,
-                self.query.evaluation_schema(),
-                self.query.document_tokenizers(),
-            )
+            .evaluate(&document)
             .map_err(Into::into)
     }
 
@@ -251,94 +165,75 @@ impl BruteQueryEvaluator {
     /// collected in the batch.
     #[inline]
     pub fn total_num_docs(&self) -> usize {
-        self.batch.per_row_fieldnorm_id.len()
+        self.batch.documents.len()
     }
 
     /// Reserves capacity for at least `additional` more documents (includes
     /// null) to be inserted.
     pub fn reserve(&mut self, additional: usize) {
-        self.batch.per_row_fieldnorm_id.reserve(additional);
-        self.batch
-            .per_row_term_frequencies
-            .reserve(additional * self.query.query_tokens().len());
+        self.batch.documents.reserve(additional);
     }
 
     /// Clears all documents collected for batch evaluation.
     pub fn clear(&mut self) {
-        self.batch.per_row_fieldnorm_id.clear();
+        self.batch.documents.clear();
         self.batch.total_tokens = 0;
-        self.batch.per_row_term_frequencies.clear();
         self.batch.per_term_doc_frequencies.fill(0);
     }
 
     /// Collects one document for subsequent batch evaluation.
     pub fn add_document(&mut self, body: &str) -> Result<()> {
-        let this_doc_tokens = self.collector.collect(
-            body,
-            self.query.query_tokens(),
-            &mut self.document.term_frequencies,
-        )?;
+        let document = self.prepare_document(body)?;
+        let this_doc_tokens = document.total_num_tokens(self.query.field());
         let total_tokens = self
             .batch
             .total_tokens
             .checked_add(this_doc_tokens)
-            .ok_or_else(|| anyhow!("total document token count exceeds u32::MAX"))?;
+            .ok_or_else(|| anyhow!("total document token count exceeds u64::MAX"))?;
         if self
-            .document
-            .term_frequencies
+            .query
+            .query_terms_by_token_idx()
             .iter()
             .zip(&self.batch.per_term_doc_frequencies)
-            .any(|(&term_freq, &doc_freq)| term_freq > 0 && doc_freq == u32::MAX)
+            .any(|(term, &doc_freq)| document.term_info(term).is_some() && doc_freq == u64::MAX)
         {
-            return Err(anyhow!("term document frequency exceeds u32::MAX"));
+            return Err(anyhow!("term document frequency exceeds u64::MAX"));
         }
 
-        self.batch.per_row_fieldnorm_id.push(
-            crate::tantivy_compat::fieldnorm_code::fieldnorm_to_id(this_doc_tokens),
-        );
         self.batch.total_tokens = total_tokens;
-        self.batch
-            .per_row_term_frequencies
-            .extend(&self.document.term_frequencies);
-        for (term_freq, doc_freq) in self
-            .document
-            .term_frequencies
+        for (term, doc_freq) in self
+            .query
+            .query_terms_by_token_idx()
             .iter()
             .zip(&mut self.batch.per_term_doc_frequencies)
         {
-            if *term_freq > 0 {
+            if document.term_info(term).is_some() {
                 // Even if a term occurs multiple times, document frequency only
                 // counts the document once.
                 *doc_freq += 1;
             }
         }
+        self.batch.documents.push(Some(document));
         Ok(())
     }
 
     /// Adds a NULL placeholder so result document ids remain aligned with row
     /// positions.
     pub fn add_null(&mut self) {
-        self.batch.per_row_fieldnorm_id.push(0);
-        self.batch.per_row_term_frequencies.resize(
-            self.batch.per_row_term_frequencies.len() + self.query.query_tokens().len(),
-            0,
-        );
+        self.batch.documents.push(None);
     }
 
     fn evaluate_collected_documents(
-        &mut self,
+        &self,
         evaluator: &mut dyn SingleDocumentEvaluator,
         results: &mut Vec<super::ScoredResult>,
     ) -> Result<()> {
-        let terms_per_row = self.query.query_tokens().len();
         results.reserve(self.total_num_docs());
-        for doc_id in 0..self.total_num_docs() {
-            let start = doc_id * terms_per_row;
-            self.document.term_frequencies.copy_from_slice(
-                &self.batch.per_row_term_frequencies[start..start + terms_per_row],
-            );
-            self.document.fieldnorm_id = self.batch.per_row_fieldnorm_id[doc_id];
-            if let DocumentEvaluation::Match(score) = evaluator.evaluate(&self.document)? {
+        for (doc_id, document) in self.batch.documents.iter().enumerate() {
+            let Some(document) = document else {
+                continue;
+            };
+            if let DocumentEvaluation::Match(score) = evaluator.evaluate(document)? {
                 results.push(super::ScoredResult {
                     doc_id: doc_id as u32,
                     score,
@@ -376,9 +271,9 @@ impl BruteQueryEvaluator {
         } else {
             let statistics = BatchBm25Statistics {
                 field: self.query.field(),
-                term_to_index: &self.document.term_to_index,
+                term_to_index: &self.term_to_index,
                 total_docs: self.total_num_docs() as u64,
-                total_tokens: u64::from(self.batch.total_tokens),
+                total_tokens: self.batch.total_tokens,
                 doc_frequencies: &self.batch.per_term_doc_frequencies,
             };
             self.compile_evaluator(Some(&statistics))?
@@ -396,7 +291,7 @@ impl BruteQueryEvaluator {
 mod tests {
 
     use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef};
-    use tantivy::schema::Field;
+    use tantivy::{schema::Field, tokenizer::MAX_TOKEN_LEN};
 
     use super::*;
     use crate::query::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
