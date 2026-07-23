@@ -18,6 +18,31 @@ fn cfg_for_mem_quota(cfg: &mut TikvConfig, memory_quota: usize) {
     cfg.cdc.sink_memory_quota = ReadableSize(memory_quota as u64);
 }
 
+fn assert_receive_congested(receive_event: &dyn Fn(bool) -> ChangeDataEvent) {
+    loop {
+        let event = receive_event(false);
+        assert!(!event.events.is_empty(), "missing congested event");
+        for event in event.events.to_vec() {
+            match event.event.unwrap() {
+                Event_oneof_event::Error(e) => {
+                    assert!(e.has_congested(), "{:?}", e);
+                    return;
+                }
+                Event_oneof_event::Entries(entries) => {
+                    assert_eq!(entries.entries.len(), 1, "{:?}", entries);
+                    assert_eq!(
+                        entries.entries[0].get_type(),
+                        EventLogType::Initialized,
+                        "{:?}",
+                        entries
+                    );
+                }
+                other => panic!("unknown event {:?}", other),
+            }
+        }
+    }
+}
+
 fn prewrite_commit(suite: &mut TestSuite, region_id: u64, k: Vec<u8>, v: Vec<u8>) {
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
@@ -126,16 +151,8 @@ fn test_pending_on_region_ready_memory_quota_exceeded() {
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
-    // MemoryQuotaExceeded error is triggered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(e) => {
-            // Unknown errors are translated into region_not_found.
-            assert!(e.has_congested(), "{:?}", e);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    // Initialization can reach the stream before asynchronous deregistration.
+    assert_receive_congested(receive_event.as_ref());
 
     // The delegate must be removed.
     let scheduler = suite.endpoints.values().next().unwrap().clone();
@@ -243,20 +260,13 @@ fn test_scan_lock_memory_quota_exceeded() {
     suite.must_kv_prewrite(region_id, vec![mutation], k, start_ts);
     // prewrite_commit(&mut suite, region_id, k, v);
 
-    // No region can be initialized.
+    // The oversized lock must eventually deregister the downstream.
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(e) => {
-            // Unknown errors are translated into region_not_found.
-            assert!(e.has_congested(), "{:?}", e);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    // Initialization can reach the stream before asynchronous deregistration.
+    assert_receive_congested(receive_event.as_ref());
     let scheduler = suite.endpoints.values().next().unwrap().clone();
     let (tx, rx) = mpsc::channel();
     scheduler
