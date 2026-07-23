@@ -4,7 +4,6 @@ mod metrics;
 
 use std::{
     collections::BTreeMap,
-    hash::Hasher,
     ops::Deref,
     sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
@@ -14,7 +13,6 @@ use bytes::Buf;
 use cloud::{KmsProvider, error::KmsError};
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use derive_more::Deref;
-use fxhash::FxHasher;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
 use openssl::{
@@ -63,15 +61,6 @@ const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
-
-/// Returns the release-nextgen-202510 data-key ID derived from an exported V2
-/// data key, or `None` if the key is not in the V2 format.
-pub fn ciphertext_derived_data_key_id(exported_data_key: &[u8]) -> Option<u32> {
-    let ciphertext = exported_data_key.strip_prefix(&[KEY_TYPE_AES_256_CTR])?;
-    let mut hasher = FxHasher::default();
-    hasher.write(ciphertext);
-    Some((hasher.finish() & MAX_DATA_KEY_ID as u64) as u32)
-}
 
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
