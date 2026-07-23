@@ -623,7 +623,8 @@ The scaler adds extra PVC templates:
 
 The scaler tracks each task in memory using `WorkerPod`:
 - `operation` serializes creation, background reconciliation, and cleanup for
-  each task. A retained placeholder is idle until one operation claims it.
+  each task. Every claim has a token, and only the matching operation can release
+  it. A retained placeholder is idle until one operation claims it.
 - `stale_cleanup_after` keeps an ambiguous create placeholder long enough for a
   late Kubernetes commit to become observable before background cleanup.
 - `started_at` is set when the pod becomes Ready.
@@ -631,8 +632,9 @@ The scaler tracks each task in memory using `WorkerPod`:
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
 - Cleanup captures the target StatefulSet, Service, and PVC identities once and
-  keeps them across retries. PVC and Service deletion requires the captured
-  resource version, while StatefulSet deletion allows status-only version
+  keeps them across retries. If a same-UID PVC or Service changes resource
+  version, cleanup records the new version and waits for another reconciliation
+  pass before deleting it. StatefulSet deletion allows status-only version
   changes for the same UID.
 
 A task is cleaned up when:
@@ -681,6 +683,11 @@ Reasoning:
   is retained so cleanup can be retried without deleting a replacement object.
 - Normal task cleanup is single-flight. It confirms the target StatefulSet is
   absent before each captured PVC and Service delete.
+- Orphan PVC cleanup requires the PVC to exceed the stale threshold and confirms
+  both the named StatefulSet and the Pod matching the PVC ordinal are absent. It
+  claims the task in process while checking and deleting, so worker creation
+  cannot race the cleanup. Missing process-local task state alone is never
+  sufficient to delete a PVC.
 - A missing Service is repaired for any tracked Running worker that is not being
   created or cleaned up.
 - A tracked dedicated placeholder must be reconciled as dedicated and cannot
