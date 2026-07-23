@@ -21,6 +21,9 @@ use tantivy::{
 
 use crate::TrackedDirectory;
 
+use crate::physical_index_analysis::build_physical_index_analysis;
+use crate::physical_index_analysis::legacy_index_field;
+
 pub struct TantivyIndexWriter<D: Directory> {
     index_writer: tantivy::SingleSegmentIndexWriter,
     dir: D,
@@ -41,9 +44,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
         dir: D,
         layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        let analysis =
-            crate::physical_index_analysis::build_physical_index_analysis(index_fields, layout)?;
-        let (schema, tokenizers) = analysis.into_parts();
+        let (schema, tokenizers) = build_physical_index_analysis(index_fields, layout)?.into_parts();
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(tokenizers)
             .schema(schema)
@@ -68,7 +69,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
         let index_fields = tokenizer_names
             .into_iter()
             .map(|tokenizer_name| {
-                crate::physical_index_analysis::legacy_index_field(tokenizer_name.as_ref())
+                legacy_index_field(tokenizer_name.as_ref())
             })
             .collect::<Result<Vec<_>>>()?;
         Self::new_with_index_fields(&index_fields, dir, layout)
