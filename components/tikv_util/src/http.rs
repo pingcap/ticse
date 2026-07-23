@@ -52,6 +52,22 @@ pub fn validate_cluster_id_header(
     Ok(())
 }
 
+/// Validates the PD cluster ID when an internal HTTP peer provides it.
+///
+/// A missing header returns `Ok(false)` so new processes remain compatible
+/// with old peers during a rolling upgrade. A present header is always
+/// validated; malformed and mismatched values are rejected.
+pub fn validate_cluster_id_header_if_present(
+    headers: &HeaderMap,
+    expected: u64,
+) -> Result<bool, ClusterIdHeaderError> {
+    if !headers.contains_key(TIKV_CLUSTER_ID_HEADER) {
+        return Ok(false);
+    }
+    validate_cluster_id_header(headers, expected)?;
+    Ok(true)
+}
+
 /// Adds the local PD cluster ID to an internal HTTP message.
 pub fn set_cluster_id_header(headers: &mut HeaderMap, cluster_id: u64) {
     let value = HeaderValue::from_str(&cluster_id.to_string())
@@ -116,5 +132,35 @@ mod tests {
 
         set_cluster_id_header(&mut headers, 42);
         assert_eq!(validate_cluster_id_header(&headers, 42), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_cluster_id_header_if_present() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            validate_cluster_id_header_if_present(&headers, 42),
+            Ok(false)
+        );
+
+        headers.insert(TIKV_CLUSTER_ID_HEADER, HeaderValue::from_static("invalid"));
+        assert_eq!(
+            validate_cluster_id_header_if_present(&headers, 42),
+            Err(ClusterIdHeaderError::Invalid)
+        );
+
+        set_cluster_id_header(&mut headers, 7);
+        assert_eq!(
+            validate_cluster_id_header_if_present(&headers, 42),
+            Err(ClusterIdHeaderError::Mismatch {
+                expected: 42,
+                actual: 7,
+            })
+        );
+
+        set_cluster_id_header(&mut headers, 42);
+        assert_eq!(
+            validate_cluster_id_header_if_present(&headers, 42),
+            Ok(true)
+        );
     }
 }

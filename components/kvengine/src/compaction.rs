@@ -52,7 +52,7 @@ use tikv_util::{
     HandyRwLock,
     backoff::ExponentialBackoff,
     box_err,
-    http::{TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header},
+    http::{TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header_if_present},
     retry::sleep_async,
     sys::thread::ThreadBuildWrapper,
     time::Instant,
@@ -533,11 +533,13 @@ fn validate_remote_compactor_identity(
     cluster_id: u64,
     remote_url: &str,
 ) -> Result<()> {
-    validate_cluster_id_header(headers, cluster_id).map_err(|err| {
-        RemoteCompaction(format!(
-            "remote compactor {remote_url} identity validation failed: {err}"
-        ))
-    })
+    validate_cluster_id_header_if_present(headers, cluster_id)
+        .map(|_| ())
+        .map_err(|err| {
+            RemoteCompaction(format!(
+                "remote compactor {remote_url} identity validation failed: {err}"
+            ))
+        })
 }
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
@@ -8864,6 +8866,8 @@ mod tests {
     #[test]
     fn test_validate_remote_compactor_identity() {
         let mut headers = http::HeaderMap::new();
+        validate_remote_compactor_identity(&headers, 7, "http://worker/compact").unwrap();
+
         tikv_util::http::set_cluster_id_header(&mut headers, 7);
         validate_remote_compactor_identity(&headers, 7, "http://worker/compact").unwrap();
 

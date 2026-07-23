@@ -78,17 +78,54 @@ x-tikv-cluster-id: <decimal PD cluster ID>
 For both remote APIs:
 
 1. TiKV attaches its startup PD cluster ID to every request.
-2. `tikv-worker` validates that the header is present, is a valid `u64`, and
-   equals its own startup PD cluster ID before parsing the request body or
-   acquiring expensive-work permits.
+2. `tikv-worker` validates a request header when it is present before parsing
+   the request body or acquiring expensive-work permits. A missing header is
+   accepted as an unverified request from an old TiKV.
 3. The worker attaches its own cluster ID to every response from these two
    handlers, including errors.
-4. TiKV validates the response header before accepting either the response
-   status or body. A missing, malformed, or mismatched header is an actionable
-   error and the payload is never decoded or applied.
+4. TiKV validates a response header when it is present before accepting either
+   the response status or body. A missing header is accepted as an unverified
+   response from an old worker. A malformed or mismatched identity is an
+   actionable error and the payload is never decoded or applied.
 
-The shared helper should only parse/validate the header value. Each caller
-retains control of its native error type and retry semantics.
+The shared helper should expose both strict validation and
+validation-if-present. The latter returns whether the identity was present and
+verified, allowing all HTTP paths to use one compatibility rule while each
+caller retains control of its native error type and retry semantics.
+
+### Rolling-upgrade behavior
+
+A rolling upgrade can leave old and new TiKV and worker processes talking to
+each other for days. Requiring the new header immediately on either side would
+break both mixed-version directions: an old TiKV does not send it, and an old
+worker does not return it.
+
+The compatibility rule is therefore:
+
+- Missing header: accept as an unverified legacy peer.
+- Present, malformed header: reject as a protocol error.
+- Present, well-formed but mismatched header: reject as an identity mismatch.
+- Present, matching header: continue with a verified peer.
+
+| TiKV | Worker | Behavior |
+| --- | --- | --- |
+| Old | Old | Existing protocol; no identity validation |
+| Old | New | The worker accepts the missing request header and returns a header that the old TiKV ignores |
+| New | Old | The worker ignores the request header and the TiKV accepts the missing response header |
+| New | New | Both request and response identities are present and strictly validated |
+
+This keeps remote coprocessor and remote compaction available regardless of
+upgrade order. Once all processes are upgraded, every normal exchange carries
+the header and cross-cluster routing is rejected in both directions without a
+coordinated feature switch.
+
+The tradeoff is explicit: a peer that continues to omit the header remains
+indistinguishable from a legitimate old peer, including after the rollout.
+Removing that compatibility path safely would require an explicit strict-mode
+configuration and a second controlled rollout after operators verify that no
+old peers remain. Strict mode can be added separately if a deployment requires
+fail-closed handling of missing identities; it should not make the first
+protocol rollout disruptive.
 
 ### Data plumbing
 
@@ -103,10 +140,13 @@ retains control of its native error type and retry semantics.
 
 ### Failure behavior
 
-- Worker-side missing/malformed identity returns `400 Bad Request`.
+- Worker-side missing identity is accepted for old-TiKV compatibility.
+- Caller-side missing response identity is accepted for old-worker
+  compatibility.
+- Worker-side malformed identity returns `400 Bad Request`.
 - Worker-side mismatch returns `403 Forbidden` and reports expected and actual
   cluster IDs.
-- Caller-side missing/malformed/mismatched response identity is treated as a
+- Caller-side malformed or mismatched response identity is treated as a
   non-successful remote operation. Remote coprocessor fails closed. Remote
   compaction follows its existing retry/fallback policy, which may safely run
   the compaction locally but cannot accept the foreign `ChangeSet`.
@@ -133,13 +173,15 @@ the same request/response validation pattern can be extended with that ID.
 
 ## Compatibility and side effects
 
-- The contract intentionally fails closed with an older peer that does not
-  send or echo the header. Because both directions are required, neither
-  one-sided upgrade order is compatible: these TiKV and worker binaries must
-  be deployed together. During a mixed-version window, remote compaction can
-  use its safe local fallback, while remote coprocessor requests can fail until
-  the matching worker is selected. Silently accepting a missing request or
-  response header would preserve the original correctness hole.
+- New peers always emit the identity header, but accept an absent header from
+  old peers. This makes either one-sided upgrade order compatible and preserves
+  remote coprocessor and remote compaction during a multi-day mixed-version
+  window.
+- A header that is present is always validated. A malformed or mismatched value
+  cannot opt into legacy behavior by failing validation.
+- Missing-header compatibility necessarily leaves a residual correctness gap
+  for genuinely stale or non-upgraded endpoints. Full enforcement of header
+  presence requires a later strict-mode rollout.
 - No request protobuf, compaction JSON schema, `ChangeSet`, or persisted engine
   metadata changes.
 - Header parsing is constant-sized and happens before body decoding/heavy work;
@@ -152,13 +194,17 @@ the same request/response validation pattern can be extended with that ID.
 
 ## Validation plan
 
-- Unit-test shared header parsing for valid, missing, malformed, and mismatched
-  values.
+- Unit-test strict shared header parsing for valid, missing, malformed, and
+  mismatched values.
+- Unit-test compatibility-aware validation so a missing header is accepted as
+  legacy while malformed and mismatched values are rejected.
 - Unit-test worker request validation and response stamping for both success
   and identity failures without starting expensive compaction/coprocessor work.
-- Unit-test TiKV remote coprocessor response validation so missing and foreign
-  identities are rejected before protobuf decoding.
-- Unit-test kvengine remote compaction response validation so a foreign
-  `ChangeSet` cannot be accepted.
+- Unit-test TiKV remote coprocessor response validation so missing identities
+  are accepted for compatibility and foreign identities are rejected before
+  protobuf decoding.
+- Unit-test kvengine remote compaction response validation so missing
+  identities are accepted for compatibility and a foreign `ChangeSet` cannot
+  be accepted.
 - Run the focused affected crate tests, then `make format` and `make clippy` as
   required by repository policy.

@@ -361,12 +361,13 @@ Errors are mapped to:
 
 ### Cluster identity validation
 
-The HTTP `/coprocessor` boundary requires `x-tikv-cluster-id` on every
-request. The value must match the worker's cluster ID obtained from PD at
-startup. The worker echoes its cluster ID in every response, and TiKV validates
-that response header before accepting the status or protobuf body. Missing or
-malformed request identity returns `400`; a mismatch returns `403` before
-snapshot construction or coprocessor execution.
+The HTTP `/coprocessor` boundary uses `x-tikv-cluster-id` in both directions.
+New TiKV and worker processes always send their cluster ID obtained from PD.
+During a rolling upgrade, either side accepts a missing header from an old
+peer. A present header must be a valid matching cluster ID: malformed request
+identity returns `400`, and a mismatch returns `403` before snapshot
+construction or coprocessor execution. TiKV performs the same present-header
+validation before accepting the status or protobuf body.
 
 This check protects against accidental cross-cluster Service routing. It does
 not replace TLS peer authentication or authorization.
@@ -493,12 +494,13 @@ Error semantics:
   for incompatible compactor version.
 - `500` for other failures.
 
-The HTTP `/compact` boundary uses the same required
-`x-tikv-cluster-id` request/response contract as `/coprocessor`. Validation
-happens before JSON parsing and admission control. TiKV never decodes a
-`ChangeSet` until the response proves the expected cluster ID; identity errors
-therefore follow existing remote-compaction retry and safe local-fallback
-behavior without applying foreign output.
+The HTTP `/compact` boundary uses the same compatibility-aware
+`x-tikv-cluster-id` request/response contract as `/coprocessor`. Missing
+headers from old peers are accepted during a rolling upgrade; present headers
+are strictly validated. Request validation happens before JSON parsing and
+admission control. TiKV validates a present response identity before decoding a
+`ChangeSet`; identity errors therefore follow existing remote-compaction retry
+and safe local-fallback behavior without applying foreign output.
 
 --------------------------------------------------------------------------
 ## Load Data Manager

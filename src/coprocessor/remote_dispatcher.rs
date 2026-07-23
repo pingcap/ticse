@@ -36,7 +36,10 @@ use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
     deadline::Deadline,
-    http::{CONTENT_TYPE_PROTOBUF, HeaderExt, TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header},
+    http::{
+        CONTENT_TYPE_PROTOBUF, HeaderExt, TIKV_CLUSTER_ID_HEADER,
+        validate_cluster_id_header_if_present,
+    },
     memory::HeapSize,
     retry::sleep_async,
 };
@@ -192,7 +195,8 @@ pub async fn remote_request(
 }
 
 fn validate_remote_worker_identity(headers: &http::HeaderMap, cluster_id: u64) -> Result<()> {
-    validate_cluster_id_header(headers, cluster_id)
+    validate_cluster_id_header_if_present(headers, cluster_id)
+        .map(|_| ())
         .map_err(|err| Error::Other(format!("remote worker identity validation failed: {err}")))
 }
 
@@ -1415,6 +1419,8 @@ mod tests {
     #[test]
     fn test_validate_remote_worker_identity() {
         let mut headers = http::HeaderMap::new();
+        validate_remote_worker_identity(&headers, 7).unwrap();
+
         tikv_util::http::set_cluster_id_header(&mut headers, 7);
         validate_remote_worker_identity(&headers, 7).unwrap();
 

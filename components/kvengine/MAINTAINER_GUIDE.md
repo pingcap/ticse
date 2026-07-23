@@ -759,7 +759,9 @@ Why:
 - Request is JSON-serialized and includes a required protocol version.
 - Every HTTP request carries TiKV's startup PD cluster ID in
   `x-tikv-cluster-id`. The remote worker validates it and echoes its own cluster
-  ID; the client validates the response before decoding a `ChangeSet`.
+  ID. During a rolling upgrade, both sides accept a missing header from an old
+  peer; present identities are always validated. The client performs that
+  validation before decoding a `ChangeSet`.
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
 

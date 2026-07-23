@@ -54,7 +54,7 @@ use tikv_util::{
     defer, error,
     http::{
         CONTENT_TYPE_PROTOBUF, ClusterIdHeaderError, HeaderExt, set_cluster_id_header,
-        validate_cluster_id_header,
+        validate_cluster_id_header_if_present,
     },
     http_response, info,
     memory::MemoryLimiter,
@@ -264,7 +264,7 @@ async fn handle_compaction_impl(
     ctx: Arc<Context>,
     req: Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
-    if let Err(err) = validate_cluster_id_header(req.headers(), ctx.cluster_id) {
+    if let Err(err) = validate_cluster_id_header_if_present(req.headers(), ctx.cluster_id) {
         warn!("reject remote compaction request: {}", err);
         return http_response!(cluster_id_error_status(&err), err.to_string());
     }
@@ -508,7 +508,7 @@ async fn handle_coprocessor_impl(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    if let Err(err) = validate_cluster_id_header(req.headers(), ctx.cluster_id) {
+    if let Err(err) = validate_cluster_id_header_if_present(req.headers(), ctx.cluster_id) {
         warn!("reject remote coprocessor request: {}", err);
         return http_response!(cluster_id_error_status(&err), err.to_string());
     }
@@ -985,6 +985,6 @@ mod tests {
     #[test]
     fn test_with_cluster_id_header() {
         let resp = with_cluster_id_header(Response::new(Body::empty()), 42);
-        validate_cluster_id_header(resp.headers(), 42).unwrap();
+        tikv_util::http::validate_cluster_id_header(resp.headers(), 42).unwrap();
     }
 }

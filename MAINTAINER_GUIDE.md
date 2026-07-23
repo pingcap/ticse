@@ -554,10 +554,11 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
-The HTTP path requires a bidirectional `x-tikv-cluster-id` contract. TiKV sends
-the cluster ID it obtained from PD, the worker rejects a missing or mismatched
-identity before executing the request, and TiKV validates the echoed response
-identity before accepting query results.
+The HTTP path uses a bidirectional `x-tikv-cluster-id` contract. TiKV sends the
+cluster ID it obtained from PD, and the worker echoes its PD cluster ID. During
+a rolling upgrade, either side accepts a missing header from an old peer. A
+present header is always validated, and malformed or mismatched identities are
+rejected before executing a request or accepting query results.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
