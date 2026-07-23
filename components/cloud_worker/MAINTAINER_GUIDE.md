@@ -624,12 +624,16 @@ The scaler adds extra PVC templates:
 The scaler tracks each task in memory using `WorkerPod`:
 - `operation` serializes creation, background reconciliation, and cleanup for
   each task. A retained placeholder is idle until one operation claims it.
+- `stale_cleanup_after` keeps an ambiguous create placeholder long enough for a
+  late Kubernetes commit to become observable before background cleanup.
 - `started_at` is set when the pod becomes Ready.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
-- Cleanup captures the target StatefulSet, Service, and PVC UIDs once and keeps
-  them across retries, so a retry never adopts a replacement resource.
+- Cleanup captures the target StatefulSet, Service, and PVC identities once and
+  keeps them across retries. PVC and Service deletion requires the captured
+  resource version, while StatefulSet deletion allows status-only version
+  changes for the same UID.
 
 A task is cleaned up when:
 - The worker reports no tasks (GCed by worker).
@@ -663,6 +667,12 @@ Reasoning:
   the scaler decides whether the resource is missing or can be reused.
 - Transient Kubernetes errors retain the local placeholder and Kubernetes
   resources so a later request or background loop can recover the worker.
+  A missing resource after a transport, timeout, rate-limit, or server error
+  does not immediately remove the placeholder.
+- When a StatefulSet is absent, creation waits for any old Service and PVCs to
+  disappear. Since normal cleanup deletes the Service last, this prevents
+  another scaler from creating a replacement StatefulSet that reuses PVCs still
+  owned by the cleanup generation.
 - Stale cleanup runs only when the worker pod is not Running and every existing
   StatefulSet/Service is older than the stale threshold. A fresh or Ready
   resource blocks cleanup of the whole pair.
@@ -670,7 +680,11 @@ Reasoning:
   preconditions. If a resource changed or deletion failed, the local task state
   is retained so cleanup can be retried without deleting a replacement object.
 - Normal task cleanup is single-flight. It confirms the target StatefulSet is
-  absent before deleting captured PVCs, then deletes the captured Service.
+  absent before each captured PVC and Service delete.
+- A missing Service is repaired for any tracked Running worker that is not being
+  created or cleaned up.
+- A tracked dedicated placeholder must be reconciled as dedicated and cannot
+  fall back to the shared pool.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
