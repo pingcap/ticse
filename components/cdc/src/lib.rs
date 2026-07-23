@@ -14,6 +14,7 @@ mod initializer;
 pub mod metrics;
 mod observer;
 mod old_value;
+mod scan_scheduler;
 mod service;
 mod txn_source;
 
