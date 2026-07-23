@@ -480,15 +480,6 @@ impl Shard {
         } else {
             EncryptionState::Disabled
         };
-        let ready_encryption_state = encryption_state
-            .resolve_ready_key()
-            .map_err(|_| {
-                Error::EncryptionKeyUnavailable(format!(
-                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data",
-                    tag
-                ))
-            })?
-            .to_encryption_state();
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -527,7 +518,7 @@ impl Shard {
                         file,
                         &fm,
                         ctx.block_cache.clone(),
-                        ready_encryption_state.clone(),
+                        encryption_state.clone(),
                     )?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -581,7 +572,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            ready_encryption_state,
+                            encryption_state,
                         )
                     })
                     .await

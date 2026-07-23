@@ -145,10 +145,11 @@ impl SnapAccess {
         Self { core }
     }
 
-    /// Constructs a snapshot from a prepared change set.
+    /// Constructs a key-ready snapshot from a prepared change set.
     ///
-    /// This helper does not perform the key-readiness gate. Callers that will
-    /// access encrypted data should use [`Self::construct_snapshot`] instead.
+    /// File metadata is prepared without resolving pending encryption keys.
+    /// Before returning a readable snapshot, this method resolves the key and
+    /// returns [`Error::EncryptionKeyUnavailable`] if it is unavailable.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -431,6 +432,7 @@ impl SnapAccessCore {
         ignore_lock: bool,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, ignore_lock).await?;
+        shard.ensure_encryption_key_ready()?;
         Ok(Self::new(&shard))
     }
 
