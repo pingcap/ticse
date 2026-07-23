@@ -19,7 +19,7 @@ use tantivy::{
     TantivyError, Term,
     query::{
         Bm25StatisticsProvider, DocumentEvaluation, PreparedSingleDocument, SingleDocument,
-        SingleDocumentEvaluationContext, SingleDocumentEvaluator,
+        SingleDocumentEvaluationContext, SingleDocumentEvaluator, SingleDocumentPreparer,
     },
     schema::{Field, document::TantivyDocument},
 };
@@ -34,6 +34,7 @@ use tantivy::{
 pub struct BruteQueryEvaluator {
     query: crate::Query,
     evaluator: Option<Box<dyn SingleDocumentEvaluator>>,
+    document_preparer: SingleDocumentPreparer,
     term_to_index: HashMap<Term, usize>,
     batch: DocumentBatch,
 }
@@ -83,7 +84,7 @@ impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
 
 impl BruteQueryEvaluator {
     /// Creates an evaluator whose Tantivy query is compiled lazily.
-    pub fn new(query: &crate::Query) -> Self {
+    pub fn new(query: &crate::Query) -> Result<Self> {
         let term_to_index = query
             .query_terms_by_token_idx()
             .iter()
@@ -91,16 +92,19 @@ impl BruteQueryEvaluator {
             .enumerate()
             .map(|(index, term)| (term, index))
             .collect();
-        Self {
+        let document_preparer =
+            SingleDocumentPreparer::new(query.evaluation_schema(), query.document_tokenizers())?;
+        Ok(Self {
             query: query.clone(),
             evaluator: None,
+            document_preparer,
             term_to_index,
             batch: DocumentBatch {
                 documents: Vec::new(),
                 total_tokens: 0,
                 per_term_doc_frequencies: vec![0; query.query_tokens().len()],
             },
-        }
+        })
     }
 
     fn compile_evaluator(
@@ -140,14 +144,10 @@ impl BruteQueryEvaluator {
         Ok(())
     }
 
-    fn prepare_document(&self, body: &str) -> Result<PreparedSingleDocument> {
+    fn prepare_document(&mut self, body: &str) -> Result<PreparedSingleDocument> {
         let mut document = TantivyDocument::new();
         document.add_text(self.query.field(), body);
-        Ok(PreparedSingleDocument::from_document(
-            &document,
-            self.query.evaluation_schema(),
-            self.query.document_tokenizers(),
-        )?)
+        Ok(self.document_preparer.prepare(&document)?)
     }
 
     /// Tokenizes and evaluates one external text value.
@@ -318,7 +318,7 @@ mod tests {
             tokenizer: "STANDARD_V1".to_string(),
             ..Default::default()
         });
-        let mut evaluator = BruteQueryEvaluator::new(&query_obj);
+        let mut evaluator = BruteQueryEvaluator::new(&query_obj)?;
         evaluator.add_document(src)?;
         let mut results = Vec::new();
         evaluator.evaluate_batch(&mut results)?;
@@ -394,7 +394,7 @@ mod tests {
         });
         index_reader.search(&query_obj, &mut results_index)?;
 
-        let mut evaluator = BruteQueryEvaluator::new(&query_obj);
+        let mut evaluator = BruteQueryEvaluator::new(&query_obj)?;
         for doc in SCORE_SAMPLE_DOCS {
             evaluator.add_document(doc)?;
         }
@@ -471,7 +471,7 @@ mod tests {
         assert!(index_score.is_finite());
         assert!(index_score > 0.0);
 
-        let mut evaluator = BruteQueryEvaluator::new(&query_obj);
+        let mut evaluator = BruteQueryEvaluator::new(&query_obj)?;
         assert!(
             evaluator.evaluate_document(SCORE_SAMPLE_DOCS[0]).is_err(),
             "scoring must wait until global statistics are prepared"
@@ -541,7 +541,7 @@ mod tests {
         reader.search(&query, &mut indexed_results)?;
         assert_eq!(indexed_results.len(), 2);
 
-        let mut evaluator = BruteQueryEvaluator::new(&query);
+        let mut evaluator = BruteQueryEvaluator::new(&query)?;
         for (doc_id, document) in ["/rust", document_with_oversized_suffix.as_str()]
             .into_iter()
             .enumerate()
@@ -577,13 +577,13 @@ mod tests {
         index_reader.search(&query, &mut indexed_results)?;
         assert!(indexed_results.is_empty());
 
-        let mut evaluator = BruteQueryEvaluator::new(&query);
+        let mut evaluator = BruteQueryEvaluator::new(&query)?;
         assert_eq!(
             evaluator.evaluate_document(&oversized_token)?,
             DocumentEvaluation::NoMatch
         );
 
-        let mut fallback = BruteQueryEvaluator::new(&query);
+        let mut fallback = BruteQueryEvaluator::new(&query)?;
         fallback.add_document(&oversized_token)?;
         let mut fallback_results = Vec::new();
         fallback.evaluate_batch(&mut fallback_results)?;
@@ -634,7 +634,7 @@ mod benches {
 
         let mut results = Vec::new();
         b.iter(|| {
-            let mut s = BruteQueryEvaluator::new(&query_obj);
+            let mut s = BruteQueryEvaluator::new(&query_obj).unwrap();
             for d in &data {
                 s.add_document(d).unwrap();
             }

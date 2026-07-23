@@ -174,7 +174,7 @@ mod tests {
         let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, query.field())?;
         assert!(total_tokens >= total_docs);
 
-        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query)?;
         let tantivy::query::DocumentEvaluation::Match(score) =
             evaluator.evaluate_document("rust rust")?
         else {
@@ -204,7 +204,7 @@ mod tests {
         let term = Term::from_field_text(query.field(), "rust");
         assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
 
-        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query)?;
         assert_eq!(
             evaluator.evaluate_document("rust rust")?,
             tantivy::query::DocumentEvaluation::NoMatch

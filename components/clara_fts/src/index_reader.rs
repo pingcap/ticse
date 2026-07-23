@@ -344,7 +344,7 @@ mod tests {
         reader.search(&query, &mut indexed_results)?;
         assert_eq!(indexed_results.len(), 1, "{case_name}");
 
-        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query)?;
         let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
             evaluator.evaluate_document(document)?
         else {
@@ -642,7 +642,7 @@ mod tests {
 
         reader.search(&scored_query, &mut results)?;
         assert_doc_ids_eq(&results, &[1]);
-        let mut evaluator = crate::BruteQueryEvaluator::new(&scored_query);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&scored_query)?;
         let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
             evaluator.evaluate_document("delta")?
         else {
@@ -706,7 +706,7 @@ mod tests {
         reader.search(&query, &mut indexed_results)?;
         assert_doc_ids_eq(&indexed_results, &[0]);
 
-        let mut evaluator = crate::BruteQueryEvaluator::new(&query);
+        let mut evaluator = crate::BruteQueryEvaluator::new(&query)?;
         let tantivy::query::DocumentEvaluation::Match(evaluator_score) =
             evaluator.evaluate_document("Hello Hello")?
         else {
