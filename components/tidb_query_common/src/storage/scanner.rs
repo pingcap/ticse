@@ -428,40 +428,21 @@ mod tests {
     #[test]
     fn test_reschedule_uses_shared_context_or_legacy_fallback() {
         let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
-        let mut legacy_scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
-            storage: create_storage(),
-            ranges: ranges.clone(),
-            scan_backward_in_range: false,
-            is_key_only: false,
-        });
-
-        // Enter the interval range through the shared path, then drop the
-        // context so the continuation row exercises the legacy fallback.
-        {
-            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
-            block_on(legacy_scanner.next()).unwrap().unwrap();
-        }
-        block_on(legacy_scanner.next()).unwrap().unwrap();
-        assert_eq!(legacy_scanner.rescheduler.prev_key_count, 1);
-
-        let mut shared_scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+        let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
             storage: create_storage(),
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
         });
 
-        // Both the new-range forced check and continuation sampled check use
-        // the poll-scoped shared state, leaving the legacy checker untouched.
         {
             let _guard = PollRescheduleContextGuard::new(StdInstant::now());
-            block_on(shared_scanner.next()).unwrap().unwrap();
+            block_on(scanner.next()).unwrap().unwrap();
+            block_on(scanner.next()).unwrap().unwrap();
+            assert_eq!(scanner.rescheduler.prev_key_count, 0);
         }
-        {
-            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
-            block_on(shared_scanner.next()).unwrap().unwrap();
-        }
-        assert_eq!(shared_scanner.rescheduler.prev_key_count, 0);
+        block_on(scanner.next()).unwrap().unwrap();
+        assert_eq!(scanner.rescheduler.prev_key_count, 1);
     }
 
     #[test]

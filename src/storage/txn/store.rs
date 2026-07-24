@@ -647,57 +647,12 @@ mod tests {
 
     use super::*;
 
-    struct NoContextFastPathScanner {
-        next: Option<(Key, Value)>,
-    }
-
-    impl Scanner for NoContextFastPathScanner {
-        fn next(&mut self) -> Result<Option<(Key, Value)>> {
-            Ok(self.next.take())
-        }
-
-        fn is_sync(&self) -> bool {
-            true
-        }
-
-        fn scanned_mvcc_entries(&self) -> usize {
-            panic!("no-context scan must not read MVCC iterator statistics");
-        }
-
-        fn met_newer_ts_data(&self) -> NewerTsCheckState {
-            NewerTsCheckState::Unknown
-        }
-
-        fn take_statistics(&mut self) -> Statistics {
-            Statistics::default()
-        }
-
-        fn statistics(&self) -> Statistics {
-            Statistics::default()
-        }
-    }
-
-    #[test]
-    fn test_scan_without_reschedule_context_skips_mvcc_entry_statistics() {
-        assert!(!tikv_util::task_reschedule::is_reschedule_context_active());
-        let mut scanner = NoContextFastPathScanner {
-            next: Some((Key::from_raw(b"k"), b"value".to_vec())),
-        };
-
-        let mut results = futures::executor::block_on(scanner.scan(2, 0)).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results.pop().unwrap().unwrap(),
-            (b"k".to_vec(), b"value".to_vec())
-        );
-    }
-
-    struct TerminalCheckpointScanner {
+    struct ScanStatisticsProbe {
         next: Option<(Key, Value)>,
         statistics_reads: Cell<usize>,
     }
 
-    impl Scanner for TerminalCheckpointScanner {
+    impl Scanner for ScanStatisticsProbe {
         fn next(&mut self) -> Result<Option<(Key, Value)>> {
             Ok(self.next.take())
         }
@@ -707,8 +662,7 @@ mod tests {
         }
 
         fn scanned_mvcc_entries(&self) -> usize {
-            self.statistics_reads
-                .set(self.statistics_reads.get().saturating_add(1));
+            self.statistics_reads.set(self.statistics_reads.get() + 1);
             1
         }
 
@@ -726,16 +680,22 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_does_not_checkpoint_after_reaching_limit() {
-        let _guard =
-            tikv_util::task_reschedule::PollRescheduleContextGuard::new(std::time::Instant::now());
-        let mut scanner = TerminalCheckpointScanner {
+    fn test_scan_samples_statistics_only_at_active_non_terminal_boundaries() {
+        assert!(!tikv_util::task_reschedule::is_reschedule_context_active());
+        let mut scanner = ScanStatisticsProbe {
             next: Some((Key::from_raw(b"k"), b"value".to_vec())),
             statistics_reads: Cell::new(0),
         };
+        futures::executor::block_on(scanner.scan(2, 0)).unwrap();
+        assert_eq!(scanner.statistics_reads.get(), 0);
 
-        let results = futures::executor::block_on(scanner.scan(1, 0)).unwrap();
-        assert_eq!(results.len(), 1);
+        let _guard =
+            tikv_util::task_reschedule::PollRescheduleContextGuard::new(std::time::Instant::now());
+        let mut scanner = ScanStatisticsProbe {
+            next: Some((Key::from_raw(b"k"), b"value".to_vec())),
+            statistics_reads: Cell::new(0),
+        };
+        futures::executor::block_on(scanner.scan(1, 0)).unwrap();
         assert_eq!(scanner.statistics_reads.get(), 1);
     }
 

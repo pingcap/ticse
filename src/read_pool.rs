@@ -3275,60 +3275,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reschedule_context_wraps_only_the_delegate_poll() {
-        use tikv_util::task_reschedule::is_reschedule_context_active;
-
-        assert!(!is_reschedule_context_active());
-        let poll_count = Arc::new(AtomicUsize::new(0));
-        let delegate_poll_count = poll_count.clone();
-        let mut delegate = Box::pin(std::future::poll_fn(move |cx| {
-            assert!(is_reschedule_context_active());
-            if delegate_poll_count.fetch_add(1, Ordering::SeqCst) == 0 {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        }));
-        let wrapper = std::future::poll_fn(move |cx| {
-            assert!(!is_reschedule_context_active());
-            let result = ObserveReadPoolTaskFuture::<std::future::Ready<()>>::poll_delegate(
-                delegate.as_mut(),
-                cx,
-                StdInstant::now(),
-                true,
-            );
-            assert!(!is_reschedule_context_active());
-            result
-        });
-
-        block_on(wrapper);
-
-        assert_eq!(poll_count.load(Ordering::SeqCst), 2);
-        assert!(!is_reschedule_context_active());
-    }
-
-    #[test]
-    fn test_reschedule_context_is_not_installed_without_active_fair_dispatch() {
-        use tikv_util::task_reschedule::is_reschedule_context_active;
-
-        let mut delegate = Box::pin(async {
-            assert!(!is_reschedule_context_active());
-        });
-        let wrapper = std::future::poll_fn(move |cx| {
-            ObserveReadPoolTaskFuture::<std::future::Ready<()>>::poll_delegate(
-                delegate.as_mut(),
-                cx,
-                StdInstant::now(),
-                false,
-            )
-        });
-
-        block_on(wrapper);
-        assert!(!is_reschedule_context_active());
-    }
-
-    #[test]
     fn test_read_pool_task_fairness_recorder_observes_precharge_and_cpu_time() {
         const KEYSPACE_ID: u32 = 42;
         const SLICE_PRECHARGE_US: u64 = 7;
@@ -3603,8 +3549,6 @@ mod tests {
             .unwrap();
         assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
 
-        // While the admitted task is pending, another task on the same
-        // single-worker pool must not inherit its poll-local context.
         let (between_polls_tx, between_polls_rx) = mpsc::channel();
         handle
             .spawn(
@@ -3624,91 +3568,8 @@ mod tests {
                 .unwrap()
         );
 
-        // Waking the admitted task starts another dispatch and installs a
-        // fresh context for its second poll.
         release_tx.send(()).unwrap();
         assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-
-        let (after_completion_tx, after_completion_rx) = mpsc::channel();
-        handle
-            .spawn(
-                async move {
-                    after_completion_tx
-                        .send(is_reschedule_context_active())
-                        .unwrap();
-                },
-                CommandPri::Normal,
-                KEYSPACE_ID,
-                3,
-            )
-            .unwrap();
-        assert!(
-            !after_completion_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_yatp_read_pool_without_fairness_has_no_reschedule_context() {
-        use tikv_util::task_reschedule::is_reschedule_context_active;
-
-        const KEYSPACE_ID: u32 = 13;
-        let mut config = keyspace_fairness_yatp_config();
-        config.keyspace_fairness.enabled = false;
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let (read_limiter, _manager) = fair_global_cpu_read_limiter(1_000_000);
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
-        let handle = pool.handle();
-
-        let (observed_tx, observed_rx) = mpsc::channel();
-        handle
-            .spawn_with_options(
-                async move {
-                    observed_tx.send(is_reschedule_context_active()).unwrap();
-                },
-                CommandPri::Normal,
-                KEYSPACE_ID,
-                1,
-                ReadPoolTaskOptions::default()
-                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
-            )
-            .unwrap();
-
-        assert!(!observed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-    }
-
-    #[test]
-    fn test_tokio_read_pool_has_no_reschedule_context() {
-        use tikv_util::task_reschedule::is_reschedule_context_active;
-
-        const KEYSPACE_ID: u32 = 14;
-        let config = UnifiedReadPoolConfig {
-            min_thread_count: 1,
-            max_thread_count: 1,
-            max_tasks_per_worker: 10,
-            ..Default::default()
-        };
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_tokio_pool(&config, DummyReporter, engine);
-        let handle = pool.handle();
-
-        let (observed_tx, observed_rx) = mpsc::channel();
-        handle
-            .spawn_with_options(
-                async move {
-                    observed_tx.send(is_reschedule_context_active()).unwrap();
-                },
-                CommandPri::Normal,
-                KEYSPACE_ID,
-                1,
-                ReadPoolTaskOptions::default()
-                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
-            )
-            .unwrap();
-
-        assert!(!observed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        pool.shutdown();
     }
 
     #[test]

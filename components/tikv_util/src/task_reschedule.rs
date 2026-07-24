@@ -203,30 +203,46 @@ mod tests {
 
     use super::*;
 
-    fn elapsed_poll_start() -> Instant {
-        Instant::now()
-            .checked_sub(MAX_TIME_SLICE + Duration::from_millis(1))
-            .unwrap()
+    fn continue_check(force_check: bool, work: u64, calls: &Cell<usize>, now: Instant) -> usize {
+        assert_eq!(
+            take_reschedule_action_with_checkpoint_and_now(
+                force_check,
+                work,
+                || {
+                    calls.set(calls.get() + 1);
+                    FairCpuBudgetAction::Continue
+                },
+                || now,
+            ),
+            None
+        );
+        calls.get()
+    }
+
+    fn wall_check(now: Instant) -> Option<RescheduleAction> {
+        take_reschedule_action_with_checkpoint_and_now(
+            true,
+            0,
+            || FairCpuBudgetAction::Continue,
+            || now,
+        )
     }
 
     #[test]
-    fn test_poll_reschedule_context_lifecycle() {
+    fn test_context_scope_restores_after_unwind_and_no_context_is_inert() {
         assert!(!is_reschedule_context_active());
-        {
-            let _guard = PollRescheduleContextGuard::new(Instant::now());
-            assert!(is_reschedule_context_active());
-            {
-                let _nested = PollRescheduleContextGuard::new(Instant::now());
-                assert!(is_reschedule_context_active());
-            }
-            assert!(is_reschedule_context_active());
+        for force_check in [false, true] {
+            assert_eq!(
+                take_reschedule_action_with_checkpoint_and_now(
+                    force_check,
+                    CHECK_INTERVAL,
+                    || panic!("no context must not sample CPU"),
+                    || panic!("no context must not sample time"),
+                ),
+                None
+            );
         }
-        assert!(!is_reschedule_context_active());
-    }
 
-    #[test]
-    fn test_poll_reschedule_context_restores_outer_context_after_panic() {
-        assert!(!is_reschedule_context_active());
         let outer = PollRescheduleContextGuard::new(Instant::now());
         assert!(is_reschedule_context_active());
 
@@ -243,217 +259,28 @@ mod tests {
     }
 
     #[test]
-    fn test_checks_are_inert_without_poll_context() {
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                CHECK_INTERVAL,
-                || panic!("a missing context must not read the fair CPU budget"),
-                || panic!("a missing context must not read the wall clock"),
-            ),
-            None
-        );
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || panic!("a missing context must not read the fair CPU budget"),
-                || panic!("a missing context must not read the wall clock"),
-            ),
-            None
-        );
+    fn test_shared_cadence_handles_weighted_work_and_forced_reset() {
+        let now = Instant::now();
+        let _guard = PollRescheduleContextGuard::new(now);
+        let calls = Cell::new(0);
+
+        assert_eq!(continue_check(false, 0, &calls, now), 0);
+        assert_eq!(continue_check(false, CHECK_INTERVAL - 1, &calls, now), 0);
+        assert_eq!(continue_check(false, 2, &calls, now), 1);
+        assert_eq!(continue_check(false, CHECK_INTERVAL - 2, &calls, now), 1);
+        assert_eq!(continue_check(true, 0, &calls, now), 2);
+        assert_eq!(continue_check(false, CHECK_INTERVAL - 1, &calls, now), 2);
+        assert_eq!(continue_check(false, 1, &calls, now), 3);
     }
 
     #[test]
-    fn test_regular_check_uses_interval_and_yields_once_per_poll() {
-        let _guard = PollRescheduleContextGuard::new(elapsed_poll_start());
-
-        for _ in 0..CHECK_INTERVAL - 1 {
-            assert_eq!(
-                take_reschedule_action_with_checkpoint_and_now(
-                    false,
-                    1,
-                    || panic!("the fair CPU budget must be sampled only every 32 work units"),
-                    || panic!("the wall clock must be sampled only every 32 work units"),
-                ),
-                None
-            );
-        }
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                1,
-                || FairCpuBudgetAction::Continue,
-                Instant::now,
-            ),
-            Some(RescheduleAction::Reschedule)
-        );
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || panic!("a poll that requested a yield must not check again"),
-                || panic!("a poll that requested a yield must not check again"),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn test_weighted_work_preserves_remainder() {
-        let _guard = PollRescheduleContextGuard::new(Instant::now());
-        let checkpoint_calls = Cell::new(0);
-        let checkpoint = || {
-            checkpoint_calls.set(checkpoint_calls.get() + 1);
-            FairCpuBudgetAction::Continue
-        };
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(false, 0, checkpoint, Instant::now,),
-            None
-        );
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                CHECK_INTERVAL - 1,
-                checkpoint,
-                Instant::now,
-            ),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 0);
-
-        // Crossing the interval by one unit leaves a remainder of one.
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(false, 2, checkpoint, Instant::now,),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 1);
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                CHECK_INTERVAL - 2,
-                checkpoint,
-                Instant::now,
-            ),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 1);
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(false, 1, checkpoint, Instant::now,),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 2);
-    }
-
-    #[test]
-    fn test_forced_check_resets_regular_cadence() {
-        let _guard = PollRescheduleContextGuard::new(Instant::now());
-        let checkpoint_calls = Cell::new(0);
-        let checkpoint = || {
-            checkpoint_calls.set(checkpoint_calls.get() + 1);
-            FairCpuBudgetAction::Continue
-        };
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                CHECK_INTERVAL - 1,
-                checkpoint,
-                Instant::now,
-            ),
-            None
-        );
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(true, 0, checkpoint, Instant::now,),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 1);
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                false,
-                CHECK_INTERVAL - 1,
-                checkpoint,
-                Instant::now,
-            ),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 1);
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(false, 1, checkpoint, Instant::now,),
-            None
-        );
-        assert_eq!(checkpoint_calls.get(), 2);
-    }
-
-    #[test]
-    fn test_fair_cpu_debt_takes_precedence_over_wall_time() {
-        let _guard = PollRescheduleContextGuard::new(Instant::now());
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || FairCpuBudgetAction::YieldToScheduler,
-                || panic!("fair CPU debt must be handled before the wall clock"),
-            ),
-            Some(RescheduleAction::YieldToScheduler)
-        );
-    }
-
-    #[test]
-    fn test_continue_does_not_yield_before_wall_slice() {
+    fn test_poll_policy_prioritizes_debt_and_yields_once() {
         let poll_started_at = Instant::now();
-        let _guard = PollRescheduleContextGuard::new(poll_started_at);
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || FairCpuBudgetAction::Continue,
-                || poll_started_at + MAX_TIME_SLICE - Duration::from_nanos(1),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn test_checkpoint_does_not_reset_poll_start() {
-        let poll_started_at = Instant::now();
-        let _guard = PollRescheduleContextGuard::new(poll_started_at);
-
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || FairCpuBudgetAction::Continue,
-                || poll_started_at + Duration::from_millis(1),
-            ),
-            None
-        );
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || FairCpuBudgetAction::Continue,
-                || poll_started_at + MAX_TIME_SLICE,
-            ),
-            Some(RescheduleAction::Reschedule)
-        );
-    }
-
-    #[test]
-    fn test_new_poll_resets_yield_state() {
         {
-            let _guard = PollRescheduleContextGuard::new(elapsed_poll_start());
+            let _guard = PollRescheduleContextGuard::new(poll_started_at);
+            assert_eq!(wall_check(poll_started_at + Duration::from_millis(1)), None);
             assert_eq!(
-                take_reschedule_action_with_checkpoint_and_now(
-                    true,
-                    0,
-                    || FairCpuBudgetAction::Continue,
-                    Instant::now,
-                ),
+                wall_check(poll_started_at + MAX_TIME_SLICE),
                 Some(RescheduleAction::Reschedule)
             );
             assert_eq!(
@@ -467,15 +294,15 @@ mod tests {
             );
         }
 
-        let _guard = PollRescheduleContextGuard::new(elapsed_poll_start());
+        let _guard = PollRescheduleContextGuard::new(poll_started_at);
         assert_eq!(
             take_reschedule_action_with_checkpoint_and_now(
                 true,
                 0,
-                || FairCpuBudgetAction::Continue,
-                Instant::now,
+                || FairCpuBudgetAction::YieldToScheduler,
+                || panic!("fair CPU debt must be handled before the wall clock"),
             ),
-            Some(RescheduleAction::Reschedule)
+            Some(RescheduleAction::YieldToScheduler)
         );
     }
 }
