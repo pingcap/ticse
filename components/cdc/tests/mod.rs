@@ -216,7 +216,7 @@ pub fn get_stable_region_and_leader(
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
-/// transient `region_not_found` while the region becomes readable.
+/// transient region readiness errors while the region becomes readable.
 pub fn subscribe_until_initialized(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
@@ -240,7 +240,10 @@ pub fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+            Event_oneof_event::Error(err)
+                if err.has_region_not_found()
+                    || (err.has_not_leader() && !err.get_not_leader().has_leader()) =>
+            {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",

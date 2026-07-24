@@ -156,7 +156,9 @@ fn test_connections_register_impl<F: KvFormat>() {
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(
-                err.has_epoch_not_match() || err.has_region_not_found(),
+                err.has_epoch_not_match()
+                    || err.has_region_not_found()
+                    || (err.has_not_leader() && !err.get_not_leader().has_leader()),
                 "{:?}",
                 err
             );
