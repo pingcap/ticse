@@ -255,6 +255,14 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
+    /// Keep the configured block-cache capacity as a strict upper limit.
+    ///
+    /// When false, readers pin cache entries for their lifetime, so pinned
+    /// entries can temporarily make cache usage exceed its configured capacity.
+    /// When true, capacity eviction can detach entries still used by readers.
+    #[online_config(skip)]
+    pub block_cache_strict_capacity_limit: bool,
+
     /// Support multiple disks. files will be distributed to different dirs by
     /// hash.
     #[online_config(skip)]
@@ -323,6 +331,7 @@ impl Default for Config {
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
+            block_cache_strict_capacity_limit: false,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             ia: IaConfig {

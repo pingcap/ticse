@@ -593,7 +593,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         let addr = idx.get_block_addr(pos);
         let length = if pos + 1 < idx.num_blocks() {
             let next_addr = idx.get_block_addr(pos + 1);
@@ -612,7 +612,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache.try_get_with_ext(
             cache_key,
@@ -628,7 +628,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
             .try_get_with_ext_async(
@@ -740,7 +740,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         let addr = old_idx.get_block_addr(pos);
         let length = if pos + 1 < old_idx.num_blocks() {
             let next_addr = old_idx.get_block_addr(pos + 1);
@@ -1072,6 +1072,7 @@ impl BlockCacheKey {
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
+const ARC_REF_COUNT_SIZE: usize = 2 * std::mem::size_of::<usize>();
 // Account for the `CacheItem` struct kept in the cache entry in addition to its
 // payload.
 const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
@@ -1093,7 +1094,7 @@ pub enum BlockCacheType {
 
 #[derive(Clone)]
 enum CacheItem {
-    Block(Bytes),
+    Block(Arc<Bytes>),
     Filter(Arc<BinaryFuse8>),
     Index(Arc<Index>),
 }
@@ -1101,16 +1102,102 @@ enum CacheItem {
 impl CacheItem {
     fn size(&self) -> usize {
         match self {
-            CacheItem::Block(bytes) => bytes.len(),
-            CacheItem::Filter(filter) => {
-                std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
+            CacheItem::Block(bytes) => {
+                ARC_REF_COUNT_SIZE + std::mem::size_of::<Bytes>() + bytes.len()
             }
-            CacheItem::Index(index) => std::mem::size_of::<Index>() + index.size(),
+            CacheItem::Filter(filter) => {
+                ARC_REF_COUNT_SIZE + std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
+            }
+            CacheItem::Index(index) => {
+                ARC_REF_COUNT_SIZE + std::mem::size_of::<Index>() + index.size()
+            }
+        }
+    }
+
+    fn has_external_ref(&self) -> bool {
+        match self {
+            CacheItem::Block(block) => Arc::strong_count(block) > 1,
+            CacheItem::Filter(filter) => Arc::strong_count(filter) > 1,
+            CacheItem::Index(index) => Arc::strong_count(index) > 1,
         }
     }
 }
 
-type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+/// A data block returned by [`BlockCache`].
+///
+/// Cached handles pin their cache entry when the cache uses a soft capacity.
+/// The handle deliberately exposes only borrowed data, so callers cannot keep
+/// the payload after dropping the entry pin.
+pub struct BlockHandle(BlockHandleInner);
+
+enum BlockHandleInner {
+    Cached(Arc<Bytes>),
+    Owned(Bytes),
+}
+
+impl BlockHandle {
+    fn cached(block: Arc<Bytes>) -> Self {
+        Self(BlockHandleInner::Cached(block))
+    }
+
+    pub(in crate::table) fn owned(block: Bytes) -> Self {
+        Self(BlockHandleInner::Owned(block))
+    }
+
+    pub(in crate::table) fn bytes(&self) -> &Bytes {
+        match &self.0 {
+            BlockHandleInner::Cached(block) => block,
+            BlockHandleInner::Owned(block) => block,
+        }
+    }
+
+    /// Returns the immutable block contents.
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes().as_ref()
+    }
+}
+
+impl AsRef<[u8]> for BlockHandle {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[derive(Clone)]
+struct BlockCacheLifecycle {
+    pin_entries: bool,
+}
+
+impl quick_cache::Lifecycle<BlockCacheKey, CacheItem> for BlockCacheLifecycle {
+    // Keep the default lifecycle's small deferred-drop buffer. Cache insertion
+    // drops this state after releasing the shard lock, avoiding deallocation of
+    // the last large block or index while the write lock is held.
+    type RequestState = [Option<(BlockCacheKey, CacheItem)>; 2];
+
+    fn is_pinned(&self, _key: &BlockCacheKey, value: &CacheItem) -> bool {
+        self.pin_entries && value.has_external_ref()
+    }
+
+    fn begin_request(&self) -> Self::RequestState {
+        [None, None]
+    }
+
+    fn on_evict(&self, state: &mut Self::RequestState, key: BlockCacheKey, value: CacheItem) {
+        if state[0].is_none() {
+            state[0] = Some((key, value));
+        } else if state[1].is_none() {
+            state[1] = Some((key, value));
+        }
+    }
+}
+
+type QuickBlockCacheInner = quick_cache::sync::Cache<
+    BlockCacheKey,
+    CacheItem,
+    BlockWeighter,
+    quick_cache::DefaultHashBuilder,
+    BlockCacheLifecycle,
+>;
 
 /// Opaque handle for the quick-cache backed block cache.
 #[derive(Clone)]
@@ -1126,7 +1213,25 @@ pub enum BlockCache {
 }
 
 impl BlockCache {
+    /// Creates a block cache whose capacity is a soft limit.
+    ///
+    /// Entries returned to readers remain pinned against capacity eviction
+    /// until their handles are dropped.
     pub fn new(tp: BlockCacheType, max_capacity: u64, block_size: usize) -> Self {
+        Self::new_with_strict_capacity_limit(tp, max_capacity, block_size, false)
+    }
+
+    /// Creates a block cache with configurable capacity enforcement.
+    ///
+    /// A strict cache preserves the configured capacity but may evict the cache
+    /// mapping for a block still used by a reader. A non-strict cache pins such
+    /// mappings and therefore treats capacity as a soft limit.
+    pub(crate) fn new_with_strict_capacity_limit(
+        tp: BlockCacheType,
+        max_capacity: u64,
+        block_size: usize,
+        strict_capacity_limit: bool,
+    ) -> Self {
         if max_capacity == 0 {
             return BlockCache::None;
         }
@@ -1147,7 +1252,9 @@ impl BlockCache {
                     opts,
                     BlockWeighter,
                     quick_cache::DefaultHashBuilder::default(),
-                    quick_cache::sync::DefaultLifecycle::default(),
+                    BlockCacheLifecycle {
+                        pin_entries: !strict_capacity_limit,
+                    },
                 );
                 Self::Quick(QuickBlockCache(Arc::new(cache)))
             }
@@ -1155,10 +1262,10 @@ impl BlockCache {
         }
     }
 
-    pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
+    pub fn get(&self, key: &BlockCacheKey) -> Option<BlockHandle> {
         match self {
             Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Block(bytes)) => Some(bytes),
+                Some(CacheItem::Block(bytes)) => Some(BlockHandle::cached(bytes)),
                 _ => None,
             },
             Self::None => None,
@@ -1166,7 +1273,9 @@ impl BlockCache {
     }
 
     /// Returns a cached index without inserting on miss. Used by cache-neutral
-    /// (fill_cache=false) reads so they reuse a hot index but never pin one.
+    /// (`fill_cache = false`) reads so they reuse a hot index but do not admit
+    /// a cold one. The configured capacity mode still controls whether the
+    /// hit is pinned.
     fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
         match self {
             Self::Quick(cache) => match cache.0.get(key) {
@@ -1181,6 +1290,14 @@ impl BlockCache {
     fn contains_filter(&self, key: &BlockCacheKey) -> bool {
         match self {
             Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
+            Self::None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::table) fn contains_block(&self, key: &BlockCacheKey) -> bool {
+        match self {
+            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Block(_))),
             Self::None => false,
         }
     }
@@ -1235,18 +1352,19 @@ impl BlockCache {
         &self,
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
-    ) -> Result<Bytes> {
-        let init = || {
-            self.report_cache_miss();
-            init().map(CacheItem::Block)
-        };
-        let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
-            Self::None => init(),
-        };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
+    ) -> Result<BlockHandle> {
+        match self {
+            Self::Quick(cache) => {
+                let init = || {
+                    self.report_cache_miss();
+                    init().map(|block| CacheItem::Block(Arc::new(block)))
+                };
+                match cache.0.get_or_insert_with(&key, init)? {
+                    CacheItem::Block(block) => Ok(BlockHandle::cached(block)),
+                    _ => unreachable!(),
+                }
+            }
+            Self::None => init().map(BlockHandle::owned),
         }
     }
 
@@ -1255,14 +1373,14 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         if fill_cache {
             self.try_get_with(key, init)
         } else if let Some(block) = self.get(&key) {
             Ok(block)
         } else {
             self.report_cache_miss();
-            init()
+            init().map(BlockHandle::owned)
         }
     }
 
@@ -1270,18 +1388,19 @@ impl BlockCache {
         &self,
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
-    ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await.map(CacheItem::Block)
-        };
-        let res = match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.0.get_or_insert_async(&key, init).await,
-        };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
+    ) -> Result<BlockHandle> {
+        match self {
+            Self::None => init.await.map(BlockHandle::owned),
+            Self::Quick(cache) => {
+                let init = async {
+                    self.report_cache_miss();
+                    init.await.map(|block| CacheItem::Block(Arc::new(block)))
+                };
+                match cache.0.get_or_insert_async(&key, init).await? {
+                    CacheItem::Block(block) => Ok(BlockHandle::cached(block)),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
@@ -1290,14 +1409,14 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<BlockHandle> {
         if fill_cache {
             self.try_get_with_async(key, init).await
         } else if let Some(block) = self.get(&key) {
             Ok(block)
         } else {
             self.report_cache_miss();
-            init.await
+            init.await.map(BlockHandle::owned)
         }
     }
 
@@ -1592,7 +1711,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::TryFrom, iter::Iterator as StdIterator};
+    use std::{cell::Cell, convert::TryFrom, iter::Iterator as StdIterator};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1615,6 +1734,12 @@ mod tests {
             block_keys: Bytes::from_static(b"k"),
             encoded_len,
         }
+    }
+
+    fn test_block_entry_weight(block_size: usize) -> u64 {
+        let key = BlockCacheKey::new(0, 0);
+        let value = CacheItem::Block(Arc::new(Bytes::from(vec![0; block_size])));
+        block_weight(&key, &value) as u64
     }
 
     #[maybe_async::both]
@@ -1705,9 +1830,9 @@ mod tests {
     }
 
     #[test]
-    fn test_block_weight_counts_bytes_handle() {
+    fn test_block_weight_counts_arc_and_bytes_handle() {
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Block(Bytes::from_static(b"cached-block"));
+        let value = CacheItem::Block(Arc::new(Bytes::from_static(b"cached-block")));
         let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
 
         assert_eq!(block_weight(&key, &value), expected);
@@ -1737,12 +1862,313 @@ mod tests {
         let value = CacheItem::Index(Arc::new(new_test_index(encoded_len)));
         let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
 
-        assert_eq!(value.size(), std::mem::size_of::<Index>() + encoded_len);
+        assert_eq!(
+            value.size(),
+            ARC_REF_COUNT_SIZE + std::mem::size_of::<Index>() + encoded_len
+        );
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
             quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
             expected as u64
         );
+    }
+
+    #[test]
+    fn test_soft_capacity_pins_reader_held_block() {
+        const BLOCK_SIZE: usize = 128;
+        let entry_weight = test_block_entry_weight(BLOCK_SIZE);
+        let cache = BlockCache::new(BlockCacheType::Quick, entry_weight * 2, BLOCK_SIZE);
+        let pinned_key = BlockCacheKey::new(1, 0);
+        let loads = Cell::new(0);
+
+        let pinned = cache
+            .try_get_with(pinned_key, || {
+                loads.set(loads.get() + 1);
+                Ok(Bytes::from(vec![1; BLOCK_SIZE]))
+            })
+            .unwrap();
+
+        for offset in 1..32 {
+            let key = BlockCacheKey::new(1, offset);
+            drop(
+                cache
+                    .try_get_with(key, || Ok(Bytes::from(vec![offset as u8; BLOCK_SIZE])))
+                    .unwrap(),
+            );
+        }
+
+        assert!(cache.contains_block(&pinned_key));
+        let reused = cache
+            .try_get_with(pinned_key, || panic!("pinned block must not be reloaded"))
+            .unwrap();
+        assert_eq!(loads.get(), 1);
+        assert_eq!(pinned.as_slice(), reused.as_slice());
+    }
+
+    #[test]
+    fn test_soft_capacity_can_exceed_limit_and_converges_after_release() {
+        const BLOCK_SIZE: usize = 128;
+        let entry_weight = test_block_entry_weight(BLOCK_SIZE);
+        let capacity = entry_weight * 2;
+        let cache = BlockCache::new(BlockCacheType::Quick, capacity, BLOCK_SIZE);
+
+        let handles: Vec<_> = (0..3)
+            .map(|offset| {
+                cache
+                    .try_get_with(BlockCacheKey::new(1, offset), || {
+                        Ok(Bytes::from(vec![offset as u8; BLOCK_SIZE]))
+                    })
+                    .unwrap()
+            })
+            .collect();
+
+        assert!(cache.weighted_size() > capacity);
+        drop(handles);
+
+        // Quick-cache learns that entries are unpinned when an eviction pass
+        // runs; dropping the last handle itself does not run maintenance.
+        cache.set_capacity(capacity).unwrap();
+        assert!(cache.weighted_size() <= capacity);
+    }
+
+    #[test]
+    fn test_strict_capacity_can_evict_reader_held_mapping() {
+        const BLOCK_SIZE: usize = 128;
+        let entry_weight = test_block_entry_weight(BLOCK_SIZE);
+        let capacity = entry_weight * 2;
+        let cache = BlockCache::new_with_strict_capacity_limit(
+            BlockCacheType::Quick,
+            capacity,
+            BLOCK_SIZE,
+            true,
+        );
+        let held_key = BlockCacheKey::new(1, 0);
+        let loads = Cell::new(0);
+        let held = cache
+            .try_get_with(held_key, || {
+                loads.set(loads.get() + 1);
+                Ok(Bytes::from(vec![1; BLOCK_SIZE]))
+            })
+            .unwrap();
+
+        for offset in 1..32 {
+            let key = BlockCacheKey::new(1, offset);
+            drop(
+                cache
+                    .try_get_with(key, || Ok(Bytes::from(vec![offset as u8; BLOCK_SIZE])))
+                    .unwrap(),
+            );
+            assert!(cache.weighted_size() <= capacity);
+        }
+
+        // CLOCK-Pro may keep the original hot entry during ordinary churn, so
+        // force unambiguous capacity pressure. Strict mode is allowed to detach
+        // the mapping even though `held` still owns the payload.
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&held_key));
+        assert_eq!(cache.weighted_size(), 0);
+        cache.set_capacity(capacity).unwrap();
+        let reloaded = cache
+            .try_get_with(held_key, || {
+                loads.set(loads.get() + 1);
+                Ok(Bytes::from(vec![1; BLOCK_SIZE]))
+            })
+            .unwrap();
+        assert_eq!(loads.get(), 2);
+        assert_eq!(held.as_slice(), reloaded.as_slice());
+    }
+
+    #[test]
+    fn test_cache_neutral_read_reuses_hit_without_admitting_miss() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let cold_key = BlockCacheKey::new(1, 1);
+        let cold = cache
+            .try_get_with_ext(
+                cold_key,
+                || Ok(Bytes::from_static(b"cold-private-block")),
+                false,
+            )
+            .unwrap();
+        assert_eq!(cold.as_slice(), b"cold-private-block");
+        assert!(!cache.contains_block(&cold_key));
+
+        let hot_key = BlockCacheKey::new(1, 2);
+        drop(
+            cache
+                .try_get_with(hot_key, || Ok(Bytes::from_static(b"hot-cached-block")))
+                .unwrap(),
+        );
+        let hot = cache
+            .try_get_with_ext(
+                hot_key,
+                || panic!("cache-neutral hit must reuse the cached block"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(hot.as_slice(), b"hot-cached-block");
+        assert!(cache.contains_block(&hot_key));
+    }
+
+    #[test]
+    fn test_soft_capacity_pins_block_with_shared_backing() {
+        const BLOCK_SIZE: usize = 128;
+        let backing = Bytes::from(vec![7; BLOCK_SIZE * 8]);
+        let shared_block = backing.slice(BLOCK_SIZE..BLOCK_SIZE * 2);
+        assert!(!shared_block.is_unique());
+
+        let entry_weight = test_block_entry_weight(BLOCK_SIZE);
+        let cache = BlockCache::new(BlockCacheType::Quick, entry_weight * 2, BLOCK_SIZE);
+        let pinned_key = BlockCacheKey::new(1, 0);
+        let pinned = cache.try_get_with(pinned_key, || Ok(shared_block)).unwrap();
+
+        for offset in 1..32 {
+            drop(
+                cache
+                    .try_get_with(BlockCacheKey::new(1, offset), || {
+                        Ok(Bytes::from(vec![offset as u8; BLOCK_SIZE]))
+                    })
+                    .unwrap(),
+            );
+        }
+
+        assert!(cache.contains_block(&pinned_key));
+        assert_eq!(pinned.as_slice(), &[7; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn test_soft_capacity_pins_index_and_filter_entries() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let index_key = BlockCacheKey::new(1, 1);
+        let filter_key = BlockCacheKey::new(1, 2);
+        let index = cache
+            .try_get_index_with(index_key, || Ok(new_test_index(128)))
+            .unwrap();
+        let filter = cache
+            .try_get_filter_with(filter_key, || Ok(new_test_filter()))
+            .unwrap();
+
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_index(&index_key));
+        assert!(cache.contains_filter(&filter_key));
+
+        drop(index);
+        drop(filter);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_index(&index_key));
+        assert!(!cache.contains_filter(&filter_key));
+    }
+
+    #[tokio::test]
+    async fn test_async_soft_capacity_pins_reader_held_block() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let key = BlockCacheKey::new(1, 1);
+        let handle = cache
+            .try_get_with_async(key, async { Ok(Bytes::from_static(b"async-block")) })
+            .await
+            .unwrap();
+
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_block(&key));
+        assert_eq!(handle.as_slice(), b"async-block");
+
+        drop(handle);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&key));
+    }
+
+    #[tokio::test]
+    async fn test_async_same_key_miss_loads_once_and_pins_results() {
+        const READERS: usize = 8;
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let key = BlockCacheKey::new(1, 1);
+        let gate = Arc::new(tokio::sync::Barrier::new(READERS));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let tasks: Vec<_> = (0..READERS)
+            .map(|_| {
+                let cache = cache.clone();
+                let gate = gate.clone();
+                let loads = loads.clone();
+                tokio::spawn(async move {
+                    gate.wait().await;
+                    cache
+                        .try_get_with_async(key, async move {
+                            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            Ok(Bytes::from_static(b"coalesced-block"))
+                        })
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut handles = Vec::with_capacity(READERS);
+        for task in tasks {
+            handles.push(task.await.unwrap());
+        }
+
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            handles
+                .iter()
+                .all(|handle| handle.as_slice() == b"coalesced-block")
+        );
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_block(&key));
+
+        drop(handles);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&key));
+    }
+
+    #[maybe_async::test]
+    async fn test_table_iterator_pins_current_block() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let kvs = generate_key_values("key", 16);
+        let table = build_test_table_with_cache(&kvs, cache.clone()).await;
+        let index = table.load_index(true);
+        let block_addr = index.get_block_addr(0);
+        let block_key = BlockCacheKey::new(block_addr.origin_fid, block_addr.origin_off);
+        drop(index);
+
+        let mut iter = table.new_iterator(false, true);
+        iter.rewind().await;
+        assert!(iter.valid());
+
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_block(&block_key));
+
+        drop(iter);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&block_key));
+    }
+
+    #[maybe_async::test]
+    async fn test_table_iterator_pins_current_old_version_block() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 128);
+        let table = SsTable::new(
+            build_test_multi_version_table_file("key", 16).await,
+            cache.clone(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let old_index = table.load_old_index(true);
+        let block_addr = old_index.get_block_addr(0);
+        let block_key = BlockCacheKey::new(block_addr.origin_fid, block_addr.origin_off);
+        drop(old_index);
+
+        let mut iter = table.new_iterator(false, true);
+        iter.rewind().await;
+        assert!(iter.valid());
+        let has_old_version = next_version!(iter).await;
+        assert!(has_old_version);
+
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_block(&block_key));
+
+        drop(iter);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&block_key));
     }
 
     #[test]
@@ -2487,5 +2913,19 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_block_cache_strict_capacity_limit_config() {
+        let default_cfg: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert!(!default_cfg.block_cache_strict_capacity_limit);
+
+        let strict_cfg: crate::config::Config = serde_json::from_str(
+            r#"
+            {"block-cache-strict-capacity-limit":true}
+            "#,
+        )
+        .unwrap();
+        assert!(strict_cfg.block_cache_strict_capacity_limit);
     }
 }

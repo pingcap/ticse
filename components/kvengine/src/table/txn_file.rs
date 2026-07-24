@@ -15,7 +15,7 @@ use crate::{
         Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         search,
-        sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
+        sstable::{BlockCache, BlockCacheKey, BlockHandle, EntrySlice, key_diff_idx},
     },
 };
 
@@ -848,7 +848,7 @@ impl TxnChunkInner {
         &self.index
     }
 
-    pub fn load_block(&self, pos: usize, decryption_buf: &mut Vec<u8>) -> Result<Bytes> {
+    pub fn load_block(&self, pos: usize, decryption_buf: &mut Vec<u8>) -> Result<BlockHandle> {
         let block_off = self.index.get_block_off(pos);
         let next_block_off = self.index.get_block_off(pos + 1);
         let length = next_block_off - block_off;
@@ -1377,6 +1377,9 @@ struct TxnChunkBlockIterator {
     common_prefix_len: usize,
     entry_offs: Bytes,
     block_data: Bytes,
+    // Keep the cache-entry pin alive while `entry_offs` and `block_data`
+    // reference the block payload.
+    block_handle: Option<BlockHandle>,
     entry_idx: i32,
     op: u8,
     pessimistic_action: u8,
@@ -1410,6 +1413,7 @@ impl TxnChunkBlockIterator {
             common_prefix_len: 0,
             entry_offs: Bytes::default(),
             block_data: Bytes::default(),
+            block_handle: None,
             entry_idx: 0,
             op: 0,
             pessimistic_action: 0,
@@ -1419,7 +1423,8 @@ impl TxnChunkBlockIterator {
         }
     }
 
-    fn set_block(&mut self, block_key: &[u8], mut block: Bytes) {
+    fn set_block(&mut self, block_key: &[u8], block_handle: BlockHandle) {
+        let mut block = block_handle.bytes().clone();
         self.num_keys = block.get_u32_le() as usize;
         let common_prefix_len = block.get_u16_le() as usize;
         self.key_buf.truncate(0);
@@ -1429,6 +1434,7 @@ impl TxnChunkBlockIterator {
         self.entry_offs = block.slice(..(self.num_keys + 1) * U32_SIZE);
         block.advance(self.entry_offs.len());
         self.block_data = block;
+        self.block_handle = Some(block_handle);
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {
@@ -2067,7 +2073,7 @@ mod tests {
             OwnedInnerKey, PessimisticAction, SkipOpTxnFileIterator, TXN_FILE_FORMAT_V2, TxnCtx,
             TxnFile, TxnFileId, TxnFileIterator,
             file::InMemFile,
-            sstable::{BlockCache, test_util::get_test_value},
+            sstable::{BlockCache, BlockCacheKey, BlockCacheType, test_util::get_test_value},
             txn_file::{
                 OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, TxnChunk, TxnChunkBuilder, TxnChunkIterator,
             },
@@ -2335,6 +2341,29 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
+        build_txn_chunk_ext_with_cache(
+            start,
+            end,
+            id,
+            op_fn,
+            enc_key,
+            target_block_size,
+            BlockCache::None,
+        )
+    }
+
+    fn build_txn_chunk_ext_with_cache<F>(
+        start: usize,
+        end: usize,
+        id: u64,
+        op_fn: F,
+        enc_key: Option<&EncryptionKey>,
+        target_block_size: usize,
+        cache: BlockCache,
+    ) -> TxnChunk
+    where
+        F: Fn(usize) -> u8,
+    {
         let mut chunk_builder =
             TxnChunkBuilder::new(id, target_block_size, enc_key.cloned(), TXN_FILE_FORMAT_V2);
         let kb = new_key_builder();
@@ -2352,12 +2381,32 @@ mod tests {
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
-        TxnChunk::new(
-            chunk_file,
-            BlockCache::None,
-            encryption_state_from_test_key(enc_key),
-        )
-        .unwrap()
+        TxnChunk::new(chunk_file, cache, encryption_state_from_test_key(enc_key)).unwrap()
+    }
+
+    #[test]
+    fn test_txn_chunk_iterator_pins_current_block() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, BLOCK_SIZE_DEF);
+        let chunk = build_txn_chunk_ext_with_cache(
+            0,
+            100,
+            1,
+            |_| OP_PUT,
+            None,
+            BLOCK_SIZE_DEF,
+            cache.clone(),
+        );
+        let block_key = BlockCacheKey::new(chunk.id(), chunk.index.get_block_off(0) as u32);
+        let mut iter = TxnChunkIterator::new(chunk, false);
+        iter.rewind();
+        assert!(iter.valid());
+
+        cache.set_capacity(0).unwrap();
+        assert!(cache.contains_block(&block_key));
+
+        drop(iter);
+        cache.set_capacity(0).unwrap();
+        assert!(!cache.contains_block(&block_key));
     }
 
     #[rstest]
