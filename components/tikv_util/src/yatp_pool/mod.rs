@@ -183,6 +183,12 @@ fn has_fair_cpu_permit() -> bool {
     FAIR_CPU_PERMIT.with(|slot| slot.borrow().is_some())
 }
 
+/// Whether the current YATP task is running with fair CPU dispatch accounting.
+#[inline]
+pub fn is_fair_cpu_dispatch_active() -> bool {
+    FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_some())
+}
+
 struct FairCpuDispatch {
     cpu_timer: ThreadTime,
     consumed_cpu_us: u64,
@@ -1540,12 +1546,14 @@ mod tests {
     #[test]
     fn test_fair_cpu_checkpoint_consumes_delta_and_guard_charges_tail() {
         clear_stale_fair_cpu_permit();
+        assert!(!is_fair_cpu_dispatch_active());
         let consumed_cpu_us = Arc::new(AtomicU64::new(0));
         install_fair_cpu_permit(Box::new(TestFairCpuPermit {
             consumed_cpu_us: consumed_cpu_us.clone(),
             action: FairCpuBudgetAction::Continue,
         }));
         let guard = FairCpuGuard::new();
+        assert!(is_fair_cpu_dispatch_active());
 
         burn_thread_cpu(Duration::from_millis(2));
         assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::Continue);
@@ -1556,6 +1564,7 @@ mod tests {
         drop(guard);
         assert!(consumed_cpu_us.load(Ordering::SeqCst) > consumed_at_checkpoint);
         assert!(!has_fair_cpu_permit());
+        assert!(!is_fair_cpu_dispatch_active());
         assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
     }
 

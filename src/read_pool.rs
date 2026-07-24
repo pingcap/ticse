@@ -284,6 +284,7 @@ pub enum FairCpuTaskType {
     KvBatchGet = 3,
     KvGet = 4,
     KvBatchGetCommand = 5,
+    KvScan = 6,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
@@ -3643,6 +3644,7 @@ mod tests {
         assert_eq!(FairCpuTaskType::KvBatchGet as u8, 3);
         assert_eq!(FairCpuTaskType::KvGet as u8, 4);
         assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
+        assert_eq!(FairCpuTaskType::KvScan as u8, 6);
     }
 
     #[test]

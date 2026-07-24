@@ -24,27 +24,16 @@ pub(crate) async fn append_batch_get_results<S: Store + Sync>(
     }
 }
 
-/// Runs the canonical BatchGet loop without async fairness checkpoints.
-pub(crate) fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
-    store: &S,
-    keys: &[Key],
-    statistics: &mut Vec<Statistics>,
-    _checkpoint_keys: usize,
-) -> Result<Vec<Result<Option<Value>>>> {
-    let mut results = Vec::with_capacity(keys.len());
-    append_batch_get_results(store, keys, statistics, &mut results);
-    Ok(results)
-}
-
-/// Runs the canonical BatchGet loop in chunks and yields between chunks when
-/// the current fair-CPU permit is exhausted.
+/// Runs the canonical BatchGet loop and yields between configured chunks when
+/// the current task has active fair-CPU dispatch accounting.
 pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
     store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
     checkpoint_keys: usize,
 ) -> Result<Vec<Result<Option<Value>>>> {
-    let checkpoint_keys = if checkpoint_keys == 0 {
+    let fair_cpu_dispatch_active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
+    let checkpoint_keys = if !fair_cpu_dispatch_active || checkpoint_keys == 0 {
         keys.len().max(1)
     } else {
         checkpoint_keys
@@ -60,7 +49,7 @@ pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
 
         // The dispatch guard charges the final chunk when the task finishes,
         // so only yield at checkpoints where more keys remain.
-        if results.len() < keys.len() {
+        if fair_cpu_dispatch_active && results.len() < keys.len() {
             tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
         }
     }
@@ -75,6 +64,8 @@ pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
 pub(crate) fn nextgen_scanned_bytes(stats: &Statistics) -> usize {
     stats.total_size.max(stats.processed_size)
 }
+
+const SCAN_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
 
 #[maybe_async::async_trait]
 pub trait Store: Send {
@@ -104,8 +95,7 @@ pub trait Store: Send {
     fn is_check_has_newer_ts_data(&self) -> bool;
 
     /// Fetch the provided set of keys.
-    #[maybe_async]
-    fn batch_get(
+    async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
@@ -146,40 +136,55 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
 
+    /// Whether the async Scan driver can call the synchronous `next` method.
+    fn is_sync(&self) -> bool;
+
+    /// Returns the cumulative number of MVCC entries visited by this scanner.
+    ///
+    /// The default disables entry-based checkpoints for scanners that do not
+    /// expose this accounting.
+    fn scanned_mvcc_entries(&self) -> usize {
+        0
+    }
+
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
-    #[maybe_async]
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
+        let is_sync = self.is_sync();
+        let fair_cpu_dispatch_active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
         let mut row_count = 0;
+        let mut entries_at_last_checkpoint = if fair_cpu_dispatch_active {
+            self.scanned_mvcc_entries()
+        } else {
+            0
+        };
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            match self.next().await {
-                Ok(Some((k, v))) => {
-                    if sample_step > 0 {
-                        row_count += 1;
-                        if (row_count - 1) % sample_step != 0 {
-                            continue;
-                        }
-                    }
-                    results.push(Ok((k.to_raw()?, v)));
+            let next = if is_sync {
+                self.next()
+            } else {
+                self.next_async().await
+            };
+            if collect_scan_next(next, sample_step, &mut row_count, &mut results)?
+                == ScanNext::Finished
+            {
+                break;
+            }
+
+            // The dispatch guard charges the final chunk when the task
+            // finishes, so only yield while more output is needed. This check
+            // happens after `next` returns; interrupting a single heavy
+            // iterator traversal requires lower-level cooperative checkpoints.
+            if fair_cpu_dispatch_active && results.len() < limit {
+                let scanned_entries = self.scanned_mvcc_entries();
+                if scanned_entries.saturating_sub(entries_at_last_checkpoint)
+                    >= SCAN_FAIR_CPU_CHECKPOINT_ENTRIES
+                {
+                    entries_at_last_checkpoint = scanned_entries;
+                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                 }
-                Ok(None) => break,
-                Err(
-                    e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked {
-                        ..
-                    }))),
-                ) => {
-                    // If we return key level error, TiDB will assume the key is in order, cause
-                    // DDL skip a table range to build the table index.
-                    // In cloud storage engine, the lock CF is checked first, then a large lock
-                    // cf key maybe returned before write CF.
-                    // So here we return a response level error, TiDB will resolve the lock and
-                    // retry the scan request.
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
             }
         }
         Ok(results)
@@ -203,6 +208,46 @@ pub trait Scanner: Send {
         _upper_bound: Option<Key>,
     ) -> Result<bool> {
         Ok(false)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ScanNext {
+    VisibleKey,
+    Finished,
+}
+
+/// Collects one canonical Scan result while preserving sampling and error
+/// semantics. Every successful `Some` is reported as a visible key even if it
+/// is later skipped by sampling.
+fn collect_scan_next(
+    next: Result<Option<(Key, Value)>>,
+    sample_step: usize,
+    row_count: &mut usize,
+    results: &mut Vec<Result<KvPair>>,
+) -> Result<ScanNext> {
+    match next {
+        Ok(Some((k, v))) => {
+            if sample_step > 0 {
+                *row_count += 1;
+                if !(*row_count - 1).is_multiple_of(sample_step) {
+                    return Ok(ScanNext::VisibleKey);
+                }
+            }
+            results.push(Ok((k.to_raw()?, v)));
+            Ok(ScanNext::VisibleKey)
+        }
+        Ok(None) => Ok(ScanNext::Finished),
+        Err(e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked { .. })))) => {
+            // If we return key level error, TiDB will assume the key is in order, cause
+            // DDL skip a table range to build the table index.
+            // In cloud storage engine, the lock CF is checked first, then a large lock
+            // cf key maybe returned before write CF.
+            // So here we return a response level error, TiDB will resolve the lock and
+            // retry the scan request.
+            Err(e)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -450,6 +495,7 @@ impl FixtureStore {
     }
 }
 
+#[maybe_async::async_trait]
 impl Store for FixtureStore {
     type Scanner = FixtureStoreScanner;
 
@@ -489,7 +535,7 @@ impl Store for FixtureStore {
     }
 
     #[inline]
-    fn batch_get(
+    async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
@@ -557,6 +603,8 @@ impl Store for FixtureStore {
         Ok(FixtureStoreScanner {
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
+            scanned_mvcc_entries: 0,
+            scanned_mvcc_entries_per_next: 1,
         })
     }
 }
@@ -564,6 +612,8 @@ impl Store for FixtureStore {
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
+    scanned_mvcc_entries: usize,
+    scanned_mvcc_entries_per_next: usize,
 }
 
 impl Scanner for FixtureStoreScanner {
@@ -572,9 +622,29 @@ impl Scanner for FixtureStoreScanner {
         let value = self.data.next();
         match value {
             None => Ok(None),
-            Some((k, Ok(v))) => Ok(Some((k, v))),
-            Some((_k, Err(e))) => Err(e),
+            Some((k, Ok(v))) => {
+                self.scanned_mvcc_entries = self
+                    .scanned_mvcc_entries
+                    .saturating_add(self.scanned_mvcc_entries_per_next);
+                Ok(Some((k, v)))
+            }
+            Some((_k, Err(e))) => {
+                self.scanned_mvcc_entries = self
+                    .scanned_mvcc_entries
+                    .saturating_add(self.scanned_mvcc_entries_per_next);
+                Err(e)
+            }
         }
+    }
+
+    #[inline]
+    fn is_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn scanned_mvcc_entries(&self) -> usize {
+        self.scanned_mvcc_entries
     }
 
     #[inline]
@@ -590,6 +660,13 @@ impl Scanner for FixtureStoreScanner {
     #[inline]
     fn statistics(&self) -> Statistics {
         Statistics::default()
+    }
+}
+
+#[cfg(test)]
+impl FixtureStoreScanner {
+    pub(crate) fn set_scanned_mvcc_entries_per_next(&mut self, entries: usize) {
+        self.scanned_mvcc_entries_per_next = entries;
     }
 }
 
@@ -995,7 +1072,11 @@ mod benches {
         b.iter(|| {
             let store = test::black_box(&store);
             let mut statistics = Vec::default();
-            let value = store.batch_get(test::black_box(&batch_get_keys), &mut statistics, None);
+            let value = futures::executor::block_on(store.batch_get(
+                test::black_box(&batch_get_keys),
+                &mut statistics,
+                None,
+            ));
             test::black_box(value.unwrap());
         })
     }
@@ -1068,7 +1149,7 @@ mod benches {
                     test::black_box(None),
                 )
                 .unwrap();
-            test::black_box(scanner.scan(1000, 0).unwrap());
+            test::black_box(futures::executor::block_on(scanner.scan(1000, 0)).unwrap());
         })
     }
 }
