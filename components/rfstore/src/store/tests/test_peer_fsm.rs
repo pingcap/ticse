@@ -395,7 +395,7 @@ fn test_cold_learner_leader_probe_timeout_validates_peer_without_retrying_campai
 }
 
 #[test]
-fn test_cold_leader_periodically_sends_raft_heartbeat() {
+fn test_cold_leader_pings_lagging_replica_and_sends_periodic_heartbeat() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -406,14 +406,50 @@ fn test_cold_leader_periodically_sends_raft_heartbeat() {
     fsm.peer.saturate_election_elapsed();
     fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
 
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    let committed_index = fsm.peer.raft_group.raft.raft_log.committed;
+    for peer_id in [2, 3] {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(peer_id).unwrap();
+        progress.matched = last_index;
+        progress.committed_index = committed_index;
+        progress.recent_active = false;
+    }
+
     let heartbeat_sweep = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 6;
+    let non_heartbeat_sweep = (heartbeat_sweep + 1) % 6;
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,
-        vec![PeerMsg::ColdRegionTick((heartbeat_sweep + 1) % 6)],
+        vec![PeerMsg::ColdRegionTick(non_heartbeat_sweep)],
     );
     assert!(fsm.peer.raft_group.raft.msgs.is_empty());
 
+    {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+        progress.matched = 0;
+        progress.committed_index = 0;
+    }
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::ColdRegionTick(non_heartbeat_sweep)],
+    );
+    assert_eq!(fsm.peer.raft_group.raft.msgs.len(), 2);
+    assert!(
+        fsm.peer
+            .raft_group
+            .raft
+            .msgs
+            .iter()
+            .all(|message| message.get_msg_type() == MessageType::MsgHeartbeat)
+    );
+
+    fsm.peer.raft_group.raft.msgs.clear();
+    {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+        progress.matched = last_index;
+        progress.committed_index = committed_index;
+    }
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,

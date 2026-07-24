@@ -43,8 +43,8 @@ use parking_lot::RwLockUpgradableReadGuard;
 use pd_client::{BucketMeta, BucketStat, new_bucket_write_stats, simple_merge_bucket_write_stats};
 use protobuf::Message;
 use raft::{
-    self, Changer, INVALID_ID, INVALID_INDEX, LightReady, ProgressState, ProgressTracker, RawNode,
-    Ready, SnapshotStatus, StateRole, Storage,
+    self, Changer, INVALID_ID, INVALID_INDEX, LightReady, Progress, ProgressState, ProgressTracker,
+    RawNode, Ready, SnapshotStatus, StateRole, Storage,
 };
 use raft_proto::{
     eraftpb::{ConfChangeType, Entry, MessageType},
@@ -1146,18 +1146,28 @@ impl Peer {
         self.raft_group.raft.promotable() && !self.peer.get_is_witness()
     }
 
-    fn has_active_lagging_replica(&self) -> bool {
+    fn lagging_replica_progresses(&self) -> impl Iterator<Item = &Progress> {
         let raft = &self.raft_group.raft;
         let last_index = raft.raft_log.last_index();
         let committed_index = raft.raft_log.committed;
+        let local_peer_id = self.peer_id();
+        raft.prs().iter().filter_map(move |(&peer_id, progress)| {
+            (peer_id != local_peer_id
+                && (progress.matched < last_index || progress.committed_index < committed_index))
+                .then_some(progress)
+        })
+    }
+
+    pub(crate) fn has_lagging_replica(&self) -> bool {
+        self.lagging_replica_progresses().next().is_some()
+    }
+
+    fn has_active_lagging_replica(&self) -> bool {
         // An inactive replica must not keep every region on a permanently
         // unavailable store out of Cold. An in-flight snapshot remains an
         // obligation until its existing timeout path resolves it.
-        raft.prs().iter().any(|(&peer_id, progress)| {
-            peer_id != self.peer_id()
-                && (progress.matched < last_index || progress.committed_index < committed_index)
-                && (progress.recent_active || progress.state == ProgressState::Snapshot)
-        })
+        self.lagging_replica_progresses()
+            .any(|progress| progress.recent_active || progress.state == ProgressState::Snapshot)
     }
 
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {

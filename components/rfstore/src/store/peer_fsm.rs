@@ -774,12 +774,16 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
-            if should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id) {
+            let has_lagging_replica = self.fsm.peer.has_lagging_replica();
+            if has_lagging_replica
+                || should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id)
+            {
                 self.fsm.peer.raft_group.raft.ping();
                 debug!(
-                    "cold leader sends periodic raft heartbeat";
+                    "cold leader sends raft heartbeat";
                     "tag" => self.fsm.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
+                    "has_lagging_replica" => has_lagging_replica,
                 );
             }
             return;
