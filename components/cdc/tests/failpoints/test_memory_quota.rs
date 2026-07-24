@@ -243,7 +243,8 @@ fn test_scan_lock_memory_quota_exceeded() {
     suite.must_kv_prewrite(region_id, vec![mutation], k, start_ts);
     // prewrite_commit(&mut suite, region_id, k, v);
 
-    // The subscription must end with a congested error.
+    // The expected received events are:
+    // Error(Congested) or Entries(Initialized) -> Error(Congested)
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
