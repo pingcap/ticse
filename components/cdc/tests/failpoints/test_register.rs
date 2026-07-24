@@ -149,9 +149,8 @@ fn test_connections_register_impl<F: KvFormat>() {
     // Split region.
     suite.cluster.must_split(&region, b"xk0");
     fail::remove(fp);
-    // Receive events from conn 2
-    // As split happens before remove the pause fail point, so it must receive
-    // an epoch not match error.
+    // Receive events from conn 2. The split happens before the pause failpoint
+    // is removed, so the pending subscription must receive an invalidation error.
     let mut events = receive_event(false).events.to_vec();
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
