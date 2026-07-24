@@ -1485,7 +1485,7 @@ impl<E: Engine> Endpoint<E> {
                 .as_ref()
                 .expect("LOW DAG concurrency limiting requires a read limiter")
                 .acquire_low_priority_dag_concurrency_permit(
-                    tracker.req_ctx.deadline.to_tokio_instant(),
+                    tracker.req_ctx.deadline.to_std_instant(),
                 )
                 .await
                 .map_err(|_| Error::DeadlineExceeded)?

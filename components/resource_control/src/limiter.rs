@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tikv_util::info;
+use futures_util::{
+    compat::Future01CompatExt,
+    future::{self, Either},
+};
+use tikv_util::{info, timer::GLOBAL_TIMER_HANDLE};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -84,15 +88,24 @@ impl LowPriorityDagConcurrencyLimiter {
 
     async fn acquire(
         &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<LowPriorityDagConcurrencyPermit, tokio::time::error::Elapsed> {
+        deadline: Instant,
+    ) -> Result<LowPriorityDagConcurrencyPermit, LowPriorityDagConcurrencyTimeout> {
         let mut wait_metrics = LowPriorityDagConcurrencyWaitMetrics::new();
+        if Instant::now() >= deadline {
+            wait_metrics.finish("timeout");
+            return Err(LowPriorityDagConcurrencyTimeout);
+        }
+
         let semaphore = self.semaphore.clone();
-        let permit = match tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await {
-            Ok(permit) => permit.expect("low-priority DAG concurrency semaphore is never closed"),
-            Err(err) => {
+        let acquire = Box::pin(semaphore.acquire_owned());
+        let timeout = Box::pin(GLOBAL_TIMER_HANDLE.delay(deadline).compat());
+        let permit = match future::select(acquire, timeout).await {
+            Either::Left((permit, _)) => {
+                permit.expect("low-priority DAG concurrency semaphore is never closed")
+            }
+            Either::Right((_timer_result, _)) => {
                 wait_metrics.finish("timeout");
-                return Err(err);
+                return Err(LowPriorityDagConcurrencyTimeout);
             }
         };
         wait_metrics.finish("success");
@@ -140,6 +153,11 @@ pub struct LowPriorityDagConcurrencyPermit {
     _permit: OwnedSemaphorePermit,
 }
 
+/// The request deadline expired while waiting for a LOW-priority DAG
+/// concurrency permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowPriorityDagConcurrencyTimeout;
+
 impl Drop for LowPriorityDagConcurrencyPermit {
     fn drop(&mut self) {
         LOW_PRIORITY_DAG_CONCURRENCY_IN_USE.dec();
@@ -168,8 +186,8 @@ impl ReadLimiter {
     /// the request expired while waiting for a permit.
     pub async fn acquire_low_priority_dag_concurrency_permit(
         &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<LowPriorityDagConcurrencyPermit>, tokio::time::error::Elapsed> {
+        deadline: Instant,
+    ) -> Result<Option<LowPriorityDagConcurrencyPermit>, LowPriorityDagConcurrencyTimeout> {
         let limiter = self
             .low_priority_dag_concurrency_limiter
             .read()
@@ -561,24 +579,18 @@ mod tests {
         let limiter = ReadLimiter::new(config);
 
         let first = limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
             .await
             .unwrap()
             .unwrap();
         let second = limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_millis(20),
-            )
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_millis(20))
             .await;
         assert!(second.is_err());
 
         drop(first);
         let next = limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
             .await
             .unwrap();
         assert!(next.is_some());
@@ -586,11 +598,36 @@ mod tests {
 
         limiter.update_low_priority_dag_max_concurrency(0);
         let disabled = limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
             .await
             .unwrap();
         assert!(disabled.is_none());
+    }
+
+    #[test]
+    fn test_low_priority_dag_concurrency_wait_without_tokio_runtime() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 1;
+        let limiter = ReadLimiter::new(config);
+
+        let first = tikv_util::future::block_on_timeout(
+            limiter.acquire_low_priority_dag_concurrency_permit(
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+        let second = tikv_util::future::block_on_timeout(
+            limiter.acquire_low_priority_dag_concurrency_permit(
+                Instant::now() + Duration::from_millis(20),
+            ),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(second.is_err());
+        drop(first);
     }
 }

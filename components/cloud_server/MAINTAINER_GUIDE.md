@@ -508,6 +508,9 @@ Where it matters.
   validation instead of being treated as a refill-cadence optimization.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
+- Low-priority DAG concurrency admission runs on both Tokio and YATP read
+  pools. Its deadline wait must use the process-global timer rather than
+  `tokio::time`, because a YATP worker does not provide a Tokio timer context.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.

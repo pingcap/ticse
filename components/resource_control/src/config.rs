@@ -571,7 +571,7 @@ mod tests {
 
         let permit = read_limiter
             .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_millis(20),
+                std::time::Instant::now() + Duration::from_millis(20),
             )
             .await
             .unwrap();

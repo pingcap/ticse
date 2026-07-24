@@ -26,7 +26,10 @@ pub use cpu_throttle::{CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, Throt
 pub use cpu_token_check_future::{CpuTokenCheckFuture, CpuTokenError};
 pub use event::{Metric, ResourceEvent, Scope, Severity, SeverityThreshold};
 use hub::{EventHub, ResourceHub};
-pub use limiter::{LowPriorityDagConcurrencyPermit, ReadLimiter, TransferLeaderLimiter};
+pub use limiter::{
+    LowPriorityDagConcurrencyPermit, LowPriorityDagConcurrencyTimeout, ReadLimiter,
+    TransferLeaderLimiter,
+};
 pub use metrics::{
     CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
     CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
