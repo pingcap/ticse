@@ -18,7 +18,8 @@ use k8s_openapi::{
     api::{
         apps::v1::{StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy},
         core::v1::{
-            EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
+            EnvVar, PersistentVolumeClaim, Pod, PodCondition, Service, ServicePort, ServiceSpec,
+            VolumeMount,
         },
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
@@ -308,19 +309,12 @@ impl WorkerPod {
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
         self.name = pod.name_any();
-        if !is_worker_pod_ready(pod) {
+        let Some(ready_condition) = worker_pod_ready_condition(pod) else {
             return;
-        }
-        let ready_at = pod
-            .status
+        };
+        let ready_at = ready_condition
+            .last_transition_time
             .as_ref()
-            .and_then(|status| status.conditions.as_ref())
-            .and_then(|conditions| {
-                conditions
-                    .iter()
-                    .find(|condition| condition.type_ == "Ready" && condition.status == "True")
-            })
-            .and_then(|condition| condition.last_transition_time.as_ref())
             .or_else(|| {
                 pod.status
                     .as_ref()
@@ -827,9 +821,8 @@ impl WorkerScaler {
                 // don't return directly because the pod may be not ready.
             }
             Entry::Vacant(e) => {
-                let mut worker_pod = WorkerPod::default();
-                worker_pod.name = new_worker_pod_name(task_id);
-                e.insert(Arc::new(RwLock::new(worker_pod)));
+                let pod_name = new_worker_pod_name(task_id);
+                e.insert(Arc::new(RwLock::new(WorkerPod::new(pod_name))));
             }
         }
 
@@ -875,7 +868,7 @@ impl WorkerScaler {
             .await
         {
             Ok(pod) => {
-                let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
+                let locked_worker_pod = self.pods_map.get(task_id).unwrap().clone();
                 let mut worker_pod = locked_worker_pod.write().await;
                 if worker_pod.started_at == 0 {
                     worker_pod.init(task_id, &pod);
@@ -1199,7 +1192,7 @@ impl WorkerScaler {
             tokio::time::sleep(Duration::from_secs(3)).await;
 
             let pod = self.pod_api.get(&pod_name).await?;
-            if is_worker_pod_ready(&pod) {
+            if worker_pod_ready_condition(&pod).is_some() {
                 return Ok(pod);
             }
         }
@@ -1399,7 +1392,7 @@ impl WorkerScaler {
             warn!("check svc {} err {:?}", svc_name, err);
             return;
         }
-        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
+        let locked_worker_pod = self.pods_map.get(task_id).unwrap().clone();
         let mut worker_pod = locked_worker_pod.write().await;
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
@@ -1966,17 +1959,16 @@ fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     "".to_string()
 }
 
-fn is_worker_pod_ready(pod: &Pod) -> bool {
-    pod.metadata.deletion_timestamp.is_none()
-        && pod
-            .status
-            .as_ref()
-            .and_then(|status| status.conditions.as_ref())
-            .is_some_and(|conditions| {
-                conditions
-                    .iter()
-                    .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-            })
+fn worker_pod_ready_condition(pod: &Pod) -> Option<&PodCondition> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    pod.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|condition| condition.type_ == "Ready" && condition.status == "True")
 }
 
 fn new_worker_sts_name(task_id: &str) -> String {
@@ -2121,9 +2113,9 @@ mod tests {
     use crate::worker_scaler::{
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
         WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, is_worker_pod_ready, new_worker_pod_name,
-        new_worker_svc_name, parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
-        shared_desired_replicas,
+        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
+        worker_pod_ready_condition,
     };
 
     fn ready_pod(pod_name: &str) -> Pod {
@@ -2311,23 +2303,23 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_pod_ready_rejects_non_ready_pod() {
+    fn test_worker_pod_ready_condition_rejects_non_ready_pod() {
         let pod_name = new_worker_pod_name("1-task-not-ready-0");
         let mut pod = ready_pod(&pod_name);
         pod.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = "False".to_string();
 
-        assert!(!is_worker_pod_ready(&pod));
+        assert!(worker_pod_ready_condition(&pod).is_none());
     }
 
     #[test]
-    fn test_worker_pod_ready_rejects_terminating_pod() {
+    fn test_worker_pod_ready_condition_rejects_terminating_pod() {
         let pod_name = new_worker_pod_name("1-task-terminating-0");
         let mut pod = ready_pod(&pod_name);
-        assert!(is_worker_pod_ready(&pod));
+        assert!(worker_pod_ready_condition(&pod).is_some());
 
         pod.metadata.deletion_timestamp = Some(Time(chrono::Utc::now()));
 
-        assert!(!is_worker_pod_ready(&pod));
+        assert!(worker_pod_ready_condition(&pod).is_none());
     }
 
     #[test]
