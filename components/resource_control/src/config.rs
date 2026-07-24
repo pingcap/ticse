@@ -2,7 +2,7 @@
 
 use std::{error::Error, sync::Arc, time::Duration};
 
-use online_config::{ConfigChange, OnlineConfig};
+use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -446,6 +446,15 @@ impl ConfigManager {
         read_limiter: ReadLimiter,
     ) -> Self {
         info!("new config manager for resource control {:?}", config);
+        let configured_max_concurrency = config.cpu_throttle.low_priority_dag_max_concurrency;
+        let previous_runtime_max_concurrency = read_limiter.low_priority_dag_max_concurrency();
+        if read_limiter.update_low_priority_dag_max_concurrency(configured_max_concurrency) {
+            info!(
+                "synchronized low-priority DAG concurrency limiter during config manager registration";
+                "previous_runtime_max_concurrency" => previous_runtime_max_concurrency,
+                "configured_max_concurrency" => configured_max_concurrency,
+            );
+        }
         Self {
             event_publisher,
             current_config: config,
@@ -457,21 +466,30 @@ impl ConfigManager {
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
         info!("resource control config change {:?}", change);
+        let max_concurrency_dispatched = matches!(
+            change.get("cpu_throttle"),
+            Some(ConfigValue::Module(cpu_throttle_change))
+                if cpu_throttle_change.contains_key("low_priority_dag_max_concurrency")
+        );
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
-        let old_max_concurrency = self
+        let previous_configured_max_concurrency = self
             .current_config
             .cpu_throttle
             .low_priority_dag_max_concurrency;
-        let new_max_concurrency = new_config.cpu_throttle.low_priority_dag_max_concurrency;
-        if old_max_concurrency != new_max_concurrency {
-            self.read_limiter
-                .update_low_priority_dag_max_concurrency(new_max_concurrency);
+        let desired_max_concurrency = new_config.cpu_throttle.low_priority_dag_max_concurrency;
+        let previous_runtime_max_concurrency = self.read_limiter.low_priority_dag_max_concurrency();
+        let runtime_state_repaired = self
+            .read_limiter
+            .update_low_priority_dag_max_concurrency(desired_max_concurrency);
+        if max_concurrency_dispatched || runtime_state_repaired {
             info!(
                 "updated low-priority DAG concurrency limiter";
-                "old_max_concurrency" => old_max_concurrency,
-                "new_max_concurrency" => new_max_concurrency,
+                "previous_configured_max_concurrency" => previous_configured_max_concurrency,
+                "previous_runtime_max_concurrency" => previous_runtime_max_concurrency,
+                "desired_max_concurrency" => desired_max_concurrency,
+                "runtime_state_repaired" => runtime_state_repaired,
             );
         }
         self.event_publisher
@@ -483,7 +501,7 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
-    use online_config::{ConfigManager as _, ConfigValue};
+    use online_config::ConfigManager as _;
 
     use super::*;
 
@@ -493,6 +511,20 @@ mod tests {
     #[async_trait::async_trait]
     impl ResourcePublisher for NoopPublisher {
         fn publish(&self, _event: ResourceEvent) {}
+    }
+
+    fn low_priority_dag_max_concurrency_change(max_concurrency: usize) -> ConfigChange {
+        let mut cpu_throttle_change = ConfigChange::new();
+        cpu_throttle_change.insert(
+            "low_priority_dag_max_concurrency".to_owned(),
+            ConfigValue::Usize(max_concurrency),
+        );
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cpu_throttle".to_owned(),
+            ConfigValue::Module(cpu_throttle_change),
+        );
+        change
     }
 
     #[test]
@@ -557,17 +589,9 @@ mod tests {
         let mut config_manager =
             ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter.clone());
 
-        let mut cpu_throttle_change = ConfigChange::new();
-        cpu_throttle_change.insert(
-            "low_priority_dag_max_concurrency".to_owned(),
-            ConfigValue::Usize(8),
-        );
-        let mut change = ConfigChange::new();
-        change.insert(
-            "cpu_throttle".to_owned(),
-            ConfigValue::Module(cpu_throttle_change),
-        );
-        config_manager.dispatch(change).unwrap();
+        config_manager
+            .dispatch(low_priority_dag_max_concurrency_change(8))
+            .unwrap();
 
         let permit = read_limiter
             .acquire_low_priority_dag_concurrency_permit(
@@ -578,6 +602,33 @@ mod tests {
         assert!(
             permit.is_some(),
             "dispatch must synchronously apply the 0 -> 8 runtime update"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_low_priority_dag_concurrency_hot_update_repairs_runtime_drift() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 8;
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager =
+            ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter.clone());
+
+        assert!(read_limiter.update_low_priority_dag_max_concurrency(0));
+        assert_eq!(read_limiter.low_priority_dag_max_concurrency(), 0);
+
+        config_manager
+            .dispatch(low_priority_dag_max_concurrency_change(8))
+            .unwrap();
+
+        let permit = read_limiter
+            .acquire_low_priority_dag_concurrency_permit(
+                std::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert!(
+            permit.is_some(),
+            "dispatch must repair runtime state even when the config snapshot is already 8"
         );
     }
 }

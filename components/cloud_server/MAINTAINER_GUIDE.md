@@ -308,7 +308,11 @@ Registration highlights.
   and applies low-priority DAG concurrency-limit changes synchronously before
   publishing the asynchronous config event. A successful online update
   therefore guarantees that the runtime limiter and its gauge already reflect
-  the accepted value.
+  the accepted value. Synchronization compares the desired value with the
+  limiter's runtime state, not only the config manager's cached config, so a
+  later update can repair config/runtime drift. The limiter pointer uses an
+  atomic snapshot so continuous request-side reads cannot starve the hot-update
+  path.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
 Why this matters.
