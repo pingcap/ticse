@@ -22,6 +22,9 @@ pub struct CpuThrottleSettings {
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
+    /// Maximum number of local low-priority DAG requests executing
+    /// concurrently. Set to 0 to disable the concurrency limiter.
+    pub low_priority_dag_max_concurrency: usize,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     /// Token refill cadence. This controls how frequently new CPU budget
@@ -66,6 +69,7 @@ impl Default for CpuThrottleSettings {
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
+            low_priority_dag_max_concurrency: 8,
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
             refill_interval: ReadableDuration::millis(10),

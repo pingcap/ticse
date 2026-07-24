@@ -322,14 +322,33 @@ fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) 
 }
 
 #[inline]
+fn is_low_priority_dag(request_type: RequestType, priority: kvrpcpb::CommandPri) -> bool {
+    matches!(request_type, RequestType::CoprocessorDag)
+        && matches!(priority, kvrpcpb::CommandPri::Low)
+}
+
+#[inline]
 fn is_low_priority_dag_request(
     read_limiter: &ReadLimiter,
     request_type: RequestType,
     priority: kvrpcpb::CommandPri,
 ) -> bool {
-    matches!(request_type, RequestType::CoprocessorDag)
-        && matches!(priority, kvrpcpb::CommandPri::Low)
+    is_low_priority_dag(request_type, priority)
         && read_limiter.is_low_priority_dag_cpu_throttle_enabled()
+}
+
+#[inline]
+fn should_limit_low_priority_dag_concurrency(
+    request_type: RequestType,
+    priority: kvrpcpb::CommandPri,
+    is_remote: bool,
+    resource_dry_run: bool,
+    has_read_limiter: bool,
+) -> bool {
+    !resource_dry_run
+        && !is_remote
+        && has_read_limiter
+        && is_low_priority_dag(request_type, priority)
 }
 
 thread_local! {
@@ -1406,6 +1425,13 @@ impl<E: Engine> Endpoint<E> {
             && read_limiter.as_ref().is_some_and(|limiter| {
                 is_low_priority_dag_request(limiter, request_type, priority)
             });
+        let limit_low_priority_dag_concurrency = should_limit_low_priority_dag_concurrency(
+            request_type,
+            priority,
+            is_remote,
+            resource_dry_run,
+            read_limiter.is_some(),
+        );
         let deadline_remaining = tracker.req_ctx.deadline.check().unwrap_or_default();
         if resource_debug {
             info!(
@@ -1417,6 +1443,7 @@ impl<E: Engine> Endpoint<E> {
                 "request_type" => ?request_type,
                 "is_remote" => is_remote,
                 "is_low_priority_dag" => is_low_priority_dag,
+                "limit_low_priority_dag_concurrency" => limit_low_priority_dag_concurrency,
                 "deadline_remaining" => ?deadline_remaining,
             );
         }
@@ -1448,6 +1475,22 @@ impl<E: Engine> Endpoint<E> {
             (handle, estimated_cpu_us)
         } else {
             (None, None)
+        };
+
+        // Acquire only after initial CPU-token admission, so a throttled LOW
+        // request cannot occupy a concurrency slot while waiting for its first
+        // token allocation.
+        let low_priority_dag_concurrency_permit = if limit_low_priority_dag_concurrency {
+            read_limiter
+                .as_ref()
+                .expect("LOW DAG concurrency limiting requires a read limiter")
+                .acquire_low_priority_dag_concurrency_permit(
+                    tracker.req_ctx.deadline.to_tokio_instant(),
+                )
+                .await
+                .map_err(|_| Error::DeadlineExceeded)?
+        } else {
+            None
         };
 
         tracker.on_begin_all_items();
@@ -1493,6 +1536,10 @@ impl<E: Engine> Endpoint<E> {
             region_id,
         )
         .await?;
+
+        // Release before metrics collection and response assembly; the limiter
+        // covers request execution, not post-processing.
+        drop(low_priority_dag_concurrency_permit);
 
         if let Some(ref handle) = cpu_token_handle {
             finalize_cpu_throttle_metrics(
@@ -2982,6 +3029,52 @@ mod tests {
             txn::tests::{must_commit, must_prewrite_put},
         },
     };
+
+    #[test]
+    fn test_low_priority_dag_concurrency_limiter_scope() {
+        assert!(should_limit_low_priority_dag_concurrency(
+            RequestType::CoprocessorDag,
+            kvrpcpb::CommandPri::Low,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_limit_low_priority_dag_concurrency(
+            RequestType::CoprocessorDag,
+            kvrpcpb::CommandPri::Normal,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_limit_low_priority_dag_concurrency(
+            RequestType::CoprocessorDag,
+            kvrpcpb::CommandPri::Low,
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_limit_low_priority_dag_concurrency(
+            RequestType::CoprocessorDag,
+            kvrpcpb::CommandPri::Low,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_limit_low_priority_dag_concurrency(
+            RequestType::Unknown,
+            kvrpcpb::CommandPri::Low,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_limit_low_priority_dag_concurrency(
+            RequestType::CoprocessorDag,
+            kvrpcpb::CommandPri::Low,
+            false,
+            false,
+            false,
+        ));
+    }
 
     fn build_endpoint_with_cpu_throttle(
         cpu_throttle_config: resource_control::CpuThrottleConfig,

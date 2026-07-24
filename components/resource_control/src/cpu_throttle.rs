@@ -4330,8 +4330,7 @@ mod tests {
             adaptive_estimate
         );
 
-        let low_priority_estimate =
-            manager.get_estimated_cpu_per_low_priority_dag_request_us(42);
+        let low_priority_estimate = manager.get_estimated_cpu_per_low_priority_dag_request_us(42);
         assert_eq!(low_priority_estimate, 6_000);
 
         let deadline = Instant::now() + Duration::from_secs(5);
