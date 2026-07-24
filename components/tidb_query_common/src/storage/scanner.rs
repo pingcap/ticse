@@ -5,7 +5,12 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
 use paste::paste;
-use tikv_util::time::Instant;
+use tikv_util::{
+    task_reschedule::{
+        check_reschedule_async, check_reschedule_now_async, is_reschedule_context_active,
+    },
+    time::Instant,
+};
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
@@ -263,13 +268,24 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                 if let Some(r) = self.scanned_rows_per_range.last_mut() {
                     *r += 1;
                 }
-                self.rescheduler.check_reschedule(force_check).await;
+                if is_reschedule_context_active() {
+                    if force_check {
+                        check_reschedule_now_async().await;
+                    } else {
+                        check_reschedule_async().await;
+                    }
+                } else {
+                    self.rescheduler.check_reschedule(force_check).await;
+                }
 
                 let row = IndexedKvPair::from_kv_pair::<F>(row)?;
                 return Ok(Some(row));
             } else {
                 // No more row in the range.
                 self.ranges_iter.notify_drained();
+                if is_reschedule_context_active() {
+                    check_reschedule_now_async().await;
+                }
             }
         }
     }
@@ -389,8 +405,11 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant as StdInstant;
+
     use api_version::ApiV1;
     use futures::executor::block_on;
+    use tikv_util::task_reschedule::PollRescheduleContextGuard;
 
     use super::*;
     use crate::storage::{IntervalRange, PointRange, Range, test_fixture::FixtureStorage};
@@ -404,6 +423,45 @@ mod tests {
             (b"foo_3", b"5"),
         ];
         FixtureStorage::from(data)
+    }
+
+    #[test]
+    fn test_reschedule_uses_shared_context_or_legacy_fallback() {
+        let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
+        let mut legacy_scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage: create_storage(),
+            ranges: ranges.clone(),
+            scan_backward_in_range: false,
+            is_key_only: false,
+        });
+
+        // Enter the interval range through the shared path, then drop the
+        // context so the continuation row exercises the legacy fallback.
+        {
+            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            block_on(legacy_scanner.next()).unwrap().unwrap();
+        }
+        block_on(legacy_scanner.next()).unwrap().unwrap();
+        assert_eq!(legacy_scanner.rescheduler.prev_key_count, 1);
+
+        let mut shared_scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage: create_storage(),
+            ranges,
+            scan_backward_in_range: false,
+            is_key_only: false,
+        });
+
+        // Both the new-range forced check and continuation sampled check use
+        // the poll-scoped shared state, leaving the legacy checker untouched.
+        {
+            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            block_on(shared_scanner.next()).unwrap().unwrap();
+        }
+        {
+            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            block_on(shared_scanner.next()).unwrap().unwrap();
+        }
+        assert_eq!(shared_scanner.rescheduler.prev_key_count, 0);
     }
 
     #[test]

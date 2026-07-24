@@ -43,7 +43,7 @@ pub trait CoprRuntimeBudget: Send + Sync {
 pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
 
 pub(crate) async fn check_fair_cpu_budget() {
-    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+    tikv_util::task_reschedule::check_reschedule_now_async().await;
 }
 
 /// The interface for pull-based executors. It is similar to the Volcano

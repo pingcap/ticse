@@ -942,6 +942,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
+                            if remaining_responses > 0 {
+                                tikv_util::task_reschedule::check_reschedule_async().await;
+                            }
                             continue;
                         }
                     };
@@ -1034,6 +1037,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
                     }
+                    if remaining_responses > 0 {
+                        tikv_util::task_reschedule::check_reschedule_async().await;
+                    }
                 }
                 metrics::tls_collect_scan_details(CMD, &statistics);
                 SCHED_HISTOGRAM_VEC_STATIC
@@ -1095,11 +1101,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        // Capture the online value once so one request keeps a stable
-        // checkpoint interval while it is running.
-        let batch_get_checkpoint_keys = self
-            .batch_get_fairness_checkpoint_keys
-            .load(Ordering::Relaxed);
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1169,13 +1170,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let res = snap_store
-                            .batch_get(
-                                &keys,
-                                &mut statistics,
-                                Some(batch_get_checkpoint_keys),
-                            )
-                            .await;
+                        let res = snap_store.batch_get(&keys, &mut statistics).await;
                         // `Drop` records the query and releases the borrow before
                         // `keys` is moved into the response.
                         drop(query_guard);
@@ -2664,7 +2659,10 @@ mod tests {
             FairQueueAdmissionController, FairQueueAdmissionResult, YatpPoolBuilder,
         },
     };
-    use tracker::INVALID_TRACKER_TOKEN;
+    use tracker::{
+        GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, RequestInfo, Tracker, TrackerToken,
+        get_tls_tracker_token,
+    };
     use txn_types::{Mutation, PessimisticLock, WriteType};
 
     use super::{
@@ -3691,11 +3689,103 @@ mod tests {
 
     impl FairCpuPermit for FairCpuCheckpointTestPermit {
         fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
-            if cpu_delta_us == 0 || self.state.yielded.swap(true, Ordering::SeqCst) {
+            if cpu_delta_us == 0 {
+                return FairCpuBudgetAction::Continue;
+            }
+            if self.state.yielded.swap(true, Ordering::SeqCst) {
                 return FairCpuBudgetAction::Continue;
             }
             self.state.pending.store(true, Ordering::SeqCst);
             FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    struct TrackedGetResponse {
+        id: u64,
+        tracker: TrackerToken,
+        result: Result<Option<Vec<u8>>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct OrderedTrackedGetConsumer {
+        responses: Arc<Mutex<Vec<TrackedGetResponse>>>,
+    }
+
+    impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for OrderedTrackedGetConsumer {
+        fn consume(
+            &self,
+            id: u64,
+            result: Result<(Option<Vec<u8>>, Statistics)>,
+            _: Instant,
+            _: String,
+        ) {
+            if id.is_multiple_of(32) {
+                let timer = ThreadTime::now();
+                while timer.elapsed() < Duration::from_micros(20) {
+                    std::hint::black_box(());
+                }
+            }
+            self.responses.lock().push(TrackedGetResponse {
+                id,
+                tracker: get_tls_tracker_token(),
+                result: result.map(|(value, _)| value),
+            });
+        }
+    }
+
+    #[derive(Default)]
+    struct BatchGetCommandRescheduleTestState {
+        pending: AtomicBool,
+        pending_prechecks: AtomicUsize,
+        admissions: AtomicUsize,
+    }
+
+    struct BatchGetCommandRescheduleTestPermit {
+        state: Arc<BatchGetCommandRescheduleTestState>,
+        should_block_requeue: bool,
+        yielded: bool,
+    }
+
+    impl FairCpuPermit for BatchGetCommandRescheduleTestPermit {
+        fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+            if cpu_delta_us == 0 || self.yielded {
+                return FairCpuBudgetAction::Continue;
+            }
+            self.yielded = true;
+            if self.should_block_requeue {
+                self.state.pending.store(true, Ordering::SeqCst);
+            }
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    struct BatchGetCommandRescheduleTestController {
+        state: Arc<BatchGetCommandRescheduleTestState>,
+    }
+
+    impl FairQueueAdmissionController for BatchGetCommandRescheduleTestController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            if self.state.pending.load(Ordering::SeqCst) {
+                self.state.pending_prechecks.fetch_add(1, Ordering::SeqCst);
+                return FairQueueAdmissionResult::Pending {
+                    retry_at: std::time::Instant::now() + Duration::from_millis(1),
+                };
+            }
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            let admission = self.state.admissions.fetch_add(1, Ordering::SeqCst) + 1;
+            FairAdmitOutcome::Admitted(Box::new(BatchGetCommandRescheduleTestPermit {
+                state: self.state.clone(),
+                should_block_requeue: admission == 1,
+                yielded: false,
+            }))
         }
     }
 
@@ -3739,9 +3829,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_without_fair_cpu_dispatch_preserves_results() {
-        const CHECKPOINT_KEYS: usize = 2;
-
+    fn test_batch_get_without_reschedule_context_preserves_results() {
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3750,44 +3838,79 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
-            .map(|index| match index % 3 {
-                0 => Key::from_raw(b"b"),
-                1 => Key::from_raw(b"missing"),
-                _ => Key::from_raw(b"a"),
-            })
-            .collect();
-        // Without an active fair-CPU dispatch, the configured checkpoint
-        // interval is intentionally inert.
-        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
+        let cases = [
+            (Vec::new(), Vec::new()),
+            (vec![Key::from_raw(b"b")], vec![Some(b"bb".as_slice())]),
+            (
+                vec![
+                    Key::from_raw(b"b"),
+                    Key::from_raw(b"missing"),
+                    Key::from_raw(b"a"),
+                ],
+                vec![Some(b"bb".as_slice()), None, Some(b"aa".as_slice())],
+            ),
+        ];
+        for (keys, expected) in cases {
             let mut statistics = Vec::new();
-            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
+            let results = block_on(txn::batch_get_with_reschedule(
                 &snap_store,
                 &keys,
                 &mut statistics,
-                checkpoint_keys,
             ))
             .unwrap();
 
             assert_eq!(results.len(), keys.len());
             assert_eq!(statistics.len(), keys.len());
             for (index, result) in results.iter().enumerate() {
-                let expected = match index % 3 {
-                    0 => Some(b"bb".as_slice()),
-                    1 => None,
-                    _ => Some(b"aa".as_slice()),
-                };
-                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
+                assert_eq!(result.as_ref().unwrap().as_deref(), expected[index]);
             }
         }
+
+        let error_store = FixtureStore::new(
+            vec![
+                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
+                (
+                    Key::from_raw(b"error"),
+                    Err(TxnError::from(TxnErrorInner::Mvcc(mvcc::Error::from(
+                        mvcc::ErrorInner::KeyIsLocked(Default::default()),
+                    )))),
+                ),
+                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let keys = vec![
+            Key::from_raw(b"b"),
+            Key::from_raw(b"error"),
+            Key::from_raw(b"missing"),
+            Key::from_raw(b"a"),
+        ];
+        let mut statistics = Vec::new();
+        let results = block_on(txn::batch_get_with_reschedule(
+            &error_store,
+            &keys,
+            &mut statistics,
+        ))
+        .unwrap();
+        assert_eq!(statistics.len(), keys.len());
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
+        );
+        results[1].as_ref().unwrap_err();
+        assert!(results[2].as_ref().unwrap().is_none());
+        assert_eq!(
+            results[3].as_ref().unwrap().as_deref(),
+            Some(b"aa".as_slice())
+        );
     }
 
     #[test]
     fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 1;
-        const CHECKPOINT_KEYS: usize = 2;
-        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
+        const KEY_COUNT: usize = 33;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3828,7 +3951,7 @@ mod tests {
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
-        // Start a batch with one key left after the first checkpoint.
+        // Start a batch with one key left after the first sampled safe point.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
                 // Keep the checkpoint delta above the thread CPU timer resolution.
@@ -3839,13 +3962,8 @@ mod tests {
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
-                    &snap_store,
-                    &keys,
-                    &mut statistics,
-                    CHECKPOINT_KEYS,
-                )
-                .await;
+                let results =
+                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics).await;
                 result_tx.send((results, statistics)).unwrap();
             },
             CommandPri::Normal,
@@ -3881,10 +3999,11 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fair_cpu_debt_yields_after_scanned_entries() {
+    fn test_scan_fair_cpu_debt_yields_at_unified_safe_point() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 2;
-        const SCANNED_ENTRIES_PER_NEXT: usize = 513;
+        const KEY_COUNT: usize = 3;
+        const LIMIT: usize = 2;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3918,21 +4037,19 @@ mod tests {
         };
 
         let mut snap_store = FixtureStore::new(
-            vec![
-                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
-                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
-                (Key::from_raw(b"c"), Ok(b"cc".to_vec())),
-            ]
-            .into_iter()
-            .collect(),
+            (0..KEY_COUNT)
+                .map(|index| {
+                    let key = format!("k{index:03}").into_bytes();
+                    (Key::from_raw(&key), Ok(key))
+                })
+                .collect(),
         );
         let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
-        // Model multiple underlying MVCC entries visited for each visible key.
-        scanner.set_scanned_mvcc_entries_per_next(SCANNED_ENTRIES_PER_NEXT);
+        scanner.set_scanned_mvcc_entries_per_next(32);
         let (result_tx, result_rx) = channel();
 
-        // The first visible key crosses the entry checkpoint. The task must
-        // yield before sampling skips `b` and scanning `c` completes the result.
+        // The first scan reports a full shared sampling interval, so the
+        // unified check must yield before the final sampled result.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
                 // Keep the checkpoint delta above the thread CPU timer resolution.
@@ -3943,7 +4060,7 @@ mod tests {
                     }
                 }
                 let mut scanner = scanner;
-                let results = scanner.scan(2, 2).await;
+                let results = scanner.scan(LIMIT, 2).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,
@@ -3967,13 +4084,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), LIMIT);
         let first = results[0].as_ref().unwrap();
-        assert_eq!(first.0.as_slice(), b"a");
-        assert_eq!(first.1.as_slice(), b"aa");
-        let second = results[1].as_ref().unwrap();
-        assert_eq!(second.0.as_slice(), b"c");
-        assert_eq!(second.1.as_slice(), b"cc");
+        assert_eq!(first.0.as_slice(), b"k000");
+        assert_eq!(first.1.as_slice(), b"k000");
+        let last = results.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.0.as_slice(), b"k002");
+        assert_eq!(last.1.as_slice(), b"k002");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
@@ -4162,6 +4279,133 @@ mod tests {
                 Some(b"bb".to_vec())
             ]
         );
+    }
+
+    #[test]
+    fn test_batch_get_command_reschedules_only_between_children() {
+        const KEYSPACE_ID: u32 = 0;
+        const CHILD_COUNT: usize = 64;
+
+        let state = Arc::new(BatchGetCommandRescheduleTestState::default());
+        let controller = Arc::new(BatchGetCommandRescheduleTestController {
+            state: state.clone(),
+        });
+        let rocks_engine = TestEngineBuilder::new().build().unwrap();
+        let (kv_engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+        let shard = kv_engine.get_shard(1).unwrap();
+        let engine = GetThreadRecorderEngine {
+            engine: rocks_engine,
+            snap_access: kvengine::SnapAccess::new(&shard),
+            observed_threads: Arc::new(Mutex::new(Vec::new())),
+        };
+        let tls_engine = Arc::new(Mutex::new(engine.clone()));
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("batch-get-command-reschedule-test")
+            .thread_count(1, 1, 1)
+            .after_start(move || {
+                tikv_kv::set_tls_engine(tls_engine.lock().clone());
+            })
+            // Safety: the worker installs and destroys the same engine type.
+            .before_stop(|| unsafe {
+                tikv_kv::destroy_tls_engine::<GetThreadRecorderEngine<RocksEngine>>();
+            });
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "batch_get_command_reschedule_test_running_tasks",
+                "BatchGetCommand reschedule test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "batch_get_command_reschedule_test_running_threads",
+                "BatchGetCommand reschedule test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let config = Config::default();
+        let storage = Storage::<_, _, api_version::ApiV1>::from_engine(
+            engine,
+            &config,
+            read_pool.clone(),
+            txn::SchedulerPool::Merged(read_pool),
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            latest_feature_gate(),
+            None,
+        )
+        .unwrap();
+
+        let trackers: Vec<_> = (0..CHILD_COUNT)
+            .map(|task_id| {
+                GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo {
+                    task_id: task_id as u64,
+                    ..Default::default()
+                }))
+            })
+            .collect();
+        let consumer = OrderedTrackedGetConsumer::default();
+        let command = storage.batch_get_command(
+            KEYSPACE_ID,
+            (0..CHILD_COUNT)
+                .map(|_| create_get_request(b"missing", 1))
+                .collect(),
+            (0..CHILD_COUNT as u64).collect(),
+            trackers.clone(),
+            consumer.clone(),
+            Instant::now(),
+        );
+
+        // The first 32 child boundaries consume one shared work interval and
+        // must return the task to the fair queue before child 33 responds.
+        wait_for_fair_cpu_checkpoint_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        {
+            let responses = consumer.responses.lock();
+            assert_eq!(responses.len(), 32);
+            for (index, response) in responses.iter().enumerate() {
+                assert_eq!(response.id, index as u64);
+                assert!(response.result.as_ref().unwrap().is_none());
+            }
+        }
+
+        state.pending.store(false, Ordering::SeqCst);
+        block_on(command).unwrap();
+
+        let responses = std::mem::take(&mut *consumer.responses.lock());
+        assert_eq!(responses.len(), CHILD_COUNT);
+        for (index, response) in responses.iter().enumerate() {
+            assert_eq!(response.id, index as u64);
+            assert!(response.tracker == trackers[index]);
+            assert!(response.result.as_ref().unwrap().is_none());
+        }
+        // The second poll has only 31 between-child safe points. A checkpoint
+        // after the final child would incorrectly trigger a third admission.
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
+
+        for tracker in trackers {
+            GLOBAL_TRACKERS.remove(tracker);
+        }
     }
 
     #[test]
