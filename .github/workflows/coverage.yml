@@ -17,6 +17,7 @@ jobs:
     env:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
+      LINDERA_CACHE: /opt/lindera-cache
     steps:
       - name: Check out Code
         uses: actions/checkout@v4

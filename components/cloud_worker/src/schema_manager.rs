@@ -38,7 +38,7 @@ use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::{
-    SchemaSyncResult,
+    DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult,
     schema::{
         ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
         convert_column_infos_to_tipb,
@@ -63,7 +63,6 @@ use crate::{
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-const SCAN_BATCH_SIZE: u32 = 1024;
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const DEFAULT_SCHEMA_UPLOAD_CONCURRENCY: usize = 16;
 
@@ -377,6 +376,7 @@ pub struct SchemaManagerConfig {
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
     pub http_timeout: ReadableDuration,
+    // `0` means using `u32::MAX` as the scan limit.
     pub scan_batch_size: u32,
     pub enabled: bool,
     // `blacklist_file` is a json file contains a list of keyspace_id.
@@ -395,7 +395,7 @@ impl Default for SchemaManagerConfig {
             dir: tempfile::tempdir().unwrap().keep(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
             http_timeout: DEFAULT_TIMEOUT,
-            scan_batch_size: SCAN_BATCH_SIZE,
+            scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
             enabled: false,
             blacklist_file: PathBuf::new(), // Empty means no blacklist filtering.
             tikv_stores_tier: "".to_string(), // Empty means match all stores.
@@ -1690,34 +1690,21 @@ impl schema::KvScanner for SchemaManager {
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
-        let mut pairs = Vec::new();
-        let mut current_key = start.to_vec();
-
-        loop {
-            let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
-            let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, self.config.scan_batch_size)
-                .await
-                .map_err(|e| e.to_string())?
-                .collect();
-            let batch_len = batch.len();
-            if batch_len == 0 {
-                // end of scan
-                break;
-            }
-            current_key = batch.last().unwrap().key().clone().into();
-            current_key.push(0);
-
-            for KvPair(key, val) in batch {
-                pairs.push((key.into(), val));
-            }
-            if batch_len < self.config.scan_batch_size as usize {
-                // end of scan, no need to continue
-                break;
-            }
-        }
-
-        Ok(pairs)
+        let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
+        let limit = if self.config.scan_batch_size == 0 {
+            u32::MAX
+        } else {
+            self.config.scan_batch_size
+        };
+        let batch: Vec<KvPair> = snapshot
+            .scan(scan_range, limit)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect();
+        Ok(batch
+            .into_iter()
+            .map(|KvPair(key, val)| (key.into(), val))
+            .collect())
     }
 }
 
@@ -1801,11 +1788,12 @@ fn parse_fulltext_indexes(
                 if idx_info.idx_cols.is_empty() {
                     continue;
                 }
-                let col_ids: Vec<i64> = idx_info
+                let mut col_ids: Vec<i64> = idx_info
                     .idx_cols
                     .iter()
                     .map(|idx_col| ti_cols[idx_col.offset as usize].id)
                     .collect();
+                col_ids.sort_unstable();
                 idxes.push(kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
                     col_id: col_ids[0],

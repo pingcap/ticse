@@ -13,6 +13,7 @@ use crate::store::{ColdRegionPolicy, Config, IoWorkerTask, TxnFileLockResolveLim
 
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
+    initial_local_file_gc_timeout: ReadableDuration,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
     apply_pool: FuturePool,
     txn_file_limiter: TxnFileLockResolveLimiter,
@@ -25,8 +26,10 @@ impl RfstoreConfigManager {
         apply_pool: FuturePool,
         txn_file_limiter: TxnFileLockResolveLimiter,
     ) -> Self {
+        let initial_local_file_gc_timeout = config.value().local_file_gc_timeout;
         Self {
             config,
+            initial_local_file_gc_timeout,
             io_worker_sender,
             apply_pool,
             txn_file_limiter,
@@ -93,6 +96,20 @@ impl ConfigManager for RfstoreConfigManager {
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1",
             )
             .into());
+        }
+
+        if let Some(v) = change.get("local_file_gc_timeout") {
+            let timeout = ReadableDuration::from(v.clone());
+            if timeout < self.initial_local_file_gc_timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "raftstore.local-file-gc-timeout must not be less than its startup value {}",
+                        self.initial_local_file_gc_timeout
+                    ),
+                )
+                .into());
+            }
         }
 
         // Mirror the startup floor in `Config::validate`: a non-zero interval
@@ -225,6 +242,39 @@ mod tests {
                 .file_gc_compaction_check_tick_interval
                 .as_millis(),
             10_000,
+        );
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_limits_local_file_gc_timeout_decrease() {
+        let (mut manager, _limiter, apply_pool) = build_manager(1);
+
+        let update_timeout = |minutes| {
+            let mut change = ConfigChange::new();
+            change.insert(
+                "local_file_gc_timeout".to_owned(),
+                ConfigValue::Duration(ReadableDuration::minutes(minutes).as_millis()),
+            );
+            change
+        };
+
+        manager.dispatch(update_timeout(60)).unwrap();
+        manager.dispatch(update_timeout(40)).unwrap();
+        assert_eq!(
+            manager.get_config().local_file_gc_timeout,
+            ReadableDuration::minutes(40)
+        );
+
+        let err = manager
+            .dispatch(update_timeout(20))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must not be less than its startup value 30m"));
+        assert_eq!(
+            manager.get_config().local_file_gc_timeout,
+            ReadableDuration::minutes(40)
         );
 
         apply_pool.shutdown();

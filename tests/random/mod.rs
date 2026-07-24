@@ -81,28 +81,29 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
     rng: &mut R,
-    enabled: bool,
+    enable_cmek: bool,
 ) -> KeyspaceEncryptionConfig {
-    if !enabled {
-        return KeyspaceEncryptionConfig::default();
-    }
-    if rng.gen() {
-        // Legacy mode keeps exercising the old exported-key path that stores
-        // `ENCRYPTION_KEY` in shard properties.
-        KeyspaceEncryptionConfig {
-            enabled: true,
-            bypass_mode_check: true,
-            ..Default::default()
+    match rng.gen_range(0..4) {
+        0 | 1 => KeyspaceEncryptionConfig::default(),
+        2 if enable_cmek => {
+            // Metadata mode exercises the per-keyspace CMEK path that stores
+            // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                bypass_mode_check: true,
+                ..Default::default()
+            }
         }
-    } else {
-        // Metadata mode exercises the per-keyspace CMEK path that stores
-        // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
-        KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some("random".into()),
-            vendor: Some("test".into()),
-            bypass_mode_check: true,
-            ..Default::default()
+        _ => {
+            // Legacy mode keeps exercising the old exported-key path that stores
+            // `ENCRYPTION_KEY` in shard properties.
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                bypass_mode_check: true,
+                ..Default::default()
+            }
         }
     }
 }
@@ -583,6 +584,7 @@ pub fn spawn_create_keyspace(
     fs: Arc<dyn Dfs>,
     initial_table_count: usize,
     schema_enable_ratio: f64,
+    enable_cmek: bool,
     timeout: Duration,
 ) -> JoinHandle<()> {
     let fs = fs.clone();
@@ -598,6 +600,7 @@ pub fn spawn_create_keyspace(
                 fs.as_ref(),
                 initial_table_count,
                 schema_enable_ratio,
+                enable_cmek,
                 false,
             ));
         }
@@ -611,18 +614,13 @@ async fn create_new_keyspace(
     fs: &dyn Dfs,
     initial_table_count: usize,
     schema_enable_ratio: f64,
+    enable_cmek: bool,
     locked: bool,
 ) -> (u32, Option<OwnedRwLockWriteGuard<()>>) {
-    let random = || -> (u32, bool) {
-        let mut rng = thread_rng();
-        let delta = rng.gen_range(1..=3);
-        let enable_encryption = rng.gen();
-        (delta, enable_encryption)
-    };
-    let (delta, enable_encryption) = random();
+    let delta = thread_rng().gen_range(1..=3);
 
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
-    must_split_region_for_keyspace(pd_client, new_keyspace, enable_encryption).await;
+    must_split_region_for_keyspace(pd_client, new_keyspace, enable_cmek).await;
     // `create_single_keyspace` do not shuffle keyspaces. Then we will have a few
     // big keyspaces.
     let lock = keyspace_manager
@@ -690,16 +688,14 @@ pub fn gen_row_val(ctx: &mut EvalContext, i: usize, ver: u64) -> Vec<u8> {
 async fn must_split_region_for_keyspace(
     pd_client: &TestPdClient,
     keyspace_id: u32,
-    enable_encryption: bool,
+    enable_cmek: bool,
 ) {
     let keys = [
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    if enable_encryption {
-        let cfg = random_keyspace_encryption_config(&mut thread_rng(), true);
-        pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
-    }
+    let cfg = random_keyspace_encryption_config(&mut thread_rng(), enable_cmek);
+    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     let split_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())
@@ -1016,7 +1012,35 @@ pub(crate) fn test_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::mock::StepRng;
+
     use super::*;
+
+    #[test]
+    fn test_random_keyspace_encryption_config() {
+        let mut rng = StepRng::new(0, 1 << 30);
+
+        for _ in 0..2 {
+            let config = random_keyspace_encryption_config(&mut rng, true);
+            assert!(!config.enabled);
+        }
+
+        let cmek_config = random_keyspace_encryption_config(&mut rng, true);
+        assert!(cmek_config.enabled);
+        assert_eq!(cmek_config.cmek_id.as_deref(), Some("random"));
+        assert_eq!(cmek_config.vendor.as_deref(), Some("test"));
+
+        let legacy_config = random_keyspace_encryption_config(&mut rng, true);
+        assert!(legacy_config.enabled);
+        assert!(legacy_config.cmek_id.is_none());
+        assert!(legacy_config.vendor.is_none());
+
+        let mut rng = StepRng::new(3 << 30, 0);
+        let legacy_config = random_keyspace_encryption_config(&mut rng, false);
+        assert!(legacy_config.enabled);
+        assert!(legacy_config.cmek_id.is_none());
+        assert!(legacy_config.vendor.is_none());
+    }
 
     #[test]
     fn test_get_log_level() {

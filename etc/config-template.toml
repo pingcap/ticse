@@ -102,6 +102,7 @@
 # stack-size = "10MB"
 
 ## Max running tasks of each worker, reject if exceeded.
+## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
 
 ## Whether to enable keyspace-level metrics for the YATP read pool.
@@ -121,6 +122,9 @@
 
 ## Whether to use wall time instead of CPU time to calculate virtual time.
 # use-wall-time = true
+
+## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
+# max-tasks-per-keyspace = 2048
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
@@ -255,6 +259,9 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
+## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
+# batch-get-fairness-checkpoint-keys = 128
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
@@ -265,6 +272,10 @@
 ## higher value. More specifically, you can run `top -H -p tikv-pid` to check whether the threads
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
+
+## Whether to run transactional point-get value reads on the storage read pool. Enabling this
+## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+# enable-get-in-read-pool = false
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
@@ -285,6 +296,11 @@
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
 ## existing txn-file locks.
 # max-txn-file-locks-per-region = 32
+
+## EXTRA_CF conflict scan mode. `pruned` skips immutable datasets whose max timestamp cannot
+## contain a conflicting write and uses the physical-gap strategy heuristic. Set to `legacy`
+## to restore the pre-pruning ordered full scan and conflict-selection behavior.
+# extra-cf-scan-mode = "pruned"
 
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.
@@ -1248,29 +1264,8 @@
 ## Interval for collecting resource statistics.
 # stats-interval = "1s"
 
-## Limiter timeout when waiting for tokens.
-# limiter-timeout = "2s"
-
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
-
-## Smoothing factor for read limiter adjustments (0.0 - 1.0).
-# smoothing-factor = 0.9
-
-## Ratio of active keyspace quota to total quota.
-# active-quota-ratio = 0.8
-
-## Minimum quota ratio for throttled keyspaces.
-# min-quota-ratio = 0.01
-
-## Severity-stressed factor for read limiting.
-# severity-stressed-factor = 1.0
-
-## Severity-critical factor for read limiting.
-# severity-critical-factor = 1.0
-
-## Severity-exhausted factor for read limiting.
-# severity-exhausted-factor = 1.0
 
 ## CPU usage threshold for stressed severity.
 # severity-threshold-stressed = 0.7
@@ -1290,14 +1285,8 @@
 ## Maximum CPU ratio for read operations.
 # max-read-cpu-ratio = 0.6
 
-## Factor for maximum read bytes per core per second.
-# max-read-bytes-factor = 1.0
-
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
-
-## Maximum wait time for read limiter.
-# max-read-wait-time = "2s"
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
@@ -1390,7 +1379,15 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# refill-interval = "100ms"
+# A shorter interval reduces token-wait latency while burst-window keeps the
+# maximum accumulated tokens independent of the refill cadence.
+# Restart required.
+# refill-interval = "10ms"
+
+## Maximum duration of CPU tokens retained by a bucket.
+## Must be greater than or equal to refill-interval.
+## Restart required.
+# burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
 ## Hot update supported.

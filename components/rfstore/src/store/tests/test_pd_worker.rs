@@ -15,7 +15,9 @@ use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
 use pd_client::{Error, PdClient, PdFuture};
+use raftstore::store::SplitConfigManager;
 use resource_control::TransferLeaderLimiter;
+use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
 use tikv_util::{box_err, time::Instant};
@@ -25,7 +27,10 @@ use yatp::task::future;
 
 use crate::{
     RaftRouter,
-    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines},
+    store::{
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
+        worker::AutoSplitController,
+    },
 };
 
 struct TestPdRunnerSuite {
@@ -55,6 +60,9 @@ impl TestPdRunnerSuite {
             Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
                 .tracker("test-pd-cold-region".to_owned());
 
+        let auto_split_controller =
+            AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
+        let collector_reg_handle = CollectorRegHandle::new_for_test();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
             cold_region_cfg_tracker,
@@ -62,6 +70,8 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             pd_worker.scheduler(),
+            auto_split_controller,
+            collector_reg_handle,
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
             background_worker.remote(),
@@ -71,7 +81,6 @@ impl TestPdRunnerSuite {
             rf_store_cfg.skip_storage_size_metrics_threshold.0,
             false,
             HealthController::new(),
-            resource_metering::CollectorRegHandle::new_for_test(),
         );
 
         pd_worker.start(pd_runner);

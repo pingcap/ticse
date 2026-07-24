@@ -452,6 +452,14 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Transactional point gets normally execute synchronous value reads on the
+request executor after snapshot acquisition. Operators whose point gets can
+block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
+route that value-read stage through the storage read pool, matching the
+isolation used by batched gets. Snapshot acquisition remains on the request
+executor, and asynchronous snapshots continue to use the read pool regardless
+of this option.
+
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
   read pool unless that runtime grows an equivalent custom queue and accounting
@@ -479,6 +487,16 @@ Keyspace fairness and admission:
   YATP queue is in use, the fair queue reports a histogram of each keyspace
   queue length observed when tasks enter the queue, plus a periodically
   refreshed gauge for the current number of keyspace groups.
+- The `yatp-sim` developer tool and its configuration and report contracts are
+  documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
+  controlled workloads against the keyspace-fair or regular multilevel YATP
+  queue and uses `KeyspaceMetrics` for internal scheduler measurements. Its
+  global CPU modes use the production fair controller or legacy token handle;
+  keep every fair scenario paired with an otherwise identical legacy scenario.
+- CPU token bucket capacity is based on `cpu-throttle.burst-window`, while the
+  sustainable refill quantum is based on `refill-interval`. Retry paths must
+  use the exhausted bucket's absolute next-refill deadline so waiters on the
+  same bucket naturally share a timer boundary.
 
 ### 8.3 Remote coprocessor execution
 

@@ -1,23 +1,28 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod context;
 mod future_pool;
 mod metrics;
 mod tokio_pool;
 
 use std::{
     array,
+    cell::RefCell,
     collections::HashMap,
     mem::size_of,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant as StdInstant,
 };
 
+use cpu_time::ThreadTime;
 use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
+use lazy_static::lazy_static;
 use parking_lot::{Mutex, RwLock};
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
@@ -32,29 +37,255 @@ use yatp::{
     task::future::{Runner as FutureRunner, TaskCell},
 };
 
+pub use crate::yatp_pool::context::YatpDispatchContext;
 use crate::{
     fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
     time::{Duration, Instant},
+    yatp_pool::context::YatpDispatchPrepareContext,
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
+const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
+const TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE: u8 = 0b0000_0010;
+const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
+    size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u64>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
-pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
-    extras.set_metadata(keyspace_id.to_be_bytes().to_vec());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairCpuAdmissionMetadata {
+    pub task_type: u8,
+    pub deadline: Option<StdInstant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskMetadata {
+    pub keyspace_id: u32,
+    pub fair_cpu_admission: Option<FairCpuAdmissionMetadata>,
+}
+
+lazy_static! {
+    static ref PROCESS_EPOCH: StdInstant = StdInstant::now();
+}
+
+fn encode_deadline(deadline: StdInstant) -> u64 {
+    deadline
+        .saturating_duration_since(*PROCESS_EPOCH)
+        .as_nanos() as u64
+}
+
+fn decode_deadline(deadline_ns: u64) -> StdInstant {
+    *PROCESS_EPOCH + Duration::from_nanos(deadline_ns)
+}
+
+pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
+    match meta.fair_cpu_admission {
+        Some(fair_cpu_admission) => {
+            let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
+            metadata.extend_from_slice(&meta.keyspace_id.to_be_bytes());
+            let mut flags = TASK_METADATA_FLAG_FAIR_CPU_GATED;
+            let deadline_ns = fair_cpu_admission.deadline.map_or(0, |deadline| {
+                flags |= TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE;
+                encode_deadline(deadline)
+            });
+            metadata.push(flags);
+            metadata.push(fair_cpu_admission.task_type);
+            metadata.extend_from_slice(&deadline_ns.to_be_bytes());
+            extras.set_metadata(metadata);
+        }
+        None => extras.set_metadata(meta.keyspace_id.to_be_bytes().to_vec()),
+    }
+}
+
+fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
+    let keyspace_id = if metadata.len() == TASK_METADATA_KEYSPACE_ID_LEN
+        || metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
+    {
+        u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
+    } else {
+        DEFAULT_TASK_KEYSPACE_ID
+    };
+    let flags = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
+        metadata[4]
+    } else {
+        0
+    };
+    let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
+    let has_deadline = flags & TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE != 0;
+    let fair_cpu_admission =
+        if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
+            Some(FairCpuAdmissionMetadata {
+                task_type: metadata[5],
+                deadline: has_deadline.then(|| {
+                    decode_deadline(u64::from_be_bytes([
+                        metadata[6],
+                        metadata[7],
+                        metadata[8],
+                        metadata[9],
+                        metadata[10],
+                        metadata[11],
+                        metadata[12],
+                        metadata[13],
+                    ]))
+                }),
+            })
+        } else {
+            None
+        };
+    TaskMetadata {
+        keyspace_id,
+        fair_cpu_admission,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FairCpuBudgetAction {
+    Continue,
+    YieldToScheduler,
+}
+
+pub trait FairCpuPermit: Send + 'static {
+    /// Consume actual CPU used since the previous dispatch checkpoint.
+    ///
+    /// This operation must not allocate memory or wait. Returning
+    /// [`FairCpuBudgetAction::YieldToScheduler`] asks the DAG executor to yield
+    /// after the current `next_batch()` completes. Any CPU used after the last
+    /// executor checkpoint is consumed when the YATP dispatch guard drops.
+    fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction;
+}
+
+pub enum FairAdmitOutcome {
+    Bypassed,
+    Admitted(Box<dyn FairCpuPermit>),
+}
+
+thread_local! {
+    static FAIR_CPU_PERMIT: RefCell<Option<Box<dyn FairCpuPermit>>> = const { RefCell::new(None) };
+    static FAIR_CPU_DISPATCH: RefCell<Option<FairCpuDispatch>> = const { RefCell::new(None) };
+}
+
+fn install_fair_cpu_permit(permit: Box<dyn FairCpuPermit>) {
+    FAIR_CPU_PERMIT.with(|slot| {
+        let old = slot.borrow_mut().replace(permit);
+        debug_assert!(
+            old.is_none(),
+            "stale fair CPU permit should be swept before install"
+        );
+        drop(old);
+    });
+}
+
+fn take_fair_cpu_permit() -> Option<Box<dyn FairCpuPermit>> {
+    FAIR_CPU_PERMIT.with(|slot| slot.borrow_mut().take())
+}
+
+fn has_fair_cpu_permit() -> bool {
+    FAIR_CPU_PERMIT.with(|slot| slot.borrow().is_some())
+}
+
+struct FairCpuDispatch {
+    cpu_timer: ThreadTime,
+    consumed_cpu_us: u64,
+}
+
+impl FairCpuDispatch {
+    fn new() -> Self {
+        Self {
+            cpu_timer: ThreadTime::now(),
+            consumed_cpu_us: 0,
+        }
+    }
+
+    fn take_cpu_delta_us(&mut self) -> u64 {
+        let total_cpu_us = self.cpu_timer.elapsed().as_micros() as u64;
+        let cpu_delta_us = total_cpu_us.saturating_sub(self.consumed_cpu_us);
+        self.consumed_cpu_us = total_cpu_us;
+        cpu_delta_us
+    }
+}
+
+/// Consume CPU used by the current YATP dispatch since its previous
+/// checkpoint.
+///
+/// The function is a no-op outside a fair-gated YATP dispatch. Callers should
+/// yield to YATP when it returns [`FairCpuBudgetAction::YieldToScheduler`].
+pub fn fair_cpu_checkpoint() -> FairCpuBudgetAction {
+    let cpu_delta_us = FAIR_CPU_DISPATCH.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(FairCpuDispatch::take_cpu_delta_us)
+            .unwrap_or(0)
+    });
+    if cpu_delta_us == 0 {
+        return FairCpuBudgetAction::Continue;
+    }
+    FAIR_CPU_PERMIT.with(|slot| {
+        slot.borrow_mut()
+            .as_deref_mut()
+            .map(|permit| permit.consume(cpu_delta_us))
+            .unwrap_or(FairCpuBudgetAction::Continue)
+    })
+}
+
+/// Yields the current YATP task when its fair CPU dispatch budget is
+/// exhausted.
+///
+/// This function is a no-op when called outside a fair-gated YATP dispatch.
+pub async fn yield_if_fair_cpu_exhausted() {
+    if matches!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler) {
+        yatp::task::future::yield_to_scheduler().await;
+    }
+}
+
+struct FairCpuGuard;
+
+impl FairCpuGuard {
+    fn new() -> Self {
+        FAIR_CPU_DISPATCH.with(|slot| {
+            let old = slot.borrow_mut().replace(FairCpuDispatch::new());
+            debug_assert!(old.is_none(), "fair CPU dispatch must not be nested");
+        });
+        Self
+    }
+}
+
+impl Drop for FairCpuGuard {
+    fn drop(&mut self) {
+        let _ = fair_cpu_checkpoint();
+        FAIR_CPU_DISPATCH.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        drop(take_fair_cpu_permit());
+    }
+}
+
+fn maybe_fair_cpu_guard() -> Option<FairCpuGuard> {
+    has_fair_cpu_permit().then(FairCpuGuard::new)
+}
+
+fn clear_stale_fair_cpu_permit() {
+    debug_assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
+    drop(take_fair_cpu_permit());
+}
+
+fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, Option<StdInstant>)> {
+    let metadata = task_metadata(task_cell);
+    metadata
+        .fair_cpu_admission
+        .map(|admission| (admission.task_type, admission.deadline))
 }
 
 fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
-    if metadata.len() != TASK_METADATA_KEYSPACE_ID_LEN {
-        return DEFAULT_TASK_KEYSPACE_ID;
-    }
-    u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
+    task_metadata_from_metadata(metadata).keyspace_id
 }
 
 fn task_keyspace_id(task_cell: &mut TaskCell) -> u32 {
     task_keyspace_id_from_metadata(task_cell.mut_extras().metadata())
+}
+
+fn task_metadata(task_cell: &mut TaskCell) -> TaskMetadata {
+    task_metadata_from_metadata(task_cell.mut_extras().metadata())
 }
 
 fn tick_interval() -> Duration {
@@ -74,6 +305,23 @@ fn set_now_coarse_secs_for_test(now_secs: Option<u64>) {
 
 pub trait PoolTicker: Send + Clone + 'static {
     fn on_tick(&mut self);
+}
+
+pub enum FairQueueAdmissionResult {
+    Ready,
+    Bypassed,
+    Pending { retry_at: std::time::Instant },
+}
+
+pub trait FairQueueAdmissionController: Send + Sync + 'static {
+    fn precheck(&self) -> FairQueueAdmissionResult;
+
+    fn admit(
+        &self,
+        keyspace_id: u32,
+        task_type: u8,
+        deadline: Option<StdInstant>,
+    ) -> FairAdmitOutcome;
 }
 
 #[derive(Clone)]
@@ -161,11 +409,13 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
     }
 
     fn handle(&mut self, local: &mut Local<Self::TaskCell>, mut task_cell: Self::TaskCell) -> bool {
+        let _ctx_guard = YatpDispatchContext::install(&mut task_cell);
         let extras = task_cell.mut_extras();
         if let Some(schedule_time) = extras.schedule_time() {
             self.schedule_wait_duration
                 .observe(schedule_time.elapsed().as_secs_f64());
         }
+        let _fair_cpu_guard = maybe_fair_cpu_guard();
         let finished = self.inner.handle(local, task_cell);
         if self.ticker.try_tick() {
             self.schedule_wait_duration.flush();
@@ -339,10 +589,14 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 
     pub fn build_keyspace_fair_pool(
         &mut self,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
-        let queue = Arc::new(YatpKeyspaceFairQueue::new(self.keyspace_metrics.clone()));
+        let queue = Arc::new(YatpKeyspaceFairQueue::new(
+            self.keyspace_metrics.clone(),
+            admission_controller,
+        ));
         let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
         let runner_builder = custom_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
@@ -385,6 +639,8 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 struct KeyspaceFairTaskCell {
     task_cell: TaskCell,
     fair_queue_popped_task_count_at_push: u64,
+    // current_pop_waits only presents when task cell is pop
+    current_pop_waits: Option<u64>,
 }
 
 impl KeyspaceFairTaskCell {
@@ -392,11 +648,17 @@ impl KeyspaceFairTaskCell {
         Self {
             task_cell,
             fair_queue_popped_task_count_at_push,
+            current_pop_waits: None,
         }
     }
 
     fn into_task_cell(self) -> TaskCell {
         self.task_cell
+    }
+
+    #[inline]
+    fn set_current_pop_waits(&mut self, current_pop_waits: u64) {
+        self.current_pop_waits = Some(current_pop_waits);
     }
 }
 
@@ -486,14 +748,15 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
             if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
                 self.len.fetch_sub(1, Ordering::AcqRel);
                 let mut task_cell = task_cell;
+                let popped_before_current = self
+                    .fair_queue_popped_task_count
+                    .fetch_add(1, Ordering::Relaxed);
+                task_cell.set_current_pop_waits(
+                    popped_before_current
+                        .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
+                );
                 if let Some(metrics) = self.metrics.as_ref() {
-                    let popped_before_current = self
-                        .fair_queue_popped_task_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    metrics.observe_fair_queue_popped_task_slice(
-                        &mut task_cell,
-                        popped_before_current,
-                    );
+                    metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
                 }
                 return Some(task_cell);
             }
@@ -739,15 +1002,11 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    fn observe_fair_queue_popped_task_slice(
-        &self,
-        task_cell: &mut KeyspaceFairTaskCell,
-        popped_before_current: u64,
-    ) {
-        self.observe_fair_queue_task_slice_waits(
-            popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
-        );
+    fn observe_fair_queue_popped_task_slice(&self, task_cell: &mut KeyspaceFairTaskCell) {
         self.observe_fair_queue_task_slice_wait_duration(task_cell);
+        task_cell
+            .current_pop_waits
+            .inspect(|&waits| self.observe_fair_queue_task_slice_waits(waits));
     }
 
     #[inline]
@@ -790,7 +1049,7 @@ fn now_coarse_secs() -> u64 {
 /// enabled.
 ///
 /// The read-pool submit path stores a `u32` keyspace id in each task's YATP
-/// metadata with [`set_task_keyspace_id`]. `push` decodes that id and routes
+/// metadata with [`set_task_meta`]. `push` decodes that id and routes
 /// the task into a per-keyspace [`MultiLevelInnerQueue`]. Tasks without valid
 /// keyspace metadata are assigned to keyspace `0`.
 ///
@@ -822,6 +1081,7 @@ pub struct YatpKeyspaceFairQueue {
     fair_queue_popped_task_count: Arc<AtomicU64>,
     /// Last second when periodic queue maintenance was attempted.
     last_maintenance_secs: AtomicU64,
+    admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     /// Last second when inactive-keyspace cleanup was attempted.
     last_inactive_cleanup_secs: AtomicU64,
 }
@@ -833,7 +1093,10 @@ impl YatpKeyspaceFairQueue {
     const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
     const KEYSPACE_GROUP_COUNT_WARN_THRESHOLD: usize = 1000;
 
-    fn new(keyspace_metrics: Option<Arc<KeyspaceMetrics>>) -> Self {
+    fn new(
+        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+    ) -> Self {
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
         let inner_fair_queue_popped_task_count = fair_queue_popped_task_count.clone();
@@ -858,6 +1121,7 @@ impl YatpKeyspaceFairQueue {
             fair_queue_popped_task_count,
             last_maintenance_secs: AtomicU64::new(now_secs),
             last_inactive_cleanup_secs: AtomicU64::new(now_secs),
+            admission_controller,
         }
     }
 
@@ -929,6 +1193,21 @@ impl YatpKeyspaceFairQueue {
             );
         }
     }
+
+    fn admit_popped_task(&self, task_cell: &mut TaskCell) {
+        clear_stale_fair_cpu_permit();
+        let Some(controller) = self.admission_controller.as_ref() else {
+            return;
+        };
+        let metadata = task_metadata(task_cell);
+        let Some((task_type, deadline)) = fair_cpu_metadata(task_cell) else {
+            return;
+        };
+        match controller.admit(metadata.keyspace_id, task_type, deadline) {
+            FairAdmitOutcome::Admitted(permit) => install_fair_cpu_permit(permit),
+            FairAdmitOutcome::Bypassed => {}
+        }
+    }
 }
 
 impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
@@ -942,14 +1221,27 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
+        if self.inner.is_empty() {
+            return PopResult::Empty;
+        }
+        if let Some(controller) = self.admission_controller.as_ref() {
+            if let FairQueueAdmissionResult::Pending { retry_at } = controller.precheck() {
+                return PopResult::Pending { retry_at };
+            }
+        }
         match self.inner.pop() {
-            Some(mut task_cell) => {
+            Some(task) => {
+                YatpDispatchContext::prepare(YatpDispatchPrepareContext {
+                    fair_queue_waited_task_slices: task.current_pop_waits,
+                });
+                let mut task_cell = task.into_task_cell();
+                self.admit_popped_task(&mut task_cell);
                 let schedule_time = task_cell
                     .mut_extras()
                     .schedule_time()
                     .unwrap_or_else(std::time::Instant::now);
                 PopResult::Ready(queue::Pop {
-                    task_cell: task_cell.into_task_cell(),
+                    task_cell,
                     schedule_time,
                     from_local: false,
                 })
@@ -963,6 +1255,12 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn has_ready_task(&self) -> bool {
+        // This is intentionally only a queue-length hint. Under fair global CPU
+        // gating, the head task may still be blocked by the global bucket and
+        // `pop` may return Pending. Making this admission-aware would require
+        // running the precheck here, which would make this hot readiness hint
+        // heavier and couple it to token state. The extra preemption/reschedule
+        // churn is accepted for now.
         !self.inner.is_empty()
     }
 }
@@ -970,8 +1268,8 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
 
@@ -1011,7 +1309,13 @@ mod tests {
     ) -> TaskCell {
         let mut extras = Extras::new_multilevel(task_id, fixed_level);
         if let Some(keyspace_id) = keyspace_id {
-            set_task_keyspace_id(&mut extras, keyspace_id);
+            set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id,
+                    fair_cpu_admission: None,
+                },
+            );
         }
         TaskCell::new(std::future::pending(), extras)
     }
@@ -1031,6 +1335,25 @@ mod tests {
         )
     }
 
+    fn new_test_task_with_fair_cpu_admission(
+        task_id: u64,
+        keyspace_id: u32,
+        task_type: u8,
+    ) -> TaskCell {
+        let mut extras = Extras::new_multilevel(task_id, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type,
+                    deadline: Some(StdInstant::now() + Duration::from_secs(5)),
+                }),
+            },
+        );
+        TaskCell::new(std::future::pending(), extras)
+    }
+
     fn pop_task_id(queue: &YatpKeyspaceFairQueue) -> u64 {
         match queue.pop() {
             PopResult::Ready(mut task) => task.task_cell.mut_extras().task_id(),
@@ -1045,6 +1368,17 @@ mod tests {
                 let task_id = task.task_cell.mut_extras().task_id();
                 let keyspace_id = task_keyspace_id(&mut task.task_cell);
                 (task_id, keyspace_id)
+            }
+            PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
+            PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
+        }
+    }
+
+    fn pop_fair_queue_waited_task_slices(queue: &YatpKeyspaceFairQueue) -> Option<u64> {
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                YatpDispatchContext::with_tls(|ctx| ctx.unwrap().fair_queue_waited_task_slices())
             }
             PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
             PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
@@ -1134,6 +1468,110 @@ mod tests {
 
     struct TestMultiLevelTaskQueue {
         inner: Arc<MultiLevelInnerQueue>,
+    }
+
+    #[derive(Default)]
+    struct TestAdmissionController {
+        pending: AtomicBool,
+        prechecks: AtomicUsize,
+        admits: Mutex<Vec<(u32, u8)>>,
+    }
+
+    impl TestAdmissionController {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn set_pending(&self, pending: bool) {
+            self.pending.store(pending, Ordering::SeqCst);
+        }
+
+        fn precheck_count(&self) -> usize {
+            self.prechecks.load(Ordering::SeqCst)
+        }
+
+        fn admits(&self) -> Vec<(u32, u8)> {
+            self.admits.lock().unwrap().clone()
+        }
+    }
+
+    impl FairQueueAdmissionController for TestAdmissionController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            self.prechecks.fetch_add(1, Ordering::SeqCst);
+            if self.pending.load(Ordering::SeqCst) {
+                return FairQueueAdmissionResult::Pending {
+                    retry_at: std::time::Instant::now() + Duration::from_secs(1),
+                };
+            }
+
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            keyspace_id: u32,
+            task_type: u8,
+            _deadline: Option<StdInstant>,
+        ) -> FairAdmitOutcome {
+            self.admits.lock().unwrap().push((keyspace_id, task_type));
+            FairAdmitOutcome::Bypassed
+        }
+    }
+
+    struct TestFairCpuPermit {
+        consumed_cpu_us: Arc<AtomicU64>,
+        action: FairCpuBudgetAction,
+    }
+
+    impl FairCpuPermit for TestFairCpuPermit {
+        fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+            self.consumed_cpu_us
+                .fetch_add(cpu_delta_us, Ordering::SeqCst);
+            self.action
+        }
+    }
+
+    fn burn_thread_cpu(duration: Duration) {
+        let timer = ThreadTime::now();
+        while timer.elapsed() < duration {
+            std::hint::black_box(());
+        }
+    }
+
+    #[test]
+    fn test_fair_cpu_checkpoint_consumes_delta_and_guard_charges_tail() {
+        clear_stale_fair_cpu_permit();
+        let consumed_cpu_us = Arc::new(AtomicU64::new(0));
+        install_fair_cpu_permit(Box::new(TestFairCpuPermit {
+            consumed_cpu_us: consumed_cpu_us.clone(),
+            action: FairCpuBudgetAction::Continue,
+        }));
+        let guard = FairCpuGuard::new();
+
+        burn_thread_cpu(Duration::from_millis(2));
+        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::Continue);
+        let consumed_at_checkpoint = consumed_cpu_us.load(Ordering::SeqCst);
+        assert!(consumed_at_checkpoint > 0);
+
+        burn_thread_cpu(Duration::from_millis(2));
+        drop(guard);
+        assert!(consumed_cpu_us.load(Ordering::SeqCst) > consumed_at_checkpoint);
+        assert!(!has_fair_cpu_permit());
+        assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn test_fair_cpu_checkpoint_propagates_yield_action() {
+        clear_stale_fair_cpu_permit();
+        install_fair_cpu_permit(Box::new(TestFairCpuPermit {
+            consumed_cpu_us: Arc::new(AtomicU64::new(0)),
+            action: FairCpuBudgetAction::YieldToScheduler,
+        }));
+        let guard = FairCpuGuard::new();
+
+        burn_thread_cpu(Duration::from_millis(1));
+        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler);
+        drop(guard);
     }
 
     impl YatpTaskQueue<TaskCell> for TestMultiLevelTaskQueue {
@@ -1228,10 +1666,60 @@ mod tests {
     fn test_task_keyspace_id_metadata_roundtrip() {
         let mut extras = Extras::new_multilevel(1, None);
 
-        set_task_keyspace_id(&mut extras, 42);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 42,
+                fair_cpu_admission: None,
+            },
+        );
 
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
+
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 44,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 7,
+                    deadline: Some(deadline),
+                }),
+            },
+        );
+
+        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 44);
+        let metadata = task_metadata_from_metadata(extras.metadata());
+        assert_eq!(metadata.keyspace_id, 44);
+        assert_eq!(
+            metadata.fair_cpu_admission,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 7,
+                deadline: Some(deadline),
+            })
+        );
+
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 45,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 8,
+                    deadline: None,
+                }),
+            },
+        );
+
+        let metadata = task_metadata_from_metadata(extras.metadata());
+        assert_eq!(metadata.keyspace_id, 45);
+        assert_eq!(
+            metadata.fair_cpu_admission,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 8,
+                deadline: None,
+            })
+        );
     }
 
     #[test]
@@ -1248,11 +1736,15 @@ mod tests {
             task_keyspace_id_from_metadata(&[1, 0, 0, 0, 42]),
             DEFAULT_TASK_KEYSPACE_ID
         );
+        assert_eq!(
+            task_keyspace_id_from_metadata(&[0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99]),
+            DEFAULT_TASK_KEYSPACE_ID
+        );
     }
 
     #[test]
     fn test_keyspace_fair_queue_routes_missing_metadata_to_default_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         queue.push(new_test_task(1, None));
@@ -1266,7 +1758,7 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_recorder_changes_next_popped_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         queue.push(new_test_task(1, Some(1)));
@@ -1279,13 +1771,28 @@ mod tests {
     }
 
     #[test]
+    fn test_keyspace_fair_queue_propagates_waited_slices_without_metrics() {
+        const KEYSPACE_ID: u32 = 1;
+        let queue = YatpKeyspaceFairQueue::new(None, None);
+
+        queue.push(new_test_task(1, Some(KEYSPACE_ID)));
+        queue.push(new_test_task(2, Some(KEYSPACE_ID)));
+        queue.push(new_test_task(3, Some(KEYSPACE_ID)));
+
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(0));
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(1));
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(2));
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
     fn test_keyspace_fair_queue_selects_victim_after_concurrent_noisy_tasks_are_charged() {
         const NOISY_KEYSPACE_ID: u32 = 1;
         const VICTIM_KEYSPACE_ID: u32 = 2;
         const WORKER_COUNT: u64 = 8;
         const NOISY_TASK_CHARGE_US: u64 = 10;
 
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         for task_id in 0..=WORKER_COUNT {
@@ -1367,17 +1874,20 @@ mod tests {
         )
         .unwrap();
         let histogram_resolve_count = Arc::new(AtomicUsize::new(0));
-        let queue = YatpKeyspaceFairQueue::new(Some(new_test_keyspace_metrics(
-            POOL_NAME,
-            group_count.clone(),
-            queue_length.clone(),
-            queue_task_slice_waits.clone(),
-            queue_task_slice_wait_duration.clone(),
-            task_cpu_time.clone(),
-            task_wall_time.clone(),
-            Some(histogram_resolve_count.clone()),
+        let queue = YatpKeyspaceFairQueue::new(
+            Some(new_test_keyspace_metrics(
+                POOL_NAME,
+                group_count.clone(),
+                queue_length.clone(),
+                queue_task_slice_waits.clone(),
+                queue_task_slice_wait_duration.clone(),
+                task_cpu_time.clone(),
+                task_wall_time.clone(),
+                Some(histogram_resolve_count.clone()),
+                None,
+            )),
             None,
-        )));
+        );
         let keyspace_1 = KEYSPACE_1.to_string();
         let keyspace_2 = KEYSPACE_2.to_string();
         let histogram_1 = queue_length.with_label_values(&[POOL_NAME, &keyspace_1]);
@@ -1619,13 +2129,19 @@ mod tests {
                 None,
                 None,
             )))
-            .build_keyspace_fair_pool();
+            .build_keyspace_fair_pool(None);
         let (tx, rx) = mpsc::channel();
 
         for task_id in 0..TASK_COUNT {
             let tx = tx.clone();
             let mut extras = Extras::new_multilevel(task_id, None);
-            set_task_keyspace_id(&mut extras, KEYSPACE_ID);
+            set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id: KEYSPACE_ID,
+                    fair_cpu_admission: None,
+                },
+            );
             pool.spawn(TaskCell::new(
                 async move {
                     tx.send(()).unwrap();
@@ -1649,6 +2165,73 @@ mod tests {
             task_slice_wait_duration_histogram.get_sample_count(),
             TASK_COUNT
         );
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_admission_pending_does_not_pop() {
+        let controller = Arc::new(TestAdmissionController::new());
+        controller.set_pending(true);
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task(1, Some(42)));
+
+        match queue.pop() {
+            PopResult::Pending { .. } => {}
+            PopResult::Ready(_) => panic!("pending admission should not pop a task"),
+            PopResult::Empty => panic!("queue should still have a pending task"),
+        }
+        assert_eq!(controller.precheck_count(), 1);
+        assert!(controller.admits().is_empty());
+
+        controller.set_pending(false);
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.precheck_count(), 2);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_empty_does_not_precheck_admission() {
+        let controller = Arc::new(TestAdmissionController::new());
+        controller.set_pending(true);
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        match queue.pop() {
+            PopResult::Empty => {}
+            PopResult::Pending { .. } => panic!("empty queue should not wait for admission"),
+            PopResult::Ready(_) => panic!("empty queue should not pop a task"),
+        }
+        assert_eq!(controller.precheck_count(), 0);
+
+        queue.push(new_test_task(1, Some(42)));
+        match queue.pop() {
+            PopResult::Pending { .. } => {}
+            PopResult::Ready(_) => panic!("pending admission should still gate a queued task"),
+            PopResult::Empty => panic!("queue should have a gated task"),
+        }
+        assert_eq!(controller.precheck_count(), 1);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_admits_fair_cpu_marked_task() {
+        let controller = Arc::new(TestAdmissionController::new());
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task_with_fair_cpu_admission(1, 42, 7));
+
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.precheck_count(), 1);
+        assert_eq!(controller.admits(), vec![(42, 7)]);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_does_not_admit_unmarked_task() {
+        let controller = Arc::new(TestAdmissionController::new());
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task(1, Some(42)));
+
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.precheck_count(), 1);
+        assert!(controller.admits().is_empty());
     }
 
     #[test]
@@ -1700,7 +2283,7 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_removes_inactive_keyspaces_by_cleanup_interval() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);
@@ -1725,7 +2308,7 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_removes_only_after_idle_timeout_exceeded() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);

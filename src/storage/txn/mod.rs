@@ -26,6 +26,8 @@ use thiserror::Error;
 use txn_types::{Key, TimeStamp, Value};
 
 use self::async_batch_resolve_lock::AsyncResolveLockTask;
+#[cfg(test)]
+pub(crate) use self::store::batch_get_with_fair_cpu_checkpoints_async;
 pub(crate) use self::store::nextgen_scanned_bytes;
 pub use self::{
     actions::{

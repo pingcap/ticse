@@ -152,6 +152,7 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
@@ -323,6 +324,8 @@ impl RaftBatchSystem {
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
             workers.pd_worker.remote(),
             background_worker.remote(),
@@ -332,7 +335,6 @@ impl RaftBatchSystem {
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
-            collector_reg_handle,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -652,7 +654,7 @@ impl RaftBatchSystem {
         {
             if *last_disk_status != cur_disk_status {
                 warn!(
-                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), separated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
                     *last_disk_status,
                     cur_disk_status,
                     raft_disk_status,
