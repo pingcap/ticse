@@ -497,6 +497,37 @@ Keyspace fairness and admission:
   sustainable refill quantum is based on `refill-interval`. Retry paths must
   use the exhausted bucket's absolute next-refill deadline so waiters on the
   same bucket naturally share a timer boundary.
+- `ObserveReadPoolTaskFuture` installs a poll-scoped cooperative-reschedule
+  context only while a Yatp dispatch has an active fair-CPU permit. The context
+  starts at the beginning of each `Future::poll`, is discarded when that poll
+  returns, and is rebuilt after `Pending`. Fairness-disabled tasks, Tokio read
+  pools, deadline-bypassed tasks, and standalone remote-coprocessor execution
+  therefore do not receive this context.
+- `tikv_util::task_reschedule` is the single source of truth inside an active
+  context. Ordinary safe points sample once per 32 reported work units against
+  the poll's fixed three-millisecond wall-time slice. Forced safe points check
+  immediately and reset the shared work cadence. Fair-CPU debt takes precedence
+  and returns the task to the fair scheduler; otherwise an expired wall slice
+  performs a work-conserving Yatp reschedule. One poll requests at most one
+  yield, and dry-run admission accounts CPU without enforcing simulated debt.
+- The shared helpers are inert without a context. In particular, callers must
+  not read iterator statistics or enter the CPU clock, token, or metric paths
+  merely to discover that fairness is inactive. `RangesScanner` explicitly
+  falls back to its original three-millisecond / 32-key checker when no context
+  exists, preserving Tokio, remote-coprocessor, Analyze/Checksum, and other
+  legacy coprocessor behavior.
+- BatchGet reports one work unit only between keys. KV Scan reports the
+  cumulative MVCC-entry delta after each non-terminal `next`, and
+  BatchGetCommand reports one unit between completed child responses.
+  Coprocessor range boundaries and existing executor checkpoints use the same
+  context, so upper and lower safe points agree on cadence, elapsed time, and
+  whether the poll already requested a yield. BatchGet has no independent
+  checkpoint interval or online configuration.
+- Cooperative checkpoints remain above `CloudStoreScanner::next_inner`.
+  A single engine/MVCC `get` or `next` is still non-interruptible and is charged
+  at the next safe boundary. Moving the policy into a CloudStoreScanner wrapper,
+  along with benchmarking or batching the forced `newRange` checkpoint hot
+  path, is intentionally deferred.
 
 ### 8.3 Remote coprocessor execution
 

@@ -259,9 +259,6 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
-## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
-# batch-get-fairness-checkpoint-keys = 128
-
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.

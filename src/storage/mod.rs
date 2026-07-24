@@ -196,7 +196,6 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
-    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -227,7 +226,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
-            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -315,9 +313,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
-            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
-                config.batch_get_fairness_checkpoint_keys,
-            )),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -336,11 +331,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
     pub fn get_concurrency_manager(&self) -> ConcurrencyManager {
         self.concurrency_manager.clone()
-    }
-
-    /// Returns the online BatchGet fairness checkpoint setting.
-    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
-        self.batch_get_fairness_checkpoint_keys.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
