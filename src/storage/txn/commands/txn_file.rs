@@ -1985,6 +1985,7 @@ mod tests {
             scan_key: None,
             key_locks: vec![],
             txn_file_status,
+            is_background: false,
         };
         let mut cmd = new_missing_test_txn_file_command(42);
 
