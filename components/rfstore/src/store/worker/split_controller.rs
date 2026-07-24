@@ -982,7 +982,7 @@ mod tests {
         time::Duration,
     };
 
-    use kvproto::{metapb::Peer, pdpb::QueryKind};
+    use kvproto::pdpb::QueryKind;
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use raftstore::store::{
         REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats, SplitConfig, SplitConfigChange,
@@ -1035,12 +1035,7 @@ mod tests {
     fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
         let mut qps_stats = ReadStats::default();
         for key_range in &key_ranges {
-            qps_stats.add_query_num(
-                region_id,
-                &Peer::default(),
-                key_range.clone(),
-                QueryKind::Get,
-            );
+            qps_stats.add_query_num(region_id, key_range.clone(), QueryKind::Get);
         }
         qps_stats
     }
@@ -1415,22 +1410,12 @@ mod tests {
             let mut qps_stats_vec = vec![];
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-            qps_stats.add_query_num(
-                1,
-                &Peer::default(),
-                build_key_range(b"a", b"b", false),
-                QueryKind::Get,
-            );
+            qps_stats.add_query_num(1, build_key_range(b"a", b"b", false), QueryKind::Get);
             qps_stats_vec.push(qps_stats);
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
             for _ in 0..2000 {
-                qps_stats.add_query_num(
-                    1,
-                    &Peer::default(),
-                    build_key_range(b"b", b"c", false),
-                    QueryKind::Get,
-                );
+                qps_stats.add_query_num(1, build_key_range(b"b", b"c", false), QueryKind::Get);
             }
             qps_stats_vec.push(qps_stats);
 
@@ -1448,11 +1433,11 @@ mod tests {
         // Test the empty key ranges.
         let mut qps_stats_vec = vec![];
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-        qps_stats.add_query_num(1, &Peer::default(), KeyRange::default(), QueryKind::Get);
+        qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
         qps_stats_vec.push(qps_stats);
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
         for _ in 0..2000 {
-            qps_stats.add_query_num(1, &Peer::default(), KeyRange::default(), QueryKind::Get);
+            qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
         }
         qps_stats_vec.push(qps_stats);
 
@@ -1688,9 +1673,9 @@ mod tests {
         let region_id = 1;
         let mut r = ReadStats::default();
         let key_ranges = build_key_ranges(b"a", b"a", r.sample_num);
-        r.add_query_num_batch(region_id, &Peer::default(), key_ranges, QueryKind::Get);
+        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
         let key_ranges = build_key_ranges(b"b", b"b", r.sample_num * 1000);
-        r.add_query_num_batch(region_id, &Peer::default(), key_ranges, QueryKind::Get);
+        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
         let samples = &r.region_infos.get(&region_id).unwrap().key_ranges;
         let num = samples
             .iter()

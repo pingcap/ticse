@@ -3652,7 +3652,6 @@ mod tests {
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
                 1,
-                &metapb::Peer::default(),
                 util::build_key_range(start, end, false),
                 pdpb::QueryKind::Get,
             );

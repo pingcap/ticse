@@ -375,7 +375,6 @@ impl<E: Engine> Tracker<E> {
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
-        let peer = self.req_ctx.context.get_peer();
         let region_id = self.req_ctx.context.get_region_id();
         let start_key = Key::from_raw(&self.req_ctx.lower_bound);
         let end_key = Key::from_raw(&self.req_ctx.upper_bound);
@@ -383,7 +382,6 @@ impl<E: Engine> Tracker<E> {
 
         tls_collect_query(
             region_id,
-            peer,
             start_key.as_encoded(),
             end_key.as_encoded(),
             reverse_scan,
@@ -516,6 +514,11 @@ mod tests {
                     .stats
                     .read_keys
             );
+            let metrics = m.borrow();
+            let region_info = &metrics.local_read_stats().region_infos[&1];
+            assert_eq!(region_info.query_stats.get_read_query_num(), 1);
+            assert!(region_info.key_ranges.is_empty());
+            assert_eq!(region_info.key_ranges.capacity(), 0);
         });
     }
 }

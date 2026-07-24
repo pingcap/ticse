@@ -1047,7 +1047,8 @@ Flow stats reporting.
 - When load-based split is enabled, cloud reads defer query samples until their
   final async read, next to flow accounting and without another yield, so both
   parts enter the same read-pool TLS window. When it is disabled, producers use
-  the original direct accounting path and do not construct the deferred guard.
+  direct count-only accounting: they do not construct the deferred guard or a
+  sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
   not retain another encoded point range. Snapshot errors are recorded directly;

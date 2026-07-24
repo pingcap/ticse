@@ -675,14 +675,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key.as_encoded(),
-                        key.as_encoded(),
-                        false,
-                        QueryKind::Get,
-                    );
+                    if defer_read_query {
+                        tls_collect_query(
+                            ctx.get_region_id(),
+                            key.as_encoded(),
+                            key.as_encoded(),
+                            false,
+                            QueryKind::Get,
+                        );
+                    } else {
+                        tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
+                    }
                     return Err(err);
                 }
             };
@@ -698,19 +701,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if defer_read_query {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         std::slice::from_ref(&key),
                         QueryKind::Get,
                     ))
                 } else {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key.as_encoded(),
-                        key.as_encoded(),
-                        false,
-                        QueryKind::Get,
-                    );
+                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
                     None
                 };
                 let begin_instant = Instant::now();
@@ -896,19 +891,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let query_guard = if defer_read_query {
                         Some(ReadQueryGuard::new(
                             region_id,
-                            ctx.get_peer(),
                             build_key_range(key.as_encoded(), key.as_encoded(), false),
                             QueryKind::Get,
                         ))
                     } else {
-                        tls_collect_query(
-                            region_id,
-                            ctx.get_peer(),
-                            key.as_encoded(),
-                            key.as_encoded(),
-                            false,
-                            QueryKind::Get,
-                        );
+                        tls_collect_query_count(region_id, QueryKind::Get, 1);
                         None
                     };
                     record_network_in_bytes(req.get_key().len() as u64);
@@ -1108,22 +1095,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if is_load_based_split_enabled() {
                     Some(ReadQueryGuard::new_batch(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         &keys,
                         QueryKind::Get,
                     ))
                 } else {
-                    let key_ranges = keys
-                        .iter()
-                        .map(|key| {
-                            build_key_range(key.as_encoded(), key.as_encoded(), false)
-                        })
-                        .collect();
-                    tls_collect_query_batch(
+                    tls_collect_query_count(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
-                        key_ranges,
                         QueryKind::Get,
+                        keys.len() as u64,
                     );
                     None
                 };
@@ -1348,19 +1327,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let query_guard = if is_load_based_split_enabled() {
                     Some(ReadQueryGuard::new(
                         ctx.get_region_id(),
-                        ctx.get_peer(),
                         build_key_range(start_key.as_encoded(), query_end, reverse_scan),
                         QueryKind::Scan,
                     ))
                 } else {
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        start_key.as_encoded(),
-                        query_end,
-                        reverse_scan,
-                        QueryKind::Scan,
-                    );
+                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
                     None
                 };
                 with_tls_tracker(|tracker| {
@@ -1601,19 +1572,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     if defer_read_query {
                         Some(ReadQueryGuard::new(
                             ctx.get_region_id(),
-                            ctx.get_peer(),
                             build_key_range(start_key.as_encoded(), query_end, false),
                             QueryKind::Scan,
                         ))
                     } else {
-                        tls_collect_query(
-                            ctx.get_region_id(),
-                            ctx.get_peer(),
-                            start_key.as_encoded(),
-                            query_end,
-                            false,
-                            QueryKind::Scan,
-                        );
+                        tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
                         None
                     }
                 });
@@ -2984,7 +2947,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_api_version_error_collects_query_stats() {
+    fn test_get_api_version_error_collects_query_count_without_sampling() {
         metrics::tls_flush(&DummyReporter);
 
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
@@ -2996,9 +2959,8 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_api_version(ApiVersion::V2);
         ctx.set_region_id(42);
-        ctx.set_peer(peer.clone());
+        ctx.set_peer(peer);
         let key = Key::from_raw(b"key");
-        let encoded_key = key.as_encoded().to_vec();
 
         let err = block_on(storage.get(ctx, key, 10.into())).unwrap_err();
         assert_eq!(
@@ -3012,11 +2974,8 @@ mod tests {
         assert_eq!(read_stats.len(), 1);
         let region_info = &read_stats[0].region_infos[&42];
         assert_eq!(region_info.query_stats.get_read_query_num(), 1);
-        assert_eq!(region_info.peer, peer);
-        assert_eq!(
-            region_info.key_ranges,
-            vec![build_key_range(&encoded_key, &encoded_key, false)]
-        );
+        assert!(region_info.key_ranges.is_empty());
+        assert_eq!(region_info.key_ranges.capacity(), 0);
         assert_eq!(region_info.flow.read_keys, 0);
         assert_eq!(region_info.flow.read_bytes, 0);
     }
