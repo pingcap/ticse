@@ -657,11 +657,9 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
-- A dedicated pod is usable only when it is not terminating and its controller
-  owner UID matches the current StatefulSet UID. This prevents an old-generation
-  pod from satisfying creation or background reconciliation.
-- A tracked dedicated placeholder takes precedence over any stale shared-task
-  mapping and cannot fall back to the shared pool.
+- Worker creation completes only when the dedicated pod's Ready condition is
+  true and the pod is not terminating. Pod phase alone does not guarantee that
+  the worker can serve requests.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder

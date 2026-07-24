@@ -80,8 +80,7 @@ request to the new pod.
 
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
-A dedicated worker Pod is accepted only when it is Ready, not terminating, and its controller owner UID matches the current
-StatefulSet. A tracked dedicated assignment also takes precedence over any stale shared-pool task mapping.
+A newly created dedicated worker is returned only after its Pod Ready condition is true and the Pod is not terminating.
 
 ### Shared pool scaling behavior
 
