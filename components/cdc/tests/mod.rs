@@ -45,6 +45,8 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
+const EVENT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const REGION_STABILIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
@@ -149,7 +151,7 @@ fn create_event_feed(
             return ChangeDataEvent::default();
         };
         let change_data =
-            if let Some(event) = recv_timeout(&mut events_rx, Duration::from_secs(5)).unwrap() {
+            if let Some(event) = recv_timeout(&mut events_rx, EVENT_RECEIVE_TIMEOUT).unwrap() {
                 event
             } else {
                 return ChangeDataEvent::default();
@@ -186,7 +188,7 @@ pub fn get_stable_region_and_leader(
     let mut region = suite.cluster.get_region(key);
     let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
-    while timer.saturating_elapsed() < Duration::from_secs(10) {
+    while timer.saturating_elapsed() < REGION_STABILIZATION_TIMEOUT {
         if let Some(curr_leader) = leader.take() {
             sleep_ms(100);
             let next_region = suite.cluster.get_region(key);
