@@ -9,7 +9,7 @@ use tikv_util::{
     info,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
+use crate::{ReadLimiter, ResourceEvent, ResourcePublisher, SeverityThreshold};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -436,14 +436,20 @@ impl Config {
 pub struct ConfigManager {
     pub(crate) event_publisher: Arc<dyn ResourcePublisher>,
     pub(crate) current_config: Config,
+    read_limiter: ReadLimiter,
 }
 
 impl ConfigManager {
-    pub fn new(event_publisher: Arc<dyn ResourcePublisher>, config: Config) -> Self {
+    pub fn new(
+        event_publisher: Arc<dyn ResourcePublisher>,
+        config: Config,
+        read_limiter: ReadLimiter,
+    ) -> Self {
         info!("new config manager for resource control {:?}", config);
         Self {
             event_publisher,
             current_config: config,
+            read_limiter,
         }
     }
 }
@@ -454,6 +460,20 @@ impl online_config::ConfigManager for ConfigManager {
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
         new_config.validate()?;
+        let old_max_concurrency = self
+            .current_config
+            .cpu_throttle
+            .low_priority_dag_max_concurrency;
+        let new_max_concurrency = new_config.cpu_throttle.low_priority_dag_max_concurrency;
+        if old_max_concurrency != new_max_concurrency {
+            self.read_limiter
+                .update_low_priority_dag_max_concurrency(new_max_concurrency);
+            info!(
+                "updated low-priority DAG concurrency limiter";
+                "old_max_concurrency" => old_max_concurrency,
+                "new_max_concurrency" => new_max_concurrency,
+            );
+        }
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
@@ -463,7 +483,17 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use online_config::{ConfigManager as _, ConfigValue};
+
     use super::*;
+
+    #[derive(Default)]
+    struct NoopPublisher;
+
+    #[async_trait::async_trait]
+    impl ResourcePublisher for NoopPublisher {
+        fn publish(&self, _event: ResourceEvent) {}
+    }
 
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {
@@ -516,5 +546,38 @@ mod tests {
 
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("0us quota"));
+    }
+
+    #[tokio::test]
+    async fn test_low_priority_dag_concurrency_hot_update_through_config_manager() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 0;
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager =
+            ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter.clone());
+
+        let mut cpu_throttle_change = ConfigChange::new();
+        cpu_throttle_change.insert(
+            "low_priority_dag_max_concurrency".to_owned(),
+            ConfigValue::Usize(8),
+        );
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cpu_throttle".to_owned(),
+            ConfigValue::Module(cpu_throttle_change),
+        );
+        config_manager.dispatch(change).unwrap();
+
+        let permit = read_limiter
+            .acquire_low_priority_dag_concurrency_permit(
+                tokio::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert!(
+            permit.is_some(),
+            "dispatch must synchronously apply the 0 -> 8 runtime update"
+        );
     }
 }

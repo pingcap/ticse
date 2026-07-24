@@ -304,6 +304,11 @@ It is created during init_config and passed to status server and modules.
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.
+- The resource control config manager owns a clone of the process read limiter
+  and applies low-priority DAG concurrency-limit changes synchronously before
+  publishing the asynchronous config event. A successful online update
+  therefore guarantees that the runtime limiter and its gauge already reflect
+  the accepted value.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
 Why this matters.

@@ -54,13 +54,6 @@ impl ReadSubscriberData {
             }
             self.read_limiter.update_dry_run(new_config.dry_run);
         }
-        if self.config.cpu_throttle.low_priority_dag_max_concurrency
-            != new_config.cpu_throttle.low_priority_dag_max_concurrency
-        {
-            self.read_limiter.update_low_priority_dag_max_concurrency(
-                new_config.cpu_throttle.low_priority_dag_max_concurrency,
-            );
-        }
         if let Some(ref manager) = self.cpu_throttle_manager {
             let old_cpu = &self.config.cpu_throttle;
             let new_cpu = &new_config.cpu_throttle;
@@ -561,34 +554,6 @@ mod tests {
         monitor.set_ratio(0.42);
         std::thread::sleep(Duration::from_millis(1));
         assert!(monitor.ratio().is_none());
-    }
-
-    #[tokio::test]
-    async fn test_low_priority_dag_concurrency_hot_update() {
-        let mut old_config = Config::default();
-        old_config.cpu_throttle.low_priority_dag_max_concurrency = 1;
-        let read_limiter = ReadLimiter::new(old_config.clone());
-        let mut data = ReadSubscriberData::new(read_limiter.clone(), old_config.clone());
-
-        let permit = read_limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-        assert!(permit.is_some());
-
-        let mut new_config = old_config;
-        new_config.cpu_throttle.low_priority_dag_max_concurrency = 0;
-        data.update_config(&new_config);
-
-        let disabled = read_limiter
-            .acquire_low_priority_dag_concurrency_permit(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-        assert!(disabled.is_none());
     }
 
     #[test]
