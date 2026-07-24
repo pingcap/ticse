@@ -54,6 +54,75 @@ const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
 const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
+#[cfg(any(test, feature = "testexport"))]
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "both";
+#[cfg(not(any(test, feature = "testexport")))]
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraCfScanMode {
+    Legacy = 0,
+    Pruned = 1,
+    Both = 2,
+}
+
+impl Default for ExtraCfScanMode {
+    fn default() -> Self {
+        if cfg!(any(test, feature = "testexport")) {
+            Self::Both
+        } else {
+            Self::Pruned
+        }
+    }
+}
+
+impl ExtraCfScanMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Pruned => "pruned",
+            Self::Both => "both",
+        }
+    }
+
+    fn both_allowed_by_build() -> bool {
+        cfg!(any(test, feature = "testexport"))
+    }
+}
+
+impl TryFrom<&str> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "pruned" => Ok(Self::Pruned),
+            "both" if Self::both_allowed_by_build() => Ok(Self::Both),
+            "both" => Err(
+                "storage.extra-cf-scan-mode=both is only allowed in test/testexport builds".into(),
+            ),
+            _ => {
+                let allowed = if Self::both_allowed_by_build() {
+                    "\"legacy\", \"pruned\", or \"both\""
+                } else {
+                    "\"legacy\" or \"pruned\""
+                };
+                Err(
+                    format!("storage.extra-cf-scan-mode must be one of {allowed}, got {value}")
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+impl TryFrom<String> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
 
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
     // For example, a 16-core TiDB X machine reserves one core for sidecars,
@@ -92,6 +161,12 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Runs transactional point-get value reads on the storage read pool.
+    ///
+    /// Snapshot acquisition remains on the request executor. Enabling this
+    /// option isolates the potentially blocking value read from gRPC threads.
+    #[online_config(skip)]
+    pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -114,6 +189,7 @@ pub struct Config {
     pub api_version: u8,
     #[online_config(skip)]
     pub enable_ttl: bool,
+    pub extra_cf_scan_mode: String,
     #[online_config(skip)]
     pub background_error_recovery_window: ReadableDuration,
     // Deprecated for nextgen.
@@ -149,6 +225,7 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -158,6 +235,7 @@ impl Default for Config {
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
+            extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
@@ -207,6 +285,7 @@ impl Config {
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
@@ -275,6 +354,12 @@ impl Config {
                 unreachable!("API V3 is not supported on the cloud-engine branch")
             }
         }
+    }
+
+    #[inline]
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
+            .expect("storage.extra_cf_scan_mode should be validated before use")
     }
 }
 
@@ -619,6 +704,8 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
+        assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota();
@@ -652,6 +739,21 @@ mod tests {
         cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
         cfg.validate().unwrap();
         assert_eq!(cfg.scheduler_background_worker_pool_size, max_pool_size);
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "legacy".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "pruned".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "both".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.extra_cf_scan_mode = "invalid".to_owned();
+        cfg.validate().unwrap_err();
     }
 
     #[test]
