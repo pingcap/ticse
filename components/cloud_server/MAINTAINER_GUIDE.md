@@ -312,7 +312,10 @@ Registration highlights.
   limiter's runtime state, not only the config manager's cached config, so a
   later update can repair config/runtime drift. The limiter pointer uses an
   atomic snapshot so continuous request-side reads cannot starve the hot-update
-  path.
+  path. A change containing only the concurrency limit bypasses full
+  resource-control profile validation because the field has no cross-field
+  invariants; this lets a running deployment update the limiter even when its
+  pre-existing profile predates stricter resource-control validation.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
 Why this matters.

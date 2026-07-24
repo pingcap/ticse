@@ -6,7 +6,7 @@ use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info,
+    info, warn,
 };
 
 use crate::{ReadLimiter, ResourceEvent, ResourcePublisher, SeverityThreshold};
@@ -471,9 +471,28 @@ impl online_config::ConfigManager for ConfigManager {
             Some(ConfigValue::Module(cpu_throttle_change))
                 if cpu_throttle_change.contains_key("low_priority_dag_max_concurrency")
         );
+        let max_concurrency_only = change.len() == 1
+            && matches!(
+                change.get("cpu_throttle"),
+                Some(ConfigValue::Module(cpu_throttle_change))
+                    if cpu_throttle_change.len() == 1
+                        && cpu_throttle_change
+                            .contains_key("low_priority_dag_max_concurrency")
+            );
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
-        new_config.validate()?;
+        // This field has no cross-field invariants. Do not reject its update
+        // because of an unrelated validation error already present in a
+        // running deployment's resource-control profile.
+        if !max_concurrency_only {
+            if let Err(err) = new_config.validate() {
+                warn!(
+                    "rejected resource control config change";
+                    "error" => %err,
+                );
+                return Err(err);
+            }
+        }
         let previous_configured_max_concurrency = self
             .current_config
             .cpu_throttle
@@ -527,6 +546,20 @@ mod tests {
         change
     }
 
+    fn resource_control_config_with_preexisting_validation_error() -> Config {
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.tenant_max_cpu_ratio = 1.0;
+        config.cpu_throttle.enforce_global_limit = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+        config.cpu_throttle.enable_fair_allocation = false;
+        config.cpu_throttle.enable_dynamic_adjustment = false;
+        config.cpu_throttle.enable_burst = false;
+        config.cpu_throttle.low_priority_dag_global_enabled = true;
+        config
+    }
+
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -578,6 +611,29 @@ mod tests {
 
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("0us quota"));
+    }
+
+    #[test]
+    fn test_non_limiter_hot_update_still_validates_full_config() {
+        let config = resource_control_config_with_preexisting_validation_error();
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager = ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter);
+        let mut cpu_throttle_change = ConfigChange::new();
+        cpu_throttle_change.insert(
+            "low_priority_dag_global_ratio".to_owned(),
+            ConfigValue::F64(0.5),
+        );
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cpu_throttle".to_owned(),
+            ConfigValue::Module(cpu_throttle_change),
+        );
+
+        let err = config_manager.dispatch(change).unwrap_err().to_string();
+
+        assert!(err.contains(
+            "low-priority-dag-global-enabled must be false when tenant-max-cpu-ratio is enabled"
+        ));
     }
 
     #[tokio::test]
