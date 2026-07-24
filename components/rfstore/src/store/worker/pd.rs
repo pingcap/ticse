@@ -65,8 +65,9 @@ use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{
-    ReadStats, SplitConfigChange, TxnExt, WriteStats, metrics::LOAD_BASE_SPLIT_EVENT, util,
-    util::ConfChangeKind,
+    ReadStats, SplitConfigChange, TxnExt, WriteStats,
+    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, LOAD_BASE_SPLIT_EVENT, READ_QPS_TOPN},
+    util::{self, ConfChangeKind},
 };
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
@@ -102,7 +103,8 @@ use crate::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, Config as RfStoreConfig,
         CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator,
         StoreInfo, StoreMsg, encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
-        raw_end_key, raw_start_key, worker::split_controller::AutoSplitControllerContext,
+        raw_end_key, raw_start_key,
+        worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
 
@@ -161,6 +163,9 @@ pub enum PdTask {
         right_derive: bool,
         callback: Callback,
         reason: SplitReason,
+    },
+    AutoSplit {
+        split_infos: Vec<SplitInfo>,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -604,6 +609,9 @@ impl Display for PdTask {
                 region.get_id(),
                 util::KeysInfoFormatter(split_keys.iter())
             ),
+            PdTask::AutoSplit { ref split_infos } => {
+                write!(f, "auto split split regions, num is {}", split_infos.len())
+            }
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
                 "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
@@ -791,6 +799,7 @@ pub trait StoreStatsReporter: Send + Clone + Sync + 'static + Collector {
         read_io_rates: RecordPairVec,
         write_io_rates: RecordPairVec,
     );
+    fn auto_split(&self, split_infos: Vec<SplitInfo>);
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor);
 }
 
@@ -814,6 +823,20 @@ impl StoreStatsReporter for WrappedScheduler {
         }
     }
 
+    fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+        if split_infos.is_empty() {
+            return;
+        }
+        let candidate_count = split_infos.len() as u64;
+        if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
+            warn!(
+                "failed to send auto split candidates to pd worker";
+                "candidate_count" => candidate_count,
+                "err" => ?e,
+            );
+        }
+    }
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor) {
         debug!("update latency statistics for rfstore";
                 "tick" => timer_tick);
@@ -837,8 +860,7 @@ where
     read_stats_sender: Option<SyncSender<ReadStats>>,
     cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
-    // The current staging PR drains inputs on this cadence; the follow-up PR
-    // adds split evaluation and execution.
+    // Load-based split evaluation cadence.
     load_base_split_check_interval: Duration,
     collect_tick_interval: Duration,
     inspect_raft_latency_interval: Duration, // for raft mount path
@@ -1004,16 +1026,44 @@ where
         auto_split_controller_ctx: &mut AutoSplitControllerContext,
         read_stats_receiver: &Receiver<ReadStats>,
         cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
-        _thread_stats: &mut ThreadInfoStatistics,
-        _reporter: &T,
-        _split_validator: &SplitValidator,
+        thread_stats: &mut ThreadInfoStatistics,
+        reporter: &T,
+        split_validator: &SplitValidator,
     ) {
+        let start_time = TiInstant::now();
         if auto_split_controller.refresh_and_check_cfg() == SplitConfigChange::ResetStats {
-            auto_split_controller_ctx.reset();
+            auto_split_controller_ctx
+                .discard_pending_stats(read_stats_receiver, cpu_stats_receiver);
+            // Start the next CPU-rate interval after the config boundary.
+            thread_stats.record();
+            for rank in 0..TOP_N {
+                READ_QPS_TOPN
+                    .with_label_values(&[&rank.to_string()])
+                    .set(0.0);
+            }
+            LOAD_BASE_SPLIT_DURATION_HISTOGRAM.observe(start_time.saturating_elapsed_secs());
+            return;
         }
-        // The execution path is implemented by the next stacked PR. Until then,
-        // discard the bounded queues so the staging stub does not retain stats.
-        auto_split_controller_ctx.discard_pending_stats(read_stats_receiver, cpu_stats_receiver);
+        let (top_qps, split_infos) = auto_split_controller.flush(
+            auto_split_controller_ctx,
+            read_stats_receiver,
+            cpu_stats_receiver,
+            thread_stats,
+            split_validator,
+        );
+        auto_split_controller.clear();
+        auto_split_controller_ctx.maybe_gc();
+        reporter.auto_split(split_infos);
+        for i in 0..TOP_N {
+            if i < top_qps.len() {
+                READ_QPS_TOPN
+                    .with_label_values(&[&i.to_string()])
+                    .set(top_qps[i] as f64);
+            } else {
+                READ_QPS_TOPN.with_label_values(&[&i.to_string()]).set(0.0);
+            }
+        }
+        LOAD_BASE_SPLIT_DURATION_HISTOGRAM.observe(start_time.saturating_elapsed_secs());
     }
 
     pub fn stop(&mut self) {
@@ -1469,9 +1519,11 @@ impl PdRunner {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         let master_key = kv.get_master_key();
@@ -2936,22 +2988,73 @@ impl Runnable for PdRunner {
                 right_derive,
                 callback,
                 reason,
-            } => Self::handle_ask_batch_split(
-                self.peer_tag(&region),
-                self.router.clone(),
-                self.scheduler.clone(),
-                self.pd_client.clone(),
-                self.split_validator.clone(),
-                region,
-                split_keys,
-                peer,
-                right_derive,
-                callback,
-                String::from("batch_split"),
-                reason,
-                self.remote.clone(),
-                self.kv.clone(),
-            ),
+            } => {
+                let task = if reason == SplitReason::Load {
+                    "auto_split"
+                } else {
+                    "batch_split"
+                };
+                Self::handle_ask_batch_split(
+                    self.peer_tag(&region),
+                    self.router.clone(),
+                    self.scheduler.clone(),
+                    self.pd_client.clone(),
+                    self.split_validator.clone(),
+                    region,
+                    split_keys,
+                    peer,
+                    right_derive,
+                    callback,
+                    task.to_owned(),
+                    reason,
+                    self.remote.clone(),
+                    self.kv.clone(),
+                )
+            }
+
+            PdTask::AutoSplit { split_infos } => {
+                let pd_client = self.pd_client.clone();
+                let router = self.router.clone();
+
+                let f = async move {
+                    for split_info in split_infos {
+                        let SplitInfo {
+                            region_id,
+                            split_key,
+                        } = split_info;
+                        let region_id = region_id.into();
+                        let region = match pd_client.get_region_by_id(region_id).await {
+                            Ok(Some(region)) => region,
+                            Ok(None) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "region disappeared before auto split dispatch";
+                                    "region_id" => region_id,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "failed to load region before auto split dispatch";
+                                    "region_id" => region_id,
+                                    "err" => ?e,
+                                );
+                                continue;
+                            }
+                        };
+                        if !router.ask_load_split(
+                            region_id,
+                            region.get_region_epoch().clone(),
+                            split_key,
+                        ) {
+                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        }
+                    }
+                };
+
+                self.remote.spawn(f);
+            }
 
             PdTask::Heartbeat(hb_task) => {
                 tikv_util::set_current_region(hb_task.region.id);
@@ -3538,18 +3641,172 @@ pub async fn build_encryption_meta(
 
 #[cfg(test)]
 mod tests {
-    use std::{iter::FromIterator, sync::Arc};
+    use std::{
+        iter::FromIterator,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            mpsc,
+        },
+    };
 
     use cloud_encryption::{KmsVendor, master_key_encryption_context};
     use futures::executor::block_on;
     use kvengine::dfs::Dfs;
+    use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
     use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
+    use tikv_util::config::VersionTrack;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct TestStatsReporter {
+        auto_split_calls: Arc<AtomicUsize>,
+        candidate_count: Arc<AtomicUsize>,
+    }
+
+    impl Collector for TestStatsReporter {
+        fn collect(&self, _records: Arc<RawRecords>) {}
+    }
+
+    impl StoreStatsReporter for TestStatsReporter {
+        fn report_store_infos(
+            &self,
+            _cpu_usages: RecordPairVec,
+            _read_io_rates: RecordPairVec,
+            _write_io_rates: RecordPairVec,
+        ) {
+        }
+
+        fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+            self.auto_split_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.candidate_count
+                .fetch_add(split_infos.len(), AtomicOrdering::SeqCst);
+        }
+
+        fn update_latency_stats(&self, _timer_tick: u64, _factor: InspectFactor) {}
+    }
+
+    fn enabled_split_config() -> raftstore::store::SplitConfig {
+        raftstore::store::SplitConfig {
+            enable_load_based_split: true,
+            detect_times: 1,
+            qps_threshold: 0,
+            byte_threshold: 1,
+            sample_num: 2,
+            sample_threshold: 0,
+            ..Default::default()
+        }
+    }
+
+    fn hot_read_stats() -> ReadStats {
+        let mut read_stats = ReadStats::with_sample_num(2);
+        for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
+            read_stats.add_query_num(
+                1,
+                &metapb::Peer::default(),
+                util::build_key_range(start, end, false),
+                pdpb::QueryKind::Get,
+            );
+        }
+        read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 100;
+        read_stats
+    }
+
+    #[test]
+    fn test_load_base_split_reset_drains_queues_before_flush() {
+        let mut manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(manager.clone(), 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(8);
+        let (read_sender, read_receiver) = mpsc::sync_channel(8);
+        let (cpu_sender, cpu_receiver) = mpsc::sync_channel(8);
+        read_sender.send(hot_read_stats()).unwrap();
+        cpu_sender.send(Arc::new(RawRecords::default())).unwrap();
+
+        let mut change = ConfigChange::new();
+        change.insert(String::from("byte_threshold"), ConfigValue::Usize(2));
+        manager.dispatch(change).unwrap();
+
+        let reporter = TestStatsReporter::default();
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            read_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            cpu_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // A normal tick reaches the reporter, proving the reset tick returned
+        // before flush rather than the mock swallowing every call.
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_load_base_split_callback_records_one_terminal_outcome() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+        let success_before = LOAD_BASE_SPLIT_EVENT.split_success.get();
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+
+        let calls = callback_calls.clone();
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(kvproto::raft_cmdpb::RaftCmdResponse::default());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let calls = callback_calls.clone();
+        let mut error_response = kvproto::raft_cmdpb::RaftCmdResponse::default();
+        let mut error = kvproto::errorpb::Error::default();
+        error.set_message("load split failed".to_owned());
+        error_response.mut_header().set_error(error);
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(error_response);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
+    }
 
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {

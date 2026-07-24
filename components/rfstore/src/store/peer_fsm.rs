@@ -2455,7 +2455,13 @@ impl<'a> PeerMsgHandler<'a> {
         source: SplitSource,
     ) {
         let is_load_split = source == SplitSource::Load;
-        if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
+        let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
+        if validation_result.is_ok() && is_load_split {
+            validation_result = split_keys.iter().try_for_each(|key| {
+                _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
+            });
+        }
+        if let Err(e) = validation_result {
             info!(
                 "prepare split error";
                 "tag" => self.peer.tag(),
