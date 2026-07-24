@@ -249,22 +249,27 @@ fn test_scan_lock_memory_quota_exceeded() {
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     let mut initialized = false;
-    loop {
-        let mut events = receive_event(false).events.to_vec();
-        assert_eq!(events.len(), 1, "{:?}", events);
-        match events.pop().unwrap().event.unwrap() {
-            Event_oneof_event::Error(e) => {
-                // Unknown errors are translated into region_not_found.
-                assert!(e.has_congested(), "{:?}", e);
-                break;
+    let mut congested = false;
+    while !congested {
+        let events = receive_event(false).events.to_vec();
+        assert!(!events.is_empty());
+        for event in events {
+            match event.event.unwrap() {
+                Event_oneof_event::Error(e) => {
+                    assert!(!congested, "{:?}", e);
+                    // Unknown errors are translated into region_not_found.
+                    assert!(e.has_congested(), "{:?}", e);
+                    congested = true;
+                }
+                Event_oneof_event::Entries(es) => {
+                    assert!(!congested, "event after congested error: {:?}", es);
+                    assert!(!initialized, "{:?}", es);
+                    assert_eq!(es.entries.len(), 1, "{:?}", es);
+                    assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
+                    initialized = true;
+                }
+                other => panic!("unknown event {:?}", other),
             }
-            Event_oneof_event::Entries(es) => {
-                assert!(!initialized, "{:?}", es);
-                assert_eq!(es.entries.len(), 1, "{:?}", es);
-                assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
-                initialized = true;
-            }
-            other => panic!("unknown event {:?}", other),
         }
     }
     let scheduler = suite.endpoints.values().next().unwrap().clone();
