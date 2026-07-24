@@ -331,6 +331,12 @@ impl SplitInfo {
             }
         }
     }
+
+    /// Returns whether this candidate can enter the final Raft split path
+    /// directly.
+    pub(crate) fn is_split_key(&self) -> bool {
+        matches!(self, SplitInfo::SplitKey { .. })
+    }
 }
 
 // Recorder is used to record the potential split-able key ranges,
