@@ -26,6 +26,11 @@ struct MatchFieldResolver {
     fields: HashMap<(i64, String), ResolvedMatchField>,
 }
 
+pub(super) struct LoweredMatchExprQuery {
+    pub query: Box<dyn TantivyQuery + 'static>,
+    pub bm25_terms: Vec<Term>,
+}
+
 impl MatchFieldResolver {
     fn new(
         tracked_index_fields: &[FullTextIndexFieldDef],
@@ -114,10 +119,21 @@ pub(crate) fn lower_match_expr_query(
     expr: &FtsMatchExpr,
     tracked_index_fields: &[FullTextIndexFieldDef],
     index_layout: &crate::IndexLayout,
-) -> Result<Box<dyn TantivyQuery + 'static>> {
+) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
-    Ok(lower_expr(expr, info.get_query_type(), &resolver, false)?.into_query())
+    let mut bm25_terms = Vec::new();
+    let query = lower_expr(
+        expr,
+        info.get_query_type(),
+        &resolver,
+        false,
+        &mut bm25_terms,
+    )?
+    .into_query();
+    bm25_terms.sort_unstable();
+    bm25_terms.dedup();
+    Ok(LoweredMatchExprQuery { query, bm25_terms })
 }
 
 fn contains_positive_match(expr: &FtsMatchExpr) -> bool {
@@ -135,6 +151,7 @@ fn lower_expr(
     query_type: tipb::FtsQueryType,
     resolver: &MatchFieldResolver,
     inside_const_score: bool,
+    bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     let current_is_filter = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
         && expr.score_mode == FtsScoreMode::Filter;
@@ -144,18 +161,36 @@ fn lower_expr(
         && expr.score_mode != FtsScoreMode::Filter;
 
     let lowered = match &expr.kind {
-        FtsMatchExprKind::Match(predicate) => lower_match(predicate, resolver, score_contributes)?,
+        FtsMatchExprKind::Match(predicate) => {
+            lower_match(predicate, resolver, score_contributes, bm25_terms)?
+        }
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
                 .iter()
-                .map(|child| lower_expr(child, query_type, resolver, child_inside_const_score))
+                .map(|child| {
+                    lower_expr(
+                        child,
+                        query_type,
+                        resolver,
+                        child_inside_const_score,
+                        bm25_terms,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             lower_and(lowered_children)
         }
         FtsMatchExprKind::Or(children) => {
             let lowered_children = children
                 .iter()
-                .map(|child| lower_expr(child, query_type, resolver, child_inside_const_score))
+                .map(|child| {
+                    lower_expr(
+                        child,
+                        query_type,
+                        resolver,
+                        child_inside_const_score,
+                        bm25_terms,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             lower_or(lowered_children)
         }
@@ -164,6 +199,7 @@ fn lower_expr(
             query_type,
             resolver,
             child_inside_const_score,
+            bm25_terms,
         )?),
     };
 
@@ -178,11 +214,17 @@ fn lower_match(
     predicate: &FtsMatchPredicate,
     resolver: &MatchFieldResolver,
     score_contributes: bool,
+    bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     let mut field_queries = Vec::with_capacity(predicate.fields.len());
     for field_ref in &predicate.fields {
         let resolved = resolver.resolve(field_ref)?;
-        field_queries.push(lower_field_match(predicate, resolved, score_contributes)?);
+        field_queries.push(lower_field_match(
+            predicate,
+            resolved,
+            score_contributes,
+            bm25_terms,
+        )?);
     }
     Ok(lower_or(field_queries))
 }
@@ -191,6 +233,7 @@ fn lower_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
     score_contributes: bool,
+    bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
@@ -212,8 +255,10 @@ fn lower_field_match(
                 PathHierarchyQueryTerm::MatchAll => Ok(LoweredQuery::Query(Box::new(AllQuery))),
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
+                    let term = Term::from_field_text(resolved.field_layout.field(), &term_text);
+                    bm25_terms.push(term.clone());
                     Ok(LoweredQuery::Query(Box::new(TermQuery::new(
-                        Term::from_field_text(resolved.field_layout.field(), &term_text),
+                        term,
                         record_option,
                     ))))
                 }
@@ -225,6 +270,8 @@ fn lower_field_match(
             &resolved.index_field,
             analyzer_type,
             record_option,
+            score_contributes,
+            bm25_terms,
         ),
     }
 }
@@ -295,6 +342,8 @@ fn lower_non_path_field_match(
     index_field: &FullTextIndexFieldDef,
     analyzer_type: FullTextAnalyzerType,
     record_option: IndexRecordOption,
+    score_contributes: bool,
+    bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     let analyzed_terms = analyzed_terms(index_field, &predicate.query_text)?;
     if analyzed_terms.is_empty() {
@@ -305,7 +354,7 @@ fn lower_non_path_field_match(
         FtsMatchType::Word => {
             let term_queries = analyzed_terms
                 .iter()
-                .map(|term_text| word_term_query(field, record_option, term_text))
+                .map(|term_text| word_term_query(field, record_option, term_text, bm25_terms))
                 .collect::<Vec<_>>();
             let lowered_queries = term_queries
                 .into_iter()
@@ -316,10 +365,17 @@ fn lower_non_path_field_match(
                 _ => lower_or(lowered_queries),
             })
         }
-        FtsMatchType::Prefix => Ok(LoweredQuery::Query(prefix_terms_query(
-            field,
-            analyzed_terms,
-        ))),
+        FtsMatchType::Prefix => {
+            if score_contributes && analyzed_terms.len() > 1 {
+                bail!(
+                    "scored multi-token FTS prefix query is not supported with global BM25 statistics"
+                );
+            }
+            Ok(LoweredQuery::Query(prefix_terms_query(
+                field,
+                analyzed_terms,
+            )))
+        }
     }
 }
 
@@ -327,11 +383,11 @@ fn word_term_query(
     field: tantivy::schema::Field,
     record_option: IndexRecordOption,
     term_text: &str,
+    bm25_terms: &mut Vec<Term>,
 ) -> Box<dyn TantivyQuery + 'static> {
-    Box::new(TermQuery::new(
-        Term::from_field_text(field, term_text),
-        record_option,
-    ))
+    let term = Term::from_field_text(field, term_text);
+    bm25_terms.push(term.clone());
+    Box::new(TermQuery::new(term, record_option))
 }
 
 fn prefix_terms_query(

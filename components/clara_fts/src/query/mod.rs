@@ -56,6 +56,12 @@ struct QueryCore {
     /// constructing Tantivy `Term`s on hot paths.
     query_terms_by_token_idx: Vec<Term>,
 
+    /// Deduplicated terms whose Tantivy weights require BM25 statistics.
+    bm25_terms: Vec<Term>,
+
+    /// Physical fields whose token totals are required by BM25.
+    bm25_fields: Vec<Field>,
+
     /// For BruteScoredSearcher:
     /// Occurrence count per token, aligned with `query_tokens` order.
     /// Tantivy is calculating BM25 by summing token scores and if there are
@@ -143,6 +149,7 @@ impl Query {
             query_tokens.len(),
             "query_terms_by_token_idx must align with query_tokens"
         );
+        let bm25_terms = query_terms_by_token_idx.clone();
 
         Ok(Query(Arc::new(QueryCore {
             info,
@@ -153,6 +160,8 @@ impl Query {
             query_tokenizer: tokenizer,
             query_tokens,
             query_terms_by_token_idx,
+            bm25_terms,
+            bm25_fields: vec![field],
             token_occurs,
             prepared_bm25: OnceLock::new(),
         })))
@@ -215,6 +224,8 @@ impl Query {
             query_tokenizer: tokenizer,
             query_tokens: HashMap::new(),
             query_terms_by_token_idx: Vec::new(),
+            bm25_terms: Vec::new(),
+            bm25_fields: Vec::new(),
             token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
@@ -226,24 +237,33 @@ impl Query {
         tracked_index_fields: &[FullTextIndexFieldDef],
         index_layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        let tantivy_query = tantify_query::lower_match_expr_query(
+        let lowered = tantify_query::lower_match_expr_query(
             &info,
             &match_expr,
             tracked_index_fields,
             index_layout,
         )?;
+        let mut bm25_fields = lowered
+            .bm25_terms
+            .iter()
+            .map(Term::field)
+            .collect::<Vec<_>>();
+        bm25_fields.sort_unstable();
+        bm25_fields.dedup();
         let tokenizer = crate::TOKENIZERS
             .get("STANDARD_V1")
             .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
         Ok(Query(Arc::new(QueryCore {
             info,
             field: crate::SINGLE_TEXT_FIELD,
-            tantivy_query,
+            tantivy_query: lowered.query,
             match_expr: Some(match_expr),
             match_expr_resolved: true,
             query_tokenizer: tokenizer,
             query_tokens: HashMap::new(),
             query_terms_by_token_idx: Vec::new(),
+            bm25_terms: lowered.bm25_terms,
+            bm25_fields,
             token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
@@ -289,6 +309,19 @@ impl Query {
         self.0.query_terms_by_token_idx.as_ref()
     }
 
+    /// Returns the deduplicated terms whose weights require global BM25
+    /// statistics.
+    #[inline]
+    pub fn bm25_terms(&self) -> &[Term] {
+        &self.0.bm25_terms
+    }
+
+    /// Returns the physical fields that require global BM25 token totals.
+    #[inline]
+    pub fn bm25_fields(&self) -> &[Field] {
+        &self.0.bm25_fields
+    }
+
     /// Returns occurrence counts per token aligned to `query_tokens` ordering.
     #[inline]
     pub fn token_occurs(&self) -> &[u32] {
@@ -318,19 +351,19 @@ impl Query {
         if self.prepared_bm25().is_some() {
             return Ok(false);
         }
-        if stats.doc_freqs_by_token_idx.len() != self.query_tokens().len() {
+        if stats.doc_freqs_by_term_idx.len() != self.bm25_terms().len() {
             return Err(anyhow!(
-                "doc_freqs_by_token_idx length {} does not match query_tokens length {}",
-                stats.doc_freqs_by_token_idx.len(),
-                self.query_tokens().len()
+                "doc_freqs_by_term_idx length {} does not match BM25 terms length {}",
+                stats.doc_freqs_by_term_idx.len(),
+                self.bm25_terms().len()
             ));
         }
 
         let prepared = PreparedBm25Stats::new(
-            self.query_terms_by_token_idx(),
+            self.bm25_terms(),
             stats.total_docs,
-            stats.total_tokens,
-            stats.doc_freqs_by_token_idx,
+            stats.total_tokens_by_field,
+            stats.doc_freqs_by_term_idx,
         )?;
         Ok(self.0.prepared_bm25.set(prepared).is_ok())
     }
@@ -511,6 +544,14 @@ mod tests {
         results.iter().map(|result| result.doc_id).collect()
     }
 
+    fn score_for_doc(results: &[crate::ScoredResult], doc_id: u32) -> f32 {
+        results
+            .iter()
+            .find(|result| result.doc_id == doc_id)
+            .unwrap()
+            .score
+    }
+
     #[test]
     fn test_match_expr_query_requires_resolution_before_search() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
@@ -619,12 +660,130 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
         let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        assert_eq!(query.bm25_terms().len(), 1);
+        assert_eq!(query.bm25_fields().len(), 1);
+
+        let mut stats = Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
 
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, 0);
         assert_eq!(results[0].score, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_rejects_scored_multi_token_prefix() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchPrefix,
+            "inherit",
+            "rust search",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+
+        let error = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+            Ok(_) => panic!("expected scored multi-token prefix query to fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("scored multi-token FTS prefix query")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_global_bm25_stats_cover_multiple_fields() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            standard_index_field(202, true),
+        ];
+
+        let mut writer_a =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer_a.add_document_fields([
+            (Field::from_field_id(0), "rust rust rust"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        writer_a.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        let reader_a = crate::IndexReader::from_tantivy_index(writer_a.finalize()?)?;
+
+        let mut writer_b =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer_b.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "rust rust"),
+        ])?;
+        writer_b.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        let reader_b = crate::IndexReader::from_tantivy_index(writer_b.finalize()?)?;
+
+        let mut writer_combined =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer_combined.add_document_fields([
+            (Field::from_field_id(0), "rust rust rust"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        writer_combined.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        writer_combined.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "rust rust"),
+        ])?;
+        writer_combined.add_document_fields([
+            (Field::from_field_id(0), "other"),
+            (Field::from_field_id(1), "other"),
+        ])?;
+        let reader_combined = crate::IndexReader::from_tantivy_index(writer_combined.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "rust",
+            vec![field_ref(101, "STANDARD_V1"), field_ref(202, "STANDARD_V1")],
+        ));
+        let prepared_query =
+            Query::new(info.clone())?.resolve_with_index_layout(&index_fields, &layout)?;
+        assert_eq!(prepared_query.bm25_terms().len(), 2);
+        assert_eq!(prepared_query.bm25_fields().len(), 2);
+
+        let mut stats = Bm25Stats::empty(&prepared_query);
+        reader_a.accumulate_bm25_stats(&prepared_query, &mut stats)?;
+        reader_b.accumulate_bm25_stats(&prepared_query, &mut stats)?;
+        assert!(prepared_query.prepare_bm25_once(stats)?);
+
+        let combined_query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        let mut results_a = Vec::new();
+        let mut results_b = Vec::new();
+        let mut results_combined = Vec::new();
+        reader_a.search(&prepared_query, &mut results_a)?;
+        reader_b.search(&prepared_query, &mut results_b)?;
+        reader_combined.search(&combined_query, &mut results_combined)?;
+
+        let score_a = score_for_doc(&results_a, 0);
+        let score_b = score_for_doc(&results_b, 0);
+        let combined_score_a = score_for_doc(&results_combined, 0);
+        let combined_score_b = score_for_doc(&results_combined, 2);
+        assert!((score_a - combined_score_a).abs() < 1e-6);
+        assert!((score_b - combined_score_b).abs() < 1e-6);
         Ok(())
     }
 }

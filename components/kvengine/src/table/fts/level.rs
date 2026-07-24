@@ -1127,5 +1127,28 @@ mod tests {
             FullTextAnalyzerType::FtsAnalyzerStandardV1
         );
         assert!(index_fields[0].get_index_field_option().get_enable_bm25());
+
+        let mut match_expr = tipb::Expr::new();
+        match_expr.set_tp(tipb::ExprType::ScalarFunc);
+        match_expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+        match_expr.set_val(
+            serde_json::to_vec(&serde_json::json!({
+                "version": clara_fts::FTS_MATCH_EXPR_METADATA_VERSION,
+                "query_text": "rust",
+                "fields": [{
+                    "col_id": 101,
+                    "index_field": "STANDARD_V1",
+                }],
+            }))
+            .unwrap(),
+        );
+        let mut query_info = tipb::FtsQueryInfo::new();
+        query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        query_info.mut_match_expr().push(match_expr);
+        let query = clara_fts::Query::new(query_info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &tracked_layout.index_layout)
+            .unwrap();
+        assert!(query.is_match_expr_resolved());
     }
 }

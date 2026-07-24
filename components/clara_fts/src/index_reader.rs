@@ -104,27 +104,28 @@ impl IndexReader {
     /// The document count follows Tantivy's BM25 convention: `max_doc`
     /// (including empty-placeholder documents), not `num_docs`.
     ///
-    /// `stats.doc_freqs_by_token_idx` must be aligned to
-    /// `Query::query_tokens()`'s `token_index`.
+    /// Document frequencies in `stats` must be aligned to
+    /// `Query::bm25_terms()`.
     pub fn accumulate_bm25_stats(
         &self,
         query: &crate::Query,
         stats: &mut crate::Bm25Stats,
     ) -> Result<()> {
-        if stats.doc_freqs_by_token_idx.len() != query.query_tokens().len() {
+        if stats.doc_freqs_by_term_idx.len() != query.bm25_terms().len() {
             bail!(
-                "bm25 stats buffer length {} does not match query_tokens length {}",
-                stats.doc_freqs_by_token_idx.len(),
-                query.query_tokens().len()
+                "BM25 stats buffer length {} does not match query terms length {}",
+                stats.doc_freqs_by_term_idx.len(),
+                query.bm25_terms().len()
             );
         }
         let searcher = self.index_reader.searcher();
         stats.total_docs += Bm25StatisticsProvider::total_num_docs(&searcher)?;
-        stats.total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, query.field())?;
+        for (field, total_tokens) in &mut stats.total_tokens_by_field {
+            *total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, *field)?;
+        }
 
-        let doc_freqs_by_token_idx = &mut stats.doc_freqs_by_token_idx;
-        for (idx, term) in query.query_terms_by_token_idx().iter().enumerate() {
-            doc_freqs_by_token_idx[idx] += searcher.doc_freq(term)?;
+        for (idx, term) in query.bm25_terms().iter().enumerate() {
+            stats.doc_freqs_by_term_idx[idx] += searcher.doc_freq(term)?;
         }
         Ok(())
     }

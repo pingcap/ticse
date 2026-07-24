@@ -1,6 +1,8 @@
 // Copyright 2026 PingCAP, Inc.
 
-use anyhow::{Result, bail};
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow, bail};
 use tantivy::{
     TantivyError, Term,
     query::{Bm25StatisticsProvider, Bm25Weight},
@@ -17,26 +19,31 @@ use crate::Query;
 /// The document count follows Tantivy's BM25 convention: `max_doc` (including
 /// empty-placeholder documents), not `num_docs`.
 ///
-/// The `doc_freqs_by_token_idx` vector is aligned to `Query::query_tokens()`'s
-/// `token_index`.
+/// Document frequencies are aligned to `Query::bm25_terms()`. Token totals are
+/// tracked independently for every physical field whose query weight requests
+/// BM25 statistics.
 #[non_exhaustive]
 pub struct Bm25Stats {
     /// Total number of documents (`max_doc` in Tantivy BM25 convention).
-    pub total_docs: u64,
-    /// Total number of tokens in the query's single indexed field across all
-    /// documents.
-    pub total_tokens: u64,
-    /// Document frequencies aligned to `Query::query_tokens()`'s `token_index`.
-    pub doc_freqs_by_token_idx: Vec<u64>,
+    pub(crate) total_docs: u64,
+    /// Total number of tokens per physical field across all documents.
+    pub(crate) total_tokens_by_field: HashMap<Field, u64>,
+    /// Document frequencies aligned to `Query::bm25_terms()`.
+    pub(crate) doc_freqs_by_term_idx: Vec<u64>,
 }
 
 impl Bm25Stats {
     /// Create an empty BM25 statistics instance.
-    pub fn empty(empty: &Query) -> Self {
+    pub fn empty(query: &Query) -> Self {
         Self {
             total_docs: 0,
-            total_tokens: 0,
-            doc_freqs_by_token_idx: vec![0u64; empty.query_tokens().len()],
+            total_tokens_by_field: query
+                .bm25_fields()
+                .iter()
+                .copied()
+                .map(|field| (field, 0))
+                .collect(),
+            doc_freqs_by_term_idx: vec![0u64; query.bm25_terms().len()],
         }
     }
 }
@@ -50,14 +57,13 @@ impl Bm25Stats {
 /// The vectors are aligned to `Query::query_tokens()`'s `token_index`.
 pub struct PreparedBm25Stats {
     total_docs: u64,
-    total_tokens: u64,
-    doc_freqs_by_token_idx: Vec<u64>,
+    total_tokens_by_field: HashMap<Field, u64>,
+    doc_freqs_by_term_idx: Vec<u64>,
     weights_by_token_idx: Vec<Bm25Weight>,
     /// Token indices sorted by their term order.
     ///
     /// This enables `O(log n)` `doc_freq(term)` lookup via binary search while
-    /// keeping `doc_freqs_by_token_idx` aligned to `Query::query_tokens()`'s
-    /// `token_index`.
+    /// keeping document frequencies aligned to `Query::bm25_terms()`.
     sorted_token_idx_by_term: Vec<usize>,
 }
 
@@ -65,40 +71,46 @@ impl PreparedBm25Stats {
     pub(super) fn new(
         query_terms_by_token_idx: &[Term],
         total_docs: u64,
-        total_tokens: u64,
-        mut doc_freqs_by_token_idx: Vec<u64>,
+        mut total_tokens_by_field: HashMap<Field, u64>,
+        mut doc_freqs_by_term_idx: Vec<u64>,
     ) -> Result<Self> {
-        if doc_freqs_by_token_idx.len() != query_terms_by_token_idx.len() {
+        if doc_freqs_by_term_idx.len() != query_terms_by_token_idx.len() {
             bail!(
-                "doc_freqs_by_token_idx length {} does not match query terms length {}",
-                doc_freqs_by_token_idx.len(),
+                "doc_freqs_by_term_idx length {} does not match query terms length {}",
+                doc_freqs_by_term_idx.len(),
                 query_terms_by_token_idx.len()
             );
         }
 
         // Tantivy's BM25 assumes `total_docs > 0` and `avgdl > 0`. In practice,
         // we can observe edge cases like an empty index (0 docs) or a corpus
-        // where the single indexed field has no tokens at all (`total_tokens == 0`).
+        // where an indexed field has no tokens at all.
         // These cases are normal and should not fail BM25 preparation.
         //
         // We sanitize the totals to keep the BM25 math numerically stable, and
         // then compute weights based on the sanitized values.
         let bm25_total_docs = total_docs.max(1);
-        let bm25_total_tokens = if total_tokens == 0 {
-            bm25_total_docs
-        } else {
-            total_tokens
-        };
+        for total_tokens in total_tokens_by_field.values_mut() {
+            if *total_tokens == 0 {
+                *total_tokens = bm25_total_docs;
+            }
+        }
 
-        for df in &mut doc_freqs_by_token_idx {
+        for df in &mut doc_freqs_by_term_idx {
             if *df > bm25_total_docs {
                 *df = bm25_total_docs;
             }
         }
 
-        let avgdl = bm25_total_tokens as f32 / bm25_total_docs as f32;
-        let mut weights_by_token_idx = Vec::with_capacity(doc_freqs_by_token_idx.len());
-        for df in doc_freqs_by_token_idx.iter() {
+        let mut weights_by_token_idx = Vec::with_capacity(doc_freqs_by_term_idx.len());
+        for (term, df) in query_terms_by_token_idx.iter().zip(&doc_freqs_by_term_idx) {
+            let total_tokens = total_tokens_by_field.get(&term.field()).ok_or_else(|| {
+                anyhow!(
+                    "missing BM25 token total for physical field {:?}",
+                    term.field()
+                )
+            })?;
+            let avgdl = *total_tokens as f32 / bm25_total_docs as f32;
             weights_by_token_idx.push(Bm25Weight::for_one_term_without_explain(
                 *df,
                 bm25_total_docs,
@@ -114,8 +126,8 @@ impl PreparedBm25Stats {
 
         Ok(Self {
             total_docs: bm25_total_docs,
-            total_tokens: bm25_total_tokens,
-            doc_freqs_by_token_idx,
+            total_tokens_by_field,
+            doc_freqs_by_term_idx,
             weights_by_token_idx,
             sorted_token_idx_by_term,
         })
@@ -130,15 +142,19 @@ impl PreparedBm25Stats {
 
 impl Bm25StatisticsProvider for crate::Query {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
-        if field != self.field() {
-            return Err(TantivyError::InvalidArgument(
-                "clara_fts only supports BM25 on the query field".to_string(),
-            ));
-        }
         let prepared = self.prepared_bm25().ok_or_else(|| {
             TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
         })?;
-        Ok(prepared.total_tokens)
+        prepared
+            .total_tokens_by_field
+            .get(&field)
+            .copied()
+            .ok_or_else(|| {
+                TantivyError::InvalidArgument(format!(
+                    "BM25 token statistics are not prepared for field {:?}",
+                    field
+                ))
+            })
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {
@@ -152,17 +168,14 @@ impl Bm25StatisticsProvider for crate::Query {
         let prepared = self.prepared_bm25().ok_or_else(|| {
             TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
         })?;
-        if term.field() != self.field() {
-            return Ok(0);
-        }
-        let query_terms = self.query_terms_by_token_idx();
+        let query_terms = self.bm25_terms();
         match prepared
             .sorted_token_idx_by_term
             .binary_search_by(|&token_idx| query_terms[token_idx].cmp(term))
         {
             Ok(pos) => {
                 let token_idx = prepared.sorted_token_idx_by_term[pos];
-                Ok(prepared.doc_freqs_by_token_idx[token_idx])
+                Ok(prepared.doc_freqs_by_term_idx[token_idx])
             }
             Err(_) => Ok(0),
         }
