@@ -71,7 +71,11 @@ impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
 }
 
 impl BruteQueryEvaluator {
-    /// Creates an evaluator whose Tantivy query is compiled lazily.
+    /// Creates an evaluator and a query-aware document preparer.
+    ///
+    /// Scored evaluation is compiled lazily after BM25 statistics are
+    /// available. The unscored evaluator is compiled eagerly because Tantivy
+    /// uses its required fields to configure document preparation.
     pub fn new(query: &crate::Query) -> Result<Self> {
         let term_to_index = query
             .query_terms_by_token_idx()
@@ -80,11 +84,22 @@ impl BruteQueryEvaluator {
             .enumerate()
             .map(|(index, term)| (term, index))
             .collect();
-        let document_preparer =
-            SingleDocumentPreparer::new(query.evaluation_schema(), query.document_tokenizers())?;
+        let unscored_evaluator = query.tantivy_query().single_document_evaluator(
+            SingleDocumentEvaluationContext::without_scoring(query.evaluation_schema()),
+        )?;
+        let document_preparer = SingleDocumentPreparer::for_evaluator(
+            query.evaluation_schema(),
+            query.document_tokenizers(),
+            unscored_evaluator.as_ref(),
+        )?;
+        let evaluator = match query.info().get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeWithScore => None,
+            tipb::FtsQueryType::FtsQueryTypeNoScore => Some(unscored_evaluator),
+            query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
+        };
         Ok(Self {
             query: query.clone(),
-            evaluator: None,
+            evaluator,
             document_preparer,
             term_to_index,
             batch: DocumentBatch {
