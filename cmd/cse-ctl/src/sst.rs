@@ -12,7 +12,7 @@ use std::{
 use clap::Args;
 use futures::future::join_all;
 use kvengine::{
-    CF_NAMES, EXTRA_CF, IoContext, LOCK_CF, NUM_CFS, WRITE_CF,
+    CF_NAMES, EXTRA_CF, EncryptionState, IoContext, LOCK_CF, NUM_CFS, WRITE_CF,
     dfs::{DFSConfig, FileType},
     table::{
         Iterator, Value,
@@ -145,7 +145,7 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     let sst_type = detect_sst_type(file.as_ref());
     match sst_type {
         SstType::L0 => {
-            let l0 = L0Table::new(file, BlockCache::None, false, None)
+            let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             print_l0_table(&l0);
@@ -161,7 +161,7 @@ pub fn execute_show_sst(args: ShowSstArgs) {
             }
         }
         SstType::L1Plus => {
-            let ln = SsTable::new(file, BlockCache::None, None).unwrap();
+            let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             println!("[SST {}, level 1+]", ln.id());
             print_sstable(&ln, 2);
             if let Some(dump_cf) = dump_cf {
@@ -481,7 +481,7 @@ fn handle_table_file(path: &Path) {
     let sst_type = detect_sst_type(file.as_ref());
     match sst_type {
         SstType::L0 => {
-            let _ = L0Table::new(file, BlockCache::None, false, None)
+            let _ = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", filename, sst_type, err))
                 .unwrap();
         }
@@ -490,7 +490,7 @@ fn handle_table_file(path: &Path) {
                 .unwrap_or_else(|err| panic!("{}({:?}) is invalid {:?}", filename, sst_type, err));
         }
         SstType::L1Plus => {
-            let _ = SsTable::new(file, BlockCache::None, None)
+            let _ = SsTable::new(file, BlockCache::None, EncryptionState::Disabled)
                 .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", filename, sst_type, err));
         }
         SstType::Unknown => {

@@ -128,7 +128,7 @@ async fn load_encryption_key_from_shard_meta(
         encryption_key_manager,
         legacy_master_key,
         Some(keyspace_id),
-    );
+    )?;
 
     match encryption_key.as_ref() {
         None => {

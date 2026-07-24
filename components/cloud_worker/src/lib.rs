@@ -248,7 +248,10 @@ fn start_server_impl(
     incoming.set_nodelay(true);
 
     let security_mgr = pd.get_security_mgr();
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.security.new_master_key())
+        .unwrap_or_else(|e| panic!("failed to decrypt master key: {}", e));
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     let cluster_id = pd.get_cluster_id().unwrap();

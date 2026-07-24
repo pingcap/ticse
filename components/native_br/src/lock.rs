@@ -153,7 +153,7 @@ impl LockResolver {
         // Confirm all locks have been resolved.
         // Note: get a new SnapAccess for scan locks.
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
         let mut reader = CloudReader::new(snap, false);
         let start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
@@ -180,7 +180,7 @@ impl LockResolver {
         let mut shared_lock_lifecycle = false;
 
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
         let mut reader = CloudReader::new(snap, false); // TODO: check memory usage & enable fill_cache
         let mut start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
@@ -417,7 +417,7 @@ impl LockResolver {
         shard_id: u64,
     ) -> Result<usize /* lock_txn_files_cnt */> {
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
 
         let lock_txn_files = snap.get_lock_txn_files();
         for lock_txn_file in lock_txn_files {
@@ -661,13 +661,21 @@ impl TxnStatus {
         }
         let shard_id = shard_id.unwrap();
         if let Vacant(e) = reader_cache.entry(shard_id) {
-            let mut snap = self.en.get_snap_access(shard_id).unwrap();
+            let mut shard = self
+                .en
+                .get_shard(shard_id)
+                .ok_or(kvengine::Error::ShardNotFound)?;
+            let mut snap = shard.try_new_snap_access()?;
             if snap.has_unloaded_tables() {
                 let guard = self.apply_locks.lock(shard_id).await;
                 self.en
                     .load_unloaded_tables(snap.get_id(), snap.get_version(), false)?;
                 drop(guard);
-                snap = self.en.get_snap_access(shard_id).unwrap();
+                shard = self
+                    .en
+                    .get_shard(shard_id)
+                    .ok_or(kvengine::Error::ShardNotFound)?;
+                snap = shard.try_new_snap_access()?;
             }
             // TODO: check memory usage & enable fill_cache
             e.insert(CloudReader::new(snap, false));

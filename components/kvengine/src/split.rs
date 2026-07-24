@@ -330,12 +330,12 @@ impl Engine {
         // If the source and target shards are from different keyspaces, the
         // encryption properties will be removed in `commit_merge`.
         let inconsistent_encryption_key = if belongs_to_same_keyspace {
-            let encryption_key_mismatch = source_shard
-                .get_encryption_key()
+            let source_encryption_key = source_shard.try_get_encryption_key()?;
+            let target_encryption_key = target_shard.try_get_encryption_key()?;
+            let encryption_key_mismatch = source_encryption_key
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
-                != target_shard
-                    .get_encryption_key()
+                != target_encryption_key
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
             let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
