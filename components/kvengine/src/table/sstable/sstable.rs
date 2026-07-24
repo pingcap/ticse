@@ -725,8 +725,10 @@ impl SsTableCore {
         self.encryption_state
             .switch_if_header_mismatch(self.encryption_ver)
             .map(Some)
-            .map_err(|err| {
-                table::Error::Other(format!("failed to resolve encryption key: {}", err))
+            .map_err(|_| {
+                table::Error::EncryptionKeyUnavailable(
+                    "failed to resolve encryption key".to_owned(),
+                )
             })
     }
 

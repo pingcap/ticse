@@ -163,7 +163,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         NewerTsCheckState::Unknown
     }
 
-    #[maybe_async]
     async fn batch_get(
         &self,
         keys: &[Key],
@@ -171,7 +170,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
-        let res_vec = super::store::batch_get_with_fair_cpu_checkpoints(
+        let res_vec = super::store::batch_get_with_fair_cpu_checkpoints_async(
             self,
             keys,
             statistics,
@@ -968,6 +967,17 @@ impl super::Scanner for CloudStoreScanner {
         }))
     }
 
+    fn is_sync(&self) -> bool {
+        self.snap.is_sync()
+    }
+
+    fn scanned_mvcc_entries(&self) -> usize {
+        self.lock_iter
+            .iter_stats()
+            .keys
+            .saturating_add(self.iter.iter_stats().keys)
+    }
+
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
         NewerTsCheckState::Unknown
     }
@@ -1067,7 +1077,7 @@ mod tests {
     use txn_types::{LockType, TimeStamp};
 
     use super::*;
-    use crate::storage::txn::{TxnEntryScanner, nextgen_scanned_bytes};
+    use crate::storage::txn::{Scanner, TxnEntryScanner, nextgen_scanned_bytes};
 
     #[test]
     fn test_nextgen_scanned_bytes_uses_total_versions_size() {
@@ -1166,6 +1176,27 @@ mod tests {
         assert_eq!(stats.lock.seek_tombstone, 0);
         assert_eq!(stats.lock.next, 1);
         assert_eq!(stats.lock.next_tombstone, 4);
+
+        // Scanner checkpoints peek at the same non-draining iterator
+        // statistics used by final request statistics, including internally
+        // skipped tombstones.
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut scanner = CloudStoreScanner::new(
+            snap,
+            false,
+            false,
+            TsSet::All,
+            u64::MAX,
+            Some(Key::from_raw(&active_key)),
+            Some(Key::from_raw(&kb.i_to_outer_key(106))),
+            false,
+            false
+        )
+        .unwrap();
+        assert!(scanner.next().unwrap().is_none());
+        assert_eq!(scanner.scanned_mvcc_entries(), 6);
+        let stats = Scanner::take_statistics(&mut scanner);
+        assert_eq!(stats.lock.next + stats.write.next, 6);
     }
 
     #[test]
