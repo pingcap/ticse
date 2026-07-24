@@ -5,10 +5,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     Term,
-    query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
+    query::{BooleanQuery, EmptyQuery, Occur, Query as TantivyQuery, TermQuery},
     schema::Field,
     tokenizer::TextAnalyzer,
 };
@@ -16,6 +17,7 @@ use tantivy::{
 mod bm25;
 pub use bm25::{Bm25Stats, PreparedBm25Stats};
 mod expr;
+mod tantify_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
     FtsMatchPredicate, FtsMatchType, FtsScoreMode, parse_match_exprs,
@@ -31,6 +33,12 @@ struct QueryCore {
 
     /// For indexed searcher.
     tantivy_query: Box<dyn TantivyQuery + 'static>,
+
+    /// Parsed match-expression metadata when this query uses the new
+    /// multi-field representation. Placeholder queries must be resolved with an
+    /// index layout before they can be executed by Tantivy.
+    match_expr: Option<FtsMatchExpr>,
+    match_expr_resolved: bool,
 
     /// For BruteScoredSearcher:
     /// The tokenizer used to tokenize the query text. Currently it is also used
@@ -67,6 +75,11 @@ struct QueryCore {
 
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
+        if !info.get_match_expr().is_empty() {
+            let match_expr = parse_match_exprs(info.get_match_expr())?;
+            tantify_query::validate_scored_match_expr(&info, &match_expr)?;
+            return Self::new_match_expr_placeholder(info, match_expr);
+        }
         Self::new_with_field(info, crate::SINGLE_TEXT_FIELD)
     }
 
@@ -74,10 +87,16 @@ impl Query {
         info: tipb::FtsQueryInfo,
         layout: &crate::SingleFieldLayout,
     ) -> Result<Self> {
+        if !info.get_match_expr().is_empty() {
+            bail!("match_expr queries require index-layout resolution");
+        }
         Self::new_with_field(info, layout.field())
     }
 
     pub fn new_with_field(info: tipb::FtsQueryInfo, field: Field) -> Result<Self> {
+        if !info.get_match_expr().is_empty() {
+            bail!("match_expr queries require index-layout resolution");
+        }
         let mut tokenizer = crate::TOKENIZERS
             .get(info.get_query_tokenizer())
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
@@ -129,10 +148,103 @@ impl Query {
             info,
             field,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
+            match_expr: None,
+            match_expr_resolved: false,
             query_tokenizer: tokenizer,
             query_tokens,
             query_terms_by_token_idx,
             token_occurs,
+            prepared_bm25: OnceLock::new(),
+        })))
+    }
+
+    pub fn new_with_index_layout(
+        info: tipb::FtsQueryInfo,
+        tracked_index_fields: &[FullTextIndexFieldDef],
+        index_layout: &crate::IndexLayout,
+    ) -> Result<Self> {
+        if info.get_match_expr().is_empty() {
+            if index_layout.fields().len() != 1 {
+                bail!(
+                    "legacy FTS query without match_expr requires a single-field layout, got {} fields",
+                    index_layout.fields().len()
+                );
+            }
+            return Self::new_with_field(info, index_layout.first_field().field());
+        }
+
+        let match_expr = parse_match_exprs(info.get_match_expr())?;
+        tantify_query::validate_scored_match_expr(&info, &match_expr)?;
+        Self::new_match_expr_with_index_layout(info, match_expr, tracked_index_fields, index_layout)
+    }
+
+    pub fn resolve_with_index_layout(
+        &self,
+        tracked_index_fields: &[FullTextIndexFieldDef],
+        index_layout: &crate::IndexLayout,
+    ) -> Result<Self> {
+        if !self.uses_match_expr() || self.is_match_expr_resolved() {
+            return Ok(self.clone());
+        }
+        let match_expr = self
+            .0
+            .match_expr
+            .clone()
+            .ok_or_else(|| anyhow!("missing parsed match_expr on placeholder query"))?;
+        Self::new_match_expr_with_index_layout(
+            self.info().clone(),
+            match_expr,
+            tracked_index_fields,
+            index_layout,
+        )
+    }
+
+    fn new_match_expr_placeholder(
+        info: tipb::FtsQueryInfo,
+        match_expr: FtsMatchExpr,
+    ) -> Result<Self> {
+        let tokenizer = crate::TOKENIZERS
+            .get("STANDARD_V1")
+            .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
+        Ok(Query(Arc::new(QueryCore {
+            info,
+            field: crate::SINGLE_TEXT_FIELD,
+            tantivy_query: Box::new(EmptyQuery),
+            match_expr: Some(match_expr),
+            match_expr_resolved: false,
+            query_tokenizer: tokenizer,
+            query_tokens: HashMap::new(),
+            query_terms_by_token_idx: Vec::new(),
+            token_occurs: Vec::new(),
+            prepared_bm25: OnceLock::new(),
+        })))
+    }
+
+    fn new_match_expr_with_index_layout(
+        info: tipb::FtsQueryInfo,
+        match_expr: FtsMatchExpr,
+        tracked_index_fields: &[FullTextIndexFieldDef],
+        index_layout: &crate::IndexLayout,
+    ) -> Result<Self> {
+        let tantivy_query = tantify_query::lower_match_expr_query(
+            &info,
+            &match_expr,
+            tracked_index_fields,
+            index_layout,
+        )?;
+        let tokenizer = crate::TOKENIZERS
+            .get("STANDARD_V1")
+            .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
+        Ok(Query(Arc::new(QueryCore {
+            info,
+            field: crate::SINGLE_TEXT_FIELD,
+            tantivy_query,
+            match_expr: Some(match_expr),
+            match_expr_resolved: true,
+            query_tokenizer: tokenizer,
+            query_tokens: HashMap::new(),
+            query_terms_by_token_idx: Vec::new(),
+            token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
     }
@@ -145,6 +257,16 @@ impl Query {
     #[inline]
     pub fn info(&self) -> &tipb::FtsQueryInfo {
         &self.0.info
+    }
+
+    #[inline]
+    pub fn uses_match_expr(&self) -> bool {
+        self.0.match_expr.is_some()
+    }
+
+    #[inline]
+    pub fn is_match_expr_resolved(&self) -> bool {
+        self.0.match_expr_resolved
     }
 
     #[inline]
@@ -306,5 +428,203 @@ pub mod test_util {
         let mut info = plain_info.as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
         Query::new(info).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
+    use tantivy::schema::Field;
+
+    use super::{
+        test_util::{PlainFtsQueryInfo, ngram_index_field},
+        *,
+    };
+
+    fn field_ref(col_id: i64, index_field: &str) -> serde_json::Value {
+        serde_json::json!({
+            "col_id": col_id,
+            "index_field": index_field,
+        })
+    }
+
+    fn match_expr_metadata(
+        score_mode: &str,
+        query_text: &str,
+        fields: Vec<serde_json::Value>,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version": FTS_MATCH_EXPR_METADATA_VERSION,
+            "score_mode": score_mode,
+            "query_text": query_text,
+            "fields": fields,
+        }))
+        .unwrap()
+    }
+
+    fn match_leaf(
+        sig: tipb::ScalarFuncSig,
+        score_mode: &str,
+        query_text: &str,
+        fields: Vec<serde_json::Value>,
+    ) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        expr.set_val(match_expr_metadata(score_mode, query_text, fields));
+        expr
+    }
+
+    fn path_index_field(col_id: i64, delimiter: &str, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let option = field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1);
+        option.set_enable_bm25(enable_bm25);
+        option
+            .mut_path_hierarchy()
+            .set_delimiter(delimiter.to_string());
+        field
+    }
+
+    fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        option.set_enable_bm25(enable_bm25);
+        field.set_index_field_option(option);
+        field
+    }
+
+    fn standard_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        option.set_enable_bm25(enable_bm25);
+        field.set_index_field_option(option);
+        field
+    }
+
+    fn doc_ids(results: &[crate::ScoredResult]) -> Vec<u32> {
+        results.iter().map(|result| result.doc_id).collect()
+    }
+
+    #[test]
+    fn test_match_expr_query_requires_resolution_before_search() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([(Field::from_field_id(0), "rust")])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "rust",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+        let query = Query::new(info)?;
+        let err = match reader.search_new(&query) {
+            Ok(_) => panic!("expected unresolved match_expr query to fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("must be resolved with an index layout"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
+        let index_fields = vec![
+            exact_index_field(202, false),
+            path_index_field(202, "/", false),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "/src/pkg/main.go"),
+            (Field::from_field_id(1), "/src/pkg/main.go"),
+        ])?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "/tmp/file.txt"),
+            (Field::from_field_id(1), "/tmp/file.txt"),
+        ])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "/src/",
+            vec![field_ref(202, "PATH_HIERARCHY_V1")],
+        ));
+        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+
+        let mut results = Vec::new();
+        reader.search(&query, &mut results)?;
+        assert_eq!(doc_ids(&results), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_ngram_terms_use_and() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![ngram_index_field(202, 3, 3, "WORD", false, true)];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([(Field::from_field_id(0), "database systems")])?;
+        writer.add_document_fields([(Field::from_field_id(0), "database storage")])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "database systems",
+            vec![field_ref(202, "NGRAM_V1")],
+        ));
+        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+
+        let mut results = Vec::new();
+        reader.search(&query, &mut results)?;
+        assert_eq!(doc_ids(&results), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_filter_leaf_uses_constant_zero_score() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([(Field::from_field_id(0), "rust search")])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "filter",
+            "rust",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+
+        let mut results = Vec::new();
+        reader.search(&query, &mut results)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_id, 0);
+        assert_eq!(results[0].score, 0.0);
+        Ok(())
     }
 }

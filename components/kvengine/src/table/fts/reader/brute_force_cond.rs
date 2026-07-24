@@ -146,6 +146,13 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             return Ok(0);
         }
 
+        // TODO: handle this in following PR.
+        if self.query.uses_match_expr() {
+            return Err(Error::Other(
+                "match_expr brute-force fallback is not implemented yet".to_string(),
+            ));
+        }
+
         // Fast path: when global BM25 stats are prepared (from indexed sources),
         // score unindexed rows using the same weights so their scores are on the
         // same scale as indexed hits.
