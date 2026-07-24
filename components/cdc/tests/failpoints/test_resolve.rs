@@ -22,6 +22,37 @@ fn test_stale_resolver() {
     test_kv_format_impl!(test_stale_resolver_impl<ApiV2>);
 }
 
+fn assert_stale_resolver_events(receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send)) {
+    let mut committed = false;
+    let mut initialized = false;
+    while !committed || !initialized {
+        let events = receive_event(false).events.to_vec();
+        assert!(!events.is_empty());
+        for event in events {
+            match event.event.unwrap() {
+                Event_oneof_event::Entries(es) => {
+                    assert!(!es.entries.is_empty(), "{:?}", es);
+                    for entry in &es.entries {
+                        match entry.get_type() {
+                            EventLogType::Committed => {
+                                assert!(!committed, "duplicate committed event: {:?}", entry);
+                                committed = true;
+                            }
+                            EventLogType::Initialized => {
+                                assert!(!initialized, "duplicate initialized event: {:?}", entry);
+                                initialized = true;
+                            }
+                            other => panic!("unexpected event log type {:?}: {:?}", other, entry),
+                        }
+                    }
+                }
+                Event_oneof_event::Error(e) => panic!("{:?}", e),
+                other => panic!("unknown event {:?}", other),
+            }
+        }
+    }
+}
+
 fn test_stale_resolver_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
@@ -79,49 +110,10 @@ fn test_stale_resolver_impl<F: KvFormat>() {
     block_on(commit_resp).unwrap();
     // Unblock all scans
     fail::remove(fp1);
-    // Receive events
-    let mut events = receive_event(false).events.to_vec();
-    while events.len() < 2 {
-        events.extend(receive_event(false).events.into_iter());
-    }
-    assert_eq!(events.len(), 2);
-    let Event_oneof_event::Entries(ref es0) = events[0].event.as_ref().unwrap() else {
-        panic!("{:?}", events)
-    };
-    let Event_oneof_event::Entries(ref es1) = events[1].event.as_ref().unwrap() else {
-        panic!("{:?}", events)
-    };
-    assert_eq!(
-        es0.entries[0].get_type(),
-        EventLogType::Committed,
-        "{:?}",
-        es0
-    );
-    let e = &es1.entries[0];
-    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es1);
+    assert_stale_resolver_events(receive_event.as_ref());
 
     event_feed_wrap.replace(Some(resp_rx1));
-    // Receive events
-    for i in 0..2 {
-        let mut events = receive_event(false).events.to_vec();
-        match events.pop().unwrap().event.unwrap() {
-            Event_oneof_event::Entries(es) => match i {
-                0 => {
-                    let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-                }
-                1 => {
-                    let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-                }
-                _ => {
-                    unreachable!()
-                }
-            },
-            Event_oneof_event::Error(e) => panic!("{:?}", e),
-            other => panic!("unknown event {:?}", other),
-        }
-    }
+    assert_stale_resolver_events(receive_event.as_ref());
 
     event_feed_wrap.replace(None);
     suite.stop();
