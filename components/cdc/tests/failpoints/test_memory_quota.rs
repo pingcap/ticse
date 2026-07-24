@@ -31,6 +31,35 @@ fn prewrite_commit(suite: &mut TestSuite, region_id: u64, k: Vec<u8>, v: Vec<u8>
     suite.must_kv_commit(region_id, vec![k.clone()], start_ts, commit_ts);
 }
 
+fn assert_optional_initialized_then_congested(
+    receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send),
+) {
+    let mut initialized = false;
+    let mut congested = false;
+    while !congested {
+        let events = receive_event(false).events.to_vec();
+        assert!(!events.is_empty());
+        for event in events {
+            match event.event.unwrap() {
+                Event_oneof_event::Error(e) => {
+                    assert!(!congested, "{:?}", e);
+                    // Unknown errors are translated into region_not_found.
+                    assert!(e.has_congested(), "{:?}", e);
+                    congested = true;
+                }
+                Event_oneof_event::Entries(es) => {
+                    assert!(!congested, "event after congested error: {:?}", es);
+                    assert!(!initialized, "{:?}", es);
+                    assert_eq!(es.entries.len(), 1, "{:?}", es);
+                    assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
+                    initialized = true;
+                }
+                other => panic!("unknown event {:?}", other),
+            }
+        }
+    }
+}
+
 #[test]
 fn test_resolver_track_lock_memory_quota_exceeded() {
     let memory_quota = 1024usize;
@@ -126,16 +155,9 @@ fn test_pending_on_region_ready_memory_quota_exceeded() {
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
-    // MemoryQuotaExceeded error is triggered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(e) => {
-            // Unknown errors are translated into region_not_found.
-            assert!(e.has_congested(), "{:?}", e);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    // MemoryQuotaExceeded error is triggered. The incremental scan may finish
+    // before the endpoint handles the error.
+    assert_optional_initialized_then_congested(receive_event.as_ref());
 
     // The delegate must be removed.
     let scheduler = suite.endpoints.values().next().unwrap().clone();
@@ -249,30 +271,7 @@ fn test_scan_lock_memory_quota_exceeded() {
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut initialized = false;
-    let mut congested = false;
-    while !congested {
-        let events = receive_event(false).events.to_vec();
-        assert!(!events.is_empty());
-        for event in events {
-            match event.event.unwrap() {
-                Event_oneof_event::Error(e) => {
-                    assert!(!congested, "{:?}", e);
-                    // Unknown errors are translated into region_not_found.
-                    assert!(e.has_congested(), "{:?}", e);
-                    congested = true;
-                }
-                Event_oneof_event::Entries(es) => {
-                    assert!(!congested, "event after congested error: {:?}", es);
-                    assert!(!initialized, "{:?}", es);
-                    assert_eq!(es.entries.len(), 1, "{:?}", es);
-                    assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
-                    initialized = true;
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        }
-    }
+    assert_optional_initialized_then_congested(receive_event.as_ref());
     let scheduler = suite.endpoints.values().next().unwrap().clone();
     let (tx, rx) = mpsc::channel();
     scheduler
