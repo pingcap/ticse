@@ -243,19 +243,29 @@ fn test_scan_lock_memory_quota_exceeded() {
     suite.must_kv_prewrite(region_id, vec![mutation], k, start_ts);
     // prewrite_commit(&mut suite, region_id, k, v);
 
-    // No region can be initialized.
+    // The subscription must end with a congested error.
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(e) => {
-            // Unknown errors are translated into region_not_found.
-            assert!(e.has_congested(), "{:?}", e);
+    let mut initialized = false;
+    loop {
+        let mut events = receive_event(false).events.to_vec();
+        assert_eq!(events.len(), 1, "{:?}", events);
+        match events.pop().unwrap().event.unwrap() {
+            Event_oneof_event::Error(e) => {
+                // Unknown errors are translated into region_not_found.
+                assert!(e.has_congested(), "{:?}", e);
+                break;
+            }
+            Event_oneof_event::Entries(es) => {
+                assert!(!initialized, "{:?}", es);
+                assert_eq!(es.entries.len(), 1, "{:?}", es);
+                assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
+                initialized = true;
+            }
+            other => panic!("unknown event {:?}", other),
         }
-        other => panic!("unknown event {:?}", other),
     }
     let scheduler = suite.endpoints.values().next().unwrap().clone();
     let (tx, rx) = mpsc::channel();
