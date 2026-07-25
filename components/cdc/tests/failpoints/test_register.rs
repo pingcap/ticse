@@ -1,11 +1,14 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2025 PingCAP, Inc.
 
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use api_version::{KvFormat, test_kv_format_impl};
 use futures::{executor::block_on, sink::SinkExt};
-use grpcio::WriteFlags;
+use grpcio::{ClientDuplexSender, WriteFlags};
 use kvproto::{cdcpb::*, kvrpcpb::*, metapb::RegionEpoch};
 use pd_client::PdClient;
 use raft::StateRole;
@@ -13,6 +16,50 @@ use raftstore::coprocessor::{ObserverContext, RoleChange, RoleObserver};
 use test_raftstore::sleep_ms;
 
 use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
+
+const EPOCH_NOT_MATCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn receive_epoch_not_match_with_retry(
+    req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
+    receive_event: &dyn Fn(bool) -> ChangeDataEvent,
+    req: &ChangeDataRequest,
+) {
+    let timer = Instant::now();
+    loop {
+        let events = receive_event(false).events.to_vec();
+        assert!(!events.is_empty());
+        let mut retry = false;
+        for event in events {
+            match event.event.unwrap() {
+                Event_oneof_event::Error(err) if err.has_epoch_not_match() => return,
+                Event_oneof_event::Error(err)
+                    if err.has_region_not_found() || err.has_not_leader() =>
+                {
+                    assert!(
+                        timer.elapsed() <= EPOCH_NOT_MATCH_TIMEOUT,
+                        "timed out waiting for epoch not match after split, last error = {:?}",
+                        err
+                    );
+                    retry = true;
+                }
+                Event_oneof_event::Entries(es) => {
+                    assert_eq!(es.entries.len(), 1, "{:?}", es);
+                    assert_eq!(
+                        es.entries[0].get_type(),
+                        EventLogType::Initialized,
+                        "{:?}",
+                        es
+                    );
+                }
+                other => panic!("unknown event {:?}", other),
+            }
+        }
+        if retry {
+            sleep_ms(20);
+            block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        }
+    }
+}
 
 #[test]
 fn test_failed_pending_batch() {
@@ -144,26 +191,14 @@ fn test_connections_register_impl<F: KvFormat>() {
         .get_region_cdc_client(region.get_id())
         .event_feed()
         .unwrap();
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     event_feed_wrap.replace(Some(resp_rx));
     // Split region.
     suite.cluster.must_split(&region, b"xk0");
     fail::remove(fp);
-    // Receive events from conn 2. The split happens before the pause failpoint
-    // is removed, so the pending subscription must receive an invalidation error.
-    let mut events = receive_event(false).events.to_vec();
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Error(err) => {
-            assert!(
-                err.has_epoch_not_match()
-                    || err.has_region_not_found()
-                    || (err.has_not_leader() && !err.get_not_leader().has_leader()),
-                "{:?}",
-                err
-            );
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    // The split happens before the pause failpoint is removed, so the pending
+    // subscription must eventually receive the authoritative epoch mismatch.
+    receive_epoch_not_match_with_retry(&mut req_tx, receive_event.as_ref(), &req);
 
     event_feed_wrap.replace(None);
     suite.stop();
