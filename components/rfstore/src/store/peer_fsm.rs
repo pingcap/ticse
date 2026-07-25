@@ -176,7 +176,8 @@ fn is_cold_data_candidate(
     now_physical_ms: u64,
 ) -> bool {
     if max_ts == 0 && estimated_size == 0 {
-        return true;
+        let is_bootstrap_region = range.outer_start.is_empty() && range.outer_end.is_empty();
+        return !is_bootstrap_region;
     }
     // Shard outer keys are raw, while Region boundaries are memcomparable encoded.
     if !is_whole_keyspace_range(&range.outer_start, &range.outer_end) {

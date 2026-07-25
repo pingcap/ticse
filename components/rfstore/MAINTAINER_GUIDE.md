@@ -229,7 +229,8 @@ Idle and cold peer criteria.
   `TempRegular` retains scheduling while safety or progress work drains, and
   `Cold` skips regular Raft ticks. Eligibility requires an initialized,
   persisted whole-keyspace or empty shard with old `max_ts` and no outstanding
-  progress.
+  progress. The unsplit bootstrap full-range shard stays active until it is
+  split so initial replica placement can finish promptly.
 - `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
   Raft ticks only while active replication or other progress requires them.
 - Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
