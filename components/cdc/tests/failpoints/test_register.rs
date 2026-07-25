@@ -29,9 +29,13 @@ fn receive_epoch_not_match_with_retry(
         let events = receive_event(false).events.to_vec();
         assert!(!events.is_empty());
         let mut retry = false;
+        let mut epoch_not_match = false;
         for event in events {
             match event.event.unwrap() {
-                Event_oneof_event::Error(err) if err.has_epoch_not_match() => return,
+                Event_oneof_event::Error(err) if err.has_epoch_not_match() => {
+                    assert!(!epoch_not_match, "duplicate epoch not match: {:?}", err);
+                    epoch_not_match = true;
+                }
                 Event_oneof_event::Error(err)
                     if err.has_region_not_found() || err.has_not_leader() =>
                 {
@@ -53,6 +57,9 @@ fn receive_epoch_not_match_with_retry(
                 }
                 other => panic!("unknown event {:?}", other),
             }
+        }
+        if epoch_not_match {
+            return;
         }
         if retry {
             sleep_ms(20);
