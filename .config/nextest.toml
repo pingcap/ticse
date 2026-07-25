@@ -10,6 +10,7 @@ failure-output = "final"
 
 [profile.ci.junit]
 path = "junit.xml"
+flaky-fail-status = "failure"
 
 [[profile.ci.overrides]]
 filter = 'package(tests) and binary(cloud_engine) and test(/^cdc::unsafe_recover_clear::/)'
