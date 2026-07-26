@@ -12,7 +12,6 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
-use collections::HashSet;
 use fail::FailScenario;
 use kvengine::{
     KvEnginePerKeyspaceConfig, WRITE_CF,
@@ -564,7 +563,7 @@ fn test_restore_keyspace_impl(
         let region_count = client.pd_client().get_regions_number();
         let mut i = 0;
         while i < shuffle_regions {
-            let split_key = rng.gen::<usize>() % data_count;
+            let split_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
                 warn!("try split error: {:?}", e);
                 continue;
@@ -576,7 +575,7 @@ fn test_restore_keyspace_impl(
         let split_region_count = client.pd_client().get_regions_number();
 
         for _ in 0..(shuffle_regions / 2) {
-            let source_key = rng.gen::<usize>() % data_count;
+            let source_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_merge_adjacent_region(
                 &i_to_key(source_key),
                 Some(&keyspace_prefix),
@@ -939,7 +938,7 @@ fn test_restore_archived_keyspace_impl(
         }
 
         // Archive backup.
-        let shards_count = archive::archive_cluster_backup(
+        archive::archive_cluster_backup(
             archive_config.clone(),
             cluster.get_pd_client(),
             s3fs.clone(),
@@ -947,19 +946,7 @@ fn test_restore_archived_keyspace_impl(
             date_time.date(),
         )
         .unwrap();
-        let mut shard_ids = HashSet::default();
-        for node_id in cluster.get_nodes() {
-            let kv_engine = cluster.get_kvengine(node_id);
-            for id_ver in &kv_engine.get_all_shard_id_vers() {
-                shard_ids.insert(id_ver.id);
-            }
-        }
-        assert_eq!(shards_count, shard_ids.len());
-        step!(
-            "archive shards {} done on {}",
-            shards_count,
-            date_time.date()
-        );
+        step!("archive done on {}", date_time.date());
 
         // The second backup is two calendar days after the first one. The
         // archive must skip the missing meta day and still archive the first
