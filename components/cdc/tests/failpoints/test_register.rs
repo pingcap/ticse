@@ -19,6 +19,73 @@ use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initial
 
 const EPOCH_NOT_MATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Debug, PartialEq)]
+enum EpochNotMatchBatchResult {
+    Continue,
+    Retry,
+    Done,
+}
+
+fn validate_epoch_not_match_batch(
+    events: Vec<Event>,
+    initialized: &mut bool,
+) -> EpochNotMatchBatchResult {
+    assert!(!events.is_empty());
+    let mut result = EpochNotMatchBatchResult::Continue;
+    let mut terminal_error = false;
+    for event in events {
+        assert!(!terminal_error, "event after terminal error: {:?}", event);
+        match event.event.unwrap() {
+            Event_oneof_event::Error(err) if err.has_epoch_not_match() => {
+                terminal_error = true;
+                result = EpochNotMatchBatchResult::Done;
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
+                terminal_error = true;
+                result = EpochNotMatchBatchResult::Retry;
+            }
+            Event_oneof_event::Entries(es) => {
+                assert_eq!(es.entries.len(), 1, "{:?}", es);
+                assert_eq!(
+                    es.entries[0].get_type(),
+                    EventLogType::Initialized,
+                    "{:?}",
+                    es
+                );
+                assert!(!*initialized, "duplicate initialized event: {:?}", es);
+                *initialized = true;
+            }
+            other => panic!("unknown event {:?}", other),
+        }
+    }
+    result
+}
+
+fn wait_for_epoch_not_match(
+    receive_event: &mut dyn FnMut() -> ChangeDataEvent,
+    retry: &mut dyn FnMut(),
+    timeout: Duration,
+) {
+    let timer = Instant::now();
+    let mut initialized = false;
+    loop {
+        assert!(
+            timer.elapsed() <= timeout,
+            "timed out waiting for epoch not match"
+        );
+        let events = receive_event().events.to_vec();
+        assert!(
+            timer.elapsed() <= timeout,
+            "timed out waiting for epoch not match"
+        );
+        match validate_epoch_not_match_batch(events, &mut initialized) {
+            EpochNotMatchBatchResult::Continue => {}
+            EpochNotMatchBatchResult::Retry => retry(),
+            EpochNotMatchBatchResult::Done => return,
+        }
+    }
+}
+
 // Assert epoch not match error is received, with retry on region not found or
 // not leader error, and accept optional initialized event.
 fn assert_epoch_not_match_with_retry(
@@ -26,48 +93,14 @@ fn assert_epoch_not_match_with_retry(
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
     req: &ChangeDataRequest,
 ) {
-    let timer = Instant::now();
-    loop {
-        let events = receive_event(false).events.to_vec();
-        assert!(!events.is_empty());
-        let mut retry = false;
-        let mut epoch_not_match = false;
-        for event in events {
-            match event.event.unwrap() {
-                Event_oneof_event::Error(err) if err.has_epoch_not_match() => {
-                    assert!(!epoch_not_match, "duplicate epoch not match: {:?}", err);
-                    epoch_not_match = true;
-                }
-                Event_oneof_event::Error(err)
-                    if err.has_region_not_found() || err.has_not_leader() =>
-                {
-                    assert!(
-                        timer.elapsed() <= EPOCH_NOT_MATCH_TIMEOUT,
-                        "timed out waiting for epoch not match, last error = {:?}",
-                        err
-                    );
-                    retry = true;
-                }
-                Event_oneof_event::Entries(es) => {
-                    assert_eq!(es.entries.len(), 1, "{:?}", es);
-                    assert_eq!(
-                        es.entries[0].get_type(),
-                        EventLogType::Initialized,
-                        "{:?}",
-                        es
-                    );
-                }
-                other => panic!("unknown event {:?}", other),
-            }
-        }
-        if epoch_not_match {
-            return;
-        }
-        if retry {
+    wait_for_epoch_not_match(
+        &mut || receive_event(false),
+        &mut || {
             sleep_ms(20);
             block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-        }
-    }
+        },
+        EPOCH_NOT_MATCH_TIMEOUT,
+    );
 }
 
 #[test]
@@ -360,4 +393,128 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
 
     event_feed_wrap.replace(None);
     suite.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    use kvproto::errorpb;
+
+    use super::*;
+
+    fn initialized_event() -> Event {
+        let mut row = EventRow::default();
+        row.set_type(EventLogType::Initialized);
+        Event {
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![row].into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn epoch_not_match_event() -> Event {
+        let mut err = Error::default();
+        err.set_epoch_not_match(errorpb::EpochNotMatch::default());
+        Event {
+            event: Some(Event_oneof_event::Error(err)),
+            ..Default::default()
+        }
+    }
+
+    fn not_leader_event() -> Event {
+        let mut err = Error::default();
+        err.set_not_leader(errorpb::NotLeader::default());
+        Event {
+            event: Some(Event_oneof_event::Error(err)),
+            ..Default::default()
+        }
+    }
+
+    fn change_data_event(events: Vec<Event>) -> ChangeDataEvent {
+        ChangeDataEvent {
+            events: events.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_epoch_not_match_validation() {
+        let cases = [
+            (
+                "initialized before epoch not match",
+                vec![initialized_event(), epoch_not_match_event()],
+                Some(EpochNotMatchBatchResult::Done),
+            ),
+            (
+                "initialized after epoch not match",
+                vec![epoch_not_match_event(), initialized_event()],
+                None,
+            ),
+            (
+                "retryable error after epoch not match",
+                vec![epoch_not_match_event(), not_leader_event()],
+                None,
+            ),
+            (
+                "initialized after retryable error",
+                vec![not_leader_event(), initialized_event()],
+                None,
+            ),
+            (
+                "epoch not match after retryable error",
+                vec![not_leader_event(), epoch_not_match_event()],
+                None,
+            ),
+            (
+                "duplicate initialized",
+                vec![initialized_event(), initialized_event()],
+                None,
+            ),
+            (
+                "duplicate epoch not match",
+                vec![epoch_not_match_event(), epoch_not_match_event()],
+                None,
+            ),
+        ];
+        for (name, events, expected) in cases {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                validate_epoch_not_match_batch(events, &mut false)
+            }));
+            match (result, expected) {
+                (Ok(actual), Some(expected)) => assert_eq!(actual, expected, "case {name}"),
+                (Err(_), None) => {}
+                (Ok(actual), None) => {
+                    panic!("case {name}: expected panic, got {actual:?}")
+                }
+                (Err(_), Some(_)) => panic!("case {name}: unexpected panic"),
+            }
+        }
+
+        let mut responses = VecDeque::from([
+            change_data_event(vec![initialized_event()]),
+            change_data_event(vec![initialized_event()]),
+        ]);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            wait_for_epoch_not_match(
+                &mut || {
+                    let response = responses.pop_front().unwrap();
+                    if responses.is_empty() {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    response
+                },
+                &mut || {},
+                Duration::from_millis(5),
+            )
+        }));
+        if result.is_ok() {
+            panic!("case global timeout: expected panic");
+        }
+    }
 }
