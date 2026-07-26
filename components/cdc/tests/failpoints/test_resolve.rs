@@ -22,7 +22,9 @@ fn test_stale_resolver() {
     test_kv_format_impl!(test_stale_resolver_impl<ApiV2>);
 }
 
-fn assert_stale_resolver_events(receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send)) {
+// Assert that both initialized and committed events are received.
+// The order of the events is not guaranteed.
+fn assert_initialized_and_committed(receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send)) {
     let mut committed = false;
     let mut initialized = false;
     while !committed || !initialized {
@@ -110,10 +112,10 @@ fn test_stale_resolver_impl<F: KvFormat>() {
     block_on(commit_resp).unwrap();
     // Unblock all scans
     fail::remove(fp1);
-    assert_stale_resolver_events(receive_event.as_ref());
+    assert_initialized_and_committed(receive_event.as_ref());
 
     event_feed_wrap.replace(Some(resp_rx1));
-    assert_stale_resolver_events(receive_event.as_ref());
+    assert_initialized_and_committed(receive_event.as_ref());
 
     event_feed_wrap.replace(None);
     suite.stop();

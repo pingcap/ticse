@@ -31,6 +31,8 @@ fn prewrite_commit(suite: &mut TestSuite, region_id: u64, k: Vec<u8>, v: Vec<u8>
     suite.must_kv_commit(region_id, vec![k.clone()], start_ts, commit_ts);
 }
 
+// Expect "Error(Congested)" or "Entries(Initialized) -> Error(Congested)"
+// events.
 fn assert_optional_initialized_then_congested(
     receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send),
 ) {
@@ -42,19 +44,18 @@ fn assert_optional_initialized_then_congested(
         for event in events {
             match event.event.unwrap() {
                 Event_oneof_event::Error(e) => {
-                    assert!(!congested, "{:?}", e);
-                    // Unknown errors are translated into region_not_found.
                     assert!(e.has_congested(), "{:?}", e);
+                    assert!(!congested, "{:?}", e);
                     congested = true;
                 }
                 Event_oneof_event::Entries(es) => {
-                    assert!(!congested, "event after congested error: {:?}", es);
-                    assert!(!initialized, "{:?}", es);
                     assert_eq!(es.entries.len(), 1, "{:?}", es);
                     assert_eq!(es.entries[0].get_type(), EventLogType::Initialized);
+                    assert!(!congested, "event after congested error: {:?}", es);
+                    assert!(!initialized, "{:?}", es);
                     initialized = true;
                 }
-                other => panic!("unknown event {:?}", other),
+                other => panic!("unexpected event {:?}", other),
             }
         }
     }
@@ -265,8 +266,8 @@ fn test_scan_lock_memory_quota_exceeded() {
     suite.must_kv_prewrite(region_id, vec![mutation], k, start_ts);
     // prewrite_commit(&mut suite, region_id, k, v);
 
-    // The expected received events are:
-    // Error(Congested) or Entries(Initialized) -> Error(Congested)
+    // MemoryQuotaExceeded error is triggered. The incremental scan may finish
+    // before the endpoint handles the error.
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));

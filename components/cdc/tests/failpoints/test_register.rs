@@ -19,7 +19,9 @@ use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initial
 
 const EPOCH_NOT_MATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn receive_epoch_not_match_with_retry(
+// Assert epoch not match error is received, with retry on region not found or
+// not leader error, and accept optional initialized event.
+fn assert_epoch_not_match_with_retry(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
     req: &ChangeDataRequest,
@@ -41,7 +43,7 @@ fn receive_epoch_not_match_with_retry(
                 {
                     assert!(
                         timer.elapsed() <= EPOCH_NOT_MATCH_TIMEOUT,
-                        "timed out waiting for epoch not match after split, last error = {:?}",
+                        "timed out waiting for epoch not match, last error = {:?}",
                         err
                     );
                     retry = true;
@@ -205,7 +207,7 @@ fn test_connections_register_impl<F: KvFormat>() {
     fail::remove(fp);
     // The split happens before the pause failpoint is removed, so the pending
     // subscription must eventually receive the authoritative epoch mismatch.
-    receive_epoch_not_match_with_retry(&mut req_tx, receive_event.as_ref(), &req);
+    assert_epoch_not_match_with_retry(&mut req_tx, receive_event.as_ref(), &req);
 
     event_feed_wrap.replace(None);
     suite.stop();
