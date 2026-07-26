@@ -375,24 +375,34 @@ impl<E: Engine> Tracker<E> {
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
-        let region_id = self.req_ctx.context.get_region_id();
-        let start_key = Key::from_raw(&self.req_ctx.lower_bound);
-        let end_key = Key::from_raw(&self.req_ctx.upper_bound);
-        let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
+        // Only collect read query and flow statistics for user-facing
+        // select/index requests. Transient scans such as analyze and checksum
+        // must not feed PD flow accounting or load-based split sampling.
+        // Ported from tikv#15406.
+        if self.req_tag == ReqTag::select
+            || self.req_tag == ReqTag::index
+            || self.req_tag == ReqTag::db9_select
+            || self.req_tag == ReqTag::db9_index
+        {
+            let region_id = self.req_ctx.context.get_region_id();
+            let start_key = Key::from_raw(&self.req_ctx.lower_bound);
+            let end_key = Key::from_raw(&self.req_ctx.upper_bound);
+            let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
 
-        tls_collect_query(
-            region_id,
-            start_key.as_encoded(),
-            end_key.as_encoded(),
-            reverse_scan,
-        );
-        tls_collect_read_flow(
-            self.req_ctx.context.get_region_id(),
-            Some(start_key.as_encoded()),
-            Some(end_key.as_encoded()),
-            &total_storage_stats,
-            self.buckets.as_ref(),
-        );
+            tls_collect_query(
+                region_id,
+                start_key.as_encoded(),
+                end_key.as_encoded(),
+                reverse_scan,
+            );
+            tls_collect_read_flow(
+                region_id,
+                Some(start_key.as_encoded()),
+                Some(end_key.as_encoded()),
+                &total_storage_stats,
+                self.buckets.as_ref(),
+            );
+        }
         self.current_stage = TrackerState::Tracked;
     }
 }
@@ -472,7 +482,7 @@ mod tests {
             inner.into()
         };
         let mut track: Tracker<RocksEngine> =
-            Tracker::new(req_ctx, ReqTag::test, Duration::default());
+            Tracker::new(req_ctx, ReqTag::select, Duration::default());
         let mut bucket = BucketMeta::default();
         bucket.region_id = 1;
         bucket.version = 1;
@@ -519,6 +529,48 @@ mod tests {
             assert_eq!(region_info.query_stats.get_read_query_num(), 1);
             assert!(region_info.key_ranges.is_empty());
             assert_eq!(region_info.key_ranges.capacity(), 0);
+        });
+    }
+
+    // Transient reads such as analyze and checksum must not feed PD flow
+    // accounting or load-based split sampling.
+    #[test]
+    fn test_track_skips_read_stats_for_transient_reqs() {
+        for req_tag in [
+            ReqTag::analyze_table,
+            ReqTag::analyze_index,
+            ReqTag::analyze_full_sampling,
+            ReqTag::checksum_table,
+            ReqTag::checksum_index,
+        ] {
+            let mut context = kvrpcpb::Context::default();
+            context.set_region_id(1);
+
+            let req_ctx: ReqContext = ReqContextInner::new(
+                context,
+                vec![],
+                Duration::from_secs(0),
+                None,
+                None,
+                TimeStamp::max(),
+                None,
+                None,
+            )
+            .into();
+            let mut track: Tracker<RocksEngine> =
+                Tracker::new(req_ctx, req_tag, Duration::default());
+
+            let mut stat = Statistics::default();
+            stat.write.flow_stats.read_keys = 10;
+            track.total_storage_stats = stat;
+
+            track.track();
+            drop(track);
+        }
+        TLS_COP_METRICS.with(|m| {
+            let metrics = m.borrow();
+            assert!(metrics.local_read_stats().region_infos.is_empty());
+            assert!(metrics.local_read_stats().region_buckets.is_empty());
         });
     }
 }
