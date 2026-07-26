@@ -1170,7 +1170,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         );
                         let mut stats = Statistics::default();
                         let res = snap_store
-                            .batch_get_async(
+                            .batch_get(
                                 &keys,
                                 &mut statistics,
                                 Some(batch_get_checkpoint_keys),
@@ -1330,7 +1330,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let query_end = end_key
                     .as_ref()
@@ -1438,23 +1438,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let (mut scanner, res) = if snap_store.is_sync() {
-                        let mut scanner = snap_store.scanner(
+                    let is_sync = snap_store.is_sync();
+                    let mut scanner = if is_sync {
+                        snap_store.scanner(
                             reverse_scan,
                             key_only,
                             false,
                             start_key,
                             end_key,
-                        )?;
-                        let res = scanner.scan(limit, sample_step);
-                        (scanner, res)
+                        )?
                     } else {
-                        let mut scanner = snap_store
+                        snap_store
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
-                            .await?;
-                        let res = scanner.scan_async(limit, sample_step).await;
-                        (scanner, res)
+                            .await?
                     };
+                    let res = scanner.scan(limit, sample_step).await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1522,6 +1520,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             thread_rng().next_u64(),
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
         );
 
         async move {
@@ -3678,18 +3678,18 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct BatchGetFairCpuTestState {
+    struct FairCpuCheckpointTestState {
         pending: AtomicBool,
         yielded: AtomicBool,
         pending_prechecks: AtomicUsize,
         admissions: AtomicUsize,
     }
 
-    struct BatchGetFairCpuTestPermit {
-        state: Arc<BatchGetFairCpuTestState>,
+    struct FairCpuCheckpointTestPermit {
+        state: Arc<FairCpuCheckpointTestState>,
     }
 
-    impl FairCpuPermit for BatchGetFairCpuTestPermit {
+    impl FairCpuPermit for FairCpuCheckpointTestPermit {
         fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
             if cpu_delta_us == 0 || self.state.yielded.swap(true, Ordering::SeqCst) {
                 return FairCpuBudgetAction::Continue;
@@ -3699,11 +3699,11 @@ mod tests {
         }
     }
 
-    struct BatchGetFairCpuTestController {
-        state: Arc<BatchGetFairCpuTestState>,
+    struct FairCpuCheckpointTestController {
+        state: Arc<FairCpuCheckpointTestState>,
     }
 
-    impl FairQueueAdmissionController for BatchGetFairCpuTestController {
+    impl FairQueueAdmissionController for FairCpuCheckpointTestController {
         fn precheck(&self) -> FairQueueAdmissionResult {
             if self.state.pending.load(Ordering::SeqCst) {
                 self.state.pending_prechecks.fetch_add(1, Ordering::SeqCst);
@@ -3721,25 +3721,25 @@ mod tests {
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
             self.state.admissions.fetch_add(1, Ordering::SeqCst);
-            FairAdmitOutcome::Admitted(Box::new(BatchGetFairCpuTestPermit {
+            FairAdmitOutcome::Admitted(Box::new(FairCpuCheckpointTestPermit {
                 state: self.state.clone(),
             }))
         }
     }
 
-    fn wait_for_batch_get_fair_cpu_state(condition: impl Fn() -> bool) {
+    fn wait_for_fair_cpu_checkpoint_state(condition: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !condition() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for batch-get fair CPU state"
+                "timed out waiting for fair CPU checkpoint state"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     #[test]
-    fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
+    fn test_batch_get_without_fair_cpu_dispatch_preserves_results() {
         const CHECKPOINT_KEYS: usize = 2;
 
         let snap_store = FixtureStore::new(
@@ -3757,6 +3757,8 @@ mod tests {
                 _ => Key::from_raw(b"a"),
             })
             .collect();
+        // Without an active fair-CPU dispatch, the configured checkpoint
+        // interval is intentionally inert.
         for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
             let mut statistics = Vec::new();
             let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
@@ -3787,8 +3789,8 @@ mod tests {
         const CHECKPOINT_KEYS: usize = 2;
         const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
 
-        let state = Arc::new(BatchGetFairCpuTestState::default());
-        let controller = Arc::new(BatchGetFairCpuTestController {
+        let state = Arc::new(FairCpuCheckpointTestState::default());
+        let controller = Arc::new(FairCpuCheckpointTestController {
             state: state.clone(),
         });
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
@@ -3855,7 +3857,7 @@ mod tests {
 
         // Debt must return the task to the fair queue before the remaining key
         // can run. Releasing the controller then requires a second admission.
-        wait_for_batch_get_fair_cpu_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        wait_for_fair_cpu_checkpoint_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
         assert!(state.yielded.load(Ordering::SeqCst));
         assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
         assert!(matches!(
@@ -3875,6 +3877,103 @@ mod tests {
                 .iter()
                 .all(|result| { result.as_ref().unwrap().as_deref() == Some(b"aa".as_slice()) })
         );
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_scan_fair_cpu_debt_yields_after_scanned_entries() {
+        const KEYSPACE_ID: u32 = 42;
+        const TASK_ID: u64 = 2;
+        const SCANNED_ENTRIES_PER_NEXT: usize = 513;
+
+        let state = Arc::new(FairCpuCheckpointTestState::default());
+        let controller = Arc::new(FairCpuCheckpointTestController {
+            state: state.clone(),
+        });
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("scan-fair-cpu-test")
+            .thread_count(1, 1, 1);
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "scan_fair_cpu_test_running_tasks",
+                "Scan fair CPU test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "scan_fair_cpu_test_running_threads",
+                "Scan fair CPU test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let mut snap_store = FixtureStore::new(
+            vec![
+                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
+                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
+                (Key::from_raw(b"c"), Ok(b"cc".to_vec())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
+        // Model multiple underlying MVCC entries visited for each visible key.
+        scanner.set_scanned_mvcc_entries_per_next(SCANNED_ENTRIES_PER_NEXT);
+        let (result_tx, result_rx) = channel();
+
+        // The first visible key crosses the entry checkpoint. The task must
+        // yield before sampling skips `b` and scanning `c` completes the result.
+        let spawned = read_pool.spawn_handle_with_options(
+            async move {
+                // Keep the checkpoint delta above the thread CPU timer resolution.
+                {
+                    let timer = ThreadTime::now();
+                    while timer.elapsed() < Duration::from_micros(20) {
+                        std::hint::black_box(());
+                    }
+                }
+                let mut scanner = scanner;
+                let results = scanner.scan(2, 2).await;
+                result_tx.send(results).unwrap();
+            },
+            CommandPri::Normal,
+            KEYSPACE_ID,
+            TASK_ID,
+            ReadPoolTaskOptions::default().with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
+        );
+
+        wait_for_fair_cpu_checkpoint_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        assert!(state.yielded.load(Ordering::SeqCst));
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        state.pending.store(false, Ordering::SeqCst);
+        block_on(spawned).unwrap();
+        let results = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+        let first = results[0].as_ref().unwrap();
+        assert_eq!(first.0.as_slice(), b"a");
+        assert_eq!(first.1.as_slice(), b"aa");
+        let second = results[1].as_ref().unwrap();
+        assert_eq!(second.0.as_slice(), b"c");
+        assert_eq!(second.1.as_slice(), b"cc");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
