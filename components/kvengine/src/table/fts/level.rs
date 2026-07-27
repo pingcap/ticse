@@ -1149,6 +1149,6 @@ mod tests {
             .unwrap()
             .resolve_with_index_layout(&index_fields, &tracked_layout.index_layout)
             .unwrap();
-        assert!(query.is_match_expr_resolved());
+        query.tantivy_query().unwrap();
     }
 }

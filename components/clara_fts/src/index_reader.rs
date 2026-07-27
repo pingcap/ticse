@@ -149,9 +149,7 @@ impl IndexReader {
     /// The returned documents do not have a pre-defined order.
     #[inline]
     pub fn search_new(&self, query: &crate::Query) -> Result<ResultIter> {
-        if query.uses_match_expr() && !query.is_match_expr_resolved() {
-            bail!("match_expr query must be resolved with an index layout before search");
-        }
+        query.tantivy_query()?;
         match query.info().get_query_type() {
             tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query),
             tipb::FtsQueryType::FtsQueryTypeWithScore => self.search_scored(query),
@@ -171,12 +169,9 @@ impl IndexReader {
             bail!("Expected 1 segment, got {}", segment_readers.len());
         }
 
-        let weight =
-            query
-                .tantivy_query()
-                .weight(tantivy::query::EnableScoring::disabled_from_searcher(
-                    &searcher,
-                ))?;
+        let weight = query.tantivy_query()?.weight(
+            tantivy::query::EnableScoring::disabled_from_searcher(&searcher),
+        )?;
 
         // Note: We use a different impl compare as the simple one to allow early stop:
         //     weight.for_each_no_score(&segment_readers[0], &mut |docs| {
@@ -209,7 +204,7 @@ impl IndexReader {
             None => tantivy::query::EnableScoring::enabled_from_searcher(&searcher),
         };
 
-        let weight = query.tantivy_query().weight(enable_scoring)?;
+        let weight = query.tantivy_query()?.weight(enable_scoring)?;
 
         let docset = weight.scorer(&segment_readers[0], 1.0)?;
         Ok(ResultIter { docset })

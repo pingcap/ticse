@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     Term,
-    query::{BooleanQuery, EmptyQuery, Occur, Query as TantivyQuery, TermQuery},
+    query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
     schema::Field,
     tokenizer::TextAnalyzer,
 };
@@ -17,7 +17,7 @@ use tantivy::{
 mod bm25;
 pub use bm25::{Bm25Stats, PreparedBm25Stats};
 mod expr;
-mod tantify_query;
+mod tantivy_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
     FtsMatchPredicate, FtsMatchType, FtsScoreMode, parse_match_exprs,
@@ -31,14 +31,14 @@ struct QueryCore {
     info: tipb::FtsQueryInfo,
     field: Field,
 
-    /// For indexed searcher.
-    tantivy_query: Box<dyn TantivyQuery + 'static>,
+    /// Executable query for indexed search. `None` is only valid when
+    /// `match_expr` is present and still needs index-layout resolution.
+    tantivy_query: Option<Box<dyn TantivyQuery + 'static>>,
 
     /// Parsed match-expression metadata when this query uses the new
     /// multi-field representation. Placeholder queries must be resolved with an
     /// index layout before they can be executed by Tantivy.
     match_expr: Option<FtsMatchExpr>,
-    match_expr_resolved: bool,
 
     /// For BruteScoredSearcher:
     /// The tokenizer used to tokenize the query text. Currently it is also used
@@ -83,7 +83,7 @@ impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
         if !info.get_match_expr().is_empty() {
             let match_expr = parse_match_exprs(info.get_match_expr())?;
-            tantify_query::validate_scored_match_expr(&info, &match_expr)?;
+            tantivy_query::validate_scored_match_expr(&info, &match_expr)?;
             return Self::new_match_expr_placeholder(info, match_expr);
         }
         Self::new_with_field(info, crate::SINGLE_TEXT_FIELD)
@@ -154,9 +154,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field,
-            tantivy_query: Box::new(BooleanQuery::new(subqueries)),
+            tantivy_query: Some(Box::new(BooleanQuery::new(subqueries))),
             match_expr: None,
-            match_expr_resolved: false,
             query_tokenizer: tokenizer,
             query_tokens,
             query_terms_by_token_idx,
@@ -183,7 +182,7 @@ impl Query {
         }
 
         let match_expr = parse_match_exprs(info.get_match_expr())?;
-        tantify_query::validate_scored_match_expr(&info, &match_expr)?;
+        tantivy_query::validate_scored_match_expr(&info, &match_expr)?;
         Self::new_match_expr_with_index_layout(info, match_expr, tracked_index_fields, index_layout)
     }
 
@@ -192,7 +191,7 @@ impl Query {
         tracked_index_fields: &[FullTextIndexFieldDef],
         index_layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        if !self.uses_match_expr() || self.is_match_expr_resolved() {
+        if self.0.tantivy_query.is_some() {
             return Ok(self.clone());
         }
         let match_expr = self
@@ -218,9 +217,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field: crate::SINGLE_TEXT_FIELD,
-            tantivy_query: Box::new(EmptyQuery),
+            tantivy_query: None,
             match_expr: Some(match_expr),
-            match_expr_resolved: false,
             query_tokenizer: tokenizer,
             query_tokens: HashMap::new(),
             query_terms_by_token_idx: Vec::new(),
@@ -237,7 +235,7 @@ impl Query {
         tracked_index_fields: &[FullTextIndexFieldDef],
         index_layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        let lowered = tantify_query::lower_match_expr_query(
+        let lowered = tantivy_query::lower_match_expr_query(
             &info,
             &match_expr,
             tracked_index_fields,
@@ -256,9 +254,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field: crate::SINGLE_TEXT_FIELD,
-            tantivy_query: lowered.query,
+            tantivy_query: Some(lowered.query),
             match_expr: Some(match_expr),
-            match_expr_resolved: true,
             query_tokenizer: tokenizer,
             query_tokens: HashMap::new(),
             query_terms_by_token_idx: Vec::new(),
@@ -282,11 +279,6 @@ impl Query {
     #[inline]
     pub fn uses_match_expr(&self) -> bool {
         self.0.match_expr.is_some()
-    }
-
-    #[inline]
-    pub fn is_match_expr_resolved(&self) -> bool {
-        self.0.match_expr_resolved
     }
 
     #[inline]
@@ -328,10 +320,15 @@ impl Query {
         &self.0.token_occurs
     }
 
-    /// Returns the tantivy query object.
+    /// Returns the executable Tantivy query.
+    ///
+    /// Match-expression queries must first be resolved against their index
+    /// layout with [`Self::resolve_with_index_layout`].
     #[inline]
-    pub fn tantivy_query(&self) -> &(dyn TantivyQuery + 'static) {
-        &self.0.tantivy_query
+    pub fn tantivy_query(&self) -> Result<&(dyn TantivyQuery + 'static)> {
+        self.0.tantivy_query.as_deref().ok_or_else(|| {
+            anyhow!("match_expr query must be resolved with an index layout before search")
+        })
     }
 
     /// Returns the prepared BM25 statistics if available.
@@ -570,6 +567,15 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
         let query = Query::new(info)?;
+        let unresolved_error = match query.tantivy_query() {
+            Ok(_) => panic!("expected unresolved match_expr query"),
+            Err(error) => error,
+        };
+        assert!(
+            unresolved_error
+                .to_string()
+                .contains("must be resolved with an index layout")
+        );
         let err = match reader.search_new(&query) {
             Ok(_) => panic!("expected unresolved match_expr query to fail"),
             Err(err) => err.to_string(),
