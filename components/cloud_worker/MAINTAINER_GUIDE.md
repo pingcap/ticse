@@ -378,6 +378,8 @@ Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
+- `tikv_remote_worker_cluster_id_validation_failures_total` for rejected
+  request or response identities, labeled by workload, message, and reason.
 - Request counters and response size counters by request type.
 
 Key log context:

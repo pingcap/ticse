@@ -52,7 +52,7 @@ use tikv_util::{
     HandyRwLock,
     backoff::ExponentialBackoff,
     box_err,
-    http::{TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header_if_present},
+    http::{TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header},
     retry::sleep_async,
     sys::thread::ThreadBuildWrapper,
     time::Instant,
@@ -511,6 +511,8 @@ impl CompactionClient {
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
         let response = self.client.as_ref().unwrap().request(req).await?;
+        // Validate before accepting the status or decoding a ChangeSet. A
+        // missing header remains compatible with an old remote compactor.
         validate_remote_compactor_identity(response.headers(), self.cluster_id, remote_url)?;
         let status = response.status();
         info!("{} got response from remote compactor", tag;
@@ -533,13 +535,11 @@ fn validate_remote_compactor_identity(
     cluster_id: u64,
     remote_url: &str,
 ) -> Result<()> {
-    validate_cluster_id_header_if_present(headers, cluster_id)
-        .map(|_| ())
-        .map_err(|err| {
-            RemoteCompaction(format!(
-                "remote compactor {remote_url} identity validation failed: {err}"
-            ))
-        })
+    validate_cluster_id_header(headers, cluster_id, "compact_resp").map_err(|err| {
+        RemoteCompaction(format!(
+            "remote compactor {remote_url} identity validation failed: {err}"
+        ))
+    })
 }
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
@@ -8856,6 +8856,7 @@ mod tests {
     use async_trait::async_trait;
     use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
     use tidb_query_datatype::FieldTypeTp;
+    use tikv_util::http::set_cluster_id_header;
 
     use super::*;
     use crate::table::fts::{
@@ -8864,19 +8865,23 @@ mod tests {
     };
 
     #[test]
-    fn test_validate_remote_compactor_identity() {
+    fn test_remote_compactor_identity_accepts_legacy_and_counts_mismatch() {
         let mut headers = http::HeaderMap::new();
         validate_remote_compactor_identity(&headers, 7, "http://worker/compact").unwrap();
 
-        tikv_util::http::set_cluster_id_header(&mut headers, 7);
+        set_cluster_id_header(&mut headers, 7);
         validate_remote_compactor_identity(&headers, 7, "http://worker/compact").unwrap();
 
+        let mismatch_failures = tikv_util::http::REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
+            .with_label_values(&["compaction", "response", "mismatch"]);
+        let mismatch_failures_before = mismatch_failures.get();
         let err =
             validate_remote_compactor_identity(&headers, 8, "http://worker/compact").unwrap_err();
         assert!(err.to_string().contains(
             "remote compactor http://worker/compact identity validation failed: cluster ID \
                  mismatch"
         ));
+        assert_eq!(mismatch_failures.get(), mismatch_failures_before + 1);
     }
 
     // The leftward expansion must stop once folding in the next same-level

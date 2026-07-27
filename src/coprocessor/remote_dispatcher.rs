@@ -36,10 +36,7 @@ use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
     deadline::Deadline,
-    http::{
-        CONTENT_TYPE_PROTOBUF, HeaderExt, TIKV_CLUSTER_ID_HEADER,
-        validate_cluster_id_header_if_present,
-    },
+    http::{CONTENT_TYPE_PROTOBUF, HeaderExt, TIKV_CLUSTER_ID_HEADER, validate_cluster_id_header},
     memory::HeapSize,
     retry::sleep_async,
 };
@@ -170,6 +167,8 @@ pub async fn remote_request(
                     .request(req)
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                // Validate before reading or decoding the payload. Missing is
+                // accepted only to keep old workers usable during an upgrade.
                 validate_remote_worker_identity(response.headers(), cluster_id)?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
@@ -195,8 +194,7 @@ pub async fn remote_request(
 }
 
 fn validate_remote_worker_identity(headers: &http::HeaderMap, cluster_id: u64) -> Result<()> {
-    validate_cluster_id_header_if_present(headers, cluster_id)
-        .map(|_| ())
+    validate_cluster_id_header(headers, cluster_id, "copr_resp")
         .map_err(|err| Error::Other(format!("remote worker identity validation failed: {err}")))
 }
 
@@ -1411,24 +1409,28 @@ mod tests {
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
-    use tikv_util::config::ReadableDuration;
+    use tikv_util::{config::ReadableDuration, http::set_cluster_id_header};
     use tipb::{Expr, ScalarFuncSig};
 
     use super::*;
 
     #[test]
-    fn test_validate_remote_worker_identity() {
+    fn test_remote_worker_identity_accepts_legacy_and_counts_mismatch() {
         let mut headers = http::HeaderMap::new();
         validate_remote_worker_identity(&headers, 7).unwrap();
 
-        tikv_util::http::set_cluster_id_header(&mut headers, 7);
+        set_cluster_id_header(&mut headers, 7);
         validate_remote_worker_identity(&headers, 7).unwrap();
 
+        let mismatch_failures = tikv_util::http::REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
+            .with_label_values(&["coprocessor", "response", "mismatch"]);
+        let mismatch_failures_before = mismatch_failures.get();
         let err = validate_remote_worker_identity(&headers, 8).unwrap_err();
         assert!(
             err.to_string()
                 .contains("remote worker identity validation failed: cluster ID mismatch")
         );
+        assert_eq!(mismatch_failures.get(), mismatch_failures_before + 1);
     }
 
     struct OkRequestHandler {
