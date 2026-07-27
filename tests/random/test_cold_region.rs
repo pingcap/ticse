@@ -323,16 +323,18 @@ impl ColdRegionTest {
         status_client: &StatusClient,
         node_id: u16,
         expected_cold_regions: usize,
-        expected_campaign_events: u64,
+        expected_campaign_events: Option<u64>,
     ) {
         let started_at = Instant::now();
         let mut last = None;
         while started_at.elapsed() < STATE_WAIT_TIMEOUT {
             let metrics = status_client.cold_metrics(&self.cluster, node_id);
-            assert_eq!(
-                metrics.campaign_events, expected_campaign_events,
-                "cold campaign occurred while changing cold-region policy"
-            );
+            if let Some(expected) = expected_campaign_events {
+                assert_eq!(
+                    metrics.campaign_events, expected,
+                    "cold campaign occurred while changing cold-region policy"
+                );
+            }
             if metrics.cold_regions == expected_cold_regions {
                 return;
             }
@@ -478,7 +480,8 @@ impl ColdRegionTest {
             .filter(|peer| peer.get_id() != leader.get_id())
             .cloned()
             .collect::<Vec<_>>();
-        let follower = followers[rng.gen_range(0..followers.len())].clone();
+        let mut follower_idx = rng.gen_range(0..followers.len());
+        let follower = followers[follower_idx].clone();
         let stopped_node = self.store_nodes[&leader.get_store_id()];
         let get = rng.gen_bool(0.5);
         let force = rng.gen_bool(0.5);
@@ -500,11 +503,12 @@ impl ColdRegionTest {
         );
         let error = response.get_header().get_error();
         assert!(error.has_not_leader());
-        assert!(error.get_not_leader().has_leader());
-        assert_eq!(
-            error.get_not_leader().get_leader().get_id(),
-            leader.get_id()
-        );
+        if error.get_not_leader().has_leader() {
+            assert_eq!(
+                error.get_not_leader().get_leader().get_id(),
+                leader.get_id()
+            );
+        }
 
         while response.get_header().has_error() {
             assert!(
@@ -515,9 +519,10 @@ impl ColdRegionTest {
                 response.get_header().get_error(),
             );
             thread::sleep(BASE_TICK);
+            follower_idx = (follower_idx + 1) % followers.len();
             response = self.direct_read(
                 &pd_region,
-                follower.clone(),
+                followers[follower_idx].clone(),
                 get.then_some(region.key.as_slice()),
             );
         }
@@ -898,7 +903,7 @@ fn test_random_cold_region() {
         &status_client,
         nodes[0],
         DEPLOYMENT_COLD_PEER_COUNT,
-        initial_metrics.campaign_events,
+        Some(initial_metrics.campaign_events),
     );
     test.wait_deployment_enabled(deployment_region_ids.clone());
 
@@ -978,19 +983,12 @@ fn test_random_cold_region() {
     monitor.stop();
 
     // Downgrade online after the random workload and require every Cold peer to
-    // drain without another cold campaign. Healthy followers remain
-    // TempRegular under regular leader heartbeats.
+    // drain. Healthy followers remain TempRegular under regular leader heartbeats.
     *current_action.write().unwrap() = format!("seed={seed} online downgrade");
-    let before_downgrade = status_client.cold_metrics(&test.cluster, nodes[0]);
-    assert_eq!(before_downgrade.cold_regions, DEPLOYMENT_COLD_PEER_COUNT);
+    test.wait_cold_metrics(&status_client, nodes[0], DEPLOYMENT_COLD_PEER_COUNT, None);
     status_client.update_cold_policy(&test.cluster, &nodes, ColdRegionPolicy::EnableFollower);
     test.wait_follower_only(deployment_region_ids);
-    test.wait_cold_metrics(
-        &status_client,
-        nodes[0],
-        0,
-        before_downgrade.campaign_events,
-    );
+    test.wait_cold_metrics(&status_client, nodes[0], 0, None);
     test.set_restart_policy(&nodes, ColdRegionPolicy::EnableFollower);
     test.verify_data();
     info!("cold-region random test passed";

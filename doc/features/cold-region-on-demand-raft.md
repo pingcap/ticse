@@ -26,10 +26,12 @@ introduced.
 - `Cold` is removed from regular peer ticks and receives only the segmented
   cold tick.
 
-Followers and candidates in `TempRegular` do not call `RawNode::tick()`.
-Leaders call it only while active progress needs heartbeat, replication, or
-check-quorum work. Otherwise `election_elapsed` advances only to the base
-election timeout, without generating an automatic campaign.
+Followers in `TempRegular` do not call `RawNode::tick()`. Leaders call it only
+while active progress needs heartbeat, replication, or check-quorum work.
+Otherwise `election_elapsed` advances only to the base election timeout,
+without generating an automatic campaign. `PreCandidate` and `Candidate`
+peers are always `Regular` and use normal Raft ticks until the election
+resolves.
 
 A write proposal immediately moves a cold-managed peer to `Regular`. Other
 state changes are re-evaluated by the split-check path or by a cold-specific
@@ -113,13 +115,13 @@ The follower also starts a leader-discovery probe when:
 The probe sends ReadIndex messages to at most two voter peers and waits one
 randomized election timeout. A matching response restores the leader hint and
 cancels the task. If the recovery condition still holds at timeout, a
-promotable voter campaigns once while remaining `Cold`; a learner validates its
-membership with PD instead.
+promotable voter starts a campaign and becomes `Regular`; a learner validates
+its membership with PD instead. Normal Raft election retries continue until
+the campaign resolves.
 
-There is no background retry loop. A later cold tick is the next recovery
-opportunity. Expired probe timeouts are consumed only while a cold segment is
-processed, with work capped by that segment's valid peer count and a minimum of
-one for sparse sets.
+The probe itself has no background retry loop. Expired probe timeouts are
+consumed only while a cold segment is processed, with work capped by that
+segment's valid peer count and a minimum of one for sparse sets.
 
 ## Foreground Reads
 
@@ -137,8 +139,9 @@ in pre-candidate or candidate state.
 
 Pending follower read-index work has a request-local Raft election timeout.
 When it expires, unresolved reads complete with retryable `StaleCommand` and a
-promotable voter campaigns once. The raft worker stores these deadlines in a
-deduplicated map and min-heap and caps timeout dispatch per receive loop.
+promotable voter starts a campaign and becomes `Regular`. The raft worker stores
+these deadlines in a deduplicated map and min-heap and caps timeout dispatch per
+receive loop.
 
 All request-driven recovery happens after normal store, peer, initialization,
 snapshot, term, and epoch validation.

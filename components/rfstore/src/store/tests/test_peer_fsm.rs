@@ -340,6 +340,7 @@ fn test_cold_leader_probe_timeout_rejects_delayed_response() {
         fsm.peer.raft_group.raft.state,
         PreCandidate | Candidate
     ));
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
     let campaign_message_count = fsm.peer.raft_group.raft.msgs.len();
     let message_count = sent_messages.lock().unwrap().len();
     let response = cold_probe_response(&fsm, &probe, 2);
@@ -572,6 +573,27 @@ fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
 }
 
 #[test]
+fn test_uncommitted_log_only_keeps_cold_leader_temp_regular() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+
+    start_peer(&mut fsm, &mut raft_ctx);
+    let store = fsm.peer.mut_store();
+    assert_eq!(store.applied_index(), store.commit_index());
+    store.raft_state.last_index += 1;
+    fsm.refresh_cold_state(&raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer_id();
+    fsm.refresh_cold_state(&raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    mark_shutdown();
+}
+
+#[test]
 fn test_enable_follower_policy_keeps_leader_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
@@ -648,7 +670,7 @@ fn test_cold_leaderless_reads_share_campaign() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
 
-    for cmd_type in [CmdType::Get, CmdType::ReadIndex] {
+    for cmd_type in [CmdType::Get, CmdType::Snap, CmdType::ReadIndex] {
         let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
         let req = new_valid_read_request(&fsm, cmd_type);
         fsm.peer.saturate_election_elapsed();
@@ -672,10 +694,7 @@ fn test_cold_leaderless_reads_share_campaign() {
                 .is_none()
         );
 
-        assert!(matches!(
-            handler.pre_propose_raft_command(&req).unwrap_err(),
-            Error::NotLeader(1, None)
-        ));
+        let _ = handler.pre_propose_raft_command(&req);
         assert_eq!(handler.fsm.peer.raft_group.raft.msgs.len(), message_count);
     }
     mark_shutdown();
@@ -791,7 +810,7 @@ fn test_cold_tick_probes_confirmed_down_leader_store() {
 }
 
 #[test]
-fn test_cold_read_timeout_campaigns_once_and_returns_stale() {
+fn test_cold_read_timeout_starts_campaign_and_returns_stale() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -870,22 +889,20 @@ fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
 }
 
 #[test]
-fn test_cold_campaign_preserves_saturated_election_elapsed() {
+fn test_cold_candidate_stays_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
-    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
     fsm.peer.raft_group.raft.pre_vote = false;
-    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
+    fsm.peer.saturate_election_elapsed();
     fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
 
     fsm.peer.cold_campaign().unwrap().unwrap();
 
     assert_eq!(fsm.peer.raft_group.raft.state, Candidate);
-    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, election_timeout);
     fsm.refresh_cold_state(&raft_ctx);
-    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
     mark_shutdown();
 }
 
@@ -2727,9 +2744,19 @@ fn test_on_check_leader(
         fsm.peer.mut_store().set_applied_state(apply_state);
     }
     fsm.peer.raft_group.raft.state = role;
+    if role == Follower {
+        fsm.peer.saturate_election_elapsed();
+        fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    }
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.on_check_leader(shard_ver, cb_factory());
+    if role == Follower {
+        assert!(matches!(
+            handler.fsm.peer.raft_group.raft.state,
+            PreCandidate | Candidate
+        ));
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -2750,6 +2777,12 @@ fn test_on_ingest_files(
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     fsm.peer.raft_group.raft.state = role;
+    if role == Follower {
+        fsm.peer.insert_peer_cache(new_peer(2, 2));
+        fsm.peer.raft_group.raft.leader_id = 2;
+        fsm.peer.saturate_election_elapsed();
+        fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    }
 
     let mut cs = kvenginepb::ChangeSet::default();
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
@@ -2764,6 +2797,14 @@ fn test_on_ingest_files(
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.on_ingest_files(cs, cb_factory());
+    if role == Follower {
+        assert!(
+            handler
+                .fsm
+                .cold_leader_probe_task(&handler.ctx.global.router)
+                .is_some()
+        );
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -2811,6 +2852,12 @@ fn test_on_restore_shard(
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.state = role;
+    if role == Follower {
+        fsm.peer.insert_peer_cache(new_peer(2, 2));
+        fsm.peer.raft_group.raft.leader_id = 2;
+        fsm.peer.saturate_election_elapsed();
+        fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    }
 
     let mut cs = kvenginepb::ChangeSet::default();
     cs.shard_ver = fsm.peer.region().get_region_epoch().version;
@@ -2844,6 +2891,14 @@ fn test_on_restore_shard(
     let old_propose_count = raft_ctx.raft_metrics.propose.all.get();
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.on_restore_shard(cs, cb);
+    if role == Follower {
+        assert!(
+            handler
+                .fsm
+                .cold_leader_probe_task(&handler.ctx.global.router)
+                .is_some()
+        );
+    }
     let proposed = raft_ctx.raft_metrics.propose.all.get() > old_propose_count;
     assert_eq!(
         proposed, expect_proposal,

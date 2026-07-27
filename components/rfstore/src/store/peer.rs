@@ -1186,12 +1186,7 @@ impl Peer {
         if !self.is_cold() || !self.cold_campaign_allowed() {
             return None;
         }
-        let result = self.raft_group.campaign();
-        // A real campaign resets election_elapsed when pre-vote is disabled.
-        // The peer was already Cold with an expired vote lease, so preserve
-        // that invariant without generating another timeout campaign.
-        self.saturate_election_elapsed();
-        Some(result)
+        Some(self.raft_group.campaign())
     }
 
     pub(crate) fn send_cold_leader_probe(&mut self, ctx: &mut RaftContext) -> Option<Uuid> {

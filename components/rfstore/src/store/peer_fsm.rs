@@ -41,7 +41,10 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
+use raftstore::{
+    coprocessor::RegionChangeEvent,
+    store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util},
+};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -167,6 +170,13 @@ fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
         })
 }
 
+// Keep partial single-keyspace ranges active because restore and ingest may
+// pre-split them while they are still empty.
+fn is_cold_eligible_range(range: &ShardRange) -> bool {
+    is_whole_keyspace_range(&range.outer_start, &range.outer_end)
+        || range.keyspace_id != range.get_end_keyspace_id()
+}
+
 // Cheap data-only filter run before the remaining cold safety checks.
 fn is_cold_data_candidate(
     range: &ShardRange,
@@ -175,13 +185,11 @@ fn is_cold_data_candidate(
     max_ts_threshold_ms: u64,
     now_physical_ms: u64,
 ) -> bool {
-    if max_ts == 0 && estimated_size == 0 {
-        let is_bootstrap_region = range.outer_start.is_empty() && range.outer_end.is_empty();
-        return !is_bootstrap_region;
-    }
-    // Shard outer keys are raw, while Region boundaries are memcomparable encoded.
-    if !is_whole_keyspace_range(&range.outer_start, &range.outer_end) {
+    if !is_cold_eligible_range(range) {
         return false;
+    }
+    if max_ts == 0 && estimated_size == 0 {
+        return true;
     }
     TimeStamp::new(max_ts)
         .physical()
@@ -343,7 +351,7 @@ impl PeerFsm {
 
     pub(crate) fn refresh_cold_state(&mut self, ctx: &RaftContext) {
         let state = self.evaluate_cold_state(ctx);
-        self.set_cold_state(state, cold_state_reason(state));
+        self.set_cold_state(ctx, state, cold_state_reason(state));
     }
 
     fn initialize_cold_state(&mut self, ctx: &RaftContext) {
@@ -363,7 +371,7 @@ impl PeerFsm {
         } else {
             ColdPeerState::Regular
         };
-        self.set_cold_state(state, cold_state_reason(state));
+        self.set_cold_state(ctx, state, cold_state_reason(state));
     }
 
     fn update_cold_state_with_shard(
@@ -373,13 +381,25 @@ impl PeerFsm {
         estimated_size: u64,
     ) -> bool {
         let state = self.evaluate_cold_state_with_shard(ctx, shard, estimated_size);
-        self.set_cold_state(state, cold_state_reason(state));
+        self.set_cold_state(ctx, state, cold_state_reason(state));
         state == ColdPeerState::Cold
     }
 
-    fn set_cold_state(&mut self, state: ColdPeerState, reason: &'static str) -> bool {
+    fn set_cold_state(
+        &mut self,
+        ctx: &RaftContext,
+        state: ColdPeerState,
+        reason: &'static str,
+    ) -> bool {
         let previous_state = self.peer.cold_state();
         self.peer.set_cold_state(state, reason);
+        if previous_state != state {
+            ctx.global.coprocessor_host.on_region_changed(
+                self.peer.region(),
+                RegionChangeEvent::UpdateColdState(state == ColdPeerState::Cold),
+                self.peer.get_role(),
+            );
+        }
         if state != ColdPeerState::Cold {
             self.cold_leader_probe_task = None;
         }
@@ -493,7 +513,8 @@ impl PeerFsm {
             || self.peer.has_cold_tick_obligation()
             || store.snap_state != SnapState::Relax
             || !store.snapshot_not_ready_peers.borrow().is_empty()
-            || store.applied_index() != store.last_index()
+            || store.applied_index() != store.commit_index()
+            || (self.peer.is_leader() && store.commit_index() != store.last_index())
     }
 
     fn is_cold_candidate_with_shard(
@@ -527,6 +548,12 @@ impl PeerFsm {
         shard: &Shard,
         estimated_size: u64,
     ) -> ColdPeerState {
+        if matches!(
+            self.peer.get_role(),
+            raft::StateRole::PreCandidate | raft::StateRole::Candidate
+        ) {
+            return ColdPeerState::Regular;
+        }
         if !self.is_cold_candidate_with_shard(ctx, shard, estimated_size) {
             return ColdPeerState::Regular;
         }
@@ -791,7 +818,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.on_check_peer_stale_state(false);
         if let Some(reason) = self.fsm.cold_tick_campaign_reason(&self.ctx.global.router) {
-            self.start_cold_recovery_probe(reason, true);
+            self.start_cold_recovery_probe(reason);
         }
     }
 
@@ -807,6 +834,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         };
         record_cold_campaign_attempt(reason);
+        self.fsm.refresh_cold_state(self.ctx);
         if let Err(err) = campaign_result {
             warn!(
                 "cold campaign failed";
@@ -818,11 +846,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn start_cold_recovery_probe(
-        &mut self,
-        reason: ColdCampaignReason,
-        campaign_even_if_in_progress: bool,
-    ) {
+    fn start_cold_recovery_probe(&mut self, reason: ColdCampaignReason) {
         if self
             .fsm
             .cold_leader_probe_task(&self.ctx.global.router)
@@ -839,7 +863,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if !campaign_even_if_in_progress && self.cold_campaign_in_progress() {
+        if self.cold_campaign_in_progress() {
             return;
         }
         if self.fsm.peer.cold_campaign_allowed() {
@@ -853,17 +877,29 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.cold_campaign_allowed() {
             return;
         }
-        // A foreground request should not wait for the passive probe.
+        // A foreground request should not wait for a passive probe when no
+        // leader is known.
         self.fsm.cold_leader_probe_task = None;
         if self.cold_campaign_in_progress() {
             return;
         }
         debug!(
-            "cold follower starts request-driven campaign for leaderless read";
+            "cold follower starts request-driven campaign";
             "tag" => self.fsm.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
         );
         self.campaign_cold_peer(ColdCampaignReason::LeaderUnknown);
+    }
+
+    fn start_cold_request_recovery(&mut self) {
+        if !self.fsm.peer.is_cold() || self.fsm.peer.is_leader() {
+            return;
+        }
+        if self.fsm.peer.leader_id() == raft::INVALID_ID {
+            self.start_request_driven_cold_campaign();
+        } else {
+            self.start_cold_recovery_probe(ColdCampaignReason::LeaderUnknown);
+        }
     }
 
     fn on_cold_read_index_timeout(&mut self) {
@@ -878,7 +914,7 @@ impl<'a> PeerMsgHandler<'a> {
         {
             return;
         }
-        if self.fsm.peer.cold_campaign_allowed() && !self.cold_campaign_in_progress() {
+        if self.fsm.peer.cold_campaign_allowed() {
             self.fsm.cold_leader_probe_task = None;
             debug!(
                 "cold follower read-index timed out, starts cold request-driven campaign";
@@ -2018,6 +2054,12 @@ impl<'a> PeerMsgHandler<'a> {
                 Err(Error::EpochNotMatch(m, new_regions))
             }
             Err(e) => Err(e),
+            Ok(()) if recover_cold_follower_read && reject_not_leader => {
+                self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
+                let leader = self.fsm.peer.get_peer_from_cache(leader_id);
+                self.start_cold_request_recovery();
+                Err(Error::NotLeader(region_id, leader))
+            }
             Ok(()) if recover_cold_follower_read && leader_id == raft::INVALID_ID => {
                 if is_read_index_request || allow_replica_read {
                     if let Err(e) = self.fsm.peer.pre_read_index() {
@@ -2029,17 +2071,9 @@ impl<'a> PeerMsgHandler<'a> {
                         .invalid_proposal
                         .read_index_no_leader
                         .inc();
-                } else {
-                    self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
                 }
-                self.start_request_driven_cold_campaign();
+                self.start_cold_request_recovery();
                 Err(Error::NotLeader(region_id, None))
-            }
-            Ok(()) if recover_cold_follower_read && reject_not_leader => {
-                self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
-                let leader = self.fsm.peer.get_peer_from_cache(leader_id);
-                self.start_cold_recovery_probe(ColdCampaignReason::LeaderUnknown, false);
-                Err(Error::NotLeader(region_id, leader))
             }
             Ok(()) => Ok(None),
         }
@@ -2058,7 +2092,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if self.fsm.peer.cold_state() != ColdPeerState::Regular && !is_read_only_raft_command(&msg)
         {
-            self.fsm.set_cold_state(ColdPeerState::Regular, "proposal");
+            self.fsm
+                .set_cold_state(self.ctx, ColdPeerState::Regular, "proposal");
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
 
@@ -2836,6 +2871,7 @@ impl<'a> PeerMsgHandler<'a> {
         .flatten()
         .unwrap_or(self.peer.is_leader());
         if !is_leader || !self.peer.has_applied_to_current_term() {
+            self.start_cold_request_recovery();
             let header = resp.mut_header();
             let error = header.mut_error();
             let not_leader = error.mut_not_leader();
@@ -2893,6 +2929,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
         if !self.peer.is_leader() {
+            self.start_cold_request_recovery();
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
             let error = header.mut_error();
@@ -3892,6 +3929,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         // Check peer.
         if !self.peer.is_leader() {
+            self.start_cold_request_recovery();
             callback.invoke_with_response(new_error(Error::NotLeader(
                 self.peer.region_id,
                 self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
@@ -4566,14 +4604,37 @@ mod tests {
         // memcomparable-encoded representation and must not be used here.
         let whole_keyspace = ShardRange::new(&[b'x', 0, 0, 10], &[b'x', 0, 0, 11]);
         let partial_keyspace = ShardRange::new(&[b'x', 0, 0, 10, b'a'], &[b'x', 0, 0, 11]);
+        let multi_keyspace = ShardRange::new(&[b'x', 0, 0, 10, b'a'], &[b'x', 0, 0, 11, b'a']);
+        let bootstrap_region = ShardRange::default();
 
         let now_physical_ms = 10_000;
         let threshold_ms = 1_000;
         let old_max_ts = TimeStamp::compose(8_999, 0).into_inner();
         let recent_max_ts = TimeStamp::compose(9_000, 0).into_inner();
 
-        assert!(is_cold_data_candidate(
+        assert!(!is_cold_data_candidate(
             &partial_keyspace,
+            0,
+            0,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(is_cold_data_candidate(
+            &whole_keyspace,
+            0,
+            0,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(is_cold_data_candidate(
+            &multi_keyspace,
+            0,
+            0,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(!is_cold_data_candidate(
+            &bootstrap_region,
             0,
             0,
             threshold_ms,

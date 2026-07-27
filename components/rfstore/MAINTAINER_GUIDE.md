@@ -228,11 +228,14 @@ Idle and cold peer criteria.
 - `ColdPeerState` has three runtime-only states: `Regular` runs normal ticks,
   `TempRegular` retains scheduling while safety or progress work drains, and
   `Cold` skips regular Raft ticks. Eligibility requires an initialized,
-  persisted whole-keyspace or empty shard with old `max_ts` and no outstanding
-  progress. The unsplit bootstrap full-range shard stays active until it is
-  split so initial replica placement can finish promptly.
+  persisted full-keyspace or multi-keyspace shard with no data or an old
+  `max_ts` and no outstanding progress. Partial single-keyspace shards stay
+  active even when empty so restore and ingest can use pre-split ranges. The
+  unsplit bootstrap full-range shard also stays active until it is split.
 - `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
   Raft ticks only while active replication or other progress requires them.
+- `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
+  cold recovery campaign uses normal Raft election retries until it resolves.
 - Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
   on the nominal five-minute sweep and send standard Raft heartbeats on a
   distributed nominal thirty-minute cadence driven by completed sweep count.
