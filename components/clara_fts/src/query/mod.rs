@@ -738,8 +738,8 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
         let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
-        assert_eq!(query.bm25_terms().len(), 1);
-        assert_eq!(query.bm25_fields().len(), 1);
+        assert!(query.bm25_terms().is_empty());
+        assert!(query.bm25_fields().is_empty());
 
         let mut stats = Bm25Stats::empty(&query);
         reader.accumulate_bm25_stats(&query, &mut stats)?;

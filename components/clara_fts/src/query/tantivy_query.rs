@@ -564,10 +564,17 @@ fn lower_non_path_field_match(
                 _ => lower_or(lowered_queries),
             })
         }
-        FtsMatchType::Prefix => Ok(LoweredQuery::Query(prefix_terms_query(
-            field,
-            analyzed_terms,
-        ))),
+        FtsMatchType::Prefix => {
+            if score_contributes && analyzed_terms.len() > 1 {
+                bail!(
+                    "scored multi-token FTS prefix query is not supported with global BM25 statistics"
+                );
+            }
+            Ok(LoweredQuery::Query(prefix_terms_query(
+                field,
+                analyzed_terms,
+            )))
+        }
     }
 }
 
