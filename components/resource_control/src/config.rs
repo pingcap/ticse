@@ -6,7 +6,9 @@ use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info, warn,
+    info,
+    sys::SysQuota,
+    warn,
 };
 
 use crate::{ReadLimiter, ResourceEvent, ResourcePublisher, SeverityThreshold};
@@ -23,7 +25,8 @@ pub struct CpuThrottleSettings {
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
     /// Maximum number of local low-priority DAG requests executing
-    /// concurrently. Set to 0 to disable the concurrency limiter.
+    /// concurrently. Defaults to the detected CPU core quota, with a minimum
+    /// of 2. Set to 0 to disable the concurrency limiter.
     pub low_priority_dag_max_concurrency: usize,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
@@ -69,7 +72,7 @@ impl Default for CpuThrottleSettings {
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
-            low_priority_dag_max_concurrency: 8,
+            low_priority_dag_max_concurrency: (SysQuota::cpu_cores_quota() as usize).max(2),
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
             refill_interval: ReadableDuration::millis(10),
@@ -558,6 +561,21 @@ mod tests {
         config.cpu_throttle.enable_burst = false;
         config.cpu_throttle.low_priority_dag_global_enabled = true;
         config
+    }
+
+    #[test]
+    fn test_low_priority_dag_max_concurrency_default_and_override() {
+        let default_settings = CpuThrottleSettings::default();
+        assert_eq!(
+            default_settings.low_priority_dag_max_concurrency,
+            (SysQuota::cpu_cores_quota() as usize).max(2)
+        );
+
+        let explicit_settings: CpuThrottleSettings = serde_json::from_value(serde_json::json!({
+            "low-priority-dag-max-concurrency": 0
+        }))
+        .unwrap();
+        assert_eq!(explicit_settings.low_priority_dag_max_concurrency, 0);
     }
 
     #[test]
