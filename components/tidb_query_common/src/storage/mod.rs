@@ -49,6 +49,16 @@ pub trait Storage: Send {
     /// Returns cumulative scanned bytes without draining storage statistics.
     fn scanned_bytes(&self) -> usize;
 
+    /// Returns the number of completed point-get or scan-next operations
+    /// between cooperative reschedule checks.
+    ///
+    /// Zero disables this storage layer's checks. Implementations should
+    /// capture an online setting when the request storage is constructed so a
+    /// running scan keeps a stable cadence.
+    fn reschedule_check_keys(&self) -> usize {
+        0
+    }
+
     fn get_read_ts(&self) -> u64 {
         u64::MAX
     }
@@ -88,6 +98,14 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
 
     fn scanned_bytes(&self) -> usize {
         (**self).scanned_bytes()
+    }
+
+    fn reschedule_check_keys(&self) -> usize {
+        (**self).reschedule_check_keys()
+    }
+
+    fn is_sync(&self) -> bool {
+        (**self).is_sync()
     }
 }
 

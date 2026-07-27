@@ -1274,7 +1274,7 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
@@ -1537,6 +1537,39 @@ mod tests {
         }
     }
 
+    struct TestChargingAdmissionController {
+        first_dispatch_cpu_us: Arc<AtomicU64>,
+        admission_count: AtomicUsize,
+        first_precheck_barrier: Arc<Barrier>,
+        block_first_precheck: AtomicBool,
+    }
+
+    impl FairQueueAdmissionController for TestChargingAdmissionController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            if self.block_first_precheck.swap(false, Ordering::SeqCst) {
+                self.first_precheck_barrier.wait();
+            }
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<StdInstant>,
+        ) -> FairAdmitOutcome {
+            let consumed_cpu_us = if self.admission_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_dispatch_cpu_us.clone()
+            } else {
+                Arc::new(AtomicU64::new(0))
+            };
+            FairAdmitOutcome::Admitted(Box::new(TestFairCpuPermit {
+                consumed_cpu_us,
+                action: FairCpuBudgetAction::Continue,
+            }))
+        }
+    }
+
     fn burn_thread_cpu(duration: Duration) {
         let timer = ThreadTime::now();
         while timer.elapsed() < duration {
@@ -1567,6 +1600,91 @@ mod tests {
         assert!(!has_fair_cpu_permit());
         assert!(!is_fair_cpu_dispatch_active());
         assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn test_wall_reschedule_reconciles_dispatch_cpu() {
+        let first_dispatch_cpu_us = Arc::new(AtomicU64::new(0));
+        let first_precheck_barrier = Arc::new(Barrier::new(2));
+        let controller = Arc::new(TestChargingAdmissionController {
+            first_dispatch_cpu_us: first_dispatch_cpu_us.clone(),
+            admission_count: AtomicUsize::new(0),
+            first_precheck_barrier: first_precheck_barrier.clone(),
+            block_first_precheck: AtomicBool::new(true),
+        });
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("test-wall-reschedule-tail-charge")
+            .thread_count(1, 1, 1);
+        let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let (tx, rx) = mpsc::channel();
+
+        let resumed_after_reschedule = Arc::new(AtomicBool::new(false));
+        let target_resumed = resumed_after_reschedule.clone();
+        let inner = async move {
+            burn_thread_cpu(Duration::from_millis(1));
+            crate::task_reschedule::reschedule_if_time_slice_exhausted().await;
+            target_resumed.store(true, Ordering::SeqCst);
+            tx.send(()).unwrap();
+        };
+        let mut inner = Box::pin(inner);
+        let mut poll_count = 0;
+        let future = std::future::poll_fn(move |cx| {
+            let poll_started_at = if poll_count == 0 {
+                StdInstant::now()
+                    .checked_sub(Duration::from_millis(4))
+                    .unwrap()
+            } else {
+                StdInstant::now()
+            };
+            poll_count += 1;
+            let _context = crate::task_reschedule::PollRescheduleContextGuard::new(poll_started_at);
+            std::future::Future::poll(inner.as_mut(), cx)
+        });
+        let mut extras = Extras::new_multilevel(1, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 42,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 7,
+                    deadline: None,
+                }),
+            },
+        );
+        pool.spawn(TaskCell::new(future, extras));
+
+        // Keep another task ready so `reschedule` really returns the target to
+        // the scheduler instead of being repolled inside the same dispatch.
+        let (competitor_tx, competitor_rx) = mpsc::channel();
+        let mut competitor_extras = Extras::new_multilevel(2, None);
+        set_task_meta(
+            &mut competitor_extras,
+            &TaskMetadata {
+                keyspace_id: 42,
+                fair_cpu_admission: None,
+            },
+        );
+        pool.spawn(TaskCell::new(
+            async move {
+                competitor_tx
+                    .send(resumed_after_reschedule.load(Ordering::SeqCst))
+                    .unwrap();
+            },
+            competitor_extras,
+        ));
+        first_precheck_barrier.wait();
+
+        assert!(
+            !competitor_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "the ready competitor must run before the target resumes"
+        );
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(pool);
+        assert!(
+            first_dispatch_cpu_us.load(Ordering::SeqCst) > 0,
+            "the dispatch ended by wall rescheduling must reconcile its CPU"
+        );
     }
 
     #[test]

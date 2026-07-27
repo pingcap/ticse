@@ -6,10 +6,9 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 use api_version::KvFormat;
 use paste::paste;
 use tikv_util::{
-    task_reschedule::{
-        check_reschedule_async, check_reschedule_now_async, is_reschedule_context_active,
-    },
+    task_reschedule::{is_reschedule_context_active, reschedule_if_time_slice_exhausted},
     time::Instant,
+    yatp_pool::{is_fair_cpu_dispatch_active, yield_if_fair_cpu_exhausted},
 };
 use yatp::task::future::reschedule;
 
@@ -42,6 +41,8 @@ pub struct RangesScanner<T, F> {
     working_range_end_key: Vec<u8>,
 
     _phantom: PhantomData<F>,
+    reschedule_check_keys: usize,
+    keys_since_reschedule_check: usize,
     rescheduler: RescheduleChecker,
 }
 
@@ -201,6 +202,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     ) -> RangesScanner<T, F> {
         let ranges_len = ranges.len();
         let ranges_iter = RangesIterator::new(ranges);
+        let reschedule_check_keys = storage.reschedule_check_keys();
         RangesScanner {
             storage,
             ranges_iter,
@@ -214,8 +216,24 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             working_range_begin_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             working_range_end_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             _phantom: PhantomData,
+            reschedule_check_keys,
+            keys_since_reschedule_check: 0,
             rescheduler: RescheduleChecker::new(),
         }
+    }
+
+    async fn check_read_budget_after_storage_op(&mut self) {
+        if self.reschedule_check_keys == 0 {
+            return;
+        }
+        self.keys_since_reschedule_check = self.keys_since_reschedule_check.saturating_add(1);
+        if self.keys_since_reschedule_check < self.reschedule_check_keys {
+            return;
+        }
+        self.keys_since_reschedule_check %= self.reschedule_check_keys;
+
+        reschedule_if_time_slice_exhausted().await;
+        yield_if_fair_cpu_exhausted().await;
     }
 
     /// Fetches next row.
@@ -263,19 +281,28 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             if update_scanned_range {
                 self.update_scanned_range_from_scanned_row(&some_row);
             }
+
+            if is_reschedule_context_active() || is_fair_cpu_dispatch_active() {
+                // The read-pool observer installs the new context only for
+                // requests using the new fairness-compatible reschedule
+                // policy. This layer owns the loop over point gets and
+                // scan-next calls, including empty ranges, so it owns this
+                // local cadence as well. Wall-time and fair-CPU helpers each
+                // inspect their own context, so either capability can be
+                // active independently.
+                self.check_read_budget_after_storage_op().await;
+            } else if some_row.is_some() {
+                // Keep the legacy coroutine behavior for Tokio, remote
+                // coprocessor, fairness-disabled, and other callers without a
+                // poll-scoped context. In particular, a new range still
+                // forces the old wall-time check.
+                self.rescheduler.check_reschedule(force_check).await;
+            }
+
             if let Some(row) = some_row {
                 // Retrieved one row from point range or interval range.
                 if let Some(r) = self.scanned_rows_per_range.last_mut() {
                     *r += 1;
-                }
-                if is_reschedule_context_active() {
-                    if force_check {
-                        check_reschedule_now_async().await;
-                    } else {
-                        check_reschedule_async().await;
-                    }
-                } else {
-                    self.rescheduler.check_reschedule(force_check).await;
                 }
 
                 let row = IndexedKvPair::from_kv_pair::<F>(row)?;
@@ -283,9 +310,6 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             } else {
                 // No more row in the range.
                 self.ranges_iter.notify_drained();
-                if is_reschedule_context_active() {
-                    check_reschedule_now_async().await;
-                }
             }
         }
     }
@@ -426,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reschedule_uses_shared_context_or_legacy_fallback() {
+    fn test_reschedule_uses_local_context_cadence_or_legacy_fallback() {
         let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
         let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
             storage: create_storage(),
@@ -434,11 +458,14 @@ mod tests {
             scan_backward_in_range: false,
             is_key_only: false,
         });
+        scanner.reschedule_check_keys = 2;
 
         {
             let _guard = PollRescheduleContextGuard::new(StdInstant::now());
             block_on(scanner.next()).unwrap().unwrap();
+            assert_eq!(scanner.keys_since_reschedule_check, 1);
             block_on(scanner.next()).unwrap().unwrap();
+            assert_eq!(scanner.keys_since_reschedule_check, 0);
             assert_eq!(scanner.rescheduler.prev_key_count, 0);
         }
         block_on(scanner.next()).unwrap().unwrap();

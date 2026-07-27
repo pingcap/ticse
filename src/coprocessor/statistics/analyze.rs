@@ -50,7 +50,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
@@ -77,6 +77,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -106,7 +107,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             start_ts,
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
-        );
+        )
+        .with_read_reschedule_options(read_reschedule_options);
         Ok(Self {
             req,
             storage: Some(TikvStorage::new(store, false)),

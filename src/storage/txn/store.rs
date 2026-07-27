@@ -9,14 +9,16 @@ use crate::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
 
-/// Runs the canonical per-key BatchGet loop with cooperative reschedule safe
-/// points while preserving request order and one statistics entry per key.
+/// Runs the canonical per-key BatchGet loop with caller-owned cooperative
+/// reschedule checkpoints while preserving request order and one statistics
+/// entry per key.
 pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
     store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
 ) -> Result<Vec<Result<Option<Value>>>> {
     let is_sync = store.is_sync();
+    let checkpoint_keys = store.batch_get_reschedule_check_keys();
     let mut results = Vec::with_capacity(keys.len());
     for (index, key) in keys.iter().enumerate() {
         let mut key_statistics = Statistics::default();
@@ -27,8 +29,13 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
         };
         results.push(result);
         statistics.push(key_statistics);
-        if index + 1 < keys.len() {
-            tikv_util::task_reschedule::check_reschedule_async().await;
+        let processed_keys = index + 1;
+        if checkpoint_keys != 0
+            && processed_keys < keys.len()
+            && processed_keys.is_multiple_of(checkpoint_keys)
+        {
+            tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
         }
     }
     Ok(results)
@@ -99,6 +106,20 @@ pub trait Store: Send {
     fn get_read_ts(&self) -> u64 {
         u64::MAX
     }
+
+    /// Number of keys between BatchGet reschedule checkpoints.
+    ///
+    /// Zero disables checkpoints owned by the BatchGet loop.
+    fn batch_get_reschedule_check_keys(&self) -> usize {
+        0
+    }
+
+    /// Number of `next` calls between upper scan-loop reschedule checkpoints.
+    ///
+    /// Zero disables checkpoints owned by the upper scan loop.
+    fn range_scan_reschedule_check_keys(&self) -> usize {
+        0
+    }
 }
 
 /// [`Scanner`]s allow retrieving items or batches from a scan result.
@@ -114,11 +135,11 @@ pub trait Scanner: Send {
     /// Whether the async Scan driver can call the synchronous `next` method.
     fn is_sync(&self) -> bool;
 
-    /// Returns the cumulative number of MVCC entries visited by this scanner.
+    /// Number of successful `next` calls between reschedule checkpoints owned
+    /// by the generic scan loop.
     ///
-    /// The default reports no reschedule work for scanners that do not expose
-    /// this accounting.
-    fn scanned_mvcc_entries(&self) -> usize {
+    /// Zero disables checkpoints owned by this loop.
+    fn reschedule_check_keys(&self) -> usize {
         0
     }
 
@@ -128,12 +149,8 @@ pub trait Scanner: Send {
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let is_sync = self.is_sync();
-        let mut entries_at_last_checkpoint =
-            if tikv_util::task_reschedule::is_reschedule_context_active() {
-                Some(self.scanned_mvcc_entries())
-            } else {
-                None
-            };
+        let checkpoint_keys = self.reschedule_check_keys();
+        let mut keys_since_checkpoint = 0;
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
@@ -148,21 +165,15 @@ pub trait Scanner: Send {
                 break;
             }
 
-            // A single `next` remains non-interruptible. While more output is
-            // still needed, report exactly the iterator-entry work performed
-            // by this call to the shared reschedule policy. The dispatch guard
-            // accounts for the final call when the requested limit is reached.
-            if results.len() < limit && tikv_util::task_reschedule::is_reschedule_context_active() {
-                let scanned_entries = self.scanned_mvcc_entries();
-                let scanned_entries_delta = entries_at_last_checkpoint
-                    .map_or(0, |previous| scanned_entries.saturating_sub(previous));
-                entries_at_last_checkpoint = Some(scanned_entries);
-                tikv_util::task_reschedule::check_reschedule_with_work_async(
-                    scanned_entries_delta as u64,
-                )
-                .await;
-            } else if results.len() < limit {
-                entries_at_last_checkpoint = None;
+            // This loop owns repeated `next` calls. The scanner itself owns
+            // safe points for expensive work inside one `next`.
+            if checkpoint_keys != 0 && results.len() < limit {
+                keys_since_checkpoint += 1;
+                if keys_since_checkpoint >= checkpoint_keys {
+                    keys_since_checkpoint %= checkpoint_keys;
+                    tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
+                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+                }
             }
         }
         Ok(results)
@@ -447,6 +458,7 @@ impl EntryBatch {
 /// A Store that reads on fixtures.
 pub struct FixtureStore {
     data: std::collections::BTreeMap<Key, Result<Vec<u8>>>,
+    batch_get_reschedule_check_keys: usize,
 }
 
 impl Clone for FixtureStore {
@@ -463,13 +475,24 @@ impl Clone for FixtureStore {
                 (owned_k, owned_v)
             })
             .collect();
-        Self { data }
+        Self {
+            data,
+            batch_get_reschedule_check_keys: self.batch_get_reschedule_check_keys,
+        }
     }
 }
 
 impl FixtureStore {
     pub fn new(data: std::collections::BTreeMap<Key, Result<Vec<u8>>>) -> Self {
-        FixtureStore { data }
+        FixtureStore {
+            data,
+            batch_get_reschedule_check_keys: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_batch_get_reschedule_check_keys(&mut self, keys: usize) {
+        self.batch_get_reschedule_check_keys = keys;
     }
 }
 
@@ -510,6 +533,10 @@ impl Store for FixtureStore {
 
     fn is_check_has_newer_ts_data(&self) -> bool {
         false
+    }
+
+    fn batch_get_reschedule_check_keys(&self) -> usize {
+        self.batch_get_reschedule_check_keys
     }
 
     #[inline]
@@ -574,8 +601,7 @@ impl Store for FixtureStore {
         Ok(FixtureStoreScanner {
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
-            scanned_mvcc_entries: 0,
-            scanned_mvcc_entries_per_next: 1,
+            reschedule_check_keys: 0,
         })
     }
 }
@@ -583,8 +609,7 @@ impl Store for FixtureStore {
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
-    scanned_mvcc_entries: usize,
-    scanned_mvcc_entries_per_next: usize,
+    reschedule_check_keys: usize,
 }
 
 impl Scanner for FixtureStoreScanner {
@@ -593,18 +618,8 @@ impl Scanner for FixtureStoreScanner {
         let value = self.data.next();
         match value {
             None => Ok(None),
-            Some((k, Ok(v))) => {
-                self.scanned_mvcc_entries = self
-                    .scanned_mvcc_entries
-                    .saturating_add(self.scanned_mvcc_entries_per_next);
-                Ok(Some((k, v)))
-            }
-            Some((_k, Err(e))) => {
-                self.scanned_mvcc_entries = self
-                    .scanned_mvcc_entries
-                    .saturating_add(self.scanned_mvcc_entries_per_next);
-                Err(e)
-            }
+            Some((k, Ok(v))) => Ok(Some((k, v))),
+            Some((_k, Err(e))) => Err(e),
         }
     }
 
@@ -614,8 +629,8 @@ impl Scanner for FixtureStoreScanner {
     }
 
     #[inline]
-    fn scanned_mvcc_entries(&self) -> usize {
-        self.scanned_mvcc_entries
+    fn reschedule_check_keys(&self) -> usize {
+        self.reschedule_check_keys
     }
 
     #[inline]
@@ -636,68 +651,14 @@ impl Scanner for FixtureStoreScanner {
 
 #[cfg(test)]
 impl FixtureStoreScanner {
-    pub(crate) fn set_scanned_mvcc_entries_per_next(&mut self, entries: usize) {
-        self.scanned_mvcc_entries_per_next = entries;
+    pub(crate) fn set_reschedule_check_keys(&mut self, keys: usize) {
+        self.reschedule_check_keys = keys;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
-
-    struct ScanStatisticsProbe {
-        next: Option<(Key, Value)>,
-        statistics_reads: Cell<usize>,
-    }
-
-    impl Scanner for ScanStatisticsProbe {
-        fn next(&mut self) -> Result<Option<(Key, Value)>> {
-            Ok(self.next.take())
-        }
-
-        fn is_sync(&self) -> bool {
-            true
-        }
-
-        fn scanned_mvcc_entries(&self) -> usize {
-            self.statistics_reads.set(self.statistics_reads.get() + 1);
-            1
-        }
-
-        fn met_newer_ts_data(&self) -> NewerTsCheckState {
-            NewerTsCheckState::Unknown
-        }
-
-        fn take_statistics(&mut self) -> Statistics {
-            Statistics::default()
-        }
-
-        fn statistics(&self) -> Statistics {
-            Statistics::default()
-        }
-    }
-
-    #[test]
-    fn test_scan_samples_statistics_only_at_active_non_terminal_boundaries() {
-        assert!(!tikv_util::task_reschedule::is_reschedule_context_active());
-        let mut scanner = ScanStatisticsProbe {
-            next: Some((Key::from_raw(b"k"), b"value".to_vec())),
-            statistics_reads: Cell::new(0),
-        };
-        futures::executor::block_on(scanner.scan(2, 0)).unwrap();
-        assert_eq!(scanner.statistics_reads.get(), 0);
-
-        let _guard =
-            tikv_util::task_reschedule::PollRescheduleContextGuard::new(std::time::Instant::now());
-        let mut scanner = ScanStatisticsProbe {
-            next: Some((Key::from_raw(b"k"), b"value".to_vec())),
-            statistics_reads: Cell::new(0),
-        };
-        futures::executor::block_on(scanner.scan(1, 0)).unwrap();
-        assert_eq!(scanner.statistics_reads.get(), 1);
-    }
 
     fn gen_fixture_store() -> FixtureStore {
         use std::collections::BTreeMap;

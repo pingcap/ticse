@@ -970,12 +970,12 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         delegate: Pin<&mut D>,
         cx: &mut Context<'_>,
         req_tracker_observer: &mut TrackerMetricsObserver,
+        install_reschedule_context: bool,
         on_start: impl FnOnce(&mut TrackerMetricsObserver, ThreadTime, StdInstant),
         on_end: impl FnOnce(&mut TrackerMetricsObserver, bool, TaskPollProfile),
     ) -> Poll<D::Output> {
         let cpu_timer = ThreadTime::now();
         let wall_timer = StdInstant::now();
-        let install_reschedule_context = yatp_pool::is_fair_cpu_dispatch_active();
         on_start(req_tracker_observer, cpu_timer, wall_timer);
         let result = Self::poll_delegate(delegate, cx, wall_timer, install_reschedule_context);
         on_end(
@@ -1000,16 +1000,18 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             && this.keyspace_inner_metrics.is_none()
             && !this.req_tracker_observer.enabled()
         {
-            if !yatp_pool::is_fair_cpu_dispatch_active() {
-                return this.delegate.poll(cx);
-            }
-            let wall_timer = StdInstant::now();
-            return Self::poll_delegate(this.delegate.as_mut(), cx, wall_timer, true);
+            // No observer means keyspace fairness is disabled. Preserve the
+            // legacy poll path without installing the new reschedule context.
+            return this.delegate.poll(cx);
         }
 
         // Charge this poll to the keyspace's virtual time. The resulting charge
         // affects which keyspace the fair queue dispatches next.
         let fairness_recorder = this.fairness_recorder.as_ref();
+        // Keep the compatibility policy at the read-pool boundary: the new
+        // wall-time reschedule behavior is enabled only with keyspace
+        // fairness. Read-path helpers only inspect whether the context exists.
+        let install_reschedule_context = fairness_recorder.is_some();
 
         // Accumulate actual poll CPU time for CPU-token reconciliation and
         // keyspace resource-usage publishing when the task finishes.
@@ -1025,6 +1027,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.delegate.as_mut(),
             cx,
             this.req_tracker_observer,
+            install_reschedule_context,
             |req_tracker_observer, cpu_timer, wall_timer| {
                 fairness_recorder.inspect(|r| r.precharge());
                 // Capture the request's queue, wake, and poll breakdown in TLS-backed
@@ -3272,6 +3275,104 @@ mod tests {
 
         assert!(recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_reschedule_context_resets_at_pending_boundaries() {
+        // Isolate yatp's reschedule-action TLS from other tests that may run on
+        // this harness thread.
+        thread::spawn(|| {
+            use tikv_util::task_reschedule::{
+                is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+            };
+
+            assert!(!is_reschedule_context_active());
+            let poll_count = Arc::new(AtomicUsize::new(0));
+            let delegate = async {
+                assert!(is_reschedule_context_active());
+                reschedule_if_time_slice_exhausted().await;
+
+                // The reschedule above returned Pending. Reaching this point
+                // requires a new outer poll with a fresh context.
+                assert!(is_reschedule_context_active());
+                reschedule_if_time_slice_exhausted().await;
+                WakeOnce::default().await;
+
+                // An unrelated Pending boundary also gets a fresh context.
+                assert!(is_reschedule_context_active());
+                reschedule_if_time_slice_exhausted().await;
+            };
+            let mut delegate = Box::pin(delegate);
+            let wrapper_poll_count = poll_count.clone();
+            let wrapper = std::future::poll_fn(move |cx| {
+                assert!(!is_reschedule_context_active());
+                let poll_index = wrapper_poll_count.fetch_add(1, Ordering::SeqCst);
+                let poll_started_at = if poll_index == 0 {
+                    StdInstant::now()
+                        .checked_sub(Duration::from_millis(4))
+                        .unwrap()
+                } else {
+                    // Use a synthetic future start to make the assertion
+                    // deterministic even if this test thread is descheduled
+                    // for longer than the production time slice.
+                    StdInstant::now() + Duration::from_secs(1)
+                };
+                let result = ObserveReadPoolTaskFuture::<std::future::Ready<()>>::poll_delegate(
+                    delegate.as_mut(),
+                    cx,
+                    poll_started_at,
+                    true,
+                );
+                assert!(!is_reschedule_context_active());
+                result
+            });
+
+            block_on(wrapper);
+
+            assert_eq!(poll_count.load(Ordering::SeqCst), 3);
+            assert!(!is_reschedule_context_active());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_fairness_recorder_controls_reschedule_context() {
+        use tikv_util::task_reschedule::is_reschedule_context_active;
+
+        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut fair_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Wall-time rescheduling follows the fairness rollout policy,
+                // even without an active fair-CPU permit.
+                assert!(is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        fair_future.set_fairness_recorder(
+            Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            0,
+        );
+        block_on(fair_future);
+
+        let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut legacy_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Other observers do not implicitly enable the new behavior.
+                assert!(!is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        legacy_future.set_poll_cpu_recorder(Some(
+            poll_cpu_recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>,
+        ));
+        block_on(legacy_future);
+
+        assert!(!is_reschedule_context_active());
     }
 
     #[test]

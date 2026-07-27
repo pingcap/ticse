@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Cooperative rescheduling shared by fair-admitted read paths.
+//! Cooperative rescheduling for fairness-enabled read paths.
 
 use std::{
     cell::RefCell,
@@ -10,24 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
-
 const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
-const CHECK_INTERVAL: u64 = 32;
 
 struct RescheduleContext {
     poll_started_at: Instant,
-    work_since_check: u64,
-    yield_requested: bool,
 }
 
 impl RescheduleContext {
     fn new(poll_started_at: Instant) -> Self {
-        Self {
-            poll_started_at,
-            work_since_check: 0,
-            yield_requested: false,
-        }
+        Self { poll_started_at }
     }
 }
 
@@ -85,163 +76,36 @@ pub fn is_reschedule_context_active() -> bool {
     RESCHEDULE_CONTEXT.with(|slot| slot.borrow().is_some())
 }
 
-/// Records one work unit and cooperatively yields when the current poll should
-/// be rescheduled.
+/// Reschedules the current read-pool future when its poll exceeds the wall-time
+/// slice.
 ///
-/// The regular check samples CPU and wall time once every 32 accumulated work
-/// units. It is a no-op outside an active fair-admitted read-pool poll.
+/// This function is a no-op outside a poll with an active reschedule context.
+/// Callers own the cadence at which they invoke this check.
 #[inline]
-pub async fn check_reschedule_async() {
-    check_reschedule_with_work_async(1).await;
-}
-
-/// Records `work` units and cooperatively yields when the current poll should
-/// be rescheduled.
-///
-/// Work is accumulated in the poll-scoped context so callers at different
-/// read-path layers share one sampling cadence.
-#[inline]
-pub async fn check_reschedule_with_work_async(work: u64) {
-    reschedule_if_needed(false, work).await;
-}
-
-/// Immediately checks whether the current poll should cooperatively yield.
-///
-/// A forced check resets the regular 32-work sampling cadence. It is intended
-/// for explicit upper-layer checkpoints after a potentially expensive
-/// operation.
-#[inline]
-pub async fn check_reschedule_now_async() {
-    reschedule_if_needed(true, 0).await;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RescheduleAction {
-    YieldToScheduler,
-    Reschedule,
-}
-
-async fn reschedule_if_needed(force_check: bool, work: u64) {
-    match take_reschedule_action(force_check, work) {
-        Some(RescheduleAction::YieldToScheduler) => {
-            yatp::task::future::yield_to_scheduler().await;
-        }
-        Some(RescheduleAction::Reschedule) => {
-            yatp::task::future::reschedule().await;
-        }
-        None => {}
+pub async fn reschedule_if_time_slice_exhausted() {
+    if is_time_slice_exhausted_with_now(Instant::now) {
+        yatp::task::future::reschedule().await;
     }
 }
 
-fn take_reschedule_action(force_check: bool, work: u64) -> Option<RescheduleAction> {
-    take_reschedule_action_with_checkpoint_and_now(
-        force_check,
-        work,
-        fair_cpu_checkpoint,
-        Instant::now,
-    )
-}
-
-fn take_reschedule_action_with_checkpoint_and_now(
-    force_check: bool,
-    work: u64,
-    checkpoint: impl FnOnce() -> FairCpuBudgetAction,
-    now: impl FnOnce() -> Instant,
-) -> Option<RescheduleAction> {
-    let should_check = RESCHEDULE_CONTEXT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let context = slot.as_mut()?;
-        if context.yield_requested {
-            return None;
-        }
-        if force_check {
-            context.work_since_check = 0;
-            return Some(());
-        }
-        if work == 0 {
-            return None;
-        }
-        context.work_since_check = context.work_since_check.saturating_add(work);
-        if context.work_since_check < CHECK_INTERVAL {
-            return None;
-        }
-        context.work_since_check %= CHECK_INTERVAL;
-        Some(())
-    });
-    should_check?;
-
-    // Fair CPU debt takes precedence over the wall-time slice. The permit owns
-    // dry-run semantics, so callers must not inspect the token bucket directly.
-    let fair_cpu_action = checkpoint();
-
+fn is_time_slice_exhausted_with_now(now: impl FnOnce() -> Instant) -> bool {
     RESCHEDULE_CONTEXT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let context = slot.as_mut()?;
-        if context.yield_requested {
-            return None;
-        }
-
-        let action = if matches!(fair_cpu_action, FairCpuBudgetAction::YieldToScheduler) {
-            Some(RescheduleAction::YieldToScheduler)
-        } else if now().saturating_duration_since(context.poll_started_at) >= MAX_TIME_SLICE {
-            Some(RescheduleAction::Reschedule)
-        } else {
-            None
-        };
-        if action.is_some() {
-            // Set this before awaiting. Resuming after the yield happens in a
-            // new outer poll with a fresh context.
-            context.yield_requested = true;
-        }
-        action
+        slot.borrow().as_ref().is_some_and(|context| {
+            now().saturating_duration_since(context.poll_started_at) >= MAX_TIME_SLICE
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
-
-    fn continue_check(force_check: bool, work: u64, calls: &Cell<usize>, now: Instant) -> usize {
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                force_check,
-                work,
-                || {
-                    calls.set(calls.get() + 1);
-                    FairCpuBudgetAction::Continue
-                },
-                || now,
-            ),
-            None
-        );
-        calls.get()
-    }
-
-    fn wall_check(now: Instant) -> Option<RescheduleAction> {
-        take_reschedule_action_with_checkpoint_and_now(
-            true,
-            0,
-            || FairCpuBudgetAction::Continue,
-            || now,
-        )
-    }
 
     #[test]
     fn test_context_scope_restores_after_unwind_and_no_context_is_inert() {
         assert!(!is_reschedule_context_active());
-        for force_check in [false, true] {
-            assert_eq!(
-                take_reschedule_action_with_checkpoint_and_now(
-                    force_check,
-                    CHECK_INTERVAL,
-                    || panic!("no context must not sample CPU"),
-                    || panic!("no context must not sample time"),
-                ),
-                None
-            );
-        }
+        assert!(!is_time_slice_exhausted_with_now(|| panic!(
+            "a missing context must not sample time"
+        )));
 
         let outer = PollRescheduleContextGuard::new(Instant::now());
         assert!(is_reschedule_context_active());
@@ -259,50 +123,21 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_cadence_handles_weighted_work_and_forced_reset() {
-        let now = Instant::now();
-        let _guard = PollRescheduleContextGuard::new(now);
-        let calls = Cell::new(0);
-
-        assert_eq!(continue_check(false, 0, &calls, now), 0);
-        assert_eq!(continue_check(false, CHECK_INTERVAL - 1, &calls, now), 0);
-        assert_eq!(continue_check(false, 2, &calls, now), 1);
-        assert_eq!(continue_check(false, CHECK_INTERVAL - 2, &calls, now), 1);
-        assert_eq!(continue_check(true, 0, &calls, now), 2);
-        assert_eq!(continue_check(false, CHECK_INTERVAL - 1, &calls, now), 2);
-        assert_eq!(continue_check(false, 1, &calls, now), 3);
-    }
-
-    #[test]
-    fn test_poll_policy_prioritizes_debt_and_yields_once() {
+    fn test_poll_start_is_fixed_across_checks() {
         let poll_started_at = Instant::now();
-        {
-            let _guard = PollRescheduleContextGuard::new(poll_started_at);
-            assert_eq!(wall_check(poll_started_at + Duration::from_millis(1)), None);
-            assert_eq!(
-                wall_check(poll_started_at + MAX_TIME_SLICE),
-                Some(RescheduleAction::Reschedule)
-            );
-            assert_eq!(
-                take_reschedule_action_with_checkpoint_and_now(
-                    true,
-                    0,
-                    || panic!("one poll must request at most one yield"),
-                    || panic!("one poll must request at most one yield"),
-                ),
-                None
-            );
-        }
-
         let _guard = PollRescheduleContextGuard::new(poll_started_at);
-        assert_eq!(
-            take_reschedule_action_with_checkpoint_and_now(
-                true,
-                0,
-                || FairCpuBudgetAction::YieldToScheduler,
-                || panic!("fair CPU debt must be handled before the wall clock"),
-            ),
-            Some(RescheduleAction::YieldToScheduler)
-        );
+
+        assert!(!is_time_slice_exhausted_with_now(|| {
+            poll_started_at + MAX_TIME_SLICE - Duration::from_nanos(1)
+        }));
+        assert!(is_time_slice_exhausted_with_now(|| {
+            poll_started_at + MAX_TIME_SLICE
+        }));
+        // A check never resets the poll start time. The first awaited
+        // reschedule returns `Pending`, and the read-pool wrapper installs a
+        // fresh context for the next outer poll.
+        assert!(is_time_slice_exhausted_with_now(|| {
+            poll_started_at + MAX_TIME_SLICE + Duration::from_millis(1)
+        }));
     }
 }

@@ -16,7 +16,7 @@ use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::storage::{
     TxnScheduler,
-    config::{BlockCacheConfig, ExtraCfScanMode},
+    config::{BlockCacheConfig, ExtraCfScanMode, ReadRescheduleConfig},
     lock_manager::LockManager,
 };
 
@@ -25,6 +25,7 @@ pub struct StorageConfigManager<E: Engine, L: LockManager> {
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
     scheduler: Mutex<TxnScheduler<E, L>>,
+    read_reschedule_config: ReadRescheduleConfig,
     // whether scheduler worker pool shares unified read pool.
     use_separated_scheduler_pool: bool,
 }
@@ -35,6 +36,7 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
+        read_reschedule_config: ReadRescheduleConfig,
         use_separated_scheduler_pool: bool,
     ) -> Self {
         StorageConfigManager {
@@ -42,6 +44,7 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
             concurrency_manager,
             io_rate_limiter,
             scheduler: Mutex::new(scheduler),
+            read_reschedule_config,
             use_separated_scheduler_pool,
         }
     }
@@ -109,6 +112,18 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                 .unwrap()
                 .set_async_resolve_lock_batch_interval(interval.0);
         }
+        if let Some(v) = change.remove("range_scan_reschedule_check_keys") {
+            self.read_reschedule_config
+                .set_range_scan_reschedule_check_keys(v.into());
+        }
+        if let Some(v) = change.remove("batch_get_fairness_checkpoint_keys") {
+            self.read_reschedule_config
+                .set_batch_get_fairness_checkpoint_keys(v.into());
+        }
+        if let Some(v) = change.remove("cloud_store_fair_cpu_checkpoint_entries") {
+            self.read_reschedule_config
+                .set_cloud_store_fair_cpu_checkpoint_entries(v.into());
+        }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {
                 let str_v: String = v.into();
@@ -159,6 +174,7 @@ mod tests {
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
+            storage.get_read_reschedule_config(),
             false,
         );
 
@@ -217,6 +233,7 @@ mod tests {
                 storage.get_concurrency_manager(),
                 Arc::new(IoRateLimiter::new_for_test()),
                 scheduler.clone(),
+                storage.get_read_reschedule_config(),
                 use_separated_scheduler_pool,
             )),
         );

@@ -129,7 +129,7 @@ use crate::{
         sync_read_pool_metrics_to_current_tracker,
     },
     storage::{
-        config::Config,
+        config::{Config, ReadRescheduleConfig},
         kv::{Modify, WriteData, with_tls_engine},
         lock_manager::{LockManager, MockLockManager},
         metrics::{CommandKind, *},
@@ -196,6 +196,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
+    read_reschedule_config: ReadRescheduleConfig,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -226,6 +227,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
+            read_reschedule_config: self.read_reschedule_config.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -313,6 +315,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
+            read_reschedule_config: ReadRescheduleConfig::new(config),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -331,6 +334,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
     pub fn get_concurrency_manager(&self) -> ConcurrencyManager {
         self.concurrency_manager.clone()
+    }
+
+    /// Returns the shared online read-reschedule configuration.
+    pub fn get_read_reschedule_config(&self) -> ReadRescheduleConfig {
+        self.read_reschedule_config.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -933,7 +941,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                             if remaining_responses > 0 {
-                                tikv_util::task_reschedule::check_reschedule_async().await;
+                                tikv_util::task_reschedule::reschedule_if_time_slice_exhausted()
+                                    .await;
+                                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                             }
                             continue;
                         }
@@ -1028,7 +1038,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         }
                     }
                     if remaining_responses > 0 {
-                        tikv_util::task_reschedule::check_reschedule_async().await;
+                        tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
+                        tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                     }
                 }
                 metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1091,6 +1102,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1158,7 +1172,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
                         let res = snap_store.batch_get(&keys, &mut statistics).await;
                         // `Drop` records the query and releases the borrow before
@@ -1314,6 +1329,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
@@ -1422,7 +1440,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
-                    );
+                    )
+                    .with_read_reschedule_options(read_reschedule_options);
                     let is_sync = snap_store.is_sync();
                     let mut scanner = if is_sync {
                         snap_store.scanner(
@@ -3795,11 +3814,12 @@ mod tests {
             pool_size: Arc::new(AtomicUsize::new(1)),
         };
 
-        let snap_store = FixtureStore::new(
+        let mut snap_store = FixtureStore::new(
             vec![(Key::from_raw(b"a"), Ok(b"aa".to_vec()))]
                 .into_iter()
                 .collect(),
         );
+        snap_store.set_batch_get_reschedule_check_keys(32);
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
@@ -3897,11 +3917,11 @@ mod tests {
                 .collect(),
         );
         let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
-        scanner.set_scanned_mvcc_entries_per_next(32);
+        scanner.set_reschedule_check_keys(1);
         let (result_tx, result_rx) = channel();
 
-        // The first scan reports a full shared sampling interval, so the
-        // unified check must yield before the final sampled result.
+        // The upper scan loop owns this one-next cadence, so it must yield
+        // before the final sampled result.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
                 // Keep the checkpoint delta above the thread CPU timer resolution.

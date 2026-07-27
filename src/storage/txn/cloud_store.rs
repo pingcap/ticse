@@ -14,7 +14,9 @@ use txn_types::{
 };
 
 use crate::storage::{
-    REQUEST_EXCEED_BOUND, mvcc,
+    REQUEST_EXCEED_BOUND,
+    config::ReadRescheduleOptions,
+    mvcc,
     mvcc::NewerTsCheckState,
     txn::{Error, ErrorInner, Result, TxnEntry, TxnEntryStore},
 };
@@ -27,6 +29,7 @@ pub struct CloudStore<S: Snapshot> {
     bypass_locks: TsSet,
     fill_cache: bool,
     stats: Statistics,
+    read_reschedule_options: ReadRescheduleOptions,
 }
 
 const WRITE_CF: usize = 0;
@@ -168,10 +171,22 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
     fn is_sync(&self) -> bool {
         self.snapshot.is_sync()
+            && !tikv_util::task_reschedule::is_reschedule_context_active()
+            && !tikv_util::yatp_pool::is_fair_cpu_dispatch_active()
     }
 
     fn get_read_ts(&self) -> u64 {
         self.start_ts
+    }
+
+    fn batch_get_reschedule_check_keys(&self) -> usize {
+        self.read_reschedule_options
+            .batch_get_fairness_checkpoint_keys
+    }
+
+    fn range_scan_reschedule_check_keys(&self) -> usize {
+        self.read_reschedule_options
+            .range_scan_reschedule_check_keys
     }
 
     #[inline]
@@ -190,7 +205,15 @@ impl<S: Snapshot> CloudStore<S> {
             bypass_locks,
             fill_cache,
             stats: Statistics::default(),
+            read_reschedule_options: ReadRescheduleOptions::default(),
         }
+    }
+
+    /// Applies a request-stable snapshot of the online read reschedule
+    /// settings.
+    pub fn with_read_reschedule_options(mut self, options: ReadRescheduleOptions) -> Self {
+        self.read_reschedule_options = options;
+        self
     }
 
     fn trace_batch_get_entry(&self, keys: &[Key]) {
@@ -351,7 +374,7 @@ impl<S: Snapshot> CloudStore<S> {
         output_delete: bool,
     ) -> Result<CloudStoreScanner> {
         tikv_util::set_current_region(self.snapshot.get_id());
-        CloudStoreScanner::new(
+        let scanner = CloudStoreScanner::new(
             self.snapshot.clone(),
             desc,
             self.fill_cache,
@@ -361,7 +384,8 @@ impl<S: Snapshot> CloudStore<S> {
             upper_bound,
             output_delete,
         )
-        .await
+        .await?;
+        Ok(scanner.with_read_reschedule_options(self.read_reschedule_options))
     }
 
     #[cfg(test)]
@@ -791,6 +815,15 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
+    range_scan_reschedule_check_keys: usize,
+    fair_cpu_checkpoint_entries: usize,
+    entries_since_fair_cpu_checkpoint: usize,
+}
+
+enum CloudStoreScanStep {
+    Item((Key, UserMeta, Value)),
+    Skip,
+    Done,
 }
 
 impl CloudStoreScanner {
@@ -822,7 +855,18 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
+            range_scan_reschedule_check_keys: ReadRescheduleOptions::default()
+                .range_scan_reschedule_check_keys,
+            fair_cpu_checkpoint_entries: ReadRescheduleOptions::default()
+                .cloud_store_fair_cpu_checkpoint_entries,
+            entries_since_fair_cpu_checkpoint: 0,
         })
+    }
+
+    fn with_read_reschedule_options(mut self, options: ReadRescheduleOptions) -> Self {
+        self.range_scan_reschedule_check_keys = options.range_scan_reschedule_check_keys;
+        self.fair_cpu_checkpoint_entries = options.cloud_store_fair_cpu_checkpoint_entries;
+        self
     }
 
     #[maybe_async::both]
@@ -850,35 +894,88 @@ impl CloudStoreScanner {
         Ok(())
     }
 
+    #[inline]
+    fn scanned_entries(&self) -> usize {
+        self.lock_iter
+            .iter_stats()
+            .keys
+            .saturating_add(self.iter.iter_stats().keys)
+    }
+
+    fn record_scanned_entries(&mut self, before: usize) {
+        let entries = self.scanned_entries().saturating_sub(before);
+        self.entries_since_fair_cpu_checkpoint = self
+            .entries_since_fair_cpu_checkpoint
+            .saturating_add(entries);
+    }
+
+    fn take_fair_cpu_checkpoint_due(&mut self) -> bool {
+        if self.fair_cpu_checkpoint_entries == 0
+            || self.entries_since_fair_cpu_checkpoint < self.fair_cpu_checkpoint_entries
+        {
+            return false;
+        }
+        self.entries_since_fair_cpu_checkpoint %= self.fair_cpu_checkpoint_entries;
+        true
+    }
+
     #[maybe_async::both]
-    async fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+    async fn next_step(&mut self) -> Result<CloudStoreScanStep> {
         if self.is_started {
             self.iter.next().await;
         } else {
             self.init().await?;
             self.is_started = true;
         }
+        if !self.iter.valid() {
+            return Ok(CloudStoreScanStep::Done);
+        }
+        let iter_key = self.iter.key();
+        let key_len = iter_key.len();
+        let key = Key::from_raw(iter_key);
+        let user_meta = UserMeta::from_slice(self.iter.user_meta());
+        let val = self.iter.val();
+        self.stats.write.flow_stats.read_keys += 1;
+        self.stats.write.flow_stats.read_bytes += key_len + val.len();
+        if !val.is_empty() || self.output_delete {
+            // Tick processed_key because it's visible to user.
+            self.stats.write.processed_keys += 1;
+            self.stats.processed_size += key_len + val.len();
+            return Ok(CloudStoreScanStep::Item((key, user_meta, val.to_vec())));
+        }
+        self.stats.write.next_tombstone += 1;
+        Ok(CloudStoreScanStep::Skip)
+    }
+
+    fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         loop {
-            if !self.iter.valid() {
-                return Ok(None);
+            match self.next_step()? {
+                CloudStoreScanStep::Item(item) => return Ok(Some(item)),
+                CloudStoreScanStep::Skip => {}
+                CloudStoreScanStep::Done => return Ok(None),
             }
-            let iter_key = self.iter.key();
-            let key_len = iter_key.len();
-            let key = Key::from_raw(iter_key);
-            let user_meta = UserMeta::from_slice(self.iter.user_meta());
-            let val = self.iter.val();
-            self.stats.write.flow_stats.read_keys += 1;
-            self.stats.write.flow_stats.read_bytes += key_len + val.len();
-            if !val.is_empty() || self.output_delete {
-                // Tick processed_key because it's visible to user.
-                self.stats.write.processed_keys += 1;
-                self.stats.processed_size += key_len + val.len();
-                return Ok(Some((key, user_meta, val.to_vec())));
+        }
+    }
+
+    async fn next_inner_async(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+        loop {
+            // Check the poll-wide wall-time slice before beginning the next
+            // bottom-level iterator step. On a skip this is also the safe point
+            // immediately after the preceding physical work.
+            tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
+            if self.take_fair_cpu_checkpoint_due() {
+                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
             }
-            self.stats.write.next_tombstone += 1;
-            // Skip delete record.
-            self.iter.next().await;
-            continue;
+
+            let entries_before = self.scanned_entries();
+            let step = self.next_step_async().await;
+            self.record_scanned_entries(entries_before);
+
+            match step? {
+                CloudStoreScanStep::Item(item) => return Ok(Some(item)),
+                CloudStoreScanStep::Skip => {}
+                CloudStoreScanStep::Done => return Ok(None),
+            }
         }
     }
 
@@ -911,13 +1008,12 @@ impl super::Scanner for CloudStoreScanner {
 
     fn is_sync(&self) -> bool {
         self.snap.is_sync()
+            && !tikv_util::task_reschedule::is_reschedule_context_active()
+            && !tikv_util::yatp_pool::is_fair_cpu_dispatch_active()
     }
 
-    fn scanned_mvcc_entries(&self) -> usize {
-        self.lock_iter
-            .iter_stats()
-            .keys
-            .saturating_add(self.iter.iter_stats().keys)
+    fn reschedule_check_keys(&self) -> usize {
+        self.range_scan_reschedule_check_keys
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
@@ -1119,9 +1215,9 @@ mod tests {
         assert_eq!(stats.lock.next, 1);
         assert_eq!(stats.lock.next_tombstone, 4);
 
-        // Scanner checkpoints peek at the same non-draining iterator
-        // statistics used by final request statistics, including internally
-        // skipped tombstones.
+        // Bottom-level checkpoint accounting peeks at the same non-draining
+        // iterator statistics used by final request statistics, including
+        // internally skipped tombstones.
         let snap = engine.get_shard(1).unwrap().new_snap_access();
         let mut scanner = CloudStoreScanner::new(
             snap,
@@ -1135,7 +1231,7 @@ mod tests {
         )
         .unwrap();
         assert!(scanner.next().unwrap().is_none());
-        assert_eq!(scanner.scanned_mvcc_entries(), 6);
+        assert_eq!(scanner.scanned_entries(), 6);
         let stats = Scanner::take_statistics(&mut scanner);
         assert_eq!(stats.lock.next + stats.write.next, 6);
     }
