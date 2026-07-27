@@ -226,6 +226,11 @@ fn lower_expr(
     let score_contributes = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
         && !inside_const_score
         && expr.score_mode != FtsScoreMode::Filter;
+    // Tantivy's indexed `ConstScoreQuery` still constructs its child weight
+    // with scoring enabled before replacing the resulting score. Terms below
+    // a filter therefore still need BM25 statistics even though their scores
+    // do not contribute to the final result.
+    let bm25_statistics_required = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore;
 
     let lowered = match &expr.kind {
         FtsMatchExprKind::Match(predicate) => lower_match(
@@ -235,6 +240,7 @@ fn lower_expr(
             tokenizers,
             metadata,
             score_contributes,
+            bm25_statistics_required,
         )?,
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
@@ -295,6 +301,7 @@ fn lower_match(
     tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    bm25_statistics_required: bool,
 ) -> Result<LoweredQuery> {
     let mut field_queries = Vec::with_capacity(predicate.fields.len());
     for field_ref in &predicate.fields {
@@ -306,6 +313,7 @@ fn lower_match(
             tokenizers,
             metadata,
             score_contributes,
+            bm25_statistics_required,
         )?);
     }
     Ok(lower_or(field_queries))
@@ -318,6 +326,7 @@ fn lower_field_match(
     tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    bm25_statistics_required: bool,
 ) -> Result<LoweredQuery> {
     metadata.record_document_field(resolved);
     let analyzer_type = analyzer_type(&resolved.index_field)?;
@@ -374,7 +383,7 @@ fn lower_field_match(
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
                     let term = Term::from_field_text(resolved.field_layout.field(), &term_text);
-                    if score_contributes {
+                    if bm25_statistics_required {
                         metadata.record_bm25_term(term.clone());
                     }
                     Ok(LoweredQuery::Query(Box::new(TermQuery::new(
@@ -394,6 +403,7 @@ fn lower_field_match(
             tokenizers,
             metadata,
             score_contributes,
+            bm25_statistics_required,
         ),
     }
 }
@@ -537,6 +547,7 @@ fn lower_non_path_field_match(
     tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    bm25_statistics_required: bool,
 ) -> Result<LoweredQuery> {
     let analyzed_terms = analyzed_terms(schema, tokenizers, field, query_text)?;
     if analyzed_terms.is_empty() {
@@ -549,7 +560,7 @@ fn lower_non_path_field_match(
                 .iter()
                 .map(|term_text| {
                     let term = Term::from_field_text(field, term_text);
-                    if score_contributes {
+                    if bm25_statistics_required {
                         metadata.record_bm25_term(term.clone());
                     }
                     word_term_query(term, record_option)

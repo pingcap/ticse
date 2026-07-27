@@ -2116,26 +2116,45 @@ impl SnapAccessCore {
         else {
             return Ok(None);
         };
-        let query = if query.uses_match_expr() {
-            query
-                .resolve_with_index_layout(
-                    &tracked_index_layout.index_fields,
-                    &tracked_index_layout.index_layout,
+        let mut tracked_index_layout = tracked_index_layout;
+        // Legacy tracked metadata may not contain logical index fields. Query
+        // construction still needs them to bind source columns to the
+        // persisted physical fields, so recover them from the table schema.
+        if tracked_index_layout.index_fields.is_empty() {
+            let index_def = output_schema
+                .fulltext_indexes
+                .iter()
+                .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+                .ok_or_else(|| {
+                    Error::Other(
+                        format!(
+                            "missing fulltext index definition for table_id {}, index_id {}",
+                            table_id,
+                            query.info().get_index_id()
+                        )
+                        .into(),
+                    )
+                })?;
+            tracked_index_layout.index_fields =
+                crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+                    &tracked_index_layout,
+                    index_def,
                 )
-                .map_err(|e| Error::Other(e.to_string().into()))?
-        } else {
-            let selected_field_layout = match tracked_index_layout
-                .select_field_layout(query.info().get_columns()[0].get_column_id())
-            {
-                Ok(layout) => layout,
-                Err(_) => return Ok(None),
-            };
-            clara_fts::Query::new_with_single_field_layout(
-                query.info().clone(),
-                &selected_field_layout,
+                .map_err(|e| Error::Other(e.to_string().into()))?;
+        }
+        let query = if query.uses_match_expr() {
+            query.resolve_with_index_layout(
+                &tracked_index_layout.index_fields,
+                &tracked_index_layout.index_layout,
             )
-            .map_err(|e| Error::Other(e.to_string().into()))?
-        };
+        } else {
+            clara_fts::Query::new_with_index_layout(
+                query.info().clone(),
+                &tracked_index_layout.index_fields,
+                &tracked_index_layout.index_layout,
+            )
+        }
+        .map_err(|e| Error::Other(e.to_string().into()))?;
         let Some(delta_index_schema) = self.new_fts_delta_index_schema(
             table_id,
             query.info().get_index_id(),

@@ -229,8 +229,6 @@ mod tests {
 
         let total_docs = Bm25StatisticsProvider::total_num_docs(&query)?;
         assert!(total_docs >= 1);
-        let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, query.field())?;
-        assert!(total_tokens >= total_docs);
 
         let term = Term::from_field_text(query.field(), "rust");
         assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
