@@ -984,7 +984,7 @@ impl<E: Engine> Endpoint<E> {
                             dag,
                             local_req_ctx.ranges.clone(),
                             store,
-                            ExtraSnapStoreAccessor::<E>::new_with_read_reschedule_options(
+                            ExtraSnapStoreAccessor::<E>::new(
                                 local_req_ctx.clone(),
                                 local_region_info_accessor,
                                 local_concurrency_manager,
@@ -996,6 +996,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
+                            read_reschedule_options.range_scan_reschedule_check_keys,
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -1083,13 +1084,12 @@ impl<E: Engine> Endpoint<E> {
                             return Ok(handler);
                         }
                     }
-                    let extra_storage_accessor =
-                        ExtraSnapStoreAccessor::<E>::new_with_read_reschedule_options(
-                            req_ctx.clone(),
-                            None,
-                            concurrency_manager.clone(),
-                            read_reschedule_options,
-                        );
+                    let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
+                        req_ctx.clone(),
+                        None,
+                        concurrency_manager.clone(),
+                        read_reschedule_options,
+                    );
                     db9::Db9DagHandler::new(
                         db9,
                         snap,
@@ -2334,6 +2334,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
+                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2776,24 +2777,10 @@ pub struct ExtraSnapStoreAccessor<E> {
 }
 
 impl<E: Engine> ExtraSnapStoreAccessor<E> {
-    #[cfg(test)]
-    fn new(
-        req_ctx: ReqContext,
-        region_info_accessor: Option<RegionInfoAccessor>,
-        concurrency_manager: ConcurrencyManager,
-    ) -> Option<Self> {
-        Self::new_with_read_reschedule_options(
-            req_ctx,
-            region_info_accessor,
-            concurrency_manager,
-            ReadRescheduleOptions::default(),
-        )
-    }
-
     /// Creates an accessor using a request-stable read-reschedule
     /// configuration snapshot. Unsupported requests return `None` and access
     /// only the source region.
-    pub fn new_with_read_reschedule_options(
+    pub fn new(
         req_ctx: ReqContext,
         region_info_accessor: Option<RegionInfoAccessor>,
         concurrency_manager: ConcurrencyManager,
@@ -7415,7 +7402,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_some()
         );
@@ -7427,7 +7415,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7437,7 +7426,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7449,7 +7439,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7461,7 +7452,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7506,6 +7498,7 @@ mod tests {
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -7588,6 +7581,7 @@ mod tests {
                     self.get_req_ctx(),
                     Some(ri_accessor),
                     ConcurrencyManager::new(1.into()),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap()
             }
@@ -7771,14 +7765,13 @@ mod tests {
         let def_req = default_req_ctx_support_snap_accessor();
         let store_id = def_req.context.get_peer().get_store_id();
         let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![]);
-        let store_accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new_with_read_reschedule_options(
-                def_req.into(),
-                Some(ri_accessor),
-                ConcurrencyManager::new(1.into()),
-                ReadRescheduleOptions::default(),
-            )
-            .unwrap();
+        let store_accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            def_req.into(),
+            Some(ri_accessor),
+            ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
+        )
+        .unwrap();
         let storage_accessor =
             dag::ExtraStorageAccessor::<ExtraSnapStoreAccessor<RocksEngine>>::from_store_accessor(
                 store_accessor,
@@ -7838,7 +7831,7 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new_with_read_reschedule_options(
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
             req.into(),
             Some(ri_accessor),
             cm.clone(),

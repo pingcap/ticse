@@ -42,9 +42,12 @@ pub trait CoprRuntimeBudget: Send + Sync {
 /// Shared coprocessor runtime budget handle.
 pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
 
-pub(crate) async fn check_fair_cpu_budget() {
-    tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
-    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+pub(crate) async fn cooperative_checkpoint() {
+    let mut now = tikv_util::time::LazyInstant::default();
+    if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
+        return;
+    }
+    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
 }
 
 /// The interface for pull-based executors. It is similar to the Volcano
@@ -142,7 +145,7 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
         let result = (**self).next_batch(scan_rows).await;
         // Production executor trees connect every parent and child through a
         // boxed executor, making this the common post-next_batch checkpoint.
-        check_fair_cpu_budget().await;
+        cooperative_checkpoint().await;
         result
     }
 

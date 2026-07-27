@@ -166,15 +166,11 @@ impl<S: Store> Storage for TikvStorage<S> {
         nextgen_scanned_bytes(&stats)
     }
 
-    fn reschedule_check_keys(&self) -> usize {
-        self.store.range_scan_reschedule_check_keys()
-    }
-
     fn get_read_ts(&self) -> u64 {
         self.store.get_read_ts()
     }
 
-    fn is_sync(&self) -> bool {
-        self.store.is_sync()
+    fn is_snapshot_sync(&self) -> bool {
+        self.store.is_snapshot_sync()
     }
 }

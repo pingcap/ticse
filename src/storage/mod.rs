@@ -719,10 +719,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let res = if snap_store.is_sync() {
-                        snap_store.get(&key, &mut statistics)
-                    } else {
+                    let use_async_path = !snap_store.is_snapshot_sync()
+                        || tikv_util::cooperative_safe_points_active();
+                    let res = if use_async_path {
                         snap_store.get_async(&key, &mut statistics).await
+                    } else {
+                        snap_store.get(&key, &mut statistics)
                     };
                     // map storage::txn::Error -> storage::Error
                     res.map_err(Error::from).inspect(|_| {
@@ -940,11 +942,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             remaining_responses -= 1;
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
-                            if remaining_responses > 0 {
-                                tikv_util::task_reschedule::reschedule_if_time_slice_exhausted()
-                                    .await;
-                                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
-                            }
                             continue;
                         }
                     };
@@ -994,10 +991,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = if cloud_store.is_sync() {
-                                    cloud_store.get(&key, &mut stat)
-                                } else {
+                                let use_async_path = !cloud_store.is_snapshot_sync()
+                                    || tikv_util::cooperative_safe_points_active();
+                                let v = if use_async_path {
                                     cloud_store.get_async(&key, &mut stat).await
+                                } else {
+                                    cloud_store.get(&key, &mut stat)
                                 };
                                 if let Some(query_guard) = query_guard {
                                     query_guard.record();
@@ -1036,10 +1035,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
-                    }
-                    if remaining_responses > 0 {
-                        tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
-                        tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                     }
                 }
                 metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1442,8 +1437,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         !ctx.get_not_fill_cache(),
                     )
                     .with_read_reschedule_options(read_reschedule_options);
-                    let is_sync = snap_store.is_sync();
-                    let mut scanner = if is_sync {
+                    let use_async_path = !snap_store.is_snapshot_sync()
+                        || tikv_util::cooperative_safe_points_active();
+                    let mut scanner = if use_async_path {
+                        snap_store
+                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .await?
+                    } else {
                         snap_store.scanner(
                             reverse_scan,
                             key_only,
@@ -1451,12 +1451,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_key,
                             end_key,
                         )?
-                    } else {
-                        snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
-                            .await?
                     };
-                    let res = scanner.scan(limit, sample_step).await;
+                    let res = txn::scan_with_reschedule(
+                        &mut scanner,
+                        limit,
+                        sample_step,
+                        read_reschedule_options.range_scan_reschedule_check_keys,
+                    )
+                    .await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -3762,6 +3764,7 @@ mod tests {
             &snap_store,
             &keys,
             &mut statistics,
+            0,
         ))
         .unwrap();
 
@@ -3814,28 +3817,28 @@ mod tests {
             pool_size: Arc::new(AtomicUsize::new(1)),
         };
 
-        let mut snap_store = FixtureStore::new(
+        let snap_store = FixtureStore::new(
             vec![(Key::from_raw(b"a"), Ok(b"aa".to_vec()))]
                 .into_iter()
                 .collect(),
         );
-        snap_store.set_batch_get_reschedule_check_keys(32);
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
         // Start a batch with one key left after the first sampled safe point.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut statistics = Vec::new();
                 let results =
-                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics).await;
+                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics, 32).await;
                 result_tx.send((results, statistics)).unwrap();
             },
             CommandPri::Normal,
@@ -3916,23 +3919,23 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
-        scanner.set_reschedule_check_keys(1);
+        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
         let (result_tx, result_rx) = channel();
 
         // The upper scan loop owns this one-next cadence, so it must yield
         // before the final sampled result.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut scanner = scanner;
-                let results = scanner.scan(LIMIT, 2).await;
+                let results = txn::scan_with_reschedule(&mut scanner, LIMIT, 2, 1).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,

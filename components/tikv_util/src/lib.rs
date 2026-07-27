@@ -77,6 +77,17 @@ pub mod worker;
 pub mod worker_pool;
 pub mod yatp_pool;
 
+/// Returns whether the current task can reach cooperative read safe points.
+///
+/// Snapshot locality and scheduling policy are independent. Read call sites
+/// use this helper to select an async path when either wall-time rescheduling
+/// or fair-CPU accounting is active; each mechanism still checks its own
+/// context before taking action.
+#[inline]
+pub fn cooperative_safe_points_active() -> bool {
+    task_reschedule::is_reschedule_context_active() || yatp_pool::is_fair_cpu_dispatch_active()
+}
+
 static PANIC_WHEN_UNEXPECTED_KEY_OR_DATA: AtomicBool = AtomicBool::new(false);
 
 pub fn panic_when_unexpected_key_or_data() -> bool {

@@ -3282,25 +3282,31 @@ mod tests {
         // Isolate yatp's reschedule-action TLS from other tests that may run on
         // this harness thread.
         thread::spawn(|| {
-            use tikv_util::task_reschedule::{
-                is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+            use tikv_util::{
+                task_reschedule::{
+                    is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+                },
+                time::LazyInstant,
             };
 
             assert!(!is_reschedule_context_active());
             let poll_count = Arc::new(AtomicUsize::new(0));
             let delegate = async {
                 assert!(is_reschedule_context_active());
-                reschedule_if_time_slice_exhausted().await;
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
 
                 // The reschedule above returned Pending. Reaching this point
                 // requires a new outer poll with a fresh context.
                 assert!(is_reschedule_context_active());
-                reschedule_if_time_slice_exhausted().await;
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
                 WakeOnce::default().await;
 
                 // An unrelated Pending boundary also gets a fresh context.
                 assert!(is_reschedule_context_active());
-                reschedule_if_time_slice_exhausted().await;
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
             };
             let mut delegate = Box::pin(delegate);
             let wrapper_poll_count = poll_count.clone();

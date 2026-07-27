@@ -16,16 +16,22 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
     store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
+    checkpoint_keys: usize,
 ) -> Result<Vec<Result<Option<Value>>>> {
-    let is_sync = store.is_sync();
-    let checkpoint_keys = store.batch_get_reschedule_check_keys();
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !store.is_snapshot_sync() || cooperative_safe_points_active;
+    let checkpoint_keys = if cooperative_safe_points_active {
+        checkpoint_keys
+    } else {
+        0
+    };
     let mut results = Vec::with_capacity(keys.len());
     for (index, key) in keys.iter().enumerate() {
         let mut key_statistics = Statistics::default();
-        let result = if is_sync {
-            store.get(key, &mut key_statistics)
-        } else {
+        let result = if use_async_path {
             store.get_async(key, &mut key_statistics).await
+        } else {
+            store.get(key, &mut key_statistics)
         };
         results.push(result);
         statistics.push(key_statistics);
@@ -34,8 +40,11 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
             && processed_keys < keys.len()
             && processed_keys.is_multiple_of(checkpoint_keys)
         {
-            tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
-            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+            let mut now = tikv_util::time::LazyInstant::default();
+            if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
+                continue;
+            }
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
         }
     }
     Ok(results)
@@ -99,26 +108,16 @@ pub trait Store: Send {
         None
     }
 
-    fn is_sync(&self) -> bool {
+    /// Returns whether the underlying snapshot can be read synchronously.
+    ///
+    /// Callers must consider cooperative scheduling separately when choosing
+    /// between a synchronous method and its async counterpart.
+    fn is_snapshot_sync(&self) -> bool {
         true
     }
 
     fn get_read_ts(&self) -> u64 {
         u64::MAX
-    }
-
-    /// Number of keys between BatchGet reschedule checkpoints.
-    ///
-    /// Zero disables checkpoints owned by the BatchGet loop.
-    fn batch_get_reschedule_check_keys(&self) -> usize {
-        0
-    }
-
-    /// Number of `next` calls between upper scan-loop reschedule checkpoints.
-    ///
-    /// Zero disables checkpoints owned by the upper scan loop.
-    fn range_scan_reschedule_check_keys(&self) -> usize {
-        0
     }
 }
 
@@ -132,51 +131,14 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
 
-    /// Whether the async Scan driver can call the synchronous `next` method.
-    fn is_sync(&self) -> bool;
-
-    /// Number of successful `next` calls between reschedule checkpoints owned
-    /// by the generic scan loop.
-    ///
-    /// Zero disables checkpoints owned by this loop.
-    fn reschedule_check_keys(&self) -> usize {
-        0
-    }
+    /// Returns whether the underlying snapshot can be read synchronously.
+    fn is_snapshot_sync(&self) -> bool;
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
-        debug!("scan limit {}", limit);
-        let is_sync = self.is_sync();
-        let checkpoint_keys = self.reschedule_check_keys();
-        let mut keys_since_checkpoint = 0;
-        let mut row_count = 0;
-        let mut results = Vec::with_capacity(limit);
-        while results.len() < limit {
-            let next = if is_sync {
-                self.next()
-            } else {
-                self.next_async().await
-            };
-            if collect_scan_next(next, sample_step, &mut row_count, &mut results)?
-                == ScanNext::Finished
-            {
-                break;
-            }
-
-            // This loop owns repeated `next` calls. The scanner itself owns
-            // safe points for expensive work inside one `next`.
-            if checkpoint_keys != 0 && results.len() < limit {
-                keys_since_checkpoint += 1;
-                if keys_since_checkpoint >= checkpoint_keys {
-                    keys_since_checkpoint %= checkpoint_keys;
-                    tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
-                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
-                }
-            }
-        }
-        Ok(results)
+        scan_with_reschedule(self, limit, sample_step, 0).await
     }
 
     /// Whether there was data > ts during previous scans.
@@ -198,6 +160,54 @@ pub trait Scanner: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// Runs the generic Scan loop with a caller-owned cooperative checkpoint
+/// cadence.
+///
+/// The scanner owns safe points for expensive work inside one `next`; this
+/// driver owns repeated calls to `next`.
+pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
+    scanner: &mut S,
+    limit: usize,
+    sample_step: usize,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<KvPair>>> {
+    debug!("scan limit {}", limit);
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !scanner.is_snapshot_sync() || cooperative_safe_points_active;
+    let checkpoint_keys = if cooperative_safe_points_active {
+        checkpoint_keys
+    } else {
+        0
+    };
+    let mut keys_since_checkpoint = 0;
+    let mut row_count = 0;
+    let mut results = Vec::with_capacity(limit);
+    while results.len() < limit {
+        let next = if use_async_path {
+            scanner.next_async().await
+        } else {
+            scanner.next()
+        };
+        if collect_scan_next(next, sample_step, &mut row_count, &mut results)? == ScanNext::Finished
+        {
+            break;
+        }
+
+        if checkpoint_keys != 0 && results.len() < limit {
+            keys_since_checkpoint += 1;
+            if keys_since_checkpoint >= checkpoint_keys {
+                keys_since_checkpoint %= checkpoint_keys;
+                let mut now = tikv_util::time::LazyInstant::default();
+                if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
+                    continue;
+                }
+                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[derive(PartialEq, Eq)]
@@ -458,7 +468,6 @@ impl EntryBatch {
 /// A Store that reads on fixtures.
 pub struct FixtureStore {
     data: std::collections::BTreeMap<Key, Result<Vec<u8>>>,
-    batch_get_reschedule_check_keys: usize,
 }
 
 impl Clone for FixtureStore {
@@ -475,24 +484,13 @@ impl Clone for FixtureStore {
                 (owned_k, owned_v)
             })
             .collect();
-        Self {
-            data,
-            batch_get_reschedule_check_keys: self.batch_get_reschedule_check_keys,
-        }
+        Self { data }
     }
 }
 
 impl FixtureStore {
     pub fn new(data: std::collections::BTreeMap<Key, Result<Vec<u8>>>) -> Self {
-        FixtureStore {
-            data,
-            batch_get_reschedule_check_keys: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_batch_get_reschedule_check_keys(&mut self, keys: usize) {
-        self.batch_get_reschedule_check_keys = keys;
+        FixtureStore { data }
     }
 }
 
@@ -500,8 +498,8 @@ impl FixtureStore {
 impl Store for FixtureStore {
     type Scanner = FixtureStoreScanner;
 
-    #[inline]
-    fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
         let r = self.data.get(key);
         match r {
             None => Ok(None),
@@ -510,10 +508,10 @@ impl Store for FixtureStore {
         }
     }
 
-    #[inline]
-    fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
         let mut s = Statistics::default();
-        self.get(key, &mut s)
+        self.get(key, &mut s).await
     }
 
     #[inline]
@@ -535,21 +533,17 @@ impl Store for FixtureStore {
         false
     }
 
-    fn batch_get_reschedule_check_keys(&self) -> usize {
-        self.batch_get_reschedule_check_keys
-    }
-
     #[inline]
     async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Vec<u8>>>>> {
-        batch_get_with_reschedule(self, keys, statistics).await
+        batch_get_with_reschedule(self, keys, statistics, 0).await
     }
 
-    #[inline]
-    fn scanner(
+    #[maybe_async]
+    async fn scanner(
         &mut self,
         desc: bool,
         key_only: bool,
@@ -601,7 +595,6 @@ impl Store for FixtureStore {
         Ok(FixtureStoreScanner {
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
-            reschedule_check_keys: 0,
         })
     }
 }
@@ -609,12 +602,12 @@ impl Store for FixtureStore {
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
-    reschedule_check_keys: usize,
 }
 
+#[maybe_async::async_trait]
 impl Scanner for FixtureStoreScanner {
-    #[inline]
-    fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
+    #[maybe_async]
+    async fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
         let value = self.data.next();
         match value {
             None => Ok(None),
@@ -624,13 +617,8 @@ impl Scanner for FixtureStoreScanner {
     }
 
     #[inline]
-    fn is_sync(&self) -> bool {
+    fn is_snapshot_sync(&self) -> bool {
         true
-    }
-
-    #[inline]
-    fn reschedule_check_keys(&self) -> usize {
-        self.reschedule_check_keys
     }
 
     #[inline]
@@ -646,13 +634,6 @@ impl Scanner for FixtureStoreScanner {
     #[inline]
     fn statistics(&self) -> Statistics {
         Statistics::default()
-    }
-}
-
-#[cfg(test)]
-impl FixtureStoreScanner {
-    pub(crate) fn set_reschedule_check_keys(&mut self, keys: usize) {
-        self.reschedule_check_keys = keys;
     }
 }
 

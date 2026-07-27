@@ -137,7 +137,14 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
-        let res_vec = super::store::batch_get_with_reschedule(self, keys, statistics).await?;
+        let res_vec = super::store::batch_get_with_reschedule(
+            self,
+            keys,
+            statistics,
+            self.read_reschedule_options
+                .batch_get_fairness_checkpoint_keys,
+        )
+        .await?;
         self.trace_batch_get_result(keys, &res_vec);
         Ok(res_vec)
     }
@@ -169,24 +176,12 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         Some(self.snapshot.clone())
     }
 
-    fn is_sync(&self) -> bool {
+    fn is_snapshot_sync(&self) -> bool {
         self.snapshot.is_sync()
-            && !tikv_util::task_reschedule::is_reschedule_context_active()
-            && !tikv_util::yatp_pool::is_fair_cpu_dispatch_active()
     }
 
     fn get_read_ts(&self) -> u64 {
         self.start_ts
-    }
-
-    fn batch_get_reschedule_check_keys(&self) -> usize {
-        self.read_reschedule_options
-            .batch_get_fairness_checkpoint_keys
-    }
-
-    fn range_scan_reschedule_check_keys(&self) -> usize {
-        self.read_reschedule_options
-            .range_scan_reschedule_check_keys
     }
 
     #[inline]
@@ -411,24 +406,34 @@ pub fn check_locks(
     stats: &mut Statistics,
 ) -> mvcc::Result<()> {
     while lock_iter.valid() {
-        let raw_key = lock_iter.key();
-        let key = Key::from_raw(raw_key);
-        let raw_key_len = raw_key.len();
-        let val = lock_iter.val();
-        stats.lock.flow_stats.read_keys += 1;
-        stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
-        stats.lock.processed_keys += 1;
-        let lock_or_shared_locks = txn_types::parse_lock(val)?;
-        txn_types::check_ts_conflict(
-            Cow::Borrowed(&lock_or_shared_locks),
-            &key,
-            start_ts.into(),
-            bypass_locks,
-            IsolationLevel::Si,
-        )?;
+        check_current_lock(lock_iter, bypass_locks, start_ts, stats)?;
         lock_iter.next();
         stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
     }
+    Ok(())
+}
+
+fn check_current_lock(
+    lock_iter: &mut read::Iterator,
+    bypass_locks: &TsSet,
+    start_ts: u64,
+    stats: &mut Statistics,
+) -> mvcc::Result<()> {
+    let raw_key = lock_iter.key();
+    let key = Key::from_raw(raw_key);
+    let raw_key_len = raw_key.len();
+    let val = lock_iter.val();
+    stats.lock.flow_stats.read_keys += 1;
+    stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
+    stats.lock.processed_keys += 1;
+    let lock_or_shared_locks = txn_types::parse_lock(val)?;
+    txn_types::check_ts_conflict(
+        Cow::Borrowed(&lock_or_shared_locks),
+        &key,
+        start_ts.into(),
+        bypass_locks,
+        IsolationLevel::Si,
+    )?;
     Ok(())
 }
 
@@ -815,15 +820,10 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
-    range_scan_reschedule_check_keys: usize,
     fair_cpu_checkpoint_entries: usize,
     entries_since_fair_cpu_checkpoint: usize,
-}
-
-enum CloudStoreScanStep {
-    Item((Key, UserMeta, Value)),
-    Skip,
-    Done,
+    scanned_entries_at_last_checkpoint: usize,
+    fair_cpu_checkpoint_started: bool,
 }
 
 impl CloudStoreScanner {
@@ -855,16 +855,15 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
-            range_scan_reschedule_check_keys: ReadRescheduleOptions::default()
-                .range_scan_reschedule_check_keys,
             fair_cpu_checkpoint_entries: ReadRescheduleOptions::default()
                 .cloud_store_fair_cpu_checkpoint_entries,
             entries_since_fair_cpu_checkpoint: 0,
+            scanned_entries_at_last_checkpoint: 0,
+            fair_cpu_checkpoint_started: false,
         })
     }
 
     fn with_read_reschedule_options(mut self, options: ReadRescheduleOptions) -> Self {
-        self.range_scan_reschedule_check_keys = options.range_scan_reschedule_check_keys;
         self.fair_cpu_checkpoint_entries = options.cloud_store_fair_cpu_checkpoint_entries;
         self
     }
@@ -878,12 +877,18 @@ impl CloudStoreScanner {
             self.stats.lock.seek += 1;
         };
         self.stats.lock.seek_tombstone += self.lock_iter.take_skipped_tombstones();
-        check_locks(
-            &mut self.lock_iter,
-            &self.bypass_locks,
-            self.start_ts,
-            &mut self.stats,
-        )?;
+        self.check_reschedule().await;
+        while self.lock_iter.valid() {
+            check_current_lock(
+                &mut self.lock_iter,
+                &self.bypass_locks,
+                self.start_ts,
+                &mut self.stats,
+            )?;
+            self.lock_iter.next();
+            self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
+            self.check_reschedule().await;
+        }
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
@@ -902,8 +907,10 @@ impl CloudStoreScanner {
             .saturating_add(self.iter.iter_stats().keys)
     }
 
-    fn record_scanned_entries(&mut self, before: usize) {
-        let entries = self.scanned_entries().saturating_sub(before);
+    fn record_scanned_entries(&mut self) {
+        let scanned_entries = self.scanned_entries();
+        let entries = scanned_entries.saturating_sub(self.scanned_entries_at_last_checkpoint);
+        self.scanned_entries_at_last_checkpoint = scanned_entries;
         self.entries_since_fair_cpu_checkpoint = self
             .entries_since_fair_cpu_checkpoint
             .saturating_add(entries);
@@ -919,63 +926,74 @@ impl CloudStoreScanner {
         true
     }
 
+    #[inline]
+    fn check_reschedule(&mut self) {}
+
+    async fn check_reschedule_async(&mut self) {
+        if !tikv_util::cooperative_safe_points_active() {
+            self.fair_cpu_checkpoint_started = false;
+            return;
+        }
+        let fair_cpu_checkpoint_due = if tikv_util::yatp_pool::is_fair_cpu_dispatch_active() {
+            if !self.fair_cpu_checkpoint_started {
+                // The scanner may have run synchronously before entering a
+                // fair dispatch. Only count physical work done while fair
+                // CPU accounting is active.
+                self.scanned_entries_at_last_checkpoint = self.scanned_entries();
+                self.fair_cpu_checkpoint_started = true;
+            }
+            // Record progress before either await. If a check returns
+            // `Pending`, the resumed future must not charge these entries
+            // a second time.
+            self.record_scanned_entries();
+            self.take_fair_cpu_checkpoint_due()
+        } else {
+            self.fair_cpu_checkpoint_started = false;
+            false
+        };
+        let mut now = tikv_util::time::LazyInstant::default();
+        if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
+            return;
+        }
+        if fair_cpu_checkpoint_due {
+            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
+        }
+    }
+
     #[maybe_async::both]
-    async fn next_step(&mut self) -> Result<CloudStoreScanStep> {
+    async fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+        // Establish the accounting baseline and check wall time before the
+        // first physical operation in this call.
+        self.check_reschedule().await;
         if self.is_started {
             self.iter.next().await;
         } else {
             self.init().await?;
             self.is_started = true;
         }
-        if !self.iter.valid() {
-            return Ok(CloudStoreScanStep::Done);
-        }
-        let iter_key = self.iter.key();
-        let key_len = iter_key.len();
-        let key = Key::from_raw(iter_key);
-        let user_meta = UserMeta::from_slice(self.iter.user_meta());
-        let val = self.iter.val();
-        self.stats.write.flow_stats.read_keys += 1;
-        self.stats.write.flow_stats.read_bytes += key_len + val.len();
-        if !val.is_empty() || self.output_delete {
-            // Tick processed_key because it's visible to user.
-            self.stats.write.processed_keys += 1;
-            self.stats.processed_size += key_len + val.len();
-            return Ok(CloudStoreScanStep::Item((key, user_meta, val.to_vec())));
-        }
-        self.stats.write.next_tombstone += 1;
-        Ok(CloudStoreScanStep::Skip)
-    }
-
-    fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         loop {
-            match self.next_step()? {
-                CloudStoreScanStep::Item(item) => return Ok(Some(item)),
-                CloudStoreScanStep::Skip => {}
-                CloudStoreScanStep::Done => return Ok(None),
+            // Account for the preceding iterator operation before inspecting
+            // its result. This is also the safe point before the next entry's
+            // parsing work.
+            self.check_reschedule().await;
+            if !self.iter.valid() {
+                return Ok(None);
             }
-        }
-    }
-
-    async fn next_inner_async(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
-        loop {
-            // Check the poll-wide wall-time slice before beginning the next
-            // bottom-level iterator step. On a skip this is also the safe point
-            // immediately after the preceding physical work.
-            tikv_util::task_reschedule::reschedule_if_time_slice_exhausted().await;
-            if self.take_fair_cpu_checkpoint_due() {
-                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+            let iter_key = self.iter.key();
+            let key_len = iter_key.len();
+            let key = Key::from_raw(iter_key);
+            let user_meta = UserMeta::from_slice(self.iter.user_meta());
+            let val = self.iter.val();
+            self.stats.write.flow_stats.read_keys += 1;
+            self.stats.write.flow_stats.read_bytes += key_len + val.len();
+            if !val.is_empty() || self.output_delete {
+                // Tick processed_key because it's visible to user.
+                self.stats.write.processed_keys += 1;
+                self.stats.processed_size += key_len + val.len();
+                return Ok(Some((key, user_meta, val.to_vec())));
             }
-
-            let entries_before = self.scanned_entries();
-            let step = self.next_step_async().await;
-            self.record_scanned_entries(entries_before);
-
-            match step? {
-                CloudStoreScanStep::Item(item) => return Ok(Some(item)),
-                CloudStoreScanStep::Skip => {}
-                CloudStoreScanStep::Done => return Ok(None),
-            }
+            self.stats.write.next_tombstone += 1;
+            self.iter.next().await;
         }
     }
 
@@ -1006,14 +1024,8 @@ impl super::Scanner for CloudStoreScanner {
         Ok(result)
     }
 
-    fn is_sync(&self) -> bool {
+    fn is_snapshot_sync(&self) -> bool {
         self.snap.is_sync()
-            && !tikv_util::task_reschedule::is_reschedule_context_active()
-            && !tikv_util::yatp_pool::is_fair_cpu_dispatch_active()
-    }
-
-    fn reschedule_check_keys(&self) -> usize {
-        self.range_scan_reschedule_check_keys
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {
@@ -1021,9 +1033,16 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn take_statistics(&mut self) -> Statistics {
+        let fair_cpu_dispatch_active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
+        if self.fair_cpu_checkpoint_started && fair_cpu_dispatch_active {
+            // Preserve the scheduling cadence before draining iterator stats.
+            self.record_scanned_entries();
+        }
         let mut stats = std::mem::take(&mut self.stats);
         let lock_stats = self.lock_iter.take_iter_stats();
         let write_stats = self.iter.take_iter_stats();
+        self.scanned_entries_at_last_checkpoint = 0;
+        self.fair_cpu_checkpoint_started = fair_cpu_dispatch_active;
         stats.total_size += lock_stats.total_size + write_stats.total_size;
         stats.lock.next = lock_stats.keys;
         stats.write.next = write_stats.keys;
@@ -1109,10 +1128,27 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use cpu_time::ThreadTime;
+    use futures::executor::block_on;
     use kvengine::test_engine::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, install_lock_cf_test_table, new_test_engine_opt,
     };
+    use tikv_util::yatp_pool::{
+        DefaultTicker, FairAdmitOutcome, FairCpuAdmissionMetadata, FairCpuBudgetAction,
+        FairCpuPermit, FairQueueAdmissionController, FairQueueAdmissionResult, TaskMetadata,
+        YatpPoolBuilder, set_task_meta,
+    };
     use txn_types::{LockType, TimeStamp};
+    use yatp::{queue::Extras, task::future::TaskCell};
 
     use super::*;
     use crate::storage::txn::{Scanner, TxnEntryScanner, nextgen_scanned_bytes};
@@ -1150,6 +1186,112 @@ mod tests {
 
     fn lock_bytes(primary: &[u8], start_ts: u64) -> Vec<u8> {
         lock_bytes_with_type(primary, start_ts, LockType::Put)
+    }
+
+    struct YieldOnCheckpoint;
+
+    impl FairCpuPermit for YieldOnCheckpoint {
+        fn consume(&mut self, _cpu_delta_us: u64) -> FairCpuBudgetAction {
+            FairCpuBudgetAction::YieldToScheduler
+        }
+    }
+
+    #[derive(Default)]
+    struct YieldingAdmissionController {
+        admissions: AtomicUsize,
+    }
+
+    impl FairQueueAdmissionController for YieldingAdmissionController {
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            FairQueueAdmissionResult::Ready
+        }
+
+        fn admit(
+            &self,
+            _keyspace_id: u32,
+            _task_type: u8,
+            _deadline: Option<std::time::Instant>,
+        ) -> FairAdmitOutcome {
+            self.admissions.fetch_add(1, Ordering::SeqCst);
+            FairAdmitOutcome::Admitted(Box::new(YieldOnCheckpoint))
+        }
+    }
+
+    #[test]
+    fn test_lock_scan_yields() {
+        const LOCK_COUNT: usize = 256;
+        const CHECKPOINT_ENTRIES: usize = 32;
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let first_key_index = 300;
+        let locks = (0..LOCK_COUNT)
+            .map(|offset| {
+                let key_index = first_key_index + offset;
+                let key = kb.i_to_outer_key(key_index);
+                (key_index, lock_bytes(&key, 10))
+            })
+            .collect::<Vec<_>>();
+        install_lock_cf_test_table(&engine, 1001, &locks);
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut scanner = block_on(CloudStoreScanner::new_async(
+            snap,
+            false,
+            false,
+            TsSet::All,
+            1,
+            Some(Key::from_raw(&kb.i_to_outer_key(first_key_index))),
+            Some(Key::from_raw(
+                &kb.i_to_outer_key(first_key_index + LOCK_COUNT),
+            )),
+            false,
+        ))
+        .unwrap();
+        scanner.fair_cpu_checkpoint_entries = CHECKPOINT_ENTRIES;
+
+        let controller = Arc::new(YieldingAdmissionController::default());
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("test-cloud-lock-scan-yields")
+            .thread_count(1, 1, 1);
+        let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller.clone()));
+        let (tx, rx) = mpsc::channel();
+
+        let future = async move {
+            // Make the first entry-based checkpoint due without allowing the
+            // pre-init safe point (which has no entries yet) to consume it.
+            {
+                let timer = ThreadTime::now();
+                while timer.elapsed() < Duration::from_millis(2) {
+                    std::hint::black_box(());
+                }
+            }
+            let result = scanner.next_async().await;
+            let stats = Scanner::take_statistics(&mut scanner);
+            tx.send((result, stats)).unwrap();
+        };
+        let mut extras = Extras::new_multilevel(1, None);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 1,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 1,
+                    deadline: None,
+                }),
+            },
+        );
+        pool.spawn(TaskCell::new(future, extras));
+
+        let (result, stats) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(result.unwrap().is_none());
+        assert_eq!(stats.lock.next, LOCK_COUNT);
+        assert_eq!(stats.lock.processed_keys, LOCK_COUNT);
+        assert!(
+            controller.admissions.load(Ordering::SeqCst) > 1,
+            "the lock loop should yield and be admitted again before it finishes"
+        );
     }
 
     #[test]

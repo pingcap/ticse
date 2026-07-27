@@ -41,11 +41,12 @@ pub use crate::yatp_pool::context::YatpDispatchContext;
 use crate::{
     fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
-    time::{Duration, Instant},
+    time::{Duration, Instant, LazyInstant},
     yatp_pool::context::YatpDispatchPrepareContext,
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
+const FAIR_CPU_CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
 const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
 const TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE: u8 = 0b0000_0010;
@@ -193,6 +194,7 @@ pub fn is_fair_cpu_dispatch_active() -> bool {
 struct FairCpuDispatch {
     cpu_timer: ThreadTime,
     consumed_cpu_us: u64,
+    last_checkpoint_at: StdInstant,
 }
 
 impl FairCpuDispatch {
@@ -200,29 +202,33 @@ impl FairCpuDispatch {
         Self {
             cpu_timer: ThreadTime::now(),
             consumed_cpu_us: 0,
+            last_checkpoint_at: StdInstant::now(),
         }
     }
 
+    /// Returns CPU consumed since the previous completed checkpoint.
     fn take_cpu_delta_us(&mut self) -> u64 {
         let total_cpu_us = self.cpu_timer.elapsed().as_micros() as u64;
         let cpu_delta_us = total_cpu_us.saturating_sub(self.consumed_cpu_us);
         self.consumed_cpu_us = total_cpu_us;
         cpu_delta_us
     }
+
+    /// Returns accumulated CPU only after the minimum checkpoint interval.
+    ///
+    /// The wall-clock comparison avoids the more expensive thread CPU clock,
+    /// token-bucket, and metrics path when safe points are very frequent.
+    fn take_cpu_delta_us_if_due(&mut self, now: StdInstant) -> Option<u64> {
+        if now.saturating_duration_since(self.last_checkpoint_at) < FAIR_CPU_CHECKPOINT_MIN_INTERVAL
+        {
+            return None;
+        }
+        self.last_checkpoint_at = now;
+        Some(self.take_cpu_delta_us())
+    }
 }
 
-/// Consume CPU used by the current YATP dispatch since its previous
-/// checkpoint.
-///
-/// The function is a no-op outside a fair-gated YATP dispatch. Callers should
-/// yield to YATP when it returns [`FairCpuBudgetAction::YieldToScheduler`].
-pub fn fair_cpu_checkpoint() -> FairCpuBudgetAction {
-    let cpu_delta_us = FAIR_CPU_DISPATCH.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .map(FairCpuDispatch::take_cpu_delta_us)
-            .unwrap_or(0)
-    });
+fn consume_fair_cpu_delta(cpu_delta_us: u64) -> FairCpuBudgetAction {
     if cpu_delta_us == 0 {
         return FairCpuBudgetAction::Continue;
     }
@@ -234,14 +240,55 @@ pub fn fair_cpu_checkpoint() -> FairCpuBudgetAction {
     })
 }
 
+fn fair_cpu_checkpoint_with_now(now: impl FnOnce() -> StdInstant) -> FairCpuBudgetAction {
+    let cpu_delta_us = FAIR_CPU_DISPATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(dispatch) = slot.as_mut() else {
+            return 0;
+        };
+        dispatch.take_cpu_delta_us_if_due(now()).unwrap_or(0)
+    });
+    consume_fair_cpu_delta(cpu_delta_us)
+}
+
+/// Consume CPU used by the current YATP dispatch when its checkpoint interval
+/// has elapsed.
+///
+/// The function is a no-op outside a fair-gated YATP dispatch. Calls made less
+/// than one millisecond after the previous completed checkpoint return before
+/// reading the thread CPU clock or touching the shared token bucket. Callers
+/// should yield to YATP when it returns
+/// [`FairCpuBudgetAction::YieldToScheduler`].
+pub fn fair_cpu_checkpoint(now: &mut LazyInstant) -> FairCpuBudgetAction {
+    fair_cpu_checkpoint_with_now(|| now.now())
+}
+
 /// Yields the current YATP task when its fair CPU dispatch budget is
 /// exhausted.
 ///
 /// This function is a no-op when called outside a fair-gated YATP dispatch.
-pub async fn yield_if_fair_cpu_exhausted() {
-    if matches!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler) {
+pub async fn yield_if_fair_cpu_exhausted(now: &mut LazyInstant) {
+    if matches!(
+        fair_cpu_checkpoint(now),
+        FairCpuBudgetAction::YieldToScheduler
+    ) {
         yatp::task::future::yield_to_scheduler().await;
     }
+}
+
+/// Unconditionally consumes CPU remaining at the end of a dispatch.
+///
+/// Tail settlement bypasses the time limit so dispatches shorter than one
+/// millisecond cannot lose their final CPU usage.
+fn settle_fair_cpu_tail() {
+    let cpu_delta_us = FAIR_CPU_DISPATCH.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(FairCpuDispatch::take_cpu_delta_us)
+            .unwrap_or(0)
+    });
+    // The dispatch is ending, so a scheduling action cannot be used here.
+    let _ = consume_fair_cpu_delta(cpu_delta_us);
 }
 
 struct FairCpuGuard;
@@ -258,7 +305,7 @@ impl FairCpuGuard {
 
 impl Drop for FairCpuGuard {
     fn drop(&mut self) {
-        let _ = fair_cpu_checkpoint();
+        settle_fair_cpu_tail();
         FAIR_CPU_DISPATCH.with(|slot| {
             slot.borrow_mut().take();
         });
@@ -1578,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_cpu_checkpoint_consumes_delta_and_guard_charges_tail() {
+    fn test_fair_cpu_checkpoint_is_rate_limited_and_guard_charges_tail() {
         clear_stale_fair_cpu_permit();
         assert!(!is_fair_cpu_dispatch_active());
         let consumed_cpu_us = Arc::new(AtomicU64::new(0));
@@ -1588,13 +1635,43 @@ mod tests {
         }));
         let guard = FairCpuGuard::new();
         assert!(is_fair_cpu_dispatch_active());
+        let dispatch_started_at = FAIR_CPU_DISPATCH.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .expect("fair CPU dispatch should be active")
+                .last_checkpoint_at
+        });
 
-        burn_thread_cpu(Duration::from_millis(2));
-        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::Continue);
+        burn_thread_cpu(Duration::from_micros(100));
+        assert_eq!(
+            fair_cpu_checkpoint_with_now(|| {
+                dispatch_started_at + FAIR_CPU_CHECKPOINT_MIN_INTERVAL - Duration::from_nanos(1)
+            }),
+            FairCpuBudgetAction::Continue
+        );
+        assert_eq!(consumed_cpu_us.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            fair_cpu_checkpoint_with_now(|| {
+                dispatch_started_at + FAIR_CPU_CHECKPOINT_MIN_INTERVAL
+            }),
+            FairCpuBudgetAction::Continue
+        );
         let consumed_at_checkpoint = consumed_cpu_us.load(Ordering::SeqCst);
         assert!(consumed_at_checkpoint > 0);
 
-        burn_thread_cpu(Duration::from_millis(2));
+        burn_thread_cpu(Duration::from_micros(100));
+        assert_eq!(
+            fair_cpu_checkpoint_with_now(|| {
+                dispatch_started_at + FAIR_CPU_CHECKPOINT_MIN_INTERVAL
+            }),
+            FairCpuBudgetAction::Continue
+        );
+        assert_eq!(
+            consumed_cpu_us.load(Ordering::SeqCst),
+            consumed_at_checkpoint
+        );
+
         drop(guard);
         assert!(consumed_cpu_us.load(Ordering::SeqCst) > consumed_at_checkpoint);
         assert!(!has_fair_cpu_permit());
@@ -1623,7 +1700,11 @@ mod tests {
         let target_resumed = resumed_after_reschedule.clone();
         let inner = async move {
             burn_thread_cpu(Duration::from_millis(1));
-            crate::task_reschedule::reschedule_if_time_slice_exhausted().await;
+            let mut now = crate::time::LazyInstant::default();
+            assert!(
+                crate::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await,
+                "the synthetic poll start should request wall rescheduling"
+            );
             target_resumed.store(true, Ordering::SeqCst);
             tx.send(()).unwrap();
         };
@@ -1695,9 +1776,20 @@ mod tests {
             action: FairCpuBudgetAction::YieldToScheduler,
         }));
         let guard = FairCpuGuard::new();
+        let dispatch_started_at = FAIR_CPU_DISPATCH.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .expect("fair CPU dispatch should be active")
+                .last_checkpoint_at
+        });
 
-        burn_thread_cpu(Duration::from_millis(1));
-        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler);
+        burn_thread_cpu(Duration::from_micros(100));
+        assert_eq!(
+            fair_cpu_checkpoint_with_now(|| {
+                dispatch_started_at + FAIR_CPU_CHECKPOINT_MIN_INTERVAL
+            }),
+            FairCpuBudgetAction::YieldToScheduler
+        );
         drop(guard);
     }
 

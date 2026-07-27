@@ -513,22 +513,34 @@ Keyspace fairness and admission:
 - Fair-CPU accounting is independent of wall-time rescheduling.
   `tikv_util::yatp_pool::yield_if_fair_cpu_exhausted` consumes actual thread CPU
   from the active permit and returns a task with exhausted tokens to the fair
-  scheduler. `FairCpuGuard` charges any CPU used after the last explicit
-  checkpoint when a dispatch ends, including when wall-time rescheduling makes
-  the current poll return `Pending`.
+  scheduler. Explicit fair-CPU checkpoints are rate-limited to once per
+  millisecond before reading the thread CPU clock or touching the shared token
+  bucket. A combined safe point passes one lazily sampled monotonic instant to
+  the independent wall-time and fair-CPU helpers. `FairCpuGuard` bypasses the
+  rate limit and charges any CPU used after the last completed checkpoint when
+  a dispatch ends, including when wall-time rescheduling makes the current poll
+  return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
   contexts are absent. `RangesScanner` explicitly falls back to its original
   three-millisecond / 32-key checker when neither new context is active,
   preserving Tokio, remote-coprocessor, Analyze/Checksum, and other legacy
   coprocessor behavior.
+- Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
+  not fold scheduling policy into that capability. Async call sites select an
+  async implementation whenever the snapshot is not local or
+  `tikv_util::cooperative_safe_points_active()` reports a wall-time or fair-CPU
+  context, so cooperative safe points remain reachable without changing the
+  meaning of snapshot locality.
 - Each potentially long loop owns a local counter appropriate to its work:
   BatchGet checks between configured key batches, KV Scan and coprocessor range
   loops check between repeated calls, and executor checkpoints cover CPU work
   performed after scanning. These counters do not share or reset one another.
-  `CloudStoreScanner::next_inner` also checkpoints while skipping bottom-level
-  MVCC entries so one `next` call cannot hide an arbitrarily long scanner loop.
-  A single engine iterator operation remains non-interruptible and is charged
-  at the next safe boundary.
+  `CloudStoreScanner` also checkpoints while its initialization scans lock
+  entries and while `next_inner` skips bottom-level MVCC entries, so neither
+  loop can hide arbitrarily long physical scans inside one upper `next` call.
+  Physical lock/write entry deltas are accounted exactly once. A single engine
+  iterator operation or lock-value parse remains non-interruptible and is
+  charged at the next safe boundary.
 - Storage exposes online cadences for the range loop (32 operations), BatchGet
   loop (32 keys), and bottom CloudStore fair-CPU accounting (512 iterator
   entries). A request snapshots all three values at its start. The first two

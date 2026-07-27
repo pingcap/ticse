@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::time::LazyInstant;
+
 const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
 
 struct RescheduleContext {
@@ -81,10 +83,18 @@ pub fn is_reschedule_context_active() -> bool {
 ///
 /// This function is a no-op outside a poll with an active reschedule context.
 /// Callers own the cadence at which they invoke this check.
+///
+/// Returns whether rescheduling was requested. A combined safe point should
+/// stop after `true` so it does not reuse the pre-reschedule timestamp after
+/// the await. Fair CPU remains tracked by its dispatch and is consumed by the
+/// next due checkpoint or by dispatch-tail settlement.
 #[inline]
-pub async fn reschedule_if_time_slice_exhausted() {
-    if is_time_slice_exhausted_with_now(Instant::now) {
+pub async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) -> bool {
+    if is_time_slice_exhausted_with_now(|| now.now()) {
         yatp::task::future::reschedule().await;
+        true
+    } else {
+        false
     }
 }
 
