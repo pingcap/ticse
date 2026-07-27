@@ -222,6 +222,17 @@ impl ReadLimiter {
         }
     }
 
+    /// Get the initial estimated CPU time for a low-priority DAG request.
+    /// This additionally accounts for the dedicated low-priority bucket.
+    pub fn get_low_priority_dag_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(keyspace_id)
+        } else {
+            1000 // 1ms default
+        }
+    }
+
     pub(crate) fn update_limit(
         &self,
         keyspace_id: u32,
