@@ -3618,7 +3618,7 @@ mod tests {
     }
 
     #[test]
-    fn test_yatp_read_pool_installs_reschedule_context_only_for_admitted_tasks() {
+    fn test_yatp_fairness_installs_reschedule_context() {
         use tikv_util::task_reschedule::is_reschedule_context_active;
 
         const KEYSPACE_ID: u32 = 12;
@@ -3650,11 +3650,11 @@ mod tests {
             .unwrap();
         assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
 
-        let (between_polls_tx, between_polls_rx) = mpsc::channel();
+        let (without_admission_tx, without_admission_rx) = mpsc::channel();
         handle
             .spawn(
                 async move {
-                    between_polls_tx
+                    without_admission_tx
                         .send(is_reschedule_context_active())
                         .unwrap();
                 },
@@ -3663,8 +3663,10 @@ mod tests {
                 2,
             )
             .unwrap();
+        // Wall-time rescheduling follows keyspace fairness independently of
+        // fair-CPU admission.
         assert!(
-            !between_polls_rx
+            without_admission_rx
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
         );
