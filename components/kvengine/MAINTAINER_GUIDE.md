@@ -1314,6 +1314,10 @@ Why:
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
+- Block-cache lookup and miss counters cover data blocks, filters, and indexes.
+  Quick-cache probes increment lookup once, backing initialization increments
+  miss once, and disabled caches increment neither, so interval deltas preserve
+  `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
