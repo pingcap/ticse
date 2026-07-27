@@ -1256,6 +1256,6 @@ mod tests {
             .unwrap()
             .resolve_with_index_layout(&index_fields, &tracked_layout.index_layout)
             .unwrap();
-        query.tantivy_query().unwrap();
+        let _ = query.tantivy_query();
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::bail;
 use async_trait::async_trait;
 use clara_fts::Query;
+use tantivy::TantivyDocument;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -144,6 +145,24 @@ pub fn check_fts_text_col(
         );
     }
     Ok(())
+}
+
+/// Builds a document for the legacy single-field readers that have not yet
+/// migrated to query-aware source-column bindings.
+pub(crate) fn build_legacy_brute_document(
+    query: &Query,
+    text: &str,
+) -> anyhow::Result<TantivyDocument> {
+    let document_fields = query.document_fields()?;
+    let [binding] = document_fields else {
+        bail!(
+            "legacy FTS reader requires exactly one document field, got {}",
+            document_fields.len()
+        );
+    };
+    let mut document = TantivyDocument::new();
+    document.add_text(binding.field(), text);
+    Ok(document)
 }
 
 /// A wrapper reader that drops nullable property of the virtual score column.

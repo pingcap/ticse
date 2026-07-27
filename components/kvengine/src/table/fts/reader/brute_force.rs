@@ -120,6 +120,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         })
     }
 
+    fn add_text_document(&mut self, text: &str) -> Result<()> {
+        let document = super::build_legacy_brute_document(&self.query, text)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        self.brute_searcher
+            .add_document(&document)
+            .map_err(|error| Error::Other(error.to_string()))
+    }
+
     /// `read_with_score` handles the case where fts_type is
     /// `FtsQueryTypeWithScore`.
     async fn read_with_score(
@@ -151,7 +159,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             if let Some(fts_data) = fts_col.get_value(row) {
                 match (self.string_fn)(fts_data) {
                     Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
+                        self.add_text_document(fts_text.as_ref())?
                     }
                     _ => self.brute_searcher.add_null(),
                 }
@@ -216,7 +224,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             if let Some(fts_data) = fts_col.get_value(row) {
                 match (self.string_fn)(fts_data) {
                     Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
+                        self.add_text_document(fts_text.as_ref())?
                     }
                     _ => self.brute_searcher.add_null(),
                 }

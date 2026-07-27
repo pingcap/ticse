@@ -5,6 +5,7 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 use async_trait::async_trait;
 use bytes::Buf;
 use clara_fts::{BruteScoredSearcher, Query};
+use tantivy::query::DocumentEvaluation;
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -137,6 +138,22 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         })
     }
 
+    fn evaluate_text_document(&mut self, text: &str) -> Result<DocumentEvaluation> {
+        let document = super::build_legacy_brute_document(&self.query, text)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        self.brute_searcher
+            .evaluate_document(&document)
+            .map_err(|error| Error::Other(error.to_string()))
+    }
+
+    fn add_text_document(&mut self, text: &str) -> Result<()> {
+        let document = super::build_legacy_brute_document(&self.query, text)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        self.brute_searcher
+            .add_document(&document)
+            .map_err(|error| Error::Other(error.to_string()))
+    }
+
     /// Given a block with possibly NULL scores, fill in the scores using
     /// brute force search on text column, and filter out rows with NULL or zero
     /// scores.
@@ -183,12 +200,15 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     continue;
                 }
 
-                let score = self.brute_searcher.score_document(fts_text.as_ref());
-                if score > 0.0 {
-                    self.score_results.push(clara_fts::ScoredResult {
-                        doc_id: row as u32,
-                        score,
-                    });
+                if let DocumentEvaluation::Match(score) =
+                    self.evaluate_text_document(fts_text.as_ref())?
+                {
+                    if score > 0.0 {
+                        self.score_results.push(clara_fts::ScoredResult {
+                            doc_id: row as u32,
+                            score,
+                        });
+                    }
                 }
             }
         }
@@ -255,7 +275,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 if let Some(fts_data) = text_col.get_value(row) {
                     match (self.string_fn)(fts_data) {
                         Ok(fts_text) if !fts_text.is_empty() => {
-                            self.brute_searcher.add_document(fts_text.as_ref())
+                            self.add_text_document(fts_text.as_ref())?
                         }
                         _ => self.brute_searcher.add_null(),
                     }
