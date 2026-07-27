@@ -2008,7 +2008,14 @@ impl SnapAccessCore {
         schema: Schema,
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
-        let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
+        let source_schema = self
+            .data
+            .schema_file
+            .as_ref()
+            .and_then(|schema_file| schema_file.get_table(schema.table_id))
+            .unwrap_or(&schema);
+        let schema_row =
+            FtsBruteForceReader::build_inner_schema_with_source(&schema, source_schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
@@ -2141,10 +2148,10 @@ impl SnapAccessCore {
 
         // FTS reader chain overview (handles are int/common depending on schema):
         //
-        //   A) Indexed hits (Text=NULL, Score=from index)
+        //   A) Indexed hits (source columns=NULL, Score=from index)
         //      FtsIndexReader -> FtsIndexColumnarReader
         //
-        //   B) Unindexed data (Text=from data, Score=NULL)
+        //   B) Unindexed data (source columns=from data, Score=NULL)
         //      memtables + unconverted row L0s + untracked columnar L0s
         //
         //   (A + B) -> ColumnarMergeReader
@@ -2154,14 +2161,17 @@ impl SnapAccessCore {
         //      -> FtsJoinReader            (fill missing/NULL columns from row iter)
         //
         // Reader schema flow:
-        //   inner: (NullableText, NullableScore)
+        //   inner: (NullableSourceColumn..., NullableScore)
         //   join output: `output_schema`
         //
         // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
         // except `fts_levels.pending_l0_ids` which are explicitly not covered.
         //
-        // (NullableText, NullableScore)
-        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(&output_schema, &query);
+        let read_row_schema = FtsBruteForceCondReader::build_inner_schema_with_source(
+            &output_schema,
+            &delta_index_schema,
+            &query,
+        )?;
         let readers = crate::table::fts::build_fts_delta_readers(
             &self.fts_delta_cache,
             &self.tag,

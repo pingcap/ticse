@@ -20,18 +20,14 @@ use crate::table::{
     schema_file::Schema,
 };
 
-const TEXT_COLUMN_IDX: usize = 0;
-const SCORE_COLUMN_IDX: usize = 1;
-
 /// Columnar reader that serves FTS index results. It runs the FTS index search
 /// once, materializes handle/version (and optional score) into an in-memory
 /// block, and then responds to `seek`/`read` from that cached block without
 /// performing further I/O.
 ///
-/// It requires output_schema = (NullableText, NullableScore). Other schema is
-/// not valid. NullableText will be always filled with NULL. NullableScore will
-/// be always filled with the score from FTS index results (which will never be
-/// NULL).
+/// It requires one nullable source column for each logical column referenced by
+/// the query, followed by a nullable score column. Indexed hits fill all source
+/// columns with NULL and the score column with a non-NULL score.
 pub struct FtsIndexColumnarReader {
     output_schema: Schema,
     query: clara_fts::Query,
@@ -113,18 +109,7 @@ impl FtsIndexColumnarReader {
         start_handle: Option<Bytes>, // Inclusive
         end_handle: Option<Bytes>,   // Exclusive
     ) -> Result<Self> {
-        {
-            if output_schema.columns.len() != 2 {
-                return Err(Error::Other(format!(
-                    "FtsIndexColumnarReader only supports 2 columns, got {}",
-                    output_schema.columns.len()
-                )));
-            }
-            super::check_fts_text_col(&output_schema.columns[TEXT_COLUMN_IDX], &query, true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-            super::check_score_col(&output_schema.columns[SCORE_COLUMN_IDX], true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-        }
+        super::validate_fts_source_score_schema(&output_schema, &query, "FtsIndexColumnarReader")?;
         Ok(Self {
             block: Block::new(&output_schema),
             output_schema,
@@ -224,6 +209,7 @@ impl FtsIndexColumnarReader {
         self.block.reset();
 
         if !hits.is_empty() {
+            let score_column_idx = self.output_schema.columns.len() - 1;
             // Both common and int handles are encoded in memory-comparable order
             hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
@@ -231,9 +217,11 @@ impl FtsIndexColumnarReader {
                 for hit in hits.iter() {
                     self.block.handles.push_value(&hit.pk);
                     self.block.versions.push_version(hit.version, false);
-                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    for column in &mut self.block.columns[..score_column_idx] {
+                        column.push_null();
+                    }
                     let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
+                    self.block.columns[score_column_idx].push_value(&score_bytes);
                 }
             } else {
                 for hit in hits.iter() {
@@ -241,9 +229,11 @@ impl FtsIndexColumnarReader {
                         IntPk::decode(&hit.pk).map_err(|e| Error::Other(e.to_string()))?;
                     self.block.handles.push_value(&pk_int.to_le_bytes());
                     self.block.versions.push_version(hit.version, false);
-                    self.block.columns[TEXT_COLUMN_IDX].push_null();
+                    for column in &mut self.block.columns[..score_column_idx] {
+                        column.push_null();
+                    }
                     let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[SCORE_COLUMN_IDX].push_value(&score_bytes);
+                    self.block.columns[score_column_idx].push_value(&score_bytes);
                 }
             }
         }
@@ -319,11 +309,63 @@ mod tests {
             test_util::{SchemaBuilder, new_block, new_packed},
             tracked_index_layout_from_tracked_meta,
         },
+        schema_file::Schema,
     };
 
     const TABLE_ID: i64 = 808;
     const INDEX_ID: i64 = 9;
     const TEXT_COL_ID: i64 = 133;
+
+    fn construction_error(schema: Schema) -> String {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "alpha".into(),
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        match FtsIndexColumnarReader::new(
+            schema,
+            query,
+            TABLE_ID,
+            20,
+            Arc::new(FtsLevels::default()),
+            vec![],
+            vec![],
+            FtsDeltaCache::disabled(),
+            Arc::new(std::collections::HashMap::new()),
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected schema validation error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_source_column() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
+            .fts_score_column(true)
+            .schema();
+        assert!(
+            construction_error(schema).contains("has physical type I64"),
+            "non-string FTS source column must be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_non_nullable_source_column() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
+            .fts_score_column(true)
+            .schema();
+        assert!(
+            construction_error(schema)
+                .contains("FTS source column nullable=false does not match required=true"),
+            "non-nullable FTS source column must be rejected"
+        );
+    }
 
     #[tokio::test]
     async fn index_columnar_fills_columns() {

@@ -152,6 +152,7 @@ impl LoweringMetadata {
             .or_insert(QueryDocumentField {
                 column_id: resolved.index_field.get_col_id(),
                 field,
+                field_type: resolved.field_layout.field_type(),
             });
     }
 

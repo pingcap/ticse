@@ -1015,6 +1015,31 @@ Invariants:
   `fts_build_options.l2_full_compact_dead_ratio` and
   `fts_build_options.l2_full_compact_dead_bytes`.
 
+### 20.4 Query Evaluation And Brute-Force Fallback
+
+- A resolved `clara_fts::Query` owns the physical Tantivy schema, tokenizer
+  registry, source-column-to-field bindings, and the fields and terms needed by
+  BM25. Indexed search and brute-force fallback therefore use the same lowered
+  Tantivy query and analyzer configuration.
+- Brute-force readers materialize a Tantivy document from every source column
+  referenced by the resolved query. One source column may populate multiple
+  physical fields when the index defines multiple analyzers for that column.
+- `BruteScoredSearcher` prepares each document once with Tantivy's
+  single-document preparer. The prepared document supplies both evaluator input
+  and per-field token/term statistics, so the read path must not tokenize the
+  source text independently.
+- When indexed shard statistics have been prepared, fallback rows use those
+  aggregate BM25 statistics and remain score-compatible with indexed hits.
+  Otherwise, the single-document evaluator uses valid empty BM25 statistics;
+  scores do not depend on other fallback rows or block boundaries.
+- In conditional fallback, a non-NULL score means the indexed path already
+  evaluated the row. Such rows are never re-evaluated and are retained
+  regardless of the score's numeric value; in particular, zero is a valid
+  filter-mode match score. Only rows with a NULL score invoke the
+  single-document evaluator, and rows that remain unmatched are filtered.
+  Consequently, query kinds unsupported by Tantivy's single-document evaluator
+  fail only when an actual fallback row is encountered.
+
 ## 21. TxnFile And Lock Handling
 
 ### 21.1 Why TxnFile Exists
