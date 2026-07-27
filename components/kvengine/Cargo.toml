@@ -134,5 +134,10 @@ name = "free_mem"
 path = "benches/free_mem.rs"
 harness = false
 
+[[bench]]
+name = "block_cache"
+path = "benches/block_cache.rs"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }

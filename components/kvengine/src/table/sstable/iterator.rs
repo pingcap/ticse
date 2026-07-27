@@ -10,7 +10,7 @@ use log_wrappers::Value as LogValue;
 use super::SsTable;
 use crate::table::{
     InnerKey, Iterator, LocalAddr, search,
-    sstable::{BLOCK_FORMAT_V1, Index},
+    sstable::{BLOCK_FORMAT_V1, BlockHandle, Index},
     table::{self, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
@@ -35,6 +35,10 @@ pub struct BlockIterator {
     entry_offs: Bytes,
     common_prefix_addr: LocalAddr,
     entries_data_addr: LocalAddr,
+    // Keep the cache-entry pin alive while `b` and `entry_offs` reference the
+    // block payload. Keep this field after the derived `Bytes` fields so it is
+    // also dropped after them.
+    block_handle: Option<BlockHandle>,
 }
 
 impl fmt::Debug for BlockIterator {
@@ -56,12 +60,22 @@ impl fmt::Debug for BlockIterator {
 }
 
 impl BlockIterator {
-    fn set_block(&mut self, b: Bytes) {
-        self.b = b;
+    fn set_block(&mut self, block: BlockHandle) {
+        // Replace derived Bytes before the old handle, so an old entry remains
+        // pinned until its last derived slice is no longer used here.
+        self.entry_offs = Bytes::new();
+        self.b = block.bytes().clone();
+        self.block_handle = Some(block);
         self.err = None;
         self.idx = 0;
         self.reset_current_entry();
         self.load_entries();
+    }
+
+    fn clear_block(&mut self) {
+        self.entry_offs = Bytes::new();
+        self.b = Bytes::new();
+        self.block_handle = None;
     }
 
     fn reset_current_entry(&mut self) {
@@ -322,7 +336,7 @@ impl TableIterator {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
-                self.old_bi.b.clear();
+                self.old_bi.clear_block();
                 self.old_bi.reset_current_entry();
                 return false;
             }
@@ -448,7 +462,7 @@ impl TableIterator {
         self.sync_block_iterator();
         if self.err.is_some() {
             self.b_pos += 1;
-            self.bi.b.clear();
+            self.bi.clear_block();
             self.next_inner().await;
         }
     }
@@ -478,7 +492,7 @@ impl TableIterator {
         self.sync_block_iterator();
         if self.err.is_some() {
             self.b_pos -= 1;
-            self.bi.b.clear();
+            self.bi.clear_block();
             self.prev_inner().await;
         }
     }
@@ -711,7 +725,7 @@ mod tests {
     fn test_block_iterator_set_block() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(2); // Create block data with 2 entries
-        iterator.set_block(block_data.clone());
+        iterator.set_block(BlockHandle::owned(block_data.clone()));
 
         assert_eq!(iterator.b, block_data);
         assert!(iterator.err.is_none());
@@ -723,7 +737,7 @@ mod tests {
     fn test_block_iterator_load_entries() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(2); // Create block data with 2 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         assert_eq!(iterator.num_entries, 2);
@@ -735,7 +749,7 @@ mod tests {
     fn test_block_iterator_seek() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         // Seek to a key that exists
@@ -753,7 +767,7 @@ mod tests {
     fn test_block_iterator_next() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         iterator.next();
@@ -771,7 +785,7 @@ mod tests {
     fn test_block_iterator_prev() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         iterator.idx = 2; // Set to last entry
@@ -790,7 +804,7 @@ mod tests {
     fn test_block_iterator_seek_to_first() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         iterator.seek_to_first();
@@ -801,7 +815,7 @@ mod tests {
     fn test_block_iterator_seek_to_last() {
         let mut iterator = BlockIterator::default();
         let block_data = create_test_block_data(3); // Create block data with 3 entries
-        iterator.set_block(block_data);
+        iterator.set_block(BlockHandle::owned(block_data));
         iterator.load_entries();
 
         iterator.seek_to_last();

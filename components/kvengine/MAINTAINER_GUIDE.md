@@ -1252,6 +1252,20 @@ Why:
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
+- Quick BlockCache returns explicit entry handles for data blocks; SST and
+  TxnChunk block iterators must retain the handle while they retain any derived
+  `Bytes` slice. Do not replace this with `Bytes::is_unique`: in-memory files
+  return block slices backed by a shared whole-file allocation.
+- `block-cache-strict-capacity-limit = false` is the default request-pinning
+  mode. Reader-held data, index, and filter entries are skipped by capacity
+  eviction, so capacity is a soft limit. Dropping the final handle only makes
+  an entry eligible; quick-cache reclaims an overweight entry on a later cache
+  mutation or capacity update.
+- `block-cache-strict-capacity-limit = true` keeps capacity strict by disabling
+  capacity pinning. Reader-held bytes remain memory-safe, but their cache
+  mapping may be evicted and a later reader may reload the same logical block.
+- Cache-neutral (`fill_cache = false`) reads reuse a hit under the configured
+  pin policy but do not admit a miss.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

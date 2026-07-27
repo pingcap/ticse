@@ -132,10 +132,11 @@ impl Engine {
         if max_capacity < 512 * opts.table_builder_options.block_size {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
-        let cache = BlockCache::new(
+        let cache = BlockCache::new_with_strict_capacity_limit(
             config.block_cache_type,
             max_capacity as u64,
             opts.table_builder_options.block_size,
+            config.block_cache_strict_capacity_limit,
         );
         let fd_cache = FdCache::new(config.fd_cache_capacity);
         let meta_fd_cache = FdCache::new(config.fd_cache_capacity);
