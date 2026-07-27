@@ -232,7 +232,7 @@ pub(crate) mod arrow {
             &mut self,
             logical_rows: &[usize],
             values: &VectorValue,
-            field_type: &tipb::ColumnInfo,
+            field_type: &dyn FieldTypeAccessor,
         ) -> ParquetColumnValueResult<()> {
             let required = self.codec.required();
 

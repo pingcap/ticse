@@ -482,7 +482,7 @@ impl IcebergParquetWriter {
         let data_location = self
             .table_root
             .data_location_for_placeholder(self.cluster_id);
-        let parquet = empty_arrow_batch(schema)?.encode_parquet_bytes()?;
+        let parquet = empty_arrow_batch(schema).encode_parquet_bytes()?;
         let parquet_facts = self
             .io
             .write_parquet_object(&parquet, data_location.key())

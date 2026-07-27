@@ -41,7 +41,7 @@ use txn_types::TimeStamp;
 use crate::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedArrowBatch, PackedExportContext,
     PackedExportContextConfig, PublishedIcebergTableFacts, ResolvedExportTable,
-    data::{ObjectLocation, scan_table_arrow_batch},
+    data::{ObjectLocation, scan_table_arrow_batches},
     utils::Range,
 };
 
@@ -173,12 +173,12 @@ pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
     .unwrap()
 }
 
-pub(crate) async fn scan_table_arrow_batch_in_range(
+pub(crate) async fn scan_table_arrow_batches_in_range(
     ctx: &PackedExportContext,
     table: &ResolvedExportTable,
     range: &Range,
-) -> crate::Result<PackedArrowBatch> {
-    scan_table_arrow_batch(
+) -> crate::Result<Vec<PackedArrowBatch>> {
+    scan_table_arrow_batches(
         ctx.io(),
         ctx.read_ts(),
         table.clone(),

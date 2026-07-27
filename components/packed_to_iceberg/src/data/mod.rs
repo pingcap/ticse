@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::RecordBatch;
 use iceberg::spec::{
     DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
     DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
@@ -16,10 +16,10 @@ use iceberg::spec::{
 };
 use kvengine::ShardMeta;
 use tidb_query_common::execute_stats::ExecuteStats;
-use tidb_query_datatype::codec::batch::LazyBatchColumnVec;
 
 mod iceberg_parquet;
 mod scan;
+mod to_arrow;
 mod write;
 
 use iceberg_parquet::IcebergParquetWriter;
@@ -29,7 +29,7 @@ pub use iceberg_parquet::{
     PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
 };
 #[cfg(any(test, feature = "testexport"))]
-pub(crate) use scan::scan_table_arrow_batch;
+pub(crate) use scan::scan_table_arrow_batches;
 use scan::{DataFileScanStage, ScanStageEvent, ShardScanTask};
 use write::{DataFileWriteStage, WriteStageEvent};
 
@@ -39,44 +39,8 @@ use crate::{
         PackedExportContextConfig, PackedExportIo, PackedExportProgressObserver,
         PackedExportTablePublishedEvent,
     },
-    type_codec::arrow::ArrowColumnBuilder,
     utils::{Range, shard_scan_ranges_with_metas},
 };
-
-/// One decoded table batch, kept column-by-column in export column order.
-#[derive(Clone, Debug)]
-pub(crate) struct DecodedColumnBatch {
-    physical_columns: LazyBatchColumnVec,
-    logical_rows: Vec<usize>,
-}
-
-impl DecodedColumnBatch {
-    pub(crate) fn new(physical_columns: LazyBatchColumnVec, logical_rows: Vec<usize>) -> Self {
-        Self {
-            physical_columns,
-            logical_rows,
-        }
-    }
-
-    /// Return the number of decoded columns in this batch.
-    pub(crate) fn column_count(&self) -> usize {
-        self.physical_columns.columns_len()
-    }
-
-    /// Return decoded columns in export order.
-    pub(crate) fn physical_columns(&self) -> &[tidb_query_datatype::codec::batch::LazyBatchColumn] {
-        self.physical_columns.as_slice()
-    }
-
-    /// Return the decoded logical row count.
-    pub(crate) fn row_count(&self) -> usize {
-        self.logical_rows.len()
-    }
-
-    pub(crate) fn logical_rows(&self) -> &[usize] {
-        &self.logical_rows
-    }
-}
 
 impl IcebergDataFileFacts {
     /// Promote these persisted object facts into the first metadata-facing
@@ -129,6 +93,13 @@ pub(crate) struct PackedArrowBatch {
 }
 
 impl PackedArrowBatch {
+    pub(crate) fn new(schema: Arc<Schemas>, record_batch: RecordBatch) -> Self {
+        Self {
+            schema,
+            record_batch,
+        }
+    }
+
     pub(crate) fn schema(&self) -> &Arc<Schemas> {
         &self.schema
     }
@@ -136,122 +107,13 @@ impl PackedArrowBatch {
     pub(crate) fn record_batch(&self) -> &RecordBatch {
         &self.record_batch
     }
-
-    pub(crate) fn row_count(&self) -> usize {
-        self.record_batch.num_rows()
-    }
-}
-
-pub(crate) struct ArrowRecordBatchBuilder {
-    schema: Arc<Schemas>,
-    builders: Vec<ArrowColumnBuilder>,
-    row_count: usize,
-}
-
-impl ArrowRecordBatchBuilder {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.row_count == 0
-    }
-
-    pub(crate) fn append_columns(&mut self, columns: DecodedColumnBatch) -> Result<usize> {
-        if columns.column_count() != self.schema.arrow_codecs().len() {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "decoded batch has {} columns but packed export schema for {}.{} has {} columns",
-                    columns.column_count(),
-                    self.schema.database_name(),
-                    self.schema.table_name(),
-                    self.schema.arrow_codecs().len(),
-                )
-                .to_string(),
-            )
-            .into());
-        }
-
-        let batch_row_count = columns.row_count();
-        let max_logical_row = columns.logical_rows().iter().copied().max();
-        for (column_idx, column) in columns.physical_columns().iter().enumerate() {
-            if !column.is_decoded() {
-                return Err(ErrorKind::RawMessage(
-                    format_args!(
-                        "column {} at index {column_idx} is not decoded after ensure-decoded executor",
-                        self.schema.column_name(column_idx)
-                    )
-                    .to_string(),
-                )
-                .into());
-            }
-            if max_logical_row.is_some_and(|row| row >= column.len()) {
-                return Err(ErrorKind::RawMessage(
-                    format_args!(
-                        "decoded column {} at index {column_idx} has {} physical row(s), but logical rows reference {:?}",
-                        self.schema.column_name(column_idx),
-                        column.len(),
-                        max_logical_row
-                    )
-                    .to_string(),
-                )
-                .into());
-            }
-        }
-
-        for (column_idx, column) in columns.physical_columns().iter().enumerate() {
-            self.builders[column_idx]
-                .append_vector_values(
-                    columns.logical_rows(),
-                    column.decoded(),
-                    self.schema.tipb_column(column_idx),
-                )
-                .map_err(|err| err.into_error(self.schema.column_name(column_idx)))?;
-        }
-        self.row_count += batch_row_count;
-        Ok(batch_row_count)
-    }
-
-    pub(crate) fn finish(mut self) -> Result<PackedArrowBatch> {
-        let arrays = self
-            .builders
-            .iter_mut()
-            .map(|builder| builder.finish())
-            .collect::<Vec<ArrayRef>>();
-        let record_batch =
-            RecordBatch::try_new(self.schema.arrow_schema(), arrays).with_context(format_args!(
-                "failed to build Arrow record batch for {}.{}",
-                self.schema.database_name(),
-                self.schema.table_name()
-            ))?;
-        Ok(PackedArrowBatch {
-            schema: self.schema,
-            record_batch,
-        })
-    }
-
-    fn estimated_memory_bytes(&self) -> usize {
-        self.builders
-            .iter()
-            .map(ArrowColumnBuilder::estimated_memory_bytes)
-            .fold(0usize, usize::saturating_add)
-    }
 }
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-fn new_record_batch_builder(schema: Arc<Schemas>, row_capacity: usize) -> ArrowRecordBatchBuilder {
-    let builders = schema
-        .arrow_codecs()
-        .iter()
-        .cloned()
-        .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
-        .collect::<Vec<_>>();
-    ArrowRecordBatchBuilder {
-        schema,
-        builders,
-        row_count: 0,
-    }
-}
-
-fn empty_arrow_batch(schema: Arc<Schemas>) -> Result<PackedArrowBatch> {
-    new_record_batch_builder(schema, 0).finish()
+fn empty_arrow_batch(schema: Arc<Schemas>) -> PackedArrowBatch {
+    let record_batch = RecordBatch::new_empty(schema.arrow_schema());
+    PackedArrowBatch::new(schema, record_batch)
 }
 
 /// File facts for one shard batch that became one Iceberg data file.
@@ -454,6 +316,16 @@ impl DataFileMemoryBudget {
             inner: Arc::new(DataFileMemoryBudgetInner {
                 budget_bytes: config.memory_budget_bytes,
                 read_task_spawn_threshold: config.read_task_spawn_threshold,
+                in_use_bytes: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn for_standalone_scan() -> Self {
+        Self {
+            inner: Arc::new(DataFileMemoryBudgetInner {
+                budget_bytes: usize::MAX,
+                read_task_spawn_threshold: 1.0,
                 in_use_bytes: AtomicUsize::new(0),
             }),
         }

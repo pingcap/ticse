@@ -867,13 +867,14 @@ mod tests {
         let mut fixture = SnapshotOrdersFixture::new(true);
         let table = fixture.resolve_orders();
         let range = Range::of_table(fixture.ctx.keyspace_id(), &table.table_info);
-        let batch = block_on(scan_table_arrow_batch_in_range(
+        let batches = block_on(scan_table_arrow_batches_in_range(
             &fixture.ctx,
             &table,
             &range,
         ))
         .unwrap();
-        let record_batch = batch.record_batch();
+        assert_eq!(batches.len(), 1);
+        let record_batch = batches[0].record_batch();
 
         assert_eq!(record_batch.num_columns(), 2);
         assert_eq!(record_batch.num_rows(), 1);
@@ -895,13 +896,14 @@ mod tests {
             .with_column_names(["name"])
             .unwrap();
         let filtered_range = Range::of_table(fixture.ctx.keyspace_id(), &filtered_table.table_info);
-        let filtered_batch = block_on(scan_table_arrow_batch_in_range(
+        let filtered_batches = block_on(scan_table_arrow_batches_in_range(
             &fixture.ctx,
             &filtered_table,
             &filtered_range,
         ))
         .unwrap();
-        let filtered_record_batch = filtered_batch.record_batch();
+        assert_eq!(filtered_batches.len(), 1);
+        let filtered_record_batch = filtered_batches[0].record_batch();
         assert_eq!(filtered_record_batch.num_columns(), 1);
         assert_eq!(filtered_record_batch.num_rows(), 1);
         let filtered_names = filtered_record_batch

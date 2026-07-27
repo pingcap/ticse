@@ -6,8 +6,8 @@
 //! and owns both the full TiPB scan columns used by coprocessor TableScan and
 //! the projected export columns used by Iceberg schema, Arrow schema, and Arrow
 //! value codecs. Decoded scan batches remain data-only.
-//! `data` owns table-scan decoding, Arrow builders, and
-//! appending decoded vectors into Arrow record batches.
+//! `data` owns the terminal `ToArrow` adapter, which pulls decoded coprocessor
+//! output and appends its logical rows into Arrow record batches.
 //! TiDB-type-to-Iceberg-primitive mapping is centralized in
 //! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
 //! centralized in `type_codec::arrow`. Parquet files are written through

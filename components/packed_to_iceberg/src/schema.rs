@@ -13,6 +13,7 @@ use iceberg::{
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder,
     },
 };
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag};
 
 use crate::{
     ErrorKind, ResolvedExportTable, Result, ResultContext,
@@ -162,16 +163,57 @@ impl Schemas {
         &self.arrow_codecs
     }
 
+    pub(crate) fn validate_cop_output_schema(
+        &self,
+        output_schema: &[tipb::FieldType],
+    ) -> Result<()> {
+        if output_schema.len() != self.export_columns.len() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "coprocessor output schema has {} columns but packed export for {}.{} expects {}",
+                    output_schema.len(),
+                    self.database_name(),
+                    self.table_name(),
+                    self.export_columns.len(),
+                )
+                .to_string(),
+            )
+            .into());
+        }
+
+        for (index, (actual, expected)) in output_schema
+            .iter()
+            .zip(self.export_columns.iter())
+            .enumerate()
+        {
+            let actual_type = tidb_to_iceberg::iceberg_primitive_type(&expected.name, actual)?;
+            let expected_type =
+                tidb_to_iceberg::iceberg_primitive_type(&expected.name, &expected.tipb_column)?;
+            let actual_required = actual.flag().contains(FieldTypeFlag::NOT_NULL);
+            let expected_required = expected
+                .tipb_column
+                .flag()
+                .contains(FieldTypeFlag::NOT_NULL);
+            if actual_type != expected_type || actual_required != expected_required {
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "coprocessor output column {} at index {index} has type {actual_type:?} and required={actual_required}, expected {expected_type:?} and required={expected_required}",
+                        expected.name,
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn column_name(&self, index: usize) -> &str {
         &self.export_columns[index].name
     }
 
     pub(crate) fn tipb_scan_columns(&self) -> impl Iterator<Item = &tipb::ColumnInfo> {
         self.scan_columns.iter().map(|column| &column.tipb_column)
-    }
-
-    pub(crate) fn tipb_column(&self, index: usize) -> &tipb::ColumnInfo {
-        &self.export_columns[index].tipb_column
     }
 
     pub(crate) fn export_column_scan_offsets(&self) -> &[usize] {
