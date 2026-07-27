@@ -2245,7 +2245,6 @@ pub mod v1x {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
             let mut pcfg = PackConfig::default();
-            pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
             pcfg.backup_name = req.backup_name;
             pcfg.keyspace_name = req.keyspace;
@@ -3293,22 +3292,27 @@ pub mod v1x {
         let mut backup_meta = ClusterBackupMeta::default();
         box_try!(backup_meta.merge_from_bytes(&backup_meta_bytes));
 
+        build_backup_details(backup_meta).await
+    }
+
+    async fn build_backup_details(backup_meta: ClusterBackupMeta) -> Result<BackupDetails> {
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
         let keyspaces = offline_pd.get_all_keyspaces()?;
         let mut keyspace_sizes = HashMap::<u32, KeyspaceBackupInfo>::new();
         for store in backup_meta.stores.iter() {
             for (&keyspace_id, backup_size) in store.get_keyspace_size().iter() {
-                let keyspace_meta = keyspaces.get(&keyspace_id);
+                let Some(keyspace_meta) = keyspaces
+                    .get(&keyspace_id)
+                    .filter(|meta| meta.state == "ENABLED")
+                else {
+                    continue;
+                };
                 let sz = keyspace_sizes
                     .entry(keyspace_id)
                     .or_insert_with(|| KeyspaceBackupInfo {
                         keyspace_id,
-                        keyspace_name: keyspace_meta
-                            .map(|meta| meta.name.to_owned())
-                            .unwrap_or_default(),
-                        keyspace_state: keyspace_meta
-                            .map(|meta| meta.state.to_owned())
-                            .unwrap_or_else(|| "NOT_FOUND".to_owned()),
+                        keyspace_name: keyspace_meta.name.to_owned(),
+                        keyspace_state: keyspace_meta.state.to_owned(),
                         size: 0,
                     });
                 sz.size += backup_size.size;
@@ -3350,6 +3354,45 @@ pub mod v1x {
                 prefix: Some("target-prefix".to_owned()),
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
             }
+        }
+
+        #[tokio::test]
+        async fn test_backup_details_include_only_enabled_keyspaces() {
+            let mut backup_meta = ClusterBackupMeta::default();
+            backup_meta.set_cluster_id(42);
+            for (id, state) in [
+                (1, kvproto::keyspacepb::KeyspaceState::Enabled),
+                (2, kvproto::keyspacepb::KeyspaceState::Disabled),
+                (3, kvproto::keyspacepb::KeyspaceState::Archived),
+                (4, kvproto::keyspacepb::KeyspaceState::Tombstone),
+            ] {
+                let mut keyspace = kvproto::keyspacepb::KeyspaceMeta::default();
+                keyspace.set_id(id);
+                keyspace.set_name(format!("ks{id}"));
+                keyspace.set_state(state);
+                backup_meta.mut_keyspace_meta().insert(
+                    format!("/pd/42/keyspaces/meta/{id:08}").into_bytes(),
+                    keyspace.write_to_bytes().unwrap(),
+                );
+            }
+
+            for sizes in [[(1, 10), (2, 20), (5, 50)], [(1, 11), (3, 30), (4, 40)]] {
+                let mut store = rfenginepb::StoreBackupMeta::default();
+                for (id, size) in sizes {
+                    let mut backup_size = rfenginepb::BackupSize::default();
+                    backup_size.set_size(size);
+                    store.mut_keyspace_size().insert(id, backup_size);
+                }
+                backup_meta.mut_stores().push(store);
+            }
+
+            let details = build_backup_details(backup_meta).await.unwrap();
+            assert_eq!(details.keyspaces.len(), 1);
+            let keyspace = &details.keyspaces[0];
+            assert_eq!(keyspace.keyspace_id, 1);
+            assert_eq!(keyspace.keyspace_name, "ks1");
+            assert_eq!(keyspace.keyspace_state, "ENABLED");
+            assert_eq!(keyspace.size, 21);
         }
 
         #[test]

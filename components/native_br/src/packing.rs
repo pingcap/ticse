@@ -36,7 +36,7 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::{PACKED_META_NAME_FORMAT, create_pd_client},
+    common::PACKED_META_NAME_FORMAT,
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
@@ -50,6 +50,17 @@ use crate::{
 const WORKING_PATH_PREFIX: &str = "pack";
 
 const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
+const ENABLED_KEYSPACE_STATE: &str = "ENABLED";
+
+fn ensure_keyspace_enabled(keyspace: KeyspaceMeta) -> Result<KeyspaceMeta> {
+    if keyspace.state != ENABLED_KEYSPACE_STATE {
+        return Err(Error::Incompatible(format!(
+            "keyspace {} is {}, only ENABLED keyspaces can be packed",
+            keyspace.name, keyspace.state
+        )));
+    }
+    Ok(keyspace)
+}
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     let mut sizes = HashMap::new();
@@ -113,7 +124,6 @@ pub struct PackContext {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
-    pub pd_config: pd_client::Config,
     pub dfs: DFSConfig,
     pub security: SecurityConfig,
 
@@ -121,7 +131,6 @@ pub struct PackConfig {
     pub backup_name: String,
 
     pub keyspace_name: String,
-    pub offline: bool,
 }
 
 pub struct PackedBackupMeta {
@@ -171,7 +180,6 @@ pub struct PackEnv {
     pub pd_client: Arc<dyn PdClient>,
     pub dfs: Arc<dyn Dfs>,
     pub tmpfs: Arc<dyn Dfs>,
-    pub offline: bool,
 
     pub work_path: PathBuf,
     pub _temp_dir: Option<TempDir>,
@@ -213,33 +221,13 @@ impl PackContext {
 
         let (backup_meta, archive_reader) =
             load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
-        let (pd_client, keyspace_meta) = if config.offline {
-            let pd_client = hnd.block_on(OfflinePd::new(
-                backup_meta.cluster_id,
-                backup_meta.keyspace_meta.clone(),
-            ))?;
-            let keysapce_id = pd_client.keyspace_id(&config.keyspace_name)?;
-            let mut meta = KeyspaceMeta::default();
-            meta.name = config.keyspace_name.clone();
-            meta.id = keysapce_id;
-            (Arc::new(pd_client) as Arc<dyn PdClient>, meta)
-        } else {
-            let pd_client = Arc::new(create_pd_client(&config.security, &config.pd_config))
-                as Arc<dyn PdClient>;
-            let pd_ctl = PdControl::new(config.pd_config.clone(), pd_client.get_security_mgr())?;
-            let keyspace_meta = hnd.block_on(pd_ctl.get_keyspace_by_name(&config.keyspace_name))?;
-            (pd_client, keyspace_meta)
-        };
-
-        if !config.offline {
-            let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
-            if enc.enabled {
-                return Err(Error::Incompatible(format!(
-                    "Keyspace {} was encrypted hence cannot be packed for now.",
-                    keyspace_meta.name
-                )));
-            }
-        }
+        let pd_client = hnd.block_on(OfflinePd::new(
+            backup_meta.cluster_id,
+            backup_meta.keyspace_meta.clone(),
+        ))?;
+        let keyspace_meta =
+            ensure_keyspace_enabled(pd_client.get_keyspace_by_name(&config.keyspace_name)?)?;
+        let pd_client = Arc::new(pd_client) as Arc<dyn PdClient>;
 
         let (work_path, _temp_dir) = match &config.data_dir {
             Some(path) => (path.clone(), None),
@@ -265,7 +253,6 @@ impl PackContext {
             dfs,
             tmpfs,
             work_path,
-            offline: config.offline,
             _temp_dir,
             restore_conf,
             reporter: Arc::new(NoopReporter),
@@ -281,13 +268,6 @@ impl PackContext {
     ) -> Result<Self> {
         env.reporter
             .report_step(PackBackupStep::CreateAdHocKvEngine);
-        let cluster_id = env.pd_client.get_cluster_id()?;
-        if !env.offline && backup_meta.cluster_id != cluster_id {
-            return Err(Error::Incompatible(format!(
-                "cluster ID not match, backup meta: {}, current pd: {}",
-                backup_meta.cluster_id, cluster_id
-            )));
-        }
 
         let overlay_fs = Arc::new(OverlaidFs::new(
             Arc::clone(&env.dfs),
@@ -311,7 +291,7 @@ impl PackContext {
             archive_reader,
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
-            offline_packing: env.offline,
+            offline_packing: true,
             master_key: None,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
@@ -1041,6 +1021,30 @@ impl UnpackRun {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pack_accepts_only_enabled_keyspaces() {
+        for (state, accepted) in [
+            ("ENABLED", true),
+            ("DISABLED", false),
+            ("ARCHIVED", false),
+            ("TOMBSTONE", false),
+        ] {
+            let keyspace = KeyspaceMeta {
+                id: 42,
+                name: "test-keyspace".to_owned(),
+                state: state.to_owned(),
+                ..Default::default()
+            };
+            let result = ensure_keyspace_enabled(keyspace);
+            assert_eq!(result.is_ok(), accepted, "state: {state}");
+        }
+    }
+}
+
 pub mod offline_pd {
     use std::{
         collections::{BTreeMap, HashMap},
@@ -1051,7 +1055,9 @@ pub mod offline_pd {
     use bstr::ByteSlice;
     use dashmap::DashMap;
     use futures::{FutureExt, future};
+    use kvproto::keyspacepb::{KeyspaceMeta as ProtoKeyspaceMeta, KeyspaceState};
     use pd_client::{PdClient, PdFuture, pd_control::KeyspaceMeta};
+    use protobuf::Message;
     use security::GetSecurityManager;
     use tikv_util::box_err;
     use txn_types::TimeStamp;
@@ -1125,6 +1131,31 @@ pub mod offline_pd {
                 })
         }
 
+        /// Loads the state-bearing metadata backed up for an exact keyspace.
+        pub fn get_keyspace_by_name(&self, keyspace: &str) -> Result<KeyspaceMeta> {
+            fail::fail_point!("offline_pd::mock_get_keyspace_by_name", |_| {
+                let id: u32 = keyspace.strip_prefix("ks").unwrap().parse().unwrap();
+                Ok(KeyspaceMeta {
+                    id,
+                    name: keyspace.to_owned(),
+                    state: "ENABLED".to_owned(),
+                    ..Default::default()
+                })
+            });
+            let id = self.keyspace_id(keyspace)?;
+            let value = self
+                .etcd
+                .get(&keyspace_meta_key(id, self.cluster_id))
+                .ok_or_else(|| {
+                    Error::Other(box_err!(
+                        "keyspace {} metadata not found in the backup PD meta; cluster id = {}",
+                        keyspace,
+                        self.cluster_id
+                    ))
+                })?;
+            parse_keyspace_meta(value)
+        }
+
         pub fn get_all_keyspaces(&self) -> Result<HashMap<u32, KeyspaceMeta>> {
             let mut res = HashMap::new();
 
@@ -1133,28 +1164,19 @@ pub mod offline_pd {
                     let mut meta = KeyspaceMeta::default();
                     meta.id = i;
                     meta.name = format!("ks{i}");
+                    meta.state = "ENABLED".to_owned();
                     res.insert(i, meta);
                 }
                 Ok(res.clone())
             });
 
-            let prefix = keyspace_prefix_key(self.cluster_id);
+            let prefix = keyspace_meta_prefix_key(self.cluster_id);
             for (k, v) in self.etcd.range(prefix.clone()..) {
                 if !k.starts_with(&prefix) {
                     break;
                 }
-                let name = k[prefix.len()..].to_str_lossy();
-                let id: u32 = match v.as_slice().to_str_lossy().parse() {
-                    Ok(id) => id,
-                    Err(err) => {
-                        return Err(Error::Other(box_err!("parse keyspace ID failed: {}", err)));
-                    }
-                };
-                let mut meta = KeyspaceMeta::default();
-                meta.id = id;
-                meta.name = name.to_string();
-                meta.state = "UNKNOWN_BECAUSE_LOADED_FROM_BACKUP".to_owned();
-                res.insert(id, meta);
+                let meta = parse_keyspace_meta(v)?;
+                res.insert(meta.id, meta);
             }
 
             Ok(res)
@@ -1165,7 +1187,42 @@ pub mod offline_pd {
         format!("/pd/{}/keyspaces/id/{}", cluster_id, keyspace).into_bytes()
     }
 
-    fn keyspace_prefix_key(cluster_id: u64) -> Vec<u8> {
-        format!("/pd/{}/keyspaces/id/", cluster_id).into_bytes()
+    fn keyspace_meta_key(keyspace_id: u32, cluster_id: u64) -> Vec<u8> {
+        format!("/pd/{}/keyspaces/meta/{:08}", cluster_id, keyspace_id).into_bytes()
+    }
+
+    fn keyspace_meta_prefix_key(cluster_id: u64) -> Vec<u8> {
+        format!("/pd/{}/keyspaces/meta/", cluster_id).into_bytes()
+    }
+
+    fn parse_keyspace_meta(value: &[u8]) -> Result<KeyspaceMeta> {
+        let mut proto = ProtoKeyspaceMeta::default();
+        proto.merge_from_bytes(value).map_err(|err| {
+            Error::Other(box_err!("parse keyspace metadata protobuf failed: {}", err))
+        })?;
+        let state = match proto.get_state() {
+            KeyspaceState::Enabled => "ENABLED",
+            KeyspaceState::Disabled => "DISABLED",
+            KeyspaceState::Archived => "ARCHIVED",
+            KeyspaceState::Tombstone => "TOMBSTONE",
+        };
+        Ok(KeyspaceMeta {
+            id: proto.get_id(),
+            name: proto.get_name().to_owned(),
+            state: state.to_owned(),
+            created_at: proto.get_created_at().try_into().map_err(|_| {
+                Error::Other(box_err!(
+                    "keyspace {} has a negative creation timestamp",
+                    proto.get_id()
+                ))
+            })?,
+            state_changed_at: proto.get_state_changed_at().try_into().map_err(|_| {
+                Error::Other(box_err!(
+                    "keyspace {} has a negative state change timestamp",
+                    proto.get_id()
+                ))
+            })?,
+            config: proto.get_config().clone(),
+        })
     }
 }

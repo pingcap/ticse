@@ -2829,7 +2829,6 @@ fn dfs() -> TestDfs {
 fn test_restore_packed_backup(
     #[values(BackupType::Lightweight, BackupType::Full)] backup_type: BackupType,
     #[values(1, 2)] target_keyspace: u32,
-    #[values(true)] offline_pack: bool,
     #[values(true, false)] copy_to_elsewhere: bool,
     runtime: Runtime,
     dfs: TestDfs,
@@ -2837,7 +2836,6 @@ fn test_restore_packed_backup(
     run_test_restore_packed_backup(
         backup_type,
         target_keyspace,
-        offline_pack,
         copy_to_elsewhere,
         false,
         runtime,
@@ -2847,13 +2845,12 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
+    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
     backup_type: BackupType,
     target_keyspace: u32,
-    offline_pack: bool,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
     runtime: Runtime,
@@ -2864,7 +2861,6 @@ fn run_test_restore_packed_backup(
     info!("Running case test_restore_packed_backup";
         "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
-        "offline_pack" => offline_pack,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
     );
@@ -2937,26 +2933,21 @@ fn run_test_restore_packed_backup(
 
     let work_dir = TempDir::new().unwrap();
 
-    let pd_client = if offline_pack {
-        cluster.stop();
-        Arc::new(
-            runtime
-                .block_on(OfflinePd::new(
-                    backup_meta.cluster_id,
-                    backup_meta.keyspace_meta.clone(),
-                ))
-                .unwrap(),
-        ) as Arc<_>
-    } else {
-        cluster.get_pure_pd_client()
-    };
+    cluster.stop();
+    let pd_client = Arc::new(
+        runtime
+            .block_on(OfflinePd::new(
+                backup_meta.cluster_id,
+                backup_meta.keyspace_meta.clone(),
+            ))
+            .unwrap(),
+    ) as Arc<_>;
     let mut keyspace_meta = KeyspaceMeta::default();
     keyspace_meta.id = KEYSPACE_ID;
     keyspace_meta.name = format!("ks{}", KEYSPACE_ID);
     let mut ctx = PackContext::create_from_env(
         PackEnv {
             pd_client,
-            offline: offline_pack,
             dfs: s3fs.clone(),
             tmpfs: tmpfs.clone(),
             work_path: work_dir.path().to_owned(),

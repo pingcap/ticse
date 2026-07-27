@@ -256,6 +256,20 @@ In the worker:
 - Errors are returned to all batched requests.
 - The worker itself keeps running; it is meant to be long-lived.
 
+## Offline packed backup
+
+`PackContext::create_from_config`, used by the CLI and worker, resolves the
+requested keyspace from `ClusterBackupMeta` without contacting live PD and
+accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
+`create_from_env` constructor relies on its caller to provide an offline client
+and a validated keyspace.
+
+Offline file IDs come from a local TSO. New KVEngine files are written to the
+`new_tables` overlay, leaving source backup objects unchanged. For normal
+backups, packing disables online WAL fallback and aborts before publishing the
+manifest when DFS does not cover the backup offset. Archive-backed packing
+relies on the archive index's completeness invariant.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.

@@ -7,7 +7,7 @@ use std::{
 
 use clap::Args;
 use native_br::packing::{self, PackBackupStep, PackConfig, ReportPackBackupStepTrait};
-use tikv_util::{crit, info, time::Instant};
+use tikv_util::{info, time::Instant};
 
 #[derive(Args)]
 /// Arguments for the pack backup command
@@ -24,17 +24,6 @@ pub struct PackBackupArgs {
     #[clap(long)]
     pub keyspace_name: String,
 
-    /// Use offline PD mode, which is unsafe but allows packing backups
-    /// without connecting to a PD instance. When this were set,
-    /// will bypass PD and allocate from current local TSO to the new flushed
-    /// SSTs.
-    #[clap(long)]
-    pub offline: bool,
-
-    /// PD endpoints, use `,` to separate multiple PDs
-    #[clap(long, default_value_t = String::new())]
-    pub pd: String,
-
     /// Path of file that contains list of trusted SSL CAs
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
@@ -50,19 +39,6 @@ pub struct PackBackupArgs {
     /// The directory to store temporary data
     #[clap(long)]
     pub data_dir: Option<PathBuf>,
-}
-
-impl PackBackupArgs {
-    fn verify(&self) -> Result<(), String> {
-        if self.offline && !self.pd.is_empty() {
-            return Err(format!(
-                "you specified both `--offline`({}) and `--pd`({:?}), please remove one of them",
-                self.offline, self.pd
-            ));
-        }
-
-        Ok(())
-    }
 }
 
 pub struct CliReportPackBackupStep {
@@ -95,10 +71,6 @@ impl Drop for CliReportPackBackupStep {
 }
 
 pub fn execute_pack_backup(args: PackBackupArgs) {
-    if let Err(err) = args.verify() {
-        crit!("Failed to verify arguments."; "err" => err);
-    }
-
     let mut config = PackConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -108,12 +80,8 @@ pub fn execute_pack_backup(args: PackBackupArgs) {
     // override from args and ENV
     config.backup_name = args.backup_name.clone();
     config.keyspace_name = args.keyspace_name;
-    config.offline = args.offline;
     config.data_dir = args.data_dir;
 
-    if !args.pd.is_empty() {
-        config.pd_config.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
-    }
     if args.cacert.exists() {
         config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
     }
