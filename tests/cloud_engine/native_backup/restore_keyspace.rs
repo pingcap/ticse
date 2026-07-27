@@ -21,7 +21,10 @@ use kvengine::{
         schema_file::{SchemaBuf, build_schema_file},
     },
 };
-use kvproto::metapb;
+use kvproto::{
+    keyspacepb::{KeyspaceMeta as ProtoKeyspaceMeta, KeyspaceState},
+    metapb,
+};
 use native_br::{
     archive,
     backup::{self, BackupType},
@@ -39,7 +42,8 @@ use native_br::{
     rfengine_cache::RfEngineCache,
     step,
 };
-use pd_client::{PdClient, pd_control::KeyspaceMeta};
+use pd_client::PdClient;
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::{fixture, rstest};
 use schema::schema::StorageClassSpec;
@@ -2919,7 +2923,7 @@ fn run_test_restore_packed_backup(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let (path, backup_meta) = backup::backup_cluster_with_ts(
+    let (path, mut backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         backup_type,
         "".to_owned(),
@@ -2934,17 +2938,41 @@ fn run_test_restore_packed_backup(
     let work_dir = TempDir::new().unwrap();
 
     cluster.stop();
-    let pd_client = Arc::new(
-        runtime
-            .block_on(OfflinePd::new(
-                backup_meta.cluster_id,
-                backup_meta.keyspace_meta.clone(),
-            ))
-            .unwrap(),
-    ) as Arc<_>;
-    let mut keyspace_meta = KeyspaceMeta::default();
-    keyspace_meta.id = KEYSPACE_ID;
-    keyspace_meta.name = format!("ks{}", KEYSPACE_ID);
+    let keyspace_name = format!("ks{KEYSPACE_ID}");
+    let mut keyspace_meta = ProtoKeyspaceMeta::default();
+    keyspace_meta.set_id(KEYSPACE_ID);
+    keyspace_meta.set_name(keyspace_name.clone());
+    keyspace_meta.set_state(KeyspaceState::Enabled);
+    keyspace_meta.set_created_at(100);
+    keyspace_meta.set_state_changed_at(200);
+    keyspace_meta
+        .mut_config()
+        .insert("test-key".to_owned(), "test-value".to_owned());
+    let expected_keyspace_meta = keyspace_meta.write_to_bytes().unwrap();
+    backup_meta.keyspace_meta.insert(
+        format!(
+            "/pd/{}/keyspaces/id/{keyspace_name}",
+            backup_meta.cluster_id
+        )
+        .into_bytes(),
+        KEYSPACE_ID.to_string().into_bytes(),
+    );
+    backup_meta.keyspace_meta.insert(
+        format!(
+            "/pd/{}/keyspaces/meta/{KEYSPACE_ID:08}",
+            backup_meta.cluster_id
+        )
+        .into_bytes(),
+        expected_keyspace_meta.clone(),
+    );
+    let offline_pd = runtime
+        .block_on(OfflinePd::new(
+            backup_meta.cluster_id,
+            backup_meta.keyspace_meta.clone(),
+        ))
+        .unwrap();
+    let keyspace_meta = offline_pd.get_keyspace_by_name(&keyspace_name).unwrap();
+    let pd_client = Arc::new(offline_pd) as Arc<_>;
     let mut ctx = PackContext::create_from_env(
         PackEnv {
             pd_client,
@@ -3016,6 +3044,10 @@ fn run_test_restore_packed_backup(
     let env = runtime
         .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
         .unwrap();
+    assert_eq!(
+        env.get_packed_backup().get_keyspace_meta(),
+        expected_keyspace_meta
+    );
     let packed_path = runtime
         .block_on(
             UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),

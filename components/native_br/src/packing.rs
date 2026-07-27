@@ -62,6 +62,10 @@ fn ensure_keyspace_enabled(keyspace: KeyspaceMeta) -> Result<KeyspaceMeta> {
     Ok(keyspace)
 }
 
+fn keyspace_meta_key(keyspace_id: u32, cluster_id: u64) -> Vec<u8> {
+    format!("/pd/{cluster_id}/keyspaces/meta/{keyspace_id:08}").into_bytes()
+}
+
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     let mut sizes = HashMap::new();
     for cs in packed.get_shards() {
@@ -334,6 +338,12 @@ impl PackContext {
         packed.set_safe_ts(self.cluster_backup.safe_ts);
         packed.set_keyspace_id(self.keyspace_meta.id);
         packed.set_keyspace_name(self.keyspace_meta.name.clone());
+        if let Some(keyspace_meta) = self.cluster_backup.keyspace_meta.get(&keyspace_meta_key(
+            self.keyspace_meta.id,
+            self.cluster_backup.cluster_id,
+        )) {
+            packed.set_keyspace_meta(keyspace_meta.clone());
+        }
         packed.set_keyspace_size({
             let mut size = 0;
             for shard in self.cluster_backup.stores.iter() {
@@ -1145,7 +1155,7 @@ pub mod offline_pd {
             let id = self.keyspace_id(keyspace)?;
             let value = self
                 .etcd
-                .get(&keyspace_meta_key(id, self.cluster_id))
+                .get(&super::keyspace_meta_key(id, self.cluster_id))
                 .ok_or_else(|| {
                     Error::Other(box_err!(
                         "keyspace {} metadata not found in the backup PD meta; cluster id = {}",
@@ -1185,10 +1195,6 @@ pub mod offline_pd {
 
     fn keyspace_id_key(keyspace: &str, cluster_id: u64) -> Vec<u8> {
         format!("/pd/{}/keyspaces/id/{}", cluster_id, keyspace).into_bytes()
-    }
-
-    fn keyspace_meta_key(keyspace_id: u32, cluster_id: u64) -> Vec<u8> {
-        format!("/pd/{}/keyspaces/meta/{:08}", cluster_id, keyspace_id).into_bytes()
     }
 
     fn keyspace_meta_prefix_key(cluster_id: u64) -> Vec<u8> {
