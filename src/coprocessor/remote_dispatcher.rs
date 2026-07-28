@@ -194,7 +194,7 @@ pub async fn remote_request(
 }
 
 fn validate_remote_worker_identity(headers: &http::HeaderMap, cluster_id: u64) -> Result<()> {
-    validate_cluster_id_header(headers, cluster_id, "copr_resp")
+    validate_cluster_id_header(headers, cluster_id, "coprocessor_response")
         .map_err(|err| Error::Other(format!("remote worker identity validation failed: {err}")))
 }
 
@@ -1423,7 +1423,7 @@ mod tests {
         validate_remote_worker_identity(&headers, 7).unwrap();
 
         let mismatch_failures = tikv_util::http::REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
-            .with_label_values(&["coprocessor", "response", "mismatch"]);
+            .with_label_values(&["coprocessor_response", "mismatch"]);
         let mismatch_failures_before = mismatch_failures.get();
         let err = validate_remote_worker_identity(&headers, 8).unwrap_err();
         assert!(

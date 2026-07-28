@@ -34,11 +34,11 @@ impl fmt::Display for ClusterIdHeaderError {
 impl std::error::Error for ClusterIdHeaderError {}
 
 lazy_static! {
-    /// Counts rejected remote-worker cluster identities at each protocol boundary.
+    /// Counts missing or rejected remote-worker identities at each protocol boundary.
     pub static ref REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES: IntCounterVec =
         register_int_counter_vec!(
             "tikv_remote_worker_cluster_id_validation_failures_total",
-            "Total remote-worker cluster ID validation failures",
+            "Total missing or rejected remote-worker cluster ID headers",
             &["context", "reason"]
         )
         .unwrap();
@@ -51,45 +51,43 @@ pub fn set_cluster_id_header(headers: &mut HeaderMap, cluster_id: u64) {
     headers.insert(TIKV_CLUSTER_ID_HEADER, value);
 }
 
-/// Validates and records a remote worker's cluster identity when it is
-/// present.
+/// Validates a remote worker's cluster identity and records missing or invalid
+/// identities.
 ///
-/// Missing headers remain compatible with old peers and are not failures.
-/// Every malformed or mismatched identity increments the bounded metric
-/// series selected by `context` before the error is returned.
+/// Missing headers remain compatible with old peers and return success, while
+/// incrementing the bounded metric with `reason="missing"` to expose legacy
+/// traffic. Every malformed or mismatched identity increments the metric with
+/// `reason="invalid"` or `reason="mismatch"` before the error is returned.
 pub fn validate_cluster_id_header(
     headers: &HeaderMap,
     expected: u64,
     context: &'static str,
 ) -> Result<(), ClusterIdHeaderError> {
-    fn validate(headers: &HeaderMap, expected: u64) -> Result<(), ClusterIdHeaderError> {
-        let Some(value) = headers.get(TIKV_CLUSTER_ID_HEADER) else {
-            // The compatibility-aware validator returns success for a missing
-            // header.
-            return Ok(());
-        };
-        let actual = value
-            .to_str()
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or(ClusterIdHeaderError::Invalid)?;
-        if actual != expected {
-            return Err(ClusterIdHeaderError::Mismatch { expected, actual });
-        }
-        Ok(())
-    }
-
-    let result = validate(headers, expected);
-    if let Err(err) = &result {
-        let reason = match err {
-            ClusterIdHeaderError::Invalid => "invalid",
-            ClusterIdHeaderError::Mismatch { .. } => "mismatch",
-        };
+    let Some(value) = headers.get(TIKV_CLUSTER_ID_HEADER) else {
+        // Accept the old peer while recording that it did not send an identity.
         REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
-            .with_label_values(&[context, reason])
+            .with_label_values(&[context, "missing"])
             .inc();
+        return Ok(());
+    };
+    let Some(actual) = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
+            .with_label_values(&[context, "invalid"])
+            .inc();
+        return Err(ClusterIdHeaderError::Invalid);
+    };
+    if actual != expected {
+        REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
+            .with_label_values(&[context, "mismatch"])
+            .inc();
+
+        return Err(ClusterIdHeaderError::Mismatch { expected, actual });
     }
-    result
+    Ok(())
 }
 
 pub trait HeaderExt {

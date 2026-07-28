@@ -535,7 +535,7 @@ fn validate_remote_compactor_identity(
     cluster_id: u64,
     remote_url: &str,
 ) -> Result<()> {
-    validate_cluster_id_header(headers, cluster_id, "compact_resp").map_err(|err| {
+    validate_cluster_id_header(headers, cluster_id, "compact_response").map_err(|err| {
         RemoteCompaction(format!(
             "remote compactor {remote_url} identity validation failed: {err}"
         ))
@@ -8873,7 +8873,7 @@ mod tests {
         validate_remote_compactor_identity(&headers, 7, "http://worker/compact").unwrap();
 
         let mismatch_failures = tikv_util::http::REMOTE_WORKER_CLUSTER_ID_VALIDATION_FAILURES
-            .with_label_values(&["compaction", "response", "mismatch"]);
+            .with_label_values(&["compact_response", "mismatch"]);
         let mismatch_failures_before = mismatch_failures.get();
         let err =
             validate_remote_compactor_identity(&headers, 8, "http://worker/compact").unwrap_err();

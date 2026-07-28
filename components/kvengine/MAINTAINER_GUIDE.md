@@ -762,9 +762,10 @@ Why:
   ID. During a rolling upgrade, both sides accept a missing header from an old
   peer; present identities are always validated. The client performs that
   validation before decoding a `ChangeSet`.
-- Failed validation increments
-  `tikv_remote_worker_cluster_id_validation_failures_total` with
-  `workload="compaction"` and labels identifying the message and reason.
+- Missing legacy headers and failed validation increment
+  `tikv_remote_worker_cluster_id_validation_failures_total` with context and
+  reason labels (`missing`, `invalid`, or `mismatch`). Missing headers remain
+  accepted during rolling upgrades.
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
 

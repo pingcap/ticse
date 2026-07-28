@@ -142,7 +142,7 @@ Shutdown behavior:
 - A oneshot is used to break the hyper loop.
 - `RunningController` stops background loops.
 - Replication worker is stopped and joined.
-- Shutdown can be forced in tests (random). 
+- Shutdown can be forced in tests (random).
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -364,10 +364,11 @@ Errors are mapped to:
 The HTTP `/coprocessor` boundary uses `x-tikv-cluster-id` in both directions.
 New TiKV and worker processes always send their cluster ID obtained from PD.
 During a rolling upgrade, either side accepts a missing header from an old
-peer. A present header must be a valid matching cluster ID: malformed request
-identity returns `400`, and a mismatch returns `403` before snapshot
-construction or coprocessor execution. TiKV performs the same present-header
-validation before accepting the status or protobuf body.
+peer and counts it with `reason="missing"` for observability. A present header
+must be a valid matching cluster ID: both a malformed request identity and a
+mismatch return `400` before snapshot construction or coprocessor execution.
+TiKV performs the same present-header validation before accepting the status or
+protobuf body.
 
 This check protects against accidental cross-cluster Service routing. It does
 not replace TLS peer authentication or authorization.
@@ -378,8 +379,9 @@ Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
-- `tikv_remote_worker_cluster_id_validation_failures_total` for rejected
-  request or response identities, labeled by workload, message, and reason.
+- `tikv_remote_worker_cluster_id_validation_failures_total` for missing legacy
+  identities or rejected identities at request and response boundaries,
+  labeled by context and reason (`missing`, `invalid`, or `mismatch`).
 - Request counters and response size counters by request type.
 
 Key log context:
@@ -498,11 +500,12 @@ Error semantics:
 
 The HTTP `/compact` boundary uses the same compatibility-aware
 `x-tikv-cluster-id` request/response contract as `/coprocessor`. Missing
-headers from old peers are accepted during a rolling upgrade; present headers
-are strictly validated. Request validation happens before JSON parsing and
-admission control. TiKV validates a present response identity before decoding a
-`ChangeSet`; identity errors therefore follow existing remote-compaction retry
-and safe local-fallback behavior without applying foreign output.
+headers from old peers are accepted during a rolling upgrade and counted with
+`reason="missing"`; present headers are strictly validated. Request validation
+happens before JSON parsing and admission control. TiKV validates a present
+response identity before decoding a `ChangeSet`; identity errors therefore
+follow existing remote-compaction retry and safe local-fallback behavior
+without applying foreign output.
 
 --------------------------------------------------------------------------
 ## Load Data Manager

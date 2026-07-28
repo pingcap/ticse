@@ -558,7 +558,9 @@ The HTTP path uses a bidirectional `x-tikv-cluster-id` contract. TiKV sends the
 cluster ID it obtained from PD, and the worker echoes its PD cluster ID. During
 a rolling upgrade, either side accepts a missing header from an old peer. A
 present header is always validated, and malformed or mismatched identities are
-rejected before executing a request or accepting query results.
+rejected before executing a request or accepting query results. Accepted
+missing headers increment the identity-validation counter with
+`reason="missing"` so legacy traffic remains observable.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
@@ -588,6 +590,8 @@ The resulting ChangeSet is replicated through Raft for all replicas.
 The HTTP request and response both carry the startup PD cluster ID, and each
 side validates it before work or response decoding. This prevents an
 accidentally cross-cluster Service endpoint from contributing a ChangeSet.
+Missing headers from old peers remain accepted but increment the
+identity-validation counter with `reason="missing"`.
 
 Why remote compaction exists:
 - It offloads heavy IO and CPU from CSE nodes.

@@ -183,9 +183,8 @@ where
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let ctx = ctx.clone();
                 tikv_util::init_task_local(async move {
-                    let cluster_id = ctx.cluster_id;
                     let path = req.uri().path().to_owned();
-                    let resp = match path.as_ref() {
+                    match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
                         "/compact" => {
                             validate_and_proceed(ctx, req, "compact", handle_compaction).await
@@ -230,9 +229,7 @@ where
                             native_br::v1x::serve(ctx.br_manager.clone(), req).await
                         }
                         _ => http_response!(hyper::StatusCode::NOT_FOUND, "Not Found"),
-                    };
-
-                    with_cluster_id_header(resp, cluster_id)
+                    }
                 })
             }))
         }
@@ -523,11 +520,16 @@ where
 {
     // Keep old TiKV compatible, but reject and count every invalid identity
     // before reading the request body or consuming compaction capacity.
-    if let Err(err) = validate_cluster_id_header(req.headers(), ctx.cluster_id, tag) {
-        warn!("reject request"; "error" => ?err, "tag" => tag);
-        return http_response!(StatusCode::BAD_REQUEST, err.to_string());
+    let cluster_id = ctx.cluster_id;
+    let resp = async {
+        if let Err(err) = validate_cluster_id_header(req.headers(), cluster_id, tag) {
+            warn!("reject request"; "error" => ?err, "tag" => tag);
+            return http_response!(StatusCode::BAD_REQUEST, err.to_string());
+        }
+        handler(ctx, req).await
     }
-    handler(ctx, req).await
+    .await;
+    with_cluster_id_header(resp, cluster_id)
 }
 
 async fn handle_load_data(
