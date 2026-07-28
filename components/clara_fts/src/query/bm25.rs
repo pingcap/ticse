@@ -230,6 +230,10 @@ mod tests {
         let total_docs = Bm25StatisticsProvider::total_num_docs(&query)?;
         assert!(total_docs >= 1);
 
+        // An empty query has no BM25 terms, so its field is not included in
+        // `bm25_fields` and no token total is prepared for it.
+        assert!(Bm25StatisticsProvider::total_num_tokens(&query, query.field()).is_err());
+
         let term = Term::from_field_text(query.field(), "rust");
         assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
 
