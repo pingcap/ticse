@@ -510,11 +510,115 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
     use api_version::ApiV2;
-    use kvengine::test_engine;
+    use kvengine::{
+        LOCK_CF, WRITE_CF, WriteBatch,
+        metrics::{ENGINE_PENDING_FREE_MEM_BYTES, ENGINE_PENDING_FREE_MEM_TABLES},
+        test_engine::{self, ApplyTask},
+    };
+    use tikv_util::mpsc;
     use txn_types::{Lock, SharedLocks};
 
     use super::*;
+
+    #[test]
+    fn probe_apply_observer_retains_flushed_memtable_until_wal_sync() {
+        ::test_util::init_log_for_test();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, apply_tx) = test_engine::new_test_engine_api_v2();
+        let (cdc_tx, _cdc_rx) = mpsc::unbounded();
+        let mut observer =
+            CdcApplyObserver::new(engine.engine.clone(), cdc_tx, runtime.handle().clone());
+
+        let apply = |wb: WriteBatch| {
+            let (result_tx, result_rx) = mpsc::bounded(1);
+            apply_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
+            result_rx.recv().unwrap().unwrap();
+        };
+
+        let mut keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
+        let mut initial = WriteBatch::default();
+        initial.reset(1);
+        for i in 0..100_u64 {
+            let mut key = keyspace_prefix.clone();
+            key.extend_from_slice(format!("row-{i:04}").as_bytes());
+            initial.put(WRITE_CF, &key, b"value", 0, &[], i + 1);
+        }
+        apply(initial);
+
+        let shard = engine.get_shard(1).unwrap();
+        let retired = shard.get_writable_mem_table();
+        let retired_size = retired.skip_list_size();
+        let retired_core = Arc::downgrade(&retired.core);
+        assert!(retired_size > 0);
+
+        keyspace_prefix.extend_from_slice(b"lock");
+        let lock = Lock::new(
+            LockType::Put,
+            b"primary".to_vec(),
+            100.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+        let mut observed_batch = WriteBatch::default();
+        observed_batch.reset(1);
+        observed_batch.put(LOCK_CF, &keyspace_prefix, &lock, 0, &[], 0);
+        observer.on_apply(1, shard.ver, 1, &observed_batch);
+        assert_eq!(
+            observer.join_handles.values().map(Vec::len).sum::<usize>(),
+            1
+        );
+        drop(retired);
+
+        let mut switch = WriteBatch::default();
+        switch.reset(1);
+        switch.set_switch_mem_table();
+        apply(switch);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && (ENGINE_PENDING_FREE_MEM_BYTES.get() != retired_size as i64
+                || ENGINE_PENDING_FREE_MEM_TABLES.get() != 1)
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!(
+            "PROBE5501_OWNER holder=cdc_apply_observer active_bytes={} pending_bytes={} pending_tables={} retired_refs={}",
+            engine.collect_store_usage_stats().mem_tables_size,
+            ENGINE_PENDING_FREE_MEM_BYTES.get(),
+            ENGINE_PENDING_FREE_MEM_TABLES.get(),
+            retired_core.strong_count(),
+        );
+        assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), retired_size as i64);
+        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), 1);
+        assert_eq!(retired_core.strong_count(), 2);
+
+        observer.flush();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && (retired_core.upgrade().is_some()
+                || ENGINE_PENDING_FREE_MEM_BYTES.get() != 0
+                || ENGINE_PENDING_FREE_MEM_TABLES.get() != 0)
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(retired_core.upgrade().is_none());
+        assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), 0);
+        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), 0);
+    }
 
     #[test]
     fn test_add_lock_tracks() {
