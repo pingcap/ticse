@@ -370,9 +370,6 @@ impl CompactWorker {
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
-                CompactTask::ClearRlogCache => {
-                    self.rlog_cache.write().unwrap().clear();
-                }
                 CompactTask::Close => return,
             }
         }
@@ -1054,7 +1051,6 @@ pub(crate) enum CompactTask {
         wb: Arc<Vec<PeerBatch>>,
     },
     PrepareSnapshot,
-    ClearRlogCache,
     Close,
 }
 
@@ -1335,9 +1331,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rlog_cache_dormant_when_runtime_disabled() {
-        let enabled = Arc::new(AtomicBool::new(true));
-        let mut cache = RlogCache::new_with_runtime_enabled(1024, 64, enabled.clone());
+    fn test_rlog_cache_dormant_when_not_configured() {
+        let configured = Arc::new(AtomicBool::new(true));
+        let mut cache = RlogCache::new_with_configured(1024, 64, configured.clone());
         let peer_id = 7;
 
         let mut file = RaftLogFile::default();
@@ -1347,18 +1343,17 @@ mod tests {
         assert!(cache.add_rlog(peer_id, &file, b"old"));
         assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"old"[..]));
 
-        enabled.store(false, Ordering::SeqCst);
+        configured.store(false, Ordering::SeqCst);
         assert_eq!(cache.cache_size(), 0);
         assert_eq!(cache.get_rlog_data(peer_id, &file), None);
-        cache.clear();
 
-        enabled.store(true, Ordering::SeqCst);
-        assert_eq!(cache.get_rlog_data(peer_id, &file), None);
+        configured.store(true, Ordering::SeqCst);
+        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"old"[..]));
 
-        enabled.store(false, Ordering::SeqCst);
+        configured.store(false, Ordering::SeqCst);
         assert!(!cache.add_rlog(peer_id, &file, b"new"));
 
-        enabled.store(true, Ordering::SeqCst);
+        configured.store(true, Ordering::SeqCst);
         assert!(cache.add_rlog(peer_id, &file, b"new"));
         assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"new"[..]));
     }

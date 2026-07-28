@@ -142,7 +142,12 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
 
     // A slow backup must upload the WAL tail written while lightweight backup
     // was disabled, even when initialization does not need a recovery snapshot.
-    let initial_backup = request_backup(&raft, true).unwrap();
+    oss.set_put_delay("wal_chunks", Duration::from_secs(1));
+    let initial_backup = start_backup(&raft, true);
+    wait_health(&raft, true, "wait for temporary DFS run");
+    assert!(!raft.is_lightweight_backup_enabled());
+    oss.set_put_delay("wal_chunks", Duration::ZERO);
+    let initial_backup = recv_backup(initial_backup, "initial lightweight backup").unwrap();
     assert!(initial_backup.offset > 0);
     assert_remote_wal_covers(dfs.as_ref(), &initial_backup);
     assert!(!raft.is_lightweight_backup_enabled());
@@ -274,8 +279,8 @@ fn test_slow_backups_queue_while_recovery_snapshot_is_in_flight() {
     let raft = open_engine(&dir, &rf_cfg, dfs.clone());
     init_raft_data(&raft);
 
-    // With no remote snapshot and this epoch gap, temporary Enable must recover
-    // through a snapshot before it can complete Backup A.
+    // With no remote snapshot and this epoch gap, the temporary DFS run must
+    // recover through a snapshot before it can complete Backup A.
     let mut entry_index = 1;
     let entry_size = 64 * 1024;
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, MAX_EPOCH_BACKWARD + 2);
@@ -284,11 +289,11 @@ fn test_slow_backups_queue_while_recovery_snapshot_is_in_flight() {
 
     let backup_a = start_backup(&raft, true);
     let backup_b = start_backup(&raft, true);
-    must_wait(
-        || raft.is_lightweight_backup_enabled(),
-        5,
-        || "wait for temporary slow-backup enable".to_string(),
-    );
+    assert!(matches!(
+        backup_a.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(!raft.is_lightweight_backup_enabled());
 
     // B is already queued, but its boundary is captured only after A finishes.
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, required_a.0 + 3);

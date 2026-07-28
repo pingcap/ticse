@@ -615,16 +615,18 @@ It exposes a health flag used by backup endpoints.
 
 Runtime state:
 
-- `lightweight_backup` config selects the DFS worker's startup state. A worker
-  that starts disabled remains alive for slow-backup requests.
-- Regular requests with `accept_slowness = false` do not change runtime state
-  and succeed only while lightweight backup is enabled and healthy.
+- `lightweight_backup` config is the DFS worker's `Configured` state. A worker
+  that is not configured remains alive for slow-backup requests.
+- The worker runs while it is configured or has a pending `EnsureWalDurable`
+  request. Finishing the last request stops an unconfigured worker.
+- Regular requests with `accept_slowness = false` do not change configured
+  state and succeed only while lightweight backup is configured and healthy.
 - Requests with `accept_slowness = true` may enter the slow-backup flow while
   the worker is disabled or unhealthy. The session and cleanup semantics are
   described under "Lightweight backup (metadata only)".
-- When runtime lightweight backup is disabled, the shared flag also makes the
-  rlog cache dormant: reads miss and writes are skipped. State restoration asks
-  the compact worker to clear existing cache entries.
+- When lightweight backup is not configured, the shared flag also makes the
+  rlog cache dormant: reads miss and writes are skipped. A temporary DFS run
+  does not enable or populate the cache.
 
 ### WAL chunk format
 
@@ -659,8 +661,10 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 
 Runtime enable state:
 
-- `Disabled`: ignores WAL, rotate, flush, and snapshot work.
-- `Enabled`: accepts WAL, rotate, flush, and snapshot work. Health is tracked
+- `Configured` is changed only by `Enable` and `Disable`.
+- Pending `EnsureWalDurable` requests keep an unconfigured worker running.
+- The worker accepts WAL, rotate, flush, and snapshot work when either
+  `Configured` or pending durability work is present. Health is tracked
   separately and becomes true after initialization or snapshot recovery.
 
 Snapshot state:
@@ -776,10 +780,10 @@ session and share its boundary. Durability results return through callbacks
 tagged with the session ID. Dropping a callback reports failure, and stale
 session results are ignored.
 
-If the session temporarily enabled lightweight backup, the service worker
-restores the externally visible disabled state and enqueues
-`ObjectStorageTask::Disable` before completing backup callbacks. The callbacks
-wait for the durability result, but do not wait for DFS disable cleanup.
+An `EnsureWalDurable` request starts an unconfigured DFS worker without changing
+the externally visible lightweight backup configuration. After the last
+durability callback, the unconfigured worker stops automatically. Backup
+callbacks wait for the durability result, but do not wait for worker cleanup.
 
 ### Lightweight restore (snapshot + WAL replay)
 
