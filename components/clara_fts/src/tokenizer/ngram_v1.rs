@@ -123,20 +123,33 @@ impl NgramV1Spec {
     /// before Ngram expansion.
     pub fn text_analyzer(self) -> TextAnalyzer {
         match self.granularity {
-            NgramV1Granularity::Word => self.text_analyzer_with(SimpleTokenizer::default()),
-            NgramV1Granularity::Char => self.text_analyzer_with(RawTokenizer::default()),
+            NgramV1Granularity::Word => self.text_analyzer_with(SimpleTokenizer::default(), false),
+            NgramV1Granularity::Char => self.text_analyzer_with(RawTokenizer::default(), false),
         }
     }
 
-    fn text_analyzer_with<T: Tokenizer>(self, inner: T) -> TextAnalyzer {
+    pub fn query_analyzer(self) -> TextAnalyzer {
+        match self.granularity {
+            NgramV1Granularity::Word => self.text_analyzer_with(SimpleTokenizer::default(), true),
+            NgramV1Granularity::Char => self.text_analyzer_with(RawTokenizer::default(), true),
+        }
+    }
+
+    fn text_analyzer_with<T: Tokenizer>(self, inner: T, for_query: bool) -> TextAnalyzer {
         if self.lower_case {
             TextAnalyzer::from(NgramTokenizer::new(
                 LowerCaser.transform(inner),
                 self.min_gram,
                 self.max_gram,
+                for_query,
             ))
         } else {
-            TextAnalyzer::from(NgramTokenizer::new(inner, self.min_gram, self.max_gram))
+            TextAnalyzer::from(NgramTokenizer::new(
+                inner,
+                self.min_gram,
+                self.max_gram,
+                for_query,
+            ))
         }
     }
 }
@@ -163,10 +176,16 @@ struct NgramSpanState {
     boundaries: VecDeque<usize>,
     char_start: usize,
     next_gram_len: usize,
+
+    // dynamic min/max gram used to avoid generating redundant tokens for query text.
+    // if for_query is true, it should only generate tokens with the maximum gram.
+    min_gram_used: usize,
+    max_gram_used: usize,
+    for_query: bool,
 }
 
 impl NgramSpanState {
-    fn new(min_gram: usize, max_gram: usize) -> Self {
+    fn new(min_gram: usize, max_gram: usize, for_query: bool) -> Self {
         let mut boundaries = VecDeque::with_capacity(max_gram + 1);
         boundaries.push_back(0);
         Self {
@@ -175,18 +194,26 @@ impl NgramSpanState {
             boundaries,
             char_start: 0,
             next_gram_len: min_gram,
+            min_gram_used: min_gram,
+            max_gram_used: max_gram,
+            for_query,
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, input_char_count: usize) {
         self.boundaries.clear();
         self.boundaries.push_back(0);
         self.char_start = 0;
         self.next_gram_len = self.min_gram;
+        if self.for_query {
+            self.min_gram_used = input_char_count.clamp(self.min_gram, self.max_gram);
+            self.max_gram_used = self.min_gram_used;
+            self.next_gram_len = self.max_gram_used;
+        }
     }
 
     fn fill_boundaries(&mut self, text: &str) {
-        while self.boundaries.len() <= self.max_gram {
+        while self.boundaries.len() <= self.max_gram_used {
             let byte_start = *self.boundaries.back().unwrap();
             let Some(character) = text[byte_start..].chars().next() else {
                 break;
@@ -199,7 +226,7 @@ impl NgramSpanState {
         loop {
             self.fill_boundaries(text);
             let available_chars = self.boundaries.len() - 1;
-            if self.next_gram_len <= self.max_gram && self.next_gram_len <= available_chars {
+            if self.next_gram_len <= self.max_gram_used && self.next_gram_len <= available_chars {
                 let span = NgramSpan {
                     byte_start: self.boundaries[0],
                     byte_end: self.boundaries[self.next_gram_len],
@@ -214,7 +241,7 @@ impl NgramSpanState {
             }
             self.boundaries.pop_front();
             self.char_start += 1;
-            self.next_gram_len = self.min_gram;
+            self.next_gram_len = self.min_gram_used;
         }
     }
 }
@@ -253,12 +280,12 @@ struct NgramTokenizer<T> {
 }
 
 impl<T: Tokenizer> NgramTokenizer<T> {
-    fn new(inner: T, min_gram: usize, max_gram: usize) -> Self {
+    fn new(inner: T, min_gram: usize, max_gram: usize, for_query: bool) -> Self {
         debug_assert!(min_gram > 0);
         debug_assert!(min_gram <= max_gram);
         Self {
             inner,
-            spans: NgramSpanState::new(min_gram, max_gram),
+            spans: NgramSpanState::new(min_gram, max_gram, for_query),
             token: Token::default(),
         }
     }
@@ -284,7 +311,7 @@ impl<T: Tokenizer> Tokenizer for NgramTokenizer<T> {
     type TokenStream<'a> = NgramTokenStream<'a, T::TokenStream<'a>>;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
-        self.spans.reset();
+        self.spans.reset(0);
         self.token.reset();
         NgramTokenStream {
             inner: self.inner.token_stream(text),
@@ -320,11 +347,12 @@ impl<T: TokenStream> TokenStream for NgramTokenStream<'_, T> {
                 return false;
             }
             let input = self.inner.token();
+            let char_count = input.text.chars().count();
             // SimpleTokenizer positions tokens by word ordinal, which is too
             // small to follow the character positions emitted for prior words.
             self.current_position_base = self.next_position_base.max(input.position);
-            self.next_position_base = self.current_position_base + input.text.chars().count() + 1;
-            self.spans.reset();
+            self.next_position_base = self.current_position_base + char_count + 1;
+            self.spans.reset(char_count);
             self.has_current_token = true;
         }
     }
@@ -422,6 +450,14 @@ mod tests {
         tokens
     }
 
+    fn query_tokens(text: &str, spec: NgramV1Spec) -> Vec<Token> {
+        let mut analyzer = spec.query_analyzer();
+        let mut stream = analyzer.token_stream(text);
+        let mut tokens = Vec::new();
+        stream.process(&mut |token| tokens.push(token.clone()));
+        tokens
+    }
+
     fn fixed_token(text: &str, offset_from: usize, position: usize) -> Token {
         Token {
             offset_from,
@@ -473,13 +509,65 @@ mod tests {
     }
 
     #[test]
+    fn test_char_query_analyzer_emits_only_longest_grams() {
+        let spec = NgramV1Spec::from_option(&option(2, 3, "CHAR", false)).unwrap();
+        let tokens = query_tokens("hello", spec);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.text.as_str(), token.position))
+                .collect::<Vec<_>>(),
+            [("hel", 0), ("ell", 1), ("llo", 2)]
+        );
+    }
+
+    #[test]
+    fn test_char_query_analyzer_clamps_gram_to_normalized_input_length() {
+        let spec = NgramV1Spec::from_option(&option(2, 4, "CHAR", true)).unwrap();
+        let cases: &[(&str, &[&str])] = &[
+            ("a", &[]),
+            ("ab", &["ab"]),
+            ("abc", &["abc"]),
+            ("abcd", &["abcd"]),
+            ("abcde", &["abcd", "bcde"]),
+            ("é界a", &["é界a"]),
+            ("İ", &["i\u{307}"]),
+        ];
+
+        for (text, expected) in cases {
+            let tokens = query_tokens(text, spec);
+            assert_eq!(
+                tokens
+                    .iter()
+                    .map(|token| token.text.as_str())
+                    .collect::<Vec<_>>(),
+                *expected,
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_word_query_analyzer_handles_each_word_independently() {
+        let spec = NgramV1Spec::from_option(&option(2, 3, "WORD", true)).unwrap();
+        let tokens = query_tokens("Hello A BC 世界你好", spec);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            ["hel", "ell", "llo", "bc", "世界你", "界你好"]
+        );
+    }
+
+    #[test]
     fn test_ngram_wrapper_adds_positions_and_inherits_offsets() {
         let inner = FixedTokenizer::new(vec![
             fixed_token("hello", 10, 6),
             fixed_token("a", 20, 12),
             fixed_token("world", 22, 14),
         ]);
-        let mut tokenizer = NgramTokenizer::new(inner, 3, 3);
+        let mut tokenizer = NgramTokenizer::new(inner, 3, 3, false);
         let mut stream = tokenizer.token_stream("xxxxxxxxxxhello.....a.world");
         let mut tokens = Vec::new();
         stream.process(&mut |token| tokens.push(token.clone()));
@@ -509,7 +597,7 @@ mod tests {
 
     #[test]
     fn test_ngram_wrapper_empty_input_emits_no_tokens() {
-        let mut tokenizer = NgramTokenizer::new(RawTokenizer::default(), 2, 3);
+        let mut tokenizer = NgramTokenizer::new(RawTokenizer::default(), 2, 3, false);
         assert!(!tokenizer.token_stream("").advance());
     }
 
