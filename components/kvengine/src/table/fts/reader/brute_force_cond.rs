@@ -182,6 +182,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 if fts_text.is_empty() {
                     continue;
                 }
+
                 let score = self.brute_searcher.score_document(fts_text.as_ref());
                 if score > 0.0 {
                     self.score_results.push(clara_fts::ScoredResult {

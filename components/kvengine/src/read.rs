@@ -2197,6 +2197,48 @@ impl SnapAccessCore {
         Ok(FtsBruteForceReader::new(r_mvcc, &schema, query)?)
     }
 
+    fn resolve_fallback_match_expr_query(
+        &self,
+        table_id: i64,
+        query: &clara_fts::Query,
+        schema: &Schema,
+    ) -> Result<clara_fts::Query> {
+        if !query.uses_match_expr() {
+            return Ok(query.clone());
+        }
+
+        let index_def = schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing fulltext index definition for fallback match_expr query: table_id {}, index_id {}",
+                        table_id,
+                        query.info().get_index_id()
+                    )
+                    .into(),
+                )
+            })?;
+        let field_layout = if crate::table::fts::fulltext_index_fields(index_def).len() <= 1 {
+            kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        } else {
+            kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        };
+        let tracked_meta =
+            crate::table::fts::tracked_index_meta_from_index_def(table_id, index_def, field_layout);
+        let tracked_index_layout =
+            crate::table::fts::tracked_index_layout_from_tracked_meta(&tracked_meta)
+                .map_err(|e| Error::Other(e.to_string().into()))?;
+        query
+            .resolve_with_index_layout(
+                &tracked_index_layout.index_fields,
+                &tracked_index_layout.index_layout,
+            )
+            .map_err(|e| Error::Other(e.to_string().into()))
+    }
+
     fn new_fts_reader_inner(
         &self,
         runtime: &Handle,
@@ -2236,20 +2278,54 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        let tracked_index_layout =
+        let mut tracked_index_layout =
             crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
                 .map_err(|e| Error::Other(e.to_string().into()))?;
-        let selected_field_layout = match tracked_index_layout
-            .select_field_layout(query.info().get_columns()[0].get_column_id())
-        {
-            Ok(layout) => layout,
-            Err(_) => return Ok(None),
+        let query = if query.uses_match_expr() {
+            let index_def = output_schema
+                .fulltext_indexes
+                .iter()
+                .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+                .ok_or_else(|| {
+                    Error::Other(
+                        format!(
+                            "missing fulltext index definition for match_expr query: table_id {}, index_id {}",
+                            table_id,
+                            query.info().get_index_id()
+                        )
+                        .into(),
+                    )
+                })?;
+            // for legacy index, the index_field may be empty.
+            if tracked_index_layout.index_fields.is_empty() {
+                let index_fields =
+                    crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+                        &tracked_index_layout,
+                        index_def,
+                    )
+                    .map_err(|e| Error::Other(e.to_string().into()))?;
+                tracked_index_layout.index_fields = index_fields;
+            }
+
+            query
+                .resolve_with_index_layout(
+                    &tracked_index_layout.index_fields,
+                    &tracked_index_layout.index_layout,
+                )
+                .map_err(|e| Error::Other(e.to_string().into()))?
+        } else {
+            let selected_field_layout = match tracked_index_layout
+                .select_field_layout(query.info().get_columns()[0].get_column_id())
+            {
+                Ok(layout) => layout,
+                Err(_) => return Ok(None),
+            };
+            clara_fts::Query::new_with_single_field_layout(
+                query.info().clone(),
+                &selected_field_layout,
+            )
+            .map_err(|e| Error::Other(e.to_string().into()))?
         };
-        let query = clara_fts::Query::new_with_single_field_layout(
-            query.info().clone(),
-            &selected_field_layout,
-        )
-        .map_err(|e| Error::Other(e.to_string().into()))?;
         let Some(delta_index_schema) = self.new_fts_delta_index_schema(
             table_id,
             query.info().get_index_id(),
@@ -2354,9 +2430,13 @@ impl SnapAccessCore {
                 "{} fallback to brute-force FTS reader for table_id {}",
                 self.tag, table_id
             );
-            Ok(Box::new(
-                self.new_fts_reader_fallback(&query, schema, read_ts)?,
-            ))
+            let fallback_query =
+                self.resolve_fallback_match_expr_query(table_id, &query, &schema)?;
+            Ok(Box::new(self.new_fts_reader_fallback(
+                &fallback_query,
+                schema,
+                read_ts,
+            )?))
         }
     }
 

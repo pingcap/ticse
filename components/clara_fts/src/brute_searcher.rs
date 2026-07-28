@@ -138,6 +138,14 @@ impl BruteScoredSearcher {
             self.query.prepared_bm25().is_some(),
             "score_document requires prepared BM25 statistics"
         );
+
+        // TODO: handle this in following PR.
+        if self.query.uses_match_expr() {
+            unimplemented!(
+                "prepared BM25 single-doc scoring is not supported for match_expr queries"
+            )
+        }
+
         let prepared = self.query.prepared_bm25().unwrap();
         debug_assert_eq!(
             prepared.weights_by_token_idx().len(),
