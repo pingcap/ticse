@@ -24,6 +24,17 @@ pub struct PackBackupArgs {
     #[clap(long)]
     pub keyspace_name: String,
 
+    /// Confirm packing with the offline PD metadata stored in the backup.
+    #[clap(
+        long,
+        action = clap::ArgAction::Set,
+        default_value_t = true,
+        min_values = 0,
+        max_values = 1,
+        default_missing_value = "true"
+    )]
+    pub offline: bool,
+
     /// Path of file that contains list of trusted SSL CAs
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
@@ -71,6 +82,10 @@ impl Drop for CliReportPackBackupStep {
 }
 
 pub fn execute_pack_backup(args: PackBackupArgs) {
+    if !args.offline {
+        panic!("`--offline` must be true because online packing is no longer supported");
+    }
+
     let mut config = PackConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
