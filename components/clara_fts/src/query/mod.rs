@@ -269,6 +269,10 @@ impl Query {
                     index_layout.fields().len()
                 );
             }
+            // `body` is only the legacy physical Tantivy field name. Its
+            // tracked column id must match the query source column; otherwise
+            // indexed rows would search one column while brute-force fallback
+            // rows evaluate another.
             let column_id = info.get_columns()[0].get_column_id();
             let mut matches = tracked_index_fields
                 .iter()
@@ -348,9 +352,9 @@ impl Query {
     ) -> Result<Self> {
         let (physical_schema, tokenizers) =
             crate::physical_index_analysis::build_physical_index_analysis(
-            tracked_index_fields,
-            index_layout,
-        )?;
+                tracked_index_fields,
+                index_layout,
+            )?;
         let schema = physical_schema.tantivy_schema().clone();
         let lowered = tantivy_query::lower_match_expr_query(
             &info,
@@ -401,35 +405,34 @@ impl Query {
         self.0.field
     }
 
-    /// Returns the physical Tantivy schema used to prepare external documents.
     #[inline]
-    pub fn evaluation_schema(&self) -> Result<&Schema> {
+    fn physical_context(&self) -> Result<&QueryPhysicalContext> {
         self.0
             .physical_context
             .as_ref()
-            .map(|context| &context.schema)
             .ok_or_else(|| anyhow!("query does not have a resolved physical index context"))
+    }
+
+    /// Returns the physical Tantivy schema used to prepare external documents.
+    #[inline]
+    pub fn evaluation_schema(&self) -> Result<&Schema> {
+        Ok(&self.physical_context()?.schema)
     }
 
     /// Returns the per-index tokenizer registry paired with
     /// [`Self::evaluation_schema`].
     #[inline]
     pub fn document_tokenizers(&self) -> Result<&TokenizerManager> {
-        self.0
-            .physical_context
-            .as_ref()
-            .map(|context| &context.tokenizers)
-            .ok_or_else(|| anyhow!("query does not have a resolved physical index context"))
+        Ok(&self.physical_context()?.tokenizers)
     }
 
     /// Returns logical-column to physical-field bindings required to build an
     /// external Tantivy document.
+    ///
+    /// Returns an error until the query is resolved against an index layout.
     #[inline]
-    pub fn document_fields(&self) -> &[QueryDocumentField] {
-        self.0
-            .physical_context
-            .as_ref()
-            .map_or(&[], |context| context.document_fields.as_slice())
+    pub fn document_fields(&self) -> Result<&[QueryDocumentField]> {
+        Ok(self.physical_context()?.document_fields.as_slice())
     }
 
     /// Returns the deduplicated query tokens with their indices.
@@ -688,12 +691,15 @@ mod tests {
             crate::SINGLE_TEXT_FIELD
         );
         assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
-        assert_eq!(query.document_fields().len(), 1);
+        assert_eq!(query.document_fields()?.len(), 1);
         assert_eq!(
-            query.document_fields()[0].column_id(),
+            query.document_fields()?[0].column_id(),
             test_util::DEFAULT_FTS_COLUMN_ID
         );
-        assert_eq!(query.document_fields()[0].field(), crate::SINGLE_TEXT_FIELD);
+        assert_eq!(
+            query.document_fields()?[0].field(),
+            crate::SINGLE_TEXT_FIELD
+        );
         assert!(query.bm25_terms().is_empty());
         assert!(query.bm25_fields().is_empty());
         Ok(())
@@ -718,9 +724,9 @@ mod tests {
         assert_eq!(query.field(), Field::from_field_id(1));
         assert_eq!(query.evaluation_schema()?.num_fields(), 2);
         assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
-        assert_eq!(query.document_fields().len(), 1);
-        assert_eq!(query.document_fields()[0].column_id(), 202);
-        assert_eq!(query.document_fields()[0].field(), Field::from_field_id(1));
+        assert_eq!(query.document_fields()?.len(), 1);
+        assert_eq!(query.document_fields()?[0].column_id(), 202);
+        assert_eq!(query.document_fields()?[0].field(), Field::from_field_id(1));
         Ok(())
     }
 
@@ -742,6 +748,13 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
         let query = Query::new(info)?;
+        assert!(
+            query
+                .document_fields()
+                .unwrap_err()
+                .to_string()
+                .contains("does not have a resolved physical index context")
+        );
         let unresolved_error = match query.tantivy_query() {
             Ok(_) => panic!("expected unresolved match_expr query"),
             Err(error) => error,
@@ -760,63 +773,6 @@ mod tests {
     }
 
     mod exact_tests;
-
-    #[test]
-    fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
-        let layout = crate::IndexLayout::new(vec![
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-        ]);
-        let index_fields = vec![
-            exact_index_field(202, false),
-            path_index_field(202, "/", false),
-        ];
-        let mut writer =
-            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-        writer.add_document_fields([
-            (Field::from_field_id(0), "/src/pkg/main.go"),
-            (Field::from_field_id(1), "/src/pkg/main.go"),
-        ])?;
-        writer.add_document_fields([
-            (Field::from_field_id(0), "/tmp/file.txt"),
-            (Field::from_field_id(1), "/tmp/file.txt"),
-        ])?;
-        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
-
-        let mut info = PlainFtsQueryInfo::default().as_query_info();
-        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        info.mut_match_expr().push(match_leaf(
-            tipb::ScalarFuncSig::FtsMatchWord,
-            "inherit",
-            "/src/",
-            vec![field_ref(202, "PATH_HIERARCHY_V1")],
-        ));
-        info.mut_match_expr().push(match_leaf(
-            tipb::ScalarFuncSig::FtsMatchWord,
-            "inherit",
-            "/src/pkg/main.go",
-            vec![field_ref(202, "EXACT_VALUE_V1")],
-        ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
-
-        let mut results = Vec::new();
-        reader.search(&query, &mut results)?;
-        assert_eq!(doc_ids(&results), vec![0]);
-        assert_eq!(query.document_fields().len(), 2);
-        assert!(
-            query
-                .document_fields()
-                .iter()
-                .all(|field| field.column_id() == 202)
-        );
-        assert!(
-            query
-                .document_tokenizers()?
-                .get("PATH_HIERARCHY_V1_FIELD_1")
-                .is_some()
-        );
-        Ok(())
-    }
 
     #[test]
     fn test_match_expr_ngram_terms_use_and() -> Result<()> {

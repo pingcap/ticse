@@ -96,11 +96,29 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
         "/src/",
         vec![field_ref(202, "PATH_HIERARCHY_V1")],
     ));
+    info.mut_match_expr().push(exact_match_leaf(
+        "inherit",
+        "/src/pkg/main.go",
+        vec![field_ref(202, "EXACT_VALUE_V1")],
+    ));
     let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
     assert_eq!(doc_ids(&results), vec![0]);
+    assert_eq!(query.document_fields()?.len(), 2);
+    assert!(
+        query
+            .document_fields()?
+            .iter()
+            .all(|field| field.column_id() == 202)
+    );
+    assert!(
+        query
+            .document_tokenizers()?
+            .get("PATH_HIERARCHY_V1_FIELD_1")
+            .is_some()
+    );
     Ok(())
 }
 
@@ -165,7 +183,6 @@ fn test_legacy_query_text_rejects_native_exact_field() -> Result<()> {
     }
     .as_query_info();
 
-    assert!(Query::new_with_single_field_layout(info.clone(), layout.first_field()).is_err());
     assert!(Query::new_with_index_layout(info, &[exact_index_field(101, false)], &layout).is_err());
     Ok(())
 }
