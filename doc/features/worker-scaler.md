@@ -80,11 +80,12 @@ load_data request to the new Pod.
 
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
-Address lookup revalidates that the current dedicated Pod is Ready and not terminating. A missing, unready, or terminating Pod
-invalidates the cached address while the StatefulSet is allowed to recover. Once a task starts dedicated-worker creation, retries
-remain on that dedicated path for up to ten minutes. If no Ready Pod appears, the scaler removes the resources and reservation so a
-later request can be assigned again. If StatefulSet deletion cannot be confirmed, the reservation remains dedicated and cleanup is
-retried instead of assigning the task to another worker.
+Background reconciliation revalidates that the current dedicated Pod is Ready and not terminating. A missing, unready, or
+terminating Pod invalidates the cached address while the StatefulSet is allowed to recover. Request-side address lookup uses only
+this cache and does not call the Kubernetes API. Once a task starts dedicated-worker creation, retries remain on that dedicated path
+for up to ten minutes. If no Ready Pod appears, cleanup makes the reservation non-routable and requests StatefulSet deletion.
+The Service, PVCs, and reservation are retained until Kubernetes confirms that the StatefulSet is gone; failed or in-progress
+deletions are retried instead of assigning the task to another worker.
 
 ### Shared pool scaling behavior
 

@@ -630,11 +630,18 @@ The scaler tracks each task in memory using `WorkerPod`:
   cleanup warm-up window is not shortened.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
-- `cleanup` flag determines whether resources are deleted.
+- The `cleanup` flag makes the entry immediately non-routable and drives
+  resource deletion retries.
 - If a Ready Pod becomes unready, terminating, or missing, its cached Service
-  address is invalidated immediately and the entry returns to `Pending`.
+  address is invalidated by the next background reconciliation and the entry
+  returns to `Pending`.
+- Request-side address lookup reads only the in-memory state. It does not query
+  Kubernetes, so Kubernetes API latency does not enter the load-data request path.
 - A continuously Pending entry is removed after ten minutes. Reconciliation
   retries do not reset this deadline.
+- Cleanup retains the Service, PVCs, and reservation until Kubernetes confirms
+  that the StatefulSet is gone. A delete response that only starts termination
+  keeps the entry non-routable and is retried by the next reconciliation.
 
 A task is cleaned up when:
 - The worker reports no tasks (GCed by worker).
@@ -668,11 +675,14 @@ Reasoning:
   true and the pod is not terminating. Pod phase alone does not guarantee that
   the worker can serve requests.
 - StatefulSet or Service creation failure cleans the new reservation and any
-  partially created resources. If StatefulSet deletion cannot be confirmed, the
-  reservation remains dedicated so another worker cannot receive the same task.
+  partially created resources. If StatefulSet deletion fails or remains in
+  progress, the reservation and dependent resources stay intact and cleanup is
+  retried so another worker cannot receive the same task.
 - While a dedicated entry is Pending, retries remain on the dedicated path and
   do not fall back to the shared pool. After the bounded Pending deadline,
-  resources and the entry are cleaned up, allowing assignment to be retried.
+  resources and the entry are cleaned up only after StatefulSet deletion is
+  confirmed, allowing assignment to be retried without racing a terminating
+  StatefulSet.
 - Task initialization performs a single immediate cache probe before assignment,
   so a Pending worker does not consume two consecutive readiness wait windows.
 
