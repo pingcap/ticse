@@ -211,6 +211,27 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pessimistic_prewrite_with_txn_chunks_requires_explicit_txn_file_support() {
+        let mut req = PrewriteRequest::default();
+        req.set_start_version(10);
+        req.set_for_update_ts(20);
+        req.set_txn_file_chunks(vec![42]);
+
+        let cmd: TypedCommand<PrewriteResult> = req.into();
+        assert!(matches!(&cmd.cmd, Command::PrewritePessimistic(_)));
+        assert!(
+            !cmd.cmd.can_build_txn_file(),
+            "TxnFile PrewritePessimistic was enabled; also port PR #5192's \
+             EXTRA_CF scan-mode plumbing into TxnFileCommand before removing this guard"
+        );
+    }
+}
+
 impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLockResults>> {
     fn from(mut req: PessimisticLockRequest) -> Self {
         let keys = req
