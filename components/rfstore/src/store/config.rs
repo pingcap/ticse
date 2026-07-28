@@ -9,7 +9,7 @@ use online_config::OnlineConfig;
 use raftstore::{
     Result,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
-    store::config::SPLIT_REGION_MAX_KEYS_DEF,
+    store::config::{MAX_RAFT_ENTRY_SIZE, SPLIT_REGION_MAX_KEYS_DEF},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
@@ -30,6 +30,22 @@ use time::Duration as TimeDuration;
 ///   tick"; we keep the same effective ceiling for compatibility.
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
+// Keep 16 MiB of framing headroom below rfengine's 256 MiB hard WAL batch
+// limit. In the worst case, a Raft worker task overshoots its target by one
+// entry or append message and the IO worker combines it with almost one more
+// target-sized task.
+pub(crate) const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize = ReadableSize::mb(240);
+
+pub(crate) fn max_raft_wal_batch_data_size(
+    raft_entry_max_size: ReadableSize,
+    raft_max_size_per_msg: ReadableSize,
+    raft_worker_max_batch_size: ReadableSize,
+) -> u64 {
+    raft_worker_max_batch_size
+        .0
+        .saturating_mul(2)
+        .saturating_add(raft_entry_max_size.0.max(raft_max_size_per_msg.0))
+}
 
 /// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
 /// memory.
@@ -936,9 +952,21 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > MAX_RAFT_ENTRY_SIZE.0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+                "raft entry max size should be greater than 0 and less than or equal to {}MiB",
+                MAX_RAFT_ENTRY_SIZE.as_mb()
+            ));
+        }
+        if max_raft_wal_batch_data_size(
+            self.raft_entry_max_size,
+            self.raft_max_size_per_msg,
+            self.raft_worker_max_batch_size,
+        ) > MAX_RFENGINE_WAL_BATCH_DATA_SIZE.0
+        {
+            return Err(box_err!(
+                "the larger of raft entry max size and raft max size per message plus twice raft worker max batch size should be less than or equal to {}MiB",
+                MAX_RFENGINE_WAL_BATCH_DATA_SIZE.as_mb()
             ));
         }
 
@@ -1479,6 +1507,52 @@ mod tests {
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
         );
+    }
+
+    #[test]
+    fn test_validate_raft_entry_max_size() {
+        let validate = |size| {
+            let mut cfg = Config::new();
+            cfg.raft_entry_max_size = size;
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+
+        validate(ReadableSize(0)).unwrap_err();
+        validate(MAX_RAFT_ENTRY_SIZE).unwrap();
+        validate(ReadableSize(MAX_RAFT_ENTRY_SIZE.0 + 1)).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(20);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(201);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap_err();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(1);
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(21);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap_err();
     }
 
     #[test]

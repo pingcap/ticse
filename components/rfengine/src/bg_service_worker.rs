@@ -653,11 +653,9 @@ impl CompactWorker {
                 break;
             }
             if count == 0 {
-                // If even one entry would exceeds `rlog_file_size`,
-                // allow at least one raft log. In practice this case
-                // should not occur, since a raft entry is capped by
-                // `raft_entry_max_size` (default 8MB) and the
-                // configured `rlog_file_size` should be >= 16MB.
+                // `rlog_file_size` is a splitting target, not a hard entry limit.
+                // Keep one oversized entry intact when it exceeds the configured
+                // target.
                 count = 1;
             }
             let (meta, is_cached) =

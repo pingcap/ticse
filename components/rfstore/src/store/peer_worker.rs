@@ -558,14 +558,17 @@ impl RaftWorker {
             Ok((region_id, msg)) => {
                 let mut batch_size = msg.size();
                 self.append_msg(inboxes, region_id, msg);
-                while let Ok((region_id, msg)) = self.receiver.try_recv() {
+                // Check the first message before receiving another one. A single Raft
+                // entry may exceed the worker batch target, and pairing two such
+                // messages could exceed rfengine's WAL batch limit.
+                while self.batch_msg_count <= self.max_batch_msg_limit
+                    && batch_size <= self.ctx.cfg.raft_worker_max_batch_size.0 as usize
+                {
+                    let Ok((region_id, msg)) = self.receiver.try_recv() else {
+                        break;
+                    };
                     batch_size += msg.size();
                     self.append_msg(inboxes, region_id, msg);
-                    if self.batch_msg_count > self.max_batch_msg_limit
-                        || batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize
-                    {
-                        break;
-                    }
                 }
                 // record batch size and batch count metrics
                 STORE_RECV_MSGS_COUNT_HISTOGRAM.observe(self.batch_msg_count as f64);
@@ -1263,15 +1266,21 @@ impl RaftIdleWorker {
         let mut messages = vec![];
         match res {
             Ok((region_id, msg)) => {
+                let mut batch_size = msg.size();
                 messages.push((region_id, msg));
+
+                let msg_len = self.rx.len();
+                for _ in 0..msg_len {
+                    if batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize {
+                        break;
+                    }
+                    let (region_id, msg) = self.rx.recv()?;
+                    batch_size += msg.size();
+                    messages.push((region_id, msg));
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
-        }
-        let msg_len = self.rx.len();
-        for _ in 0..msg_len {
-            let (region_id, msg) = self.rx.recv()?;
-            messages.push((region_id, msg));
         }
         for (region_id, message) in messages {
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {

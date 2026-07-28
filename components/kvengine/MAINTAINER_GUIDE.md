@@ -342,6 +342,16 @@ Why:
 
 - Shard maintains a list of memtables, newest first.
 - Each memtable has a SnapVersion assigned when it becomes immutable.
+- Each column-family memtable uses `crossbeam_skiplist::SkipMap` for its
+  ordered key index. Values are owned byte buffers linked from newest to oldest
+  by MVCC version; they are not encoded into fixed-width arena addresses.
+- Point reads are lock-free. Writes remain serialized by the memtable write
+  mutex and publish a new version with one atomic pointer update. Removed
+  version chains are retained until the memtable is dropped because the
+  existing `Value` API contains borrowed raw pointers.
+- Apply write batches release backing buffers larger than 16 MiB when reset, so
+  an exceptional large entry does not permanently inflate an apply worker's
+  reusable buffer.
 - SnapVersion ensures flush results match metadata.
 
 Invariant:

@@ -3,13 +3,17 @@
 use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
+use raftstore::store::config::MAX_RAFT_ENTRY_SIZE;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
     yatp_pool::FuturePool,
 };
 
-use crate::store::{Config, IoWorkerTask, TxnFileLockResolveLimiter};
+use crate::store::{
+    Config, IoWorkerTask, TxnFileLockResolveLimiter,
+    config::{MAX_RFENGINE_WAL_BATCH_DATA_SIZE, max_raft_wal_batch_data_size},
+};
 
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
@@ -59,6 +63,55 @@ impl ConfigManager for RfstoreConfigManager {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1",
+            )
+            .into());
+        }
+
+        if let Some(v) = change.get("raft_entry_max_size") {
+            let size = ReadableSize::from(v.clone());
+            if size.0 == 0 || size.0 > MAX_RAFT_ENTRY_SIZE.0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "raftstore.raft-entry-max-size should be greater than 0 and less than or equal to {}MiB",
+                        MAX_RAFT_ENTRY_SIZE.as_mb()
+                    ),
+                )
+                .into());
+            }
+        }
+        let (current_entry_max_size, current_max_size_per_msg, current_worker_max_batch_size) = {
+            let current = self.config.value();
+            (
+                current.raft_entry_max_size,
+                current.raft_max_size_per_msg,
+                current.raft_worker_max_batch_size,
+            )
+        };
+        let raft_entry_max_size = change
+            .get("raft_entry_max_size")
+            .map(|v| ReadableSize::from(v.clone()))
+            .unwrap_or(current_entry_max_size);
+        let raft_max_size_per_msg = change
+            .get("raft_max_size_per_msg")
+            .map(|v| ReadableSize::from(v.clone()))
+            .unwrap_or(current_max_size_per_msg);
+        let raft_worker_max_batch_size = change
+            .get("raft_worker_max_batch_size")
+            .map(|v| ReadableSize::from(v.clone()))
+            .unwrap_or(current_worker_max_batch_size);
+        if max_raft_wal_batch_data_size(
+            raft_entry_max_size,
+            raft_max_size_per_msg,
+            raft_worker_max_batch_size,
+        ) > MAX_RFENGINE_WAL_BATCH_DATA_SIZE.0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the larger of raftstore.raft-entry-max-size and raftstore.raft-max-size-per-msg plus twice raftstore.raft-worker-max-batch-size should be less than or equal to {}MiB",
+                    MAX_RFENGINE_WAL_BATCH_DATA_SIZE.as_mb()
+                ),
             )
             .into());
         }
@@ -207,6 +260,60 @@ mod tests {
                 .file_gc_compaction_check_tick_interval
                 .as_millis(),
             10_000,
+        );
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_validates_raft_entry_max_size() {
+        let (mut manager, _limiter, apply_pool) = build_manager(1);
+        let update_size = |size| {
+            let mut change = ConfigChange::new();
+            change.insert("raft_entry_max_size".to_owned(), ConfigValue::Size(size));
+            change
+        };
+
+        manager
+            .dispatch(update_size(MAX_RAFT_ENTRY_SIZE.0))
+            .unwrap();
+        assert_eq!(
+            manager.get_config().raft_entry_max_size,
+            MAX_RAFT_ENTRY_SIZE
+        );
+
+        let err = manager
+            .dispatch(update_size(MAX_RAFT_ENTRY_SIZE.0 + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("less than or equal to 200MiB"));
+        assert_eq!(
+            manager.get_config().raft_entry_max_size,
+            MAX_RAFT_ENTRY_SIZE
+        );
+
+        let mut change = ConfigChange::new();
+        change.insert(
+            "raft_worker_max_batch_size".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(21).0),
+        );
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("plus twice"));
+        assert_eq!(
+            manager.get_config().raft_worker_max_batch_size,
+            ReadableSize::mb(1)
+        );
+
+        let mut change = ConfigChange::new();
+        change.insert(
+            "raft_max_size_per_msg".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(239).0),
+        );
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("the larger of"));
+        assert_eq!(
+            manager.get_config().raft_max_size_per_msg,
+            ReadableSize::mb(1)
         );
 
         apply_pool.shutdown();

@@ -20,6 +20,9 @@ use time::Duration as TimeDuration;
 use crate::Result;
 
 pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
+/// Keep enough headroom below rfengine's 256 MiB WAL batch limit for Raft and
+/// write-batch framing.
+pub const MAX_RAFT_ENTRY_SIZE: ReadableSize = ReadableSize::mb(200);
 
 lazy_static! {
     pub static ref CONFIG_RAFTSTORE_GAUGE: prometheus::GaugeVec = register_gauge_vec!(
@@ -600,9 +603,10 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > MAX_RAFT_ENTRY_SIZE.0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+                "raft entry max size should be greater than 0 and less than or equal to {}MiB",
+                MAX_RAFT_ENTRY_SIZE.as_mb()
             ));
         }
 
@@ -1153,9 +1157,9 @@ mod tests {
         cfg.raft_entry_max_size = ReadableSize(0);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
-        cfg.raft_entry_max_size = ReadableSize::mb(16);
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(split_size, false, ReadableSize(0)).unwrap();
-        cfg.raft_entry_max_size = ReadableSize::gb(3);
+        cfg.raft_entry_max_size = ReadableSize(MAX_RAFT_ENTRY_SIZE.0 + 1);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
 

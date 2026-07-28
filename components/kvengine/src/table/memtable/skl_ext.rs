@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn test_skl_ext_write_cf() {
-        let skl = SkipList::new(None);
+        let skl = SkipList::new();
         let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
         write_skl_write_cf(&skl, vec![5, 10, 15, 20], 100, 101, &kb);
 
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_get_newer_exclude_equal_ts() {
-        let skl = SkipList::new(None);
+        let skl = SkipList::new();
         let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
         let key = kb.i_to_key(1);
 

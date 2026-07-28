@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use super::{Arena, SkipList};
+use super::SkipList;
 use crate::{
     EXTRA_CF, NUM_CFS, WRITE_CF,
     table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
@@ -45,7 +45,6 @@ impl CfTable {
 
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -53,7 +52,6 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
                 snap_ver,
                 force_switch,
                 props,
@@ -66,7 +64,6 @@ impl CfTable {
     pub fn add_write_cf_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         let mut tbls = self.core.tbls.clone();
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_files(txn_files);
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -74,7 +71,6 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
                 snap_ver,
                 force_switch,
                 props,
@@ -86,7 +82,6 @@ impl CfTable {
 
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
-    arena: Arc<Arena>,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
@@ -101,14 +96,12 @@ impl Default for CfTableCore {
 
 impl CfTableCore {
     pub fn new() -> Self {
-        let arena = Arc::new(Arena::new());
         Self {
             tbls: [
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
+                SkipListExt::new(SkipList::new()),
+                SkipListExt::new(SkipList::new()),
+                SkipListExt::new(SkipList::new()),
             ],
-            arena,
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),

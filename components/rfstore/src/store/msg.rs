@@ -18,6 +18,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
 };
 use pd_client::{BucketMeta, BucketStat};
+use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
@@ -82,12 +83,10 @@ impl PeerMsg {
                 }
                 size
             }
-            PeerMsg::RaftCommand(cmd) => {
-                if cmd.request.has_custom_request() {
-                    return cmd.request.get_custom_request().data.len();
-                }
-                0
-            }
+            // Count normal write requests as well as custom requests. This is
+            // needed to keep a large proposal from being batched with another
+            // large proposal before it is encoded as a Raft entry.
+            PeerMsg::RaftCommand(cmd) => cmd.request.compute_size() as usize,
             PeerMsg::RaftlogFetched(res) => {
                 if let Ok(ents) = &res.logs.ents {
                     let mut size = 0;
@@ -97,6 +96,9 @@ impl PeerMsg {
                     return size;
                 }
                 0
+            }
+            PeerMsg::Idle(inbox) | PeerMsg::WakeUp(inbox) => {
+                inbox.msgs.iter().map(|msg| msg.size()).sum()
             }
             _ => 0,
         }
@@ -779,5 +781,30 @@ impl fmt::Debug for CasualMessage {
                 write!(fmt, "manual flush")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::raft_cmdpb::{CmdType, Request};
+
+    use super::*;
+
+    #[test]
+    fn test_raft_command_size_includes_normal_write_value() {
+        let value = vec![b'x'; 1024 * 1024];
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.mut_put().set_key(b"key".to_vec());
+        request.mut_put().set_value(value.clone());
+        let mut command = RaftCmdRequest::default();
+        command.set_requests(vec![request].into());
+
+        let msg = PeerMsg::RaftCommand(RaftCommand::new(
+            command,
+            TraceContext::default(),
+            Callback::None,
+        ));
+        assert!(msg.size() >= value.len());
     }
 }

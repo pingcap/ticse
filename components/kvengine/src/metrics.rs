@@ -1,8 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::Instant;
-
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
@@ -719,12 +717,6 @@ lazy_static! {
         "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
         &["overlap_bucket"]
     ).unwrap();
-}
-
-pub(crate) fn elapsed_secs(t: Instant) -> f64 {
-    let d = Instant::now().saturating_duration_since(t);
-    let nanos = f64::from(d.subsec_nanos());
-    d.as_secs() as f64 + (nanos / 1_000_000_000.0)
 }
 
 make_static_metric! {

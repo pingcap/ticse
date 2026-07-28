@@ -2,18 +2,18 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cmp::Ordering::*,
-    iter::Iterator as StdIterator,
-    ops::Deref,
+    mem,
+    ops::{Bound::Included, Deref},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::*},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
-use bytes::{Buf, BytesMut};
+use arc_swap::ArcSwap;
+use bytes::{Buf, Bytes, BytesMut};
+use crossbeam_skiplist::{SkipMap, map::Entry};
 
-use super::arena::*;
 use crate::{
     SnapAccess,
     table::{
@@ -22,10 +22,8 @@ use crate::{
     },
 };
 
-pub const MAX_HEIGHT: usize = 14;
-const HEIGHT_INCREASE: u32 = u32::MAX / 4;
-const RAND_SEED: u32 = 410958445;
 const AVG_NODE_SIZE: usize = 56;
+const MAX_RETAINED_WRITE_BATCH_CAPACITY: usize = 16 * 1024 * 1024;
 
 pub struct WriteBatch {
     pub(crate) entries: Vec<WriteBatchEntry>,
@@ -71,11 +69,10 @@ impl WriteBatch {
     }
 
     pub fn size(&self) -> usize {
-        let mut total_size = 0;
-        for e in &self.entries {
-            total_size += e.encoded_full_size();
-        }
-        total_size
+        self.entries
+            .iter()
+            .map(|entry| entry.encoded_full_size())
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -84,15 +81,19 @@ impl WriteBatch {
 
     pub fn reset(&mut self) {
         self.entries.clear();
-        self.buf.clear();
+        if self.buf.capacity() > MAX_RETAINED_WRITE_BATCH_CAPACITY {
+            self.buf = BytesMut::new();
+        } else {
+            self.buf.clear();
+        }
     }
 
     pub fn iterate_mut<F>(&mut self, f: F)
     where
         F: Fn(&mut WriteBatchEntry, &[u8]),
     {
-        for e in &mut self.entries {
-            f(e, self.buf.chunk())
+        for entry in &mut self.entries {
+            f(entry, self.buf.chunk())
         }
     }
 
@@ -100,8 +101,8 @@ impl WriteBatch {
     where
         F: FnMut(&WriteBatchEntry, &[u8]),
     {
-        for e in &self.entries {
-            f(e, self.buf.chunk())
+        for entry in &self.entries {
+            f(entry, self.buf.chunk())
         }
     }
 }
@@ -148,44 +149,67 @@ impl WriteBatchEntry {
     }
 }
 
-#[repr(C)]
-pub struct Node {
-    pub addr: ArenaAddr,
-    pub value_addr: AtomicU64,
-    pub key_addr: ArenaAddr,
-    pub height: usize,
-    tower: [AtomicU64; MAX_HEIGHT],
+struct ValueNode {
+    encoded: Bytes,
+    version: u64,
+    older: Option<Arc<ValueNode>>,
 }
 
-impl Node {
-    fn get_val_addr(&self) -> ArenaAddr {
-        ArenaAddr(self.value_addr.load(SeqCst))
+impl ValueNode {
+    fn new(buf: &[u8], entry: &WriteBatchEntry, older: Option<Arc<ValueNode>>) -> Self {
+        let mut encoded = Vec::with_capacity(entry.encoded_val_size());
+        encoded.push(entry.meta);
+        encoded.push(entry.user_meta_len);
+        encoded.extend_from_slice(&entry.version.to_le_bytes());
+        encoded.extend_from_slice(entry.user_meta(buf));
+        encoded.extend_from_slice(entry.value(buf));
+        Self {
+            encoded: encoded.into(),
+            version: entry.version,
+            older,
+        }
     }
 
-    fn set_val_addr(&self, addr: ArenaAddr) {
-        self.value_addr.store(addr.0, SeqCst)
-    }
-
-    fn get_next_off(&self, h: usize) -> ArenaAddr {
-        ArenaAddr(self.tower[h].load(SeqCst))
-    }
-
-    fn cas_next_off(&self, h: usize, current: ArenaAddr, new: ArenaAddr) -> bool {
-        let result = self.tower[h].compare_exchange(current.0, new.0, SeqCst, SeqCst);
-        result.is_ok()
+    fn value(&self) -> Value {
+        Value::decode(&self.encoded)
     }
 }
 
-pub(super) fn deref<T>(x: *mut T) -> &'static mut T {
-    unsafe { &mut *x }
+struct VersionChain {
+    head: ArcSwap<ValueNode>,
 }
 
-pub fn get_node_offset(node: *mut Node) -> ArenaAddr {
-    if node.is_null() {
-        return ArenaAddr(NULL_ARENA_ADDR);
+impl VersionChain {
+    fn new(buf: &[u8], entry: &WriteBatchEntry) -> Self {
+        Self {
+            head: ArcSwap::from_pointee(ValueNode::new(buf, entry, None)),
+        }
     }
-    deref(node).addr
+
+    fn put(&self, buf: &[u8], entry: &WriteBatchEntry) {
+        let older = self.head.load_full();
+        if entry.version <= older.version {
+            // Restore can contain duplicate or out-of-order versions.
+            return;
+        }
+        self.head
+            .store(Arc::new(ValueNode::new(buf, entry, Some(older))));
+    }
+
+    fn get(&self, version: u64) -> Value {
+        let head = self.head.load_full();
+        let mut node = Some(head.as_ref());
+        while let Some(value) = node {
+            if value.version <= version {
+                return value.value();
+            }
+            node = value.older.as_deref();
+        }
+        Value::new()
+    }
 }
+
+type MapEntry = Entry<'static, Bytes, VersionChain>;
 
 #[derive(Clone)]
 pub struct SkipList {
@@ -201,20 +225,18 @@ impl Deref for SkipList {
 }
 
 impl SkipList {
-    pub fn new(arena: Option<Arc<Arena>>) -> Self {
+    pub fn new() -> Self {
         Self {
-            core: Arc::new(SkipListCore::new(arena)),
+            core: Arc::new(SkipListCore::new()),
         }
     }
 
     pub fn new_iterator(&self, reversed: bool) -> SkIterator {
         SkIterator {
+            entry: None,
             list: self.clone(),
-            n: ArenaAddr::null(),
-            uk: BytesMut::new(),
-            v: Value::new(),
-            val_list: Vec::new(),
-            val_list_idx: 0,
+            key: Bytes::new(),
+            value_node: None,
             reversed,
         }
     }
@@ -227,73 +249,39 @@ impl SkipList {
         }
         let mut rev_iter = self.new_iterator(true);
         rev_iter.rewind();
-        if rev_iter.valid() && rev_iter.key() >= end {
-            return true;
-        }
-        false
+        rev_iter.valid() && rev_iter.key() >= end
+    }
+}
+
+impl Default for SkipList {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 pub struct SkipListCore {
-    height: AtomicU32,
-    head: ArenaAddr,
-    arena: Arc<Arena>,
-    rnd_x: AtomicU32,
+    data: SkipMap<Bytes, VersionChain>,
     data_max_ts: AtomicU64,
-    hint: Mutex<Hint>,
+    // Writes are serialized today. Keep that property so publishing a new version
+    // only needs one atomic pointer update.
+    write_lock: Mutex<()>,
+    // Values returned by this module contain raw pointers. Deleted version chains
+    // therefore have to remain alive until the memtable itself is dropped.
+    retired_values: Mutex<Vec<Arc<ValueNode>>>,
     user_data_size: AtomicU64,
     user_data_entries: AtomicUsize,
 }
 
 impl SkipListCore {
-    pub fn new(arena: Option<Arc<Arena>>) -> Self {
-        let a = arena.unwrap_or_else(|| Arc::new(Arena::new()));
-        let head_node = a.put_node(MAX_HEIGHT, &[], &WriteBatchEntry::default());
+    fn new() -> Self {
         Self {
-            height: AtomicU32::new(1),
-            head: head_node.addr,
-            arena: a,
-            rnd_x: AtomicU32::new(RAND_SEED),
+            data: SkipMap::new(),
             data_max_ts: AtomicU64::new(0),
-            hint: Mutex::new(Hint::new()),
+            write_lock: Mutex::new(()),
+            retired_values: Mutex::new(Vec::new()),
             user_data_size: AtomicU64::new(0),
             user_data_entries: AtomicUsize::new(0),
         }
-    }
-
-    #[allow(dead_code)]
-    fn get_head(&self) -> *mut Node {
-        self.arena.get_node(self.head)
-    }
-
-    fn random_height(&self) -> usize {
-        let mut h = 1;
-        while h < MAX_HEIGHT && self.next_rand() <= HEIGHT_INCREASE {
-            h += 1;
-        }
-        h
-    }
-
-    // See https://en.wikipedia.org/wiki/Xorshift
-    fn next_rand(&self) -> u32 {
-        let mut x = self.rnd_x.load(SeqCst);
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rnd_x.store(x, SeqCst);
-        x
-    }
-
-    fn get_next(&self, n: ArenaAddr, height: usize) -> ArenaAddr {
-        let n = self.arena.get_node(n);
-        if n.is_null() {
-            return ArenaAddr(NULL_ARENA_ADDR);
-        }
-        deref(n).get_next_off(height)
-    }
-
-    fn get_height(&self) -> usize {
-        self.height.load(Acquire) as usize
     }
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
@@ -301,11 +289,10 @@ impl SkipListCore {
     }
 
     fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
-        let mut hint = self.hint.lock().unwrap();
+        let _write_guard = self.write_lock.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
-        for i in 0..batch.entries.len() {
-            let entry = &batch.entries[i];
+        for entry in &batch.entries {
             if is_deleted(entry.meta) {
                 let key = entry.key(&batch.buf);
                 // Do not call `contains_in_older_table` for async table as it is expensive and
@@ -317,15 +304,13 @@ impl SkipListCore {
                     })
                     .unwrap_or_default()
                 {
-                    self.put_with_hint(&batch.buf, entry, &mut hint);
+                    self.put_entry(&batch.buf, entry);
                 } else {
-                    self.delete_with_hint(key, &mut hint);
+                    self.delete(key);
                 }
             } else {
-                if batch_max_ts < entry.version {
-                    batch_max_ts = entry.version;
-                }
-                self.put_with_hint(&batch.buf, entry, &mut hint);
+                batch_max_ts = batch_max_ts.max(entry.version);
+                self.put_entry(&batch.buf, entry);
             }
         }
         let data_size = batch.buf.len() + batch.entries.len() * AVG_NODE_SIZE;
@@ -340,543 +325,150 @@ impl SkipListCore {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn put(&self, buf: &[u8], entry: &WriteBatchEntry) {
-        let h = &mut Hint::new();
-        self.put_with_hint(buf, entry, h)
+        self.put_entry(buf, entry)
     }
 
-    fn put_with_hint(&self, buf: &[u8], entry: &WriteBatchEntry, h: &mut Hint) {
-        // Since we allow overwrite, we may not need to create a new node. We might not
-        // even need to increase the height. Let's defer these actions.
-        let mut list_height = self.get_height();
-        let height = self.random_height();
-
-        if height > list_height {
-            // As write is single threaded, we don't need CAS.
-            self.height.store(height as u32, Release);
-            list_height = height;
-        }
-        let mut splice_valid = true;
+    fn put_entry(&self, buf: &[u8], entry: &WriteBatchEntry) {
         let key = entry.key(buf);
-        let recomput_height = self.calculate_recompute_height(key, h, list_height);
-        if recomput_height > 0 {
-            for i in (0..recomput_height).rev() {
-                let (prev, next, matched) = self.find_splice_for_level(key, h.prev[i + 1], i);
-                h.prev[i] = prev;
-                h.next[i] = next;
-                if matched {
-                    // In-place update.
-                    let node = deref(self.arena.get_node(h.next[i]));
-                    self.set_value(node, buf, entry);
-                    let mut j = i;
-                    while j > 0 {
-                        h.prev[j - 1] = h.prev[j];
-                        h.next[j - 1] = h.next[j];
-                        j -= 1;
-                    }
-                    return;
-                }
-            }
-        } else {
-            // Even the recomputeHeight is 0, we still need to check match and do in place
-            // update to insert the new version.
-            if !h.next[0].is_null() {
-                let node = deref(self.arena.get_node(h.next[0]));
-                if self.arena.get_key(node).eq(key) {
-                    self.set_value(node, buf, entry);
-                    return;
-                }
-            }
+        if let Some(existing) = self.data.get(key) {
+            existing.value().put(buf, entry);
+            return;
         }
-
-        // We do need to create a new node.
-        let x = self.arena.put_node(height, buf, entry);
-
-        // We always insert from the base level and up. After you add a node in base
-        // level, we cannot create a node in the level above because it would
-        // have discovered the node in the base level.
-        for i in 0..height {
-            loop {
-                let next_off = h.next[i];
-                x.tower[i].store(next_off.0, SeqCst);
-                if deref(self.arena.get_node(h.prev[i])).cas_next_off(i, next_off, x.addr) {
-                    // Managed to insert x between prev[i] and next[i]. Go to the next level.
-                    break;
-                }
-                // CAS failed. We need to recompute prev and next.
-                // It is unlikely to be helpful to try to use a different level as we redo the
-                // search, because it is unlikely that lots of nodes are
-                // inserted between prev[i] and next[i].
-                let (prev, next, _) = self.find_splice_for_level(key, h.prev[i], i);
-                h.prev[i] = prev;
-                h.next[i] = next;
-                if i > 0 {
-                    splice_valid = false
-                }
-            }
-        }
-        if splice_valid {
-            for i in 0..height {
-                h.prev[i] = x.addr;
-                h.next[i] = self.get_next(x.addr, i);
-            }
-        } else {
-            h.height = 0;
-        }
+        self.data
+            .insert(Bytes::copy_from_slice(key), VersionChain::new(buf, entry));
     }
 
-    fn set_value(&self, node: &mut Node, buf: &[u8], entry: &WriteBatchEntry) {
-        {
-            // check old value version.
-            let old_val_addr = node.get_val_addr();
-            let old_val_off = if old_val_addr.is_value_node_addr() {
-                let vn = self.arena.get_value_node(old_val_addr);
-                vn.val_addr
-            } else {
-                old_val_addr
-            };
-            let old_v = self.arena.get_val(old_val_off);
-            if entry.version <= old_v.version {
-                // Only happens in Restore backup, do nothing.
-                return;
-            }
-        }
-        let new_val_addr = self.arena.put_val(buf, entry);
-        let vn = ValueNode {
-            val_addr: new_val_addr,
-            next_val_addr: node.get_val_addr(),
-        };
-        let vn_addr = self.arena.put_val_node(vn);
-        node.set_val_addr(vn_addr);
-    }
-
-    pub fn get_with_hint(&self, key: &[u8], version: u64, h: &mut Hint) -> Value {
-        let list_height = self.get_height();
-        let recompute_height = self.calculate_recompute_height(key, h, list_height);
-        let mut n = ArenaAddr(NULL_ARENA_ADDR);
-        if recompute_height > 0 {
-            for i in (0..recompute_height).rev() {
-                let (prev, next, matched) = self.find_splice_for_level(key, h.prev[i + 1], i);
-                h.prev[i] = prev;
-                h.next[i] = next;
-                if matched {
-                    n = next;
-                    for j in (0..i).rev() {
-                        h.prev[j] = n;
-                        h.next[j] = self.get_next(n, j);
-                    }
-                    break;
-                }
-            }
-        } else {
-            n = h.next[0];
-        }
-        if n.is_null() {
-            return Value::new();
-        }
-        let n_node = deref(self.arena.get_node(n));
-        let next_key = self.arena.get_key(n_node);
-        if next_key.ne(key) {
-            return Value::new();
-        }
-        let mut val_off = n_node.get_val_addr();
-        while val_off.is_value_node_addr() {
-            let vn = self.arena.get_value_node(val_off);
-            let v = self.arena.get_val(vn.val_addr);
-            if v.version <= version {
-                return v;
-            }
-            if vn.next_val_addr.0 == NULL_ARENA_ADDR {
-                return Value::new();
-            }
-            val_off = vn.next_val_addr;
-        }
-        let v = self.arena.get_val(val_off);
-        if version >= v.version {
-            return v;
-        }
-        Value::new()
-    }
-
-    pub fn calculate_recompute_height(
-        &self,
-        key: &[u8],
-        h: &mut Hint,
-        list_height: usize,
-    ) -> usize {
-        if h.height < list_height {
-            // Either splice is never used or list height has grown, we recompute all.
-            h.prev[list_height] = self.head;
-            h.next[list_height] = ArenaAddr::null();
-            h.height = list_height;
-            h.hit_height = h.height;
-            return list_height;
-        }
-        let mut recompute_height = match h.hit_height.cmp(&2) {
-            Less => 0,
-            _ => h.hit_height - 2,
-        };
-        while recompute_height < list_height {
-            let prev_node = h.prev[recompute_height];
-            let next_node = h.next[recompute_height];
-            let prev_next = self.get_next(prev_node, recompute_height);
-            if prev_next != next_node {
-                recompute_height += 1;
-                continue;
-            }
-            if prev_node != self.head && !prev_node.is_null() {
-                let prev_node_node = deref(self.arena.get_node(prev_node));
-                if prev_node_node.addr.is_null() {
-                    error!(
-                        "get node {} on arena rand_id {}",
-                        prev_node.0, self.arena.rand_id
-                    );
-                }
-                if key <= self.arena.get_key(prev_node_node) {
-                    // Key is before splice.
-                    while prev_node == h.prev[recompute_height] {
-                        recompute_height += 1;
-                    }
-                    continue;
-                }
-            }
-            if !next_node.is_null()
-                && key > self.arena.get_key(deref(self.arena.get_node(next_node)))
-            {
-                // Key is after splice.
-                while next_node == h.next[recompute_height] {
-                    recompute_height += 1;
-                }
-                continue;
-            }
-            break;
-        }
-        h.hit_height = recompute_height;
-        recompute_height
-    }
-
-    fn find_splice_for_level(
-        &self,
-        key: &[u8],
-        before: ArenaAddr,
-        level: usize,
-    ) -> (ArenaAddr, ArenaAddr, bool) {
-        let mut before = before;
-        loop {
-            // Assume before.key < key.
-            let next = self.get_next(before, level);
-            if next.0 == NULL_ARENA_ADDR {
-                return (before, next, false);
-            }
-            let next_node = self.arena.get_node(next);
-            let next_key = self.arena.get_key(deref(next_node));
-            let order = key.cmp(next_key);
-            if order != Greater {
-                return (before, next, order == Equal);
-            }
-            before = next;
-        }
-    }
-
-    fn find_near(&self, key: &[u8], less: bool, allow_eq: bool) -> (ArenaAddr, bool) {
-        let mut x = self.head;
-        let mut level = self.get_height();
-        let mut after_node = ArenaAddr::null();
-        loop {
-            // Assume x.key < key.
-            let next = self.get_next(x, level);
-            if next.is_null() {
-                // x.key < key < END OF LIST
-                if level > 0 {
-                    // Can descend further to iterate closer to the end.
-                    level -= 1;
-                    continue;
-                }
-                // Level=0. Cannot descend further. Let's return something that makes sense.
-                if !less {
-                    return (ArenaAddr::null(), false);
-                }
-                // Try to return x. Make sure it is not a head node.
-                if x == self.head {
-                    return (ArenaAddr::null(), false);
-                }
-                return (x, false);
-            }
-            let cmp = if next == after_node {
-                // We compared the same node on the upper level, no need to compare again.
-                Less
-            } else {
-                let next_key = self.arena.get_key(deref(self.arena.get_node(next)));
-                key.cmp(next_key)
-            };
-            if cmp == Greater {
-                // x.key < next.key < key. We can continue to move right.
-                x = next;
-                continue;
-            }
-            if cmp == Equal {
-                // x.key < key == next.key.
-                if allow_eq {
-                    return (next, true);
-                }
-                if !less {
-                    // We want >, so go to base level to grab the next bigger note.
-                    return (self.get_next(next, 0), false);
-                }
-                // We want <. If not base level, we should go closer in the next level.
-                if level > 0 {
-                    level -= 1;
-                    continue;
-                }
-                // On base level. Return x.
-                if x == self.head {
-                    return (ArenaAddr::null(), false);
-                }
-                return (x, false);
-            }
-            // cmp < 0. In other words, x.key < key < next.
-            if level > 0 {
-                after_node = next;
-                level -= 1;
-                continue;
-            }
-            // At base level. Need to return something.
-            if !less {
-                return (next, false);
-            }
-            // Try to return x. Make sure it is not a head node.
-            if x == self.head {
-                return (ArenaAddr::null(), false);
-            }
-            return (x, false);
-        }
-    }
-
-    // find_last returns the last element. If head (empty list), we return nil. All
-    // the find functions will NEVER return the head nodes.
-    fn find_last(&self) -> ArenaAddr {
-        let mut n = self.head;
-        let mut level = self.height.load(SeqCst) - 1;
-        loop {
-            let next = self.get_next(n, level as usize);
-            if !next.is_null() {
-                n = next;
-                continue;
-            }
-            if level == 0 {
-                if n == self.head {
-                    return ArenaAddr::null();
-                }
-                return n;
-            }
-            level -= 1;
-        }
+    pub fn get_with_hint(&self, key: &[u8], version: u64, _hint: &mut Hint) -> Value {
+        self.get(key, version)
     }
 
     pub fn get(&self, key: &[u8], version: u64) -> Value {
-        let (n, _) = self.find_near(key, false, true);
-        if n.is_null() {
-            return Value::new();
-        }
-        let n_node = deref(self.arena.get_node(n));
-        let next_key = self.arena.get_key(n_node);
-        if key.ne(next_key) {
-            return Value::new();
-        }
-        let mut value_off = n_node.get_val_addr();
-        while value_off.is_value_node_addr() {
-            let vn = self.arena.get_value_node(value_off);
-            let v = self.arena.get_val(vn.val_addr);
-            if version >= v.version {
-                return v;
-            }
-            value_off = vn.next_val_addr;
-        }
-        let v = self.arena.get_val(value_off);
-        if version >= v.version {
-            return v;
-        }
-        Value::new()
+        self.data
+            .get(key)
+            .map_or_else(Value::new, |entry| entry.value().get(version))
     }
 
     pub fn get_newer(&self, key: &[u8], version: u64) -> Value {
         if self.data_max_ts.load(Ordering::Acquire) <= version {
             return Value::new();
         }
-        let val = self.get(key, u64::MAX);
-        if val.version > version {
-            return val;
+        let value = self.get(key, u64::MAX);
+        if value.version > version {
+            return value;
         }
         Value::new()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.get_next(self.head, 0).is_null()
+        self.data.is_empty()
     }
 
     pub fn size(&self) -> u64 {
-        self.user_data_size.load(Acquire)
+        self.user_data_size.load(Ordering::Acquire)
     }
 
     pub fn entries(&self) -> usize {
-        self.user_data_entries.load(Acquire)
+        self.user_data_entries.load(Ordering::Acquire)
     }
 
     pub(crate) fn data_max_ts(&self) -> u64 {
         self.data_max_ts.load(Ordering::Acquire)
     }
 
-    fn delete_with_hint(&self, key: &[u8], h: &mut Hint) -> bool {
-        let list_height = self.get_height();
-        let recompute_height = self.calculate_recompute_height(key, h, list_height);
-        let mut node_addr = ArenaAddr(NULL_ARENA_ADDR);
-        if recompute_height > 0 {
-            for i in (0..recompute_height).rev() {
-                let (prev, next, matched) = self.find_splice_for_level(key, h.prev[i + 1], i);
-                h.prev[i] = prev;
-                h.next[i] = next;
-                if matched {
-                    node_addr = next;
-                }
-            }
-        } else {
-            // Even the recomputeHeight is 0, we still need to check match or we would
-            // delete a different key.
-            let next_addr = h.next[0];
-            if !next_addr.is_null() {
-                let node = deref(self.arena.get_node(next_addr));
-                if self.arena.get_key(node).eq(key) {
-                    node_addr = next_addr;
-                }
-            }
-        }
-        if node_addr.is_null() {
+    fn delete(&self, key: &[u8]) -> bool {
+        let Some(entry) = self.data.remove(key) else {
             return false;
-        }
-        let node = deref(self.arena.get_node(node_addr));
-        for i in (0..node.height).rev() {
-            let prev_node = deref(self.arena.get_node(h.prev[i]));
-            let next_addr = node.get_next_off(i);
-            assert!(prev_node.cas_next_off(i, node_addr, next_addr));
-            h.next[i] = next_addr;
-        }
+        };
+        let head = entry.value().head.load_full();
+        self.retired_values.lock().unwrap().push(head);
         true
     }
 }
 
-// Hint is used to speed up sequential write.
-#[derive(Debug)]
-pub struct Hint {
-    height: usize,
-
-    // hitHeight is used to reduce cost of calculate_recomput_height.
-    // For random workload, comparing Hint keys from bottom up is wasted work.
-    // So we record the hit height of the last operation, only grow recompute height from near that
-    // height.
-    hit_height: usize,
-    prev: [ArenaAddr; MAX_HEIGHT + 1],
-    next: [ArenaAddr; MAX_HEIGHT + 1],
-}
+// Hint is kept in the public memtable API. Crossbeam's skip list already
+// maintains the write search path, so callers no longer need to hold one.
+#[derive(Debug, Default)]
+pub struct Hint;
 
 impl Hint {
-    pub fn new() -> Hint {
-        Hint {
-            height: 0,
-            hit_height: 0,
-            prev: [ArenaAddr::null(); MAX_HEIGHT + 1],
-            next: [ArenaAddr::null(); MAX_HEIGHT + 1],
-        }
-    }
-}
-
-impl Default for Hint {
-    fn default() -> Self {
-        Self::new()
+    pub fn new() -> Self {
+        Self
     }
 }
 
 pub struct SkIterator {
+    // `entry` must be dropped before `list`; see `own_entry`.
+    entry: Option<MapEntry>,
     list: SkipList,
-    n: ArenaAddr,
-
-    uk: BytesMut,
-    v: Value,
-    val_list: Vec<ArenaAddr>,
-    val_list_idx: usize,
+    key: Bytes,
+    value_node: Option<Arc<ValueNode>>,
     reversed: bool,
 }
 
+// Crossbeam's owning Entry is reference-counted and all operations re-pin the
+// current thread before dereferencing its node. The iterator also owns the map
+// and current value, so moving the whole iterator between threads is safe.
 unsafe impl Send for SkIterator {}
 
-#[allow(dead_code)]
-impl SkIterator {
-    fn load_node(&mut self) {
-        if self.n.is_null() {
-            return;
-        }
-        if !self.val_list.is_empty() {
-            self.val_list.truncate(0);
-            self.val_list_idx = 0;
-        }
-        self.uk.truncate(0);
-        let n_node = deref(self.list.arena.get_node(self.n));
-        self.uk.extend_from_slice(self.list.arena.get_key(n_node));
-        let mut val_addr = n_node.get_val_addr();
-        if !val_addr.is_value_node_addr() {
-            self.v = self.list.arena.get_val(val_addr);
-            return;
-        }
-        loop {
-            let vn = self.list.arena.get_value_node(val_addr);
-            self.val_list.push(vn.val_addr);
-            val_addr = vn.next_val_addr;
-            if !val_addr.is_value_node_addr() {
-                self.val_list.push(val_addr);
-                break;
-            }
-        }
-        self.set_value_list_idx(0);
+impl Drop for SkIterator {
+    fn drop(&mut self) {
+        self.entry.take();
     }
+}
 
-    fn set_value_list_idx(&mut self, idx: usize) {
-        self.val_list_idx = idx;
-        let off = self.val_list[idx];
-        self.v = self.list.arena.get_val(off);
+impl SkIterator {
+    fn load_entry(&mut self, entry: Option<MapEntry>) {
+        let Some(current) = entry else {
+            self.entry = None;
+            self.key = Bytes::new();
+            self.value_node = None;
+            return;
+        };
+        self.key = current.key().clone();
+        self.value_node = Some(current.value().head.load_full());
+        self.entry = Some(current);
     }
 
     fn seek_to_first(&mut self) {
-        self.n = self.list.get_next(self.list.head, 0);
-        self.load_node()
+        let entry = self.list.data.front().map(own_entry);
+        self.load_entry(entry);
     }
 
     fn seek_to_last(&mut self) {
-        self.n = self.list.find_last();
-        self.load_node()
+        let entry = self.list.data.back().map(own_entry);
+        self.load_entry(entry);
     }
 
     fn seek_for_next(&mut self, key: &[u8]) {
-        let (n, _) = self.list.find_near(key, false, true);
-        self.n = n;
-        self.load_node()
+        let entry = self.list.data.lower_bound(Included(key)).map(own_entry);
+        self.load_entry(entry);
     }
 
     fn seek_for_prev(&mut self, key: &[u8]) {
-        let (n, _) = self.list.find_near(key, true, true);
-        self.n = n;
-        self.load_node()
+        let entry = self.list.data.upper_bound(Included(key)).map(own_entry);
+        self.load_entry(entry);
     }
 
     fn next_forward(&mut self) {
-        self.n = self.list.get_next(self.n, 0);
-        self.load_node()
+        let entry = self.entry.as_ref().and_then(Entry::next);
+        self.load_entry(entry);
     }
 
     fn next_backward(&mut self) {
-        let (n, _) = self.list.find_near(self.uk.chunk(), true, false);
-        self.n = n;
-        self.load_node()
+        let entry = self.entry.as_ref().and_then(Entry::prev);
+        self.load_entry(entry);
     }
+}
+
+// Crossbeam entries own a reference to their node, but the public API ties the
+// entry lifetime to the map borrow. SkIterator owns an Arc to the map through
+// `list`, and explicitly drops the entry before that Arc, so extending this
+// lifetime to the iterator is safe.
+fn own_entry(entry: Entry<'_, Bytes, VersionChain>) -> MapEntry {
+    // SAFETY: `SkIterator` keeps the map alive and drops `entry` before `list`.
+    unsafe { mem::transmute(entry) }
 }
 
 impl Iterator for SkIterator {
@@ -889,11 +481,15 @@ impl Iterator for SkIterator {
     }
 
     fn next_version(&mut self) -> bool {
-        if self.val_list_idx + 1 < self.val_list.len() {
-            self.set_value_list_idx(self.val_list_idx + 1);
-            return true;
-        }
-        false
+        let Some(older) = self
+            .value_node
+            .as_ref()
+            .and_then(|value| value.older.clone())
+        else {
+            return false;
+        };
+        self.value_node = Some(older);
+        true
     }
 
     fn rewind(&mut self) {
@@ -913,15 +509,17 @@ impl Iterator for SkIterator {
     }
 
     fn key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.uk.chunk())
+        InnerKey::from_inner_buf(&self.key)
     }
 
     fn value(&self) -> Value {
-        self.v
+        self.value_node
+            .as_ref()
+            .map_or_else(Value::new, |value| value.value())
     }
 
     fn valid(&self) -> bool {
-        !self.n.is_null()
+        self.entry.is_some() && self.value_node.is_some()
     }
 
     #[cfg(debug_assertions)]
@@ -932,689 +530,211 @@ impl Iterator for SkIterator {
 
 #[cfg(test)]
 mod tests {
-    use bytes::BufMut;
-    use rand::Rng;
+    use std::{ops::Deref, sync::Arc};
 
     use super::*;
-    use crate::table::memtable::WriteBatch;
+    use crate::table::{BIT_BLOB_REF, BIT_DELETE, memtable::WriteBatch};
 
-    const ARENA_SIZE: usize = 1 << 20;
-
-    fn new_key(i: i32) -> String {
-        format!("key{:05}", i)
-    }
-
-    fn new_value(v: i32) -> String {
-        format!("{:05}", v)
+    fn put(list: &SkipList, key: &[u8], version: u64, value: &[u8]) {
+        let mut batch = WriteBatch::new();
+        batch.put(
+            InnerKey::from_inner_buf(key),
+            0,
+            &[version as u8],
+            version,
+            value,
+        );
+        list.put_batch_impl(&mut batch, None, 0);
     }
 
     #[test]
     fn test_empty() {
-        let key = "aaa".as_bytes();
-        let l = SkipList::new(None);
-        let v = l.get(key, 1);
-        assert_eq!(v.is_empty(), true);
+        let list = SkipList::new();
+        assert!(list.get(b"key", 1).is_empty());
+        assert!(list.is_empty());
 
-        for less in &[true, false] {
-            for allow_eq in &[true, false] {
-                let (n, found) = l.find_near(key, *less, *allow_eq);
-                assert!(n.is_null());
-                assert_eq!(found, false);
-            }
-        }
-
-        let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
-        it.seek_to_first();
-        assert_eq!(it.valid(), false);
-        it.seek_to_last();
-        assert_eq!(it.valid(), false);
-        it.seek(InnerKey::from_inner_buf(key));
-        assert_eq!(it.valid(), false);
+        let mut iter = list.new_iterator(false);
+        iter.rewind();
+        assert!(!iter.valid());
+        iter.seek(InnerKey::from_inner_buf(b"key"));
+        assert!(!iter.valid());
     }
 
     #[test]
-    fn test_basic() {
-        let l = SkipList::new(None);
-        let val1 = new_value(42);
-        let val2 = new_value(52);
-        let val3 = new_value(62);
-        let val4 = new_value(72);
+    fn test_get_versions_and_ignore_out_of_order_restore_value() {
+        let list = SkipList::new();
+        put(&list, b"key", 1, b"v1");
+        put(&list, b"key", 3, b"v3");
+        put(&list, b"key", 2, b"ignored");
 
-        let mut wb = WriteBatch::new();
-
-        wb.put(
-            InnerKey::from_inner_buf("key1".as_bytes()),
-            0,
-            &[0],
-            0,
-            val1.as_bytes(),
-        );
-        wb.put(
-            InnerKey::from_inner_buf("key2".as_bytes()),
-            0,
-            &[0],
-            2,
-            val2.as_bytes(),
-        );
-        wb.put(
-            InnerKey::from_inner_buf("key3".as_bytes()),
-            0,
-            &[0],
-            0,
-            val3.as_bytes(),
-        );
-
-        l.put_batch_impl(&mut wb, None, 0);
-
-        let mut v = l.get("key".as_bytes(), 0);
-        assert_eq!(v.is_empty(), true);
-
-        v = l.get("key1".as_bytes(), 0);
-        assert_eq!(v.is_empty(), false);
-        assert_eq!(v.get_value(), "00042".as_bytes());
-
-        v = l.get("key2".as_bytes(), 0);
-        assert_eq!(v.is_empty(), true);
-
-        v = l.get("key3".as_bytes(), 0);
-        assert_eq!(v.is_empty(), false);
-        assert_eq!(v.get_value(), "00062".as_bytes());
-
-        let mut wb = WriteBatch::new();
-        wb.put(
-            InnerKey::from_inner_buf("key3".as_bytes()),
-            0,
-            &[0],
-            1,
-            val4.as_bytes(),
-        );
-        l.put_batch_impl(&mut wb, None, 0);
-        v = l.get("key3".as_bytes(), 1);
-        assert_eq!(v.is_empty(), false);
-        assert_eq!(v.get_value(), "00072".as_bytes());
+        assert!(list.get(b"key", 0).is_empty());
+        assert_eq!(list.get(b"key", 1).get_value(), b"v1");
+        assert_eq!(list.get(b"key", 2).get_value(), b"v1");
+        assert_eq!(list.get(b"key", 3).get_value(), b"v3");
+        assert_eq!(list.get(b"key", u64::MAX).get_value(), b"v3");
     }
 
     #[test]
-    fn test_find_near() {
-        let l = SkipList::new(None);
-        for i in 0..1000 {
-            let key = format!("{:05}", i * 10 + 5);
-            let mut wb = WriteBatch::new();
-            wb.put(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                0,
-                &[],
-                0,
-                new_value(i).as_bytes(),
-            );
-            l.put_batch_impl(&mut wb, None, 0);
-        }
+    fn test_iterator_order_seek_and_versions() {
+        let list = SkipList::new();
+        put(&list, b"k1", 1, b"k1-v1");
+        put(&list, b"k1", 2, b"k1-v2");
+        put(&list, b"k3", 3, b"k3-v3");
+        put(&list, b"k5", 5, b"k5-v5");
 
-        let (n, eq) = l.find_near("00001".as_bytes(), false, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "00005".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("00001".as_bytes(), false, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "00005".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("00001".as_bytes(), true, false);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("00001".as_bytes(), true, true);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
+        let mut iter = list.new_iterator(false);
+        iter.rewind();
+        assert_eq!(iter.key().deref(), b"k1");
+        assert_eq!(iter.value().get_value(), b"k1-v2");
+        assert!(iter.next_version());
+        assert_eq!(iter.value().get_value(), b"k1-v1");
+        assert!(!iter.next_version());
+        iter.next();
+        assert_eq!(iter.key().deref(), b"k3");
 
-        let (n, eq) = l.find_near("00005".as_bytes(), false, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "00015".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("00005".as_bytes(), false, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "00005".as_bytes()
-        );
-        assert_eq!(eq, true);
-        let (n, eq) = l.find_near("00005".as_bytes(), true, false);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("00005".as_bytes(), true, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "00005".as_bytes()
-        );
-        assert_eq!(eq, true);
+        iter.seek(InnerKey::from_inner_buf(b"k2"));
+        assert_eq!(iter.key().deref(), b"k3");
+        iter.seek(InnerKey::from_inner_buf(b"k6"));
+        assert!(!iter.valid());
 
-        let (n, eq) = l.find_near("05555".as_bytes(), false, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05565".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("05555".as_bytes(), false, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05555".as_bytes()
-        );
-        assert_eq!(eq, true);
-        let (n, eq) = l.find_near("05555".as_bytes(), true, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05545".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("05555".as_bytes(), true, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05555".as_bytes()
-        );
-        assert_eq!(eq, true);
-
-        let (n, eq) = l.find_near("05558".as_bytes(), false, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05565".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("05558".as_bytes(), false, true);
-        assert_eq!(n.is_null(), false);
-
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05565".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("05558".as_bytes(), true, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05555".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("05558".as_bytes(), true, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "05555".as_bytes()
-        );
-        assert_eq!(eq, false);
-
-        let (n, eq) = l.find_near("09995".as_bytes(), false, false);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("09995".as_bytes(), false, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "09995".as_bytes()
-        );
-        assert_eq!(eq, true);
-        let (n, eq) = l.find_near("09995".as_bytes(), true, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "09985".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("09995".as_bytes(), true, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "09995".as_bytes()
-        );
-        assert_eq!(eq, true);
-
-        let (n, eq) = l.find_near("59995".as_bytes(), false, false);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("59995".as_bytes(), false, true);
-        assert_eq!(n.is_null(), true);
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("59995".as_bytes(), true, false);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "09995".as_bytes()
-        );
-        assert_eq!(eq, false);
-        let (n, eq) = l.find_near("59995".as_bytes(), true, true);
-        assert_eq!(n.is_null(), false);
-        assert_eq!(
-            l.arena.get_key(deref(l.arena.get_node(n))),
-            "09995".as_bytes()
-        );
-        assert_eq!(eq, false);
+        let mut reverse = list.new_iterator(true);
+        reverse.rewind();
+        assert_eq!(reverse.key().deref(), b"k5");
+        reverse.seek(InnerKey::from_inner_buf(b"k4"));
+        assert_eq!(reverse.key().deref(), b"k3");
+        reverse.next();
+        assert_eq!(reverse.key().deref(), b"k1");
     }
 
     #[test]
-    fn test_iterator_next() {
-        let n = 100;
-        let l = SkipList::new(None);
-        let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
-        it.seek_to_first();
-        assert_eq!(it.valid(), false);
-        for i in 0..n {
-            let mut wb = WriteBatch::new();
-            wb.put(
-                InnerKey::from_inner_buf(new_key(i).as_bytes()),
-                0,
-                &[0],
-                0,
-                new_value(i).as_bytes(),
-            );
-            l.put_batch_impl(&mut wb, None, 0);
-        }
-        let mut it = l.new_iterator(false);
-        it.rewind();
-        for i in 0..n {
-            assert_eq!(it.key().deref(), new_key(i).as_bytes());
-            assert_eq!(it.value().get_value(), new_value(i).as_bytes());
-            it.next();
-        }
-        assert_eq!(it.valid(), false);
-    }
+    fn test_delete_and_reinsert() {
+        let list = SkipList::new();
+        put(&list, b"key", 1, b"old");
+        let old_value = list.get(b"key", u64::MAX);
 
-    #[test]
-    fn test_iterator_prev() {
-        let n = 100;
-        let l = SkipList::new(None);
-        let mut it = l.new_iterator(true);
-        assert_eq!(it.valid(), false);
-        it.seek_to_first();
-        assert_eq!(it.valid(), false);
-        for i in (0..n).rev() {
-            let mut wb = WriteBatch::new();
-            wb.put(
-                InnerKey::from_inner_buf(new_key(i).as_bytes()),
-                0,
-                &[0],
-                0,
-                new_value(i).as_bytes(),
-            );
-            l.put_batch_impl(&mut wb, None, 0);
-        }
-        it.seek_to_last();
-        for i in (0..n).rev() {
-            assert_eq!(it.valid(), true);
-            assert_eq!(it.value().get_value(), new_value(i).as_bytes());
-            it.next();
-        }
-        assert_eq!(it.valid(), false);
-    }
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), BIT_DELETE, &[], 2, &[]);
+        list.put_batch_impl(&mut batch, None, 0);
+        assert!(list.get(b"key", u64::MAX).is_empty());
+        assert!(list.is_empty());
 
-    #[test]
-    fn test_iterator_seek() {
-        let n = 100;
-        let l = SkipList::new(None);
-        let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
-        it.seek_to_first();
-        assert_eq!(it.valid(), false);
-        // 1000, 1010, 1020, ..., 1990.
-        for i in (0..n).rev() {
-            let v = i * 10 + 1000;
-            let key = format!("{:05}", v);
-            let mut wb = WriteBatch::new();
-            wb.put(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                0,
-                &[0],
-                0,
-                new_value(v).as_bytes(),
-            );
-            l.put_batch_impl(&mut wb, None, 0)
-        }
-        it.seek_to_first();
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01000".as_bytes());
-
-        it.seek(InnerKey::from_inner_buf("01000".as_bytes()));
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01000".as_bytes());
-
-        it.seek(InnerKey::from_inner_buf("01005".as_bytes()));
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01010".as_bytes());
-
-        it.seek(InnerKey::from_inner_buf("01010".as_bytes()));
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01010".as_bytes());
-
-        it.seek(InnerKey::from_inner_buf("99999".as_bytes()));
-        assert_eq!(it.valid(), false);
-
-        // try seek for prev
-        it.seek_for_prev("00".as_bytes());
-        assert_eq!(it.valid(), false);
-
-        it.seek_for_prev("01000".as_bytes());
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01000".as_bytes());
-
-        it.seek_for_prev("01005".as_bytes());
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01000".as_bytes());
-
-        it.seek_for_prev("01010".as_bytes());
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01010".as_bytes());
-
-        it.seek_for_prev("99999".as_bytes());
-        assert_eq!(it.valid(), true);
-        assert_eq!(it.value().get_value(), "01990".as_bytes());
-    }
-
-    fn random_key() -> Vec<u8> {
-        let mut key = vec![];
-        key.put_u8(b't');
-        let mut rng = rand::thread_rng();
-        let n1 = rng.gen::<u32>();
-        let n2 = rng.gen::<u32>();
-        key.put_u32_le(n1);
-        key.put_u32_le(n2);
-        key
-    }
-
-    #[test]
-    fn test_put_with_hint() {
-        let l = SkipList::new(None);
-        let mut wb = WriteBatch::new();
-        let mut cnt = 0;
-        loop {
-            if l.arena.size() > ARENA_SIZE - 256 {
-                break;
-            }
-            let key = random_key();
-            wb.put(
-                InnerKey::from_inner_buf(key.as_slice()),
-                0,
-                &[],
-                0,
-                key.as_slice(),
-            );
-            cnt += 1;
-            l.put_batch_impl(&mut wb, None, 0);
-            wb.reset();
-        }
-        let mut it = l.new_iterator(false);
-        let mut last_key = Vec::new();
-        let mut cnt_got = 0;
-        it.seek_to_first();
-        while it.valid() {
-            assert_eq!(last_key.as_slice() <= it.key().deref(), true);
-            assert_eq!(it.key().deref() == it.value().get_value(), true);
-            cnt_got += 1;
-            last_key.truncate(0);
-            last_key.extend_from_slice(it.key().deref());
-            it.next();
-        }
-        assert_eq!(cnt, cnt_got);
-    }
-
-    #[test]
-    fn test_get_with_hint_version() {
-        let l = SkipList::new(None);
-        let mut wb = WriteBatch::new();
-        let key = random_key();
-        wb.put(
-            InnerKey::from_inner_buf(key.as_slice()),
-            0,
-            &[],
-            2,
-            key.as_slice(),
-        );
-        let entry = &wb.entries[0];
-        l.put(&wb.buf, entry);
-        let mut h = Hint::new();
-        let v = l.get_with_hint(&key, 1, &mut h);
-        assert!(v.is_empty());
-        let v = l.get_with_hint(&key, 2, &mut h);
-        assert_eq!(v.get_value(), key.as_slice());
-    }
-
-    #[test]
-    fn test_delete_with_hint() {
-        let l = SkipList::new(None);
-        let mut wb = WriteBatch::new();
-        for i in 0..1000 {
-            let key = format!("key{:04}", i);
-            wb.put(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                0,
-                &[],
-                0,
-                key.as_bytes(),
-            );
-        }
-        l.put_batch_impl(&mut wb, None, 0);
-        let mut h = l.hint.lock().unwrap();
-        for i in (0..1000).step_by(10) {
-            let del_key = format!("key{:04}", i);
-            l.delete_with_hint(del_key.as_bytes(), &mut h);
-            l.delete_with_hint(del_key.as_bytes(), &mut h);
-            l.delete_with_hint(del_key.as_bytes(), &mut h);
-        }
-        let mut cnt = 0;
-        let mut it = l.new_iterator(false);
-        it.rewind();
-        while it.valid() {
-            cnt += 1;
-            it.next();
-        }
-        assert_eq!(cnt, 900);
-    }
-
-    #[test]
-    fn test_arena_size() {
-        let l = SkipList::new(None);
-        let mut wb = WriteBatch::new();
-        for i in 0u64..10000000 {
-            let key = format!("{:08}", i);
-            wb.put(InnerKey::from_inner_buf(key.as_bytes()), 0, &[], 1, &[1]);
-            l.put_batch_impl(&mut wb, None, 0);
-            wb.reset();
-            if l.size() > 8 * 1024 * 1024 {
-                break;
-            }
-        }
-        assert!(l.size() > l.arena.size() as u64);
-        assert!(l.size() * 9 / 10 < l.arena.size() as u64);
-    }
-
-    #[test]
-    fn test_race() {
-        for _ in 0..100 {
-            let l = Arc::new(SkipList::new(None));
-            let new_key = Arc::new(AtomicU64::new(0));
-            for _ in 0..4 {
-                let new_key = new_key.clone();
-                let l = l.clone();
-                std::thread::spawn(move || {
-                    let mut hint = Hint::new();
-                    loop {
-                        let i = new_key.load(Ordering::Acquire);
-                        let bin = i.to_le_bytes();
-                        let val = l.get_with_hint(&bin, u64::MAX, &mut hint);
-                        if val.is_valid() {
-                            assert_eq!(val.user_meta(), &bin, "{}", i);
-                            assert_eq!(val.get_value(), &bin, "{}", i);
-                        }
-                        if i == 10000 - 1 {
-                            return;
-                        }
-                    }
-                });
-            }
-            let mut wb = WriteBatch::new();
-            let mut hint = Hint::new();
-            for i in 0u64..10000 {
-                let bin = i.to_le_bytes();
-                let key = &bin;
-                let um = &bin;
-                let val = &bin;
-                wb.put(InnerKey::from_inner_buf(key), 1, um, i, val);
-                let entry = wb.get(0);
-                let buf = wb.buf.chunk();
-                l.put_with_hint(buf, &entry, &mut hint);
-                new_key.store(i, Ordering::Release);
-                wb.reset();
-            }
-        }
+        put(&list, b"key", 3, b"new");
+        assert_eq!(list.get(b"key", u64::MAX).get_value(), b"new");
+        assert!(list.get(b"key", 2).is_empty());
+        // A Value carries a raw pointer, so deleting and reinserting its key
+        // must not invalidate it while the memtable remains alive.
+        assert_eq!(old_value.get_value(), b"old");
     }
 
     #[test]
     fn test_has_over_bound_data() {
-        let l = SkipList::new(None);
-        assert!(!l.has_over_bound_data(
+        let list = SkipList::new();
+        assert!(!list.has_over_bound_data(
             InnerKey::from_inner_buf(b"0"),
             InnerKey::from_inner_buf(b"1"),
         ));
-
-        let val = new_value(42);
-        let mut wb = WriteBatch::new();
-        wb.put(
-            InnerKey::from_inner_buf("k10".as_bytes()),
-            0,
-            &[0],
-            0,
-            val.as_bytes(),
-        );
-        wb.put(
-            InnerKey::from_inner_buf("k19".as_bytes()),
-            0,
-            &[0],
-            0,
-            val.as_bytes(),
-        );
-        l.put_batch_impl(&mut wb, None, 0);
+        put(&list, b"k10", 1, b"value");
+        put(&list, b"k19", 1, b"value");
 
         let cases = [
-            ("k00", "k99", false),
-            ("k10", "k20", false),
-            ("k11", "k20", true),
-            ("k10", "k19", true),
-            ("k11", "k19", true),
+            (b"k00".as_slice(), b"k99".as_slice(), false),
+            (b"k10".as_slice(), b"k20".as_slice(), false),
+            (b"k11".as_slice(), b"k20".as_slice(), true),
+            (b"k10".as_slice(), b"k19".as_slice(), true),
+            (b"k11".as_slice(), b"k19".as_slice(), true),
         ];
-        for (start, end, expect) in cases {
+        for (start, end, expected) in cases {
             assert_eq!(
-                l.has_over_bound_data(
-                    InnerKey::from_inner_buf(start.as_bytes()),
-                    InnerKey::from_inner_buf(end.as_bytes()),
+                list.has_over_bound_data(
+                    InnerKey::from_inner_buf(start),
+                    InnerKey::from_inner_buf(end),
                 ),
-                expect,
-                "start: {}, end: {}, expect {}",
-                start,
-                end,
-                expect,
+                expected
             );
         }
     }
 
     #[test]
-    fn test_large_values() {
-        let l = SkipList::new(None);
-        let mut wb = WriteBatch::new();
+    fn test_concurrent_reads_and_version_updates() {
+        let list = Arc::new(SkipList::new());
+        put(&list, b"key", 0, b"value");
 
-        // Create multiple 1MB values
-        let num_large_values = 101;
-        let value_size = 1024 * 1024; // 1MB
-        let large_value = vec![b'x'; value_size];
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let list = list.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        let value = list.get(b"key", u64::MAX);
+                        assert!(value.is_valid());
+                        assert_eq!(value.get_value(), b"value");
+                    }
+                })
+            })
+            .collect();
 
-        // Insert large values with some small values in between
-        for i in 0..num_large_values * 2 {
-            let key = format!("key{:06}", i);
-            let value = if i % 2 == 0 {
-                large_value.clone()
-            } else {
-                let small_val = format!("small_value_{}", i);
-                small_val.into_bytes()
-            };
-
-            wb.put(
-                InnerKey::from_inner_buf(key.as_bytes()),
-                0,
-                &[0],
-                i as u64,
-                &value,
-            );
-            l.put_batch_impl(&mut wb, None, 0);
-            wb.reset();
+        for version in 1..=1_000 {
+            put(&list, b"key", version, b"value");
         }
-
-        // Verify values through iterator
-        let mut it = l.new_iterator(false);
-        it.rewind();
-
-        for i in 0..num_large_values * 2 {
-            assert!(it.valid(), "Iterator became invalid at i={}", i);
-
-            let key = it.key();
-            let key_bytes = key.deref();
-            let actual_key = String::from_utf8_lossy(key_bytes);
-            let expected_key = format!("key{:06}", i);
-
-            assert_eq!(
-                key_bytes,
-                expected_key.as_bytes(),
-                "Key mismatch at i={}, expected={}, got={}",
-                i,
-                expected_key,
-                actual_key
-            );
-
-            let value = it.value();
-            if i % 2 == 0 {
-                // Verify large value
-                assert_eq!(value.get_value().len(), value_size);
-                assert!(value.get_value().iter().all(|&b| b == b'x'));
-            } else {
-                // Verify small value
-                let value_bytes = value.get_value();
-                let expected_value = format!("small_value_{}", i);
-                assert_eq!(value_bytes, expected_value.as_bytes());
-            }
-
-            it.next();
+        for reader in readers {
+            reader.join().unwrap();
         }
-        assert!(!it.valid(), "Iterator should be invalid after all elements");
+    }
 
-        // Verify random access
-        let mut h = Hint::new();
-        for i in 0..num_large_values * 2 {
-            let key = format!("key{:06}", i);
-            let value = l.get_with_hint(key.as_bytes(), i as u64, &mut h);
+    #[test]
+    fn test_value_larger_than_legacy_arena_limit() {
+        const VALUE_SIZE: usize = 20 * 1024 * 1024;
 
-            if i % 2 == 0 {
-                // Verify large value
-                assert_eq!(value.get_value().len(), value_size);
-                assert!(value.get_value().iter().all(|&b| b == b'x'));
-            } else {
-                // Verify small value
-                assert_eq!(value.get_value(), format!("small_value_{}", i).as_bytes());
-            }
-        }
+        let list = SkipList::new();
+        let value = vec![b'x'; VALUE_SIZE];
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"large-key"), 0, &[], 1, &value);
+        list.put_batch_impl(&mut batch, None, 0);
 
-        // Test memory usage
-        let total_expected_size =
-            (num_large_values * value_size) as u64 + (num_large_values * 20) as u64; // Approximate size for small values
-        assert!(l.size() >= total_expected_size);
+        let stored = list.get(b"large-key", u64::MAX);
+        assert_eq!(stored.get_value().len(), VALUE_SIZE);
+        assert_eq!(stored.get_value()[0], b'x');
+        assert_eq!(stored.get_value()[VALUE_SIZE - 1], b'x');
+
+        let mut iter = list.new_iterator(false);
+        iter.rewind();
+        assert_eq!(iter.value().get_value().len(), VALUE_SIZE);
+
+        assert!(batch.buf.capacity() >= VALUE_SIZE);
+        batch.reset();
+        assert_eq!(batch.buf.capacity(), 0);
+    }
+
+    #[test]
+    fn test_get_with_hint_version() {
+        let list = SkipList::new();
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value");
+        let entry = batch.get(0);
+        list.put(&batch.buf, &entry);
+
+        let mut hint = Hint::new();
+        assert!(list.get_with_hint(b"key", 1, &mut hint).is_empty());
+        assert_eq!(
+            list.get_with_hint(b"key", 2, &mut hint).get_value(),
+            b"value"
+        );
+    }
+
+    #[test]
+    fn test_preserves_blob_ref_meta() {
+        let list = SkipList::new();
+        let mut batch = WriteBatch::new();
+        batch.put(
+            InnerKey::from_inner_buf(b"key"),
+            BIT_BLOB_REF,
+            &[],
+            1,
+            b"blob-ref",
+        );
+        list.put_batch_impl(&mut batch, None, 0);
+
+        let value = list.get(b"key", u64::MAX);
+        assert!(value.is_blob_ref());
+        assert_eq!(value.get_value(), b"blob-ref");
     }
 }

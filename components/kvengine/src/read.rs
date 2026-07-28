@@ -65,7 +65,7 @@ use crate::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
             FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
+        memtable::{CfTable, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -430,7 +430,6 @@ pub struct SnapAccessCore {
     meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
-    get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
@@ -456,7 +455,6 @@ impl SnapAccessCore {
             base_version,
             managed_ts: 0,
             data,
-            get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             // Production callers must enter through `try_new_snap_access`, which
@@ -729,15 +727,9 @@ impl SnapAccessCore {
                 }
             }
         }
-        for i in 0..self.data.mem_tbls.len() {
-            let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = if i == 0 && cf == 0 {
-                // only use hint for the first mem-table and cf 0.
-                let mut hint = self.get_hint.lock().unwrap();
-                tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
-            } else {
-                tbl.get(inner_key, version, out_val_owner)
-            };
+        for mem_table in &self.data.mem_tbls {
+            let tbl = mem_table.get_cf(cf);
+            let v = tbl.get(inner_key, version, out_val_owner);
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
                 return v;
