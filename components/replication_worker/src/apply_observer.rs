@@ -545,95 +545,116 @@ mod tests {
             result_rx.recv().unwrap().unwrap();
         };
 
-        let mut keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
-        let mut initial = WriteBatch::default();
-        initial.reset(1);
-        for i in 0..100_u64 {
-            let mut key = keyspace_prefix.clone();
-            key.extend_from_slice(format!("row-{i:04}").as_bytes());
-            initial.put(WRITE_CF, &key, b"value", 0, &[], i + 1);
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
+        let mut retired_cores = Vec::new();
+        let mut retired_size = 0;
+        const ROUNDS: usize = 8;
+
+        for round in 0..ROUNDS {
+            let mut write = WriteBatch::default();
+            write.reset(1);
+            for i in 0..100_u64 {
+                let mut key = keyspace_prefix.clone();
+                key.extend_from_slice(format!("row-{round:02}-{i:04}").as_bytes());
+                write.put(WRITE_CF, &key, b"value", 0, &[], i + 1);
+            }
+            apply(write);
+
+            let shard = engine.get_shard(1).unwrap();
+            let retired = shard.get_writable_mem_table();
+            retired_size += retired.skip_list_size();
+            retired_cores.push(Arc::downgrade(&retired.core));
+
+            let mut lock_key = keyspace_prefix.clone();
+            lock_key.extend_from_slice(format!("lock-{round:02}").as_bytes());
+            let lock = Lock::new(
+                LockType::Put,
+                b"primary".to_vec(),
+                100.into(),
+                0,
+                None,
+                TimeStamp::zero(),
+                0,
+                TimeStamp::zero(),
+            )
+            .to_bytes();
+            let mut observed_batch = WriteBatch::default();
+            observed_batch.reset(1);
+            observed_batch.put(LOCK_CF, &lock_key, &lock, 0, &[], 0);
+            observer.on_apply(1, shard.ver, round as u64 + 1, &observed_batch);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline
+                && !observer
+                    .join_handles
+                    .values()
+                    .flatten()
+                    .all(|handle| handle.is_finished())
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                observer
+                    .join_handles
+                    .values()
+                    .flatten()
+                    .all(|handle| handle.is_finished()),
+                "old-value tasks should finish before memtables are retired"
+            );
+            drop(retired);
+
+            let mut switch = WriteBatch::default();
+            switch.reset(1);
+            switch.set_switch_mem_table();
+            apply(switch);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline
+                && (ENGINE_PENDING_FREE_MEM_BYTES.get() != retired_size as i64
+                    || ENGINE_PENDING_FREE_MEM_TABLES.get() != round as i64 + 1)
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), retired_size as i64);
+            assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), round as i64 + 1);
         }
-        apply(initial);
 
-        let shard = engine.get_shard(1).unwrap();
-        let retired = shard.get_writable_mem_table();
-        let retired_size = retired.skip_list_size();
-        let retired_core = Arc::downgrade(&retired.core);
-        assert!(retired_size > 0);
-
-        keyspace_prefix.extend_from_slice(b"lock");
-        let lock = Lock::new(
-            LockType::Put,
-            b"primary".to_vec(),
-            100.into(),
-            0,
-            None,
-            TimeStamp::zero(),
-            0,
-            TimeStamp::zero(),
-        )
-        .to_bytes();
-        let mut observed_batch = WriteBatch::default();
-        observed_batch.reset(1);
-        observed_batch.put(LOCK_CF, &keyspace_prefix, &lock, 0, &[], 0);
-        observer.on_apply(1, shard.ver, 1, &observed_batch);
-        assert_eq!(
-            observer.join_handles.values().map(Vec::len).sum::<usize>(),
-            1
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline
-            && !observer
-                .join_handles
-                .values()
-                .flatten()
-                .all(|handle| handle.is_finished())
-        {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            observer
-                .join_handles
-                .values()
-                .flatten()
-                .all(|handle| handle.is_finished()),
-            "the old-value task should finish before the memtable is retired"
-        );
-        drop(retired);
-
-        let mut switch = WriteBatch::default();
-        switch.reset(1);
-        switch.set_switch_mem_table();
-        apply(switch);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline
-            && (ENGINE_PENDING_FREE_MEM_BYTES.get() != retired_size as i64
-                || ENGINE_PENDING_FREE_MEM_TABLES.get() != 1)
-        {
-            thread::sleep(Duration::from_millis(50));
-        }
         println!(
-            "PROBE5501_OWNER holder=cdc_apply_observer active_bytes={} pending_bytes={} pending_tables={} retired_refs={}",
+            "PROBE5501_OWNER holder=cdc_apply_observer rounds={} completed_handles={} active_bytes={} pending_bytes={} pending_tables={} retired_refs={:?}",
+            ROUNDS,
+            observer.join_handles.values().map(Vec::len).sum::<usize>(),
             engine.collect_store_usage_stats().mem_tables_size,
             ENGINE_PENDING_FREE_MEM_BYTES.get(),
             ENGINE_PENDING_FREE_MEM_TABLES.get(),
-            retired_core.strong_count(),
+            retired_cores
+                .iter()
+                .map(std::sync::Weak::strong_count)
+                .collect::<Vec<_>>(),
         );
         assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), retired_size as i64);
-        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), 1);
-        assert_eq!(retired_core.strong_count(), 2);
+        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), ROUNDS as i64);
+        assert!(
+            retired_cores
+                .iter()
+                .all(|retired_core| retired_core.strong_count() == 2)
+        );
 
         observer.flush();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline
-            && (retired_core.upgrade().is_some()
+            && (retired_cores
+                .iter()
+                .any(|retired_core| retired_core.upgrade().is_some())
                 || ENGINE_PENDING_FREE_MEM_BYTES.get() != 0
                 || ENGINE_PENDING_FREE_MEM_TABLES.get() != 0)
         {
             thread::sleep(Duration::from_millis(50));
         }
-        assert!(retired_core.upgrade().is_none());
+        assert!(
+            retired_cores
+                .iter()
+                .all(|retired_core| retired_core.upgrade().is_none())
+        );
         assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), 0);
         assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), 0);
     }
