@@ -315,12 +315,6 @@ impl WorkerPod {
         let ready_at = ready_condition
             .last_transition_time
             .as_ref()
-            .or_else(|| {
-                pod.status
-                    .as_ref()
-                    .and_then(|status| status.start_time.as_ref())
-            })
-            .or(pod.metadata.creation_timestamp.as_ref())
             .map(|time| time.0.timestamp())
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
         self.started_at = ready_at;
@@ -809,7 +803,9 @@ impl WorkerScaler {
     }
 
     pub(crate) async fn create_worker(&self, task_id: &str, data_size_gb: usize) -> Result<()> {
-        if self.pods_map.len() >= self.config.worker_count_limit {
+        if !self.pods_map.contains_key(task_id)
+            && self.pods_map.len() >= self.config.worker_count_limit
+        {
             return Err(Error::CheckError(format!(
                 "worker count limit {} reached",
                 self.config.worker_count_limit
@@ -1558,8 +1554,19 @@ impl WorkerScaler {
     }
 
     async fn get_dedicated_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        self.get_dedicated_worker_addr_by_task_id_with_timeout(
+            task_id,
+            Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn get_dedicated_worker_addr_by_task_id_with_timeout(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Option<String> {
         let start = Instant::now();
-        let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
             {
                 let locked_worker_pod = self.pods_map.get(task_id)?;
@@ -1577,8 +1584,23 @@ impl WorkerScaler {
     }
 
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
-        if let Some(addr) = self.get_dedicated_worker_addr_by_task_id(task_id).await {
-            return Some(addr);
+        self.get_worker_addr_by_task_id_with_dedicated_timeout(
+            task_id,
+            Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn get_worker_addr_by_task_id_with_dedicated_timeout(
+        &self,
+        task_id: &str,
+        dedicated_timeout: Duration,
+    ) -> Option<String> {
+        // A tracked dedicated worker owns the task even before its Service is ready.
+        if self.pods_map.contains_key(task_id) {
+            return self
+                .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, dedicated_timeout)
+                .await;
         }
         if self.config.shared_pool_enabled {
             return self.get_shared_worker_addr_by_task_id(task_id).await;
@@ -1690,8 +1712,35 @@ impl WorkerScaler {
         task_id: &str,
         data_size_gb: usize,
     ) -> Result<String> {
-        if let Some(addr) = self.get_worker_addr_by_task_id(task_id).await {
-            return Ok(addr);
+        self.assign_worker_with_fallback_with_dedicated_timeout(
+            task_id,
+            data_size_gb,
+            Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn assign_worker_with_fallback_with_dedicated_timeout(
+        &self,
+        task_id: &str,
+        data_size_gb: usize,
+        dedicated_timeout: Duration,
+    ) -> Result<String> {
+        // Keep the assignment dedicated across readiness timeouts and retries.
+        if self.pods_map.contains_key(task_id) {
+            if let Some(addr) = self
+                .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, dedicated_timeout)
+                .await
+            {
+                return Ok(addr);
+            }
+            return self.assign_dedicated_worker(task_id, data_size_gb).await;
+        }
+
+        if self.config.shared_pool_enabled {
+            if let Some(addr) = self.get_shared_worker_addr_by_task_id(task_id).await {
+                return Ok(addr);
+            }
         }
 
         if !self.config.shared_pool_enabled {
@@ -2103,20 +2152,178 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use http::{Method, Request, Response, StatusCode};
+    use hyper::Body;
     use k8s_openapi::{
-        api::core::v1::{Pod, PodCondition},
+        api::{
+            apps::v1::StatefulSet,
+            core::v1::{PersistentVolumeClaim, Pod, PodCondition},
+        },
         apimachinery::pkg::apis::meta::v1::Time,
     };
+    use kube::{Api, Client as KubeClient};
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
+    use security::SecurityManager;
+    use serde_json::{Value, json};
+    use tokio::sync::RwLock;
+    use tower::service_fn;
 
     use crate::worker_scaler::{
-        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
-        WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
-        worker_pod_ready_condition,
+        DEFAULT_NAMESPACE, SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT,
+        WorkerPod, WorkerScaler, WorkerScalerConfig, WorkerScalerCore, find_sts_config,
+        gen_default_shared_sts_configs, gen_default_sts_configs, get_shared_sts_config,
+        new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
+        parse_task_id_by_pvc_name, shared_desired_replicas, worker_pod_ready_condition,
     };
+
+    #[derive(Clone, Debug)]
+    struct RecordedKubeRequest {
+        method: Method,
+        uri: String,
+    }
+
+    fn json_response(status: StatusCode, body: Value) -> Response<Body> {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn already_exists_response() -> Response<Body> {
+        json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Failure",
+                "message": "resource already exists",
+                "reason": "AlreadyExists",
+                "code": 409,
+            }),
+        )
+    }
+
+    fn ready_pod_json(pod_name: &str) -> Value {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": pod_name,
+            },
+            "status": {
+                "conditions": [{
+                    "status": "True",
+                    "type": "Ready",
+                }],
+            },
+        })
+    }
+
+    fn worker_sts_template() -> StatefulSet {
+        serde_json::from_value(json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {
+                "name": "worker-template",
+            },
+            "spec": {
+                "serviceName": "worker-template",
+                "selector": {
+                    "matchLabels": {
+                        "app": "worker-template",
+                    },
+                },
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "app": "worker-template",
+                        },
+                    },
+                    "spec": {
+                        "containers": [{
+                            "name": "worker",
+                            "image": "worker",
+                            "env": [],
+                            "volumeMounts": [{
+                                "name": "data",
+                                "mountPath": "/data",
+                            }],
+                        }],
+                    },
+                },
+                "volumeClaimTemplates": [{
+                    "metadata": {
+                        "name": "data",
+                    },
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "resources": {
+                            "requests": {
+                                "storage": "1Gi",
+                            },
+                        },
+                    },
+                }],
+            },
+        }))
+        .unwrap()
+    }
+
+    fn new_mock_worker_scaler<F>(
+        mut config: WorkerScalerConfig,
+        responder: F,
+    ) -> (WorkerScaler, Arc<Mutex<Vec<RecordedKubeRequest>>>)
+    where
+        F: Fn(&RecordedKubeRequest) -> Response<Body> + Send + Sync + 'static,
+    {
+        config.merge_sts_configs(gen_default_sts_configs());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_requests = requests.clone();
+        let responder = Arc::new(responder);
+        let service = service_fn(move |request: Request<Body>| {
+            let requests = recorded_requests.clone();
+            let responder = responder.clone();
+            async move {
+                let request = RecordedKubeRequest {
+                    method: request.method().clone(),
+                    uri: request.uri().to_string(),
+                };
+                requests.lock().unwrap().push(request.clone());
+                Ok::<_, Infallible>(responder(&request))
+            }
+        });
+        let client = KubeClient::new(service, DEFAULT_NAMESPACE);
+        let security_mgr = Arc::new(SecurityManager::default());
+        let worker_scaler = WorkerScaler {
+            core: Arc::new(WorkerScalerCore {
+                sts_template: worker_sts_template(),
+                svc_api: Api::namespaced(client.clone(), DEFAULT_NAMESPACE),
+                sts_api: Api::namespaced(client.clone(), DEFAULT_NAMESPACE),
+                pvc_api: Api::<PersistentVolumeClaim>::namespaced(
+                    client.clone(),
+                    DEFAULT_NAMESPACE,
+                ),
+                pod_api: Api::namespaced(client, DEFAULT_NAMESPACE),
+                config,
+                cluster_id: 1,
+                in_k8s: false,
+                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                pods_map: Default::default(),
+                shared_pods: Default::default(),
+                shared_task_map: Default::default(),
+                security_mgr,
+            }),
+        };
+        (worker_scaler, requests)
+    }
 
     fn ready_pod(pod_name: &str) -> Pod {
         let mut pod = Pod::default();
@@ -2254,52 +2461,41 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_pod_init_uses_start_time_without_ready_transition_time() {
-        let task_id = "1-task-ready-start-time-0";
-        let pod_name = new_worker_pod_name(task_id);
-        let mut pod = ready_pod(&pod_name);
-        let start_time = chrono::Utc::now() - chrono::Duration::minutes(1);
-        let start_timestamp = start_time.timestamp();
-        pod.status.as_mut().unwrap().start_time = Some(Time(start_time));
-        let mut worker_pod = WorkerPod::new(pod_name);
-
-        worker_pod.init(task_id, &pod);
-
-        assert_eq!(worker_pod.started_at, start_timestamp);
-        assert_eq!(worker_pod.updated_at, worker_pod.started_at);
-        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
-    }
-
-    #[test]
-    fn test_worker_pod_init_uses_creation_time_without_pod_start_time() {
-        let task_id = "1-task-ready-creation-time-0";
-        let pod_name = new_worker_pod_name(task_id);
-        let mut pod = ready_pod(&pod_name);
-        let creation_time = chrono::Utc::now() - chrono::Duration::minutes(1);
-        let creation_timestamp = creation_time.timestamp();
-        pod.metadata.creation_timestamp = Some(Time(creation_time));
-        let mut worker_pod = WorkerPod::new(pod_name);
-
-        worker_pod.init(task_id, &pod);
-
-        assert_eq!(worker_pod.started_at, creation_timestamp);
-        assert_eq!(worker_pod.updated_at, worker_pod.started_at);
-        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
-    }
-
-    #[test]
-    fn test_worker_pod_init_uses_local_time_without_pod_timestamps() {
+    fn test_worker_pod_init_uses_local_ready_observation_time() {
         let task_id = "1-task-ready-local-time-0";
         let pod_name = new_worker_pod_name(task_id);
-        let pod = ready_pod(&pod_name);
+        let mut pod = ready_pod(&pod_name);
+        let start_time = chrono::Utc::now() - chrono::Duration::hours(1);
+        pod.status.as_mut().unwrap().start_time = Some(Time(start_time));
+        pod.metadata.creation_timestamp =
+            Some(Time(chrono::Utc::now() - chrono::Duration::hours(2)));
         let before_init = chrono::Utc::now().timestamp();
         let mut worker_pod = WorkerPod::new(pod_name);
 
         worker_pod.init(task_id, &pod);
 
+        let after_init = chrono::Utc::now().timestamp();
         assert!(worker_pod.started_at >= before_init);
+        assert!(worker_pod.started_at <= after_init);
         assert_eq!(worker_pod.updated_at, worker_pod.started_at);
         assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
+    }
+
+    #[test]
+    fn test_worker_pod_ready_observation_time_preserves_warm_up() {
+        let task_id = "1-task-ready-warm-up-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let mut pod = ready_pod(&pod_name);
+        pod.status.as_mut().unwrap().start_time =
+            Some(Time(chrono::Utc::now() - chrono::Duration::hours(1)));
+        pod.metadata.creation_timestamp =
+            Some(Time(chrono::Utc::now() - chrono::Duration::hours(2)));
+        let mut worker_pod = WorkerPod::new(pod_name);
+
+        worker_pod.init(task_id, &pod);
+        worker_pod.update_task_states(Some(vec![]), worker_pod.started_at + 599, 600, 150, 50, 200);
+
+        assert!(!worker_pod.cleanup);
     }
 
     #[test]
@@ -2320,6 +2516,56 @@ mod tests {
         pod.metadata.deletion_timestamp = Some(Time(chrono::Utc::now()));
 
         assert!(worker_pod_ready_condition(&pod).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pending_dedicated_worker_retry_does_not_fall_back_to_shared_pool() {
+        let task_id = "1-task-dedicated-retry-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            worker_count_limit: 1,
+            ..Default::default()
+        };
+        config.shared_min_replicas = 1;
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(config, move |request| match request.method {
+                Method::POST if request.uri.contains("/statefulsets") => already_exists_response(),
+                Method::POST if request.uri.contains("/services") => already_exists_response(),
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    json_response(StatusCode::OK, ready_pod_json(&pod_name))
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        worker_scaler.pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::new(new_worker_pod_name(task_id)))),
+        );
+        let shared_pod_name = "ldw-shared-0";
+        worker_scaler
+            .shared_task_map
+            .insert(task_id.to_string(), shared_pod_name.to_string());
+        worker_scaler.shared_pods.insert(
+            shared_pod_name.to_string(),
+            Arc::new(RwLock::new(SharedWorkerPod {
+                is_running: true,
+                ..Default::default()
+            })),
+        );
+
+        let worker_addr = worker_scaler
+            .assign_worker_with_fallback_with_dedicated_timeout(task_id, 1, Duration::ZERO)
+            .await
+            .unwrap();
+
+        assert!(worker_addr.contains(&new_worker_svc_name(task_id)));
+        assert!(!worker_addr.contains(shared_pod_name));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[1].method, Method::POST);
+        assert_eq!(requests[2].method, Method::GET);
     }
 
     #[test]

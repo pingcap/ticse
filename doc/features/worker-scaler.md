@@ -75,12 +75,12 @@ For small tasks, the worker scaler schedules the task onto a shared pool of Stat
 The pool keeps `shared-min-replicas` ready and scales based on total running tasks and `shared-max-tasks-per-pod`.
 With the default `shared-min-replicas = 0`, the pool can stay at zero replicas until a small task arrives.
 
-When the load-data-worker pod is running, we return the pod's address to the client and the client will send the load_data
-request to the new pod.
+When the load-data-worker Pod is Ready and not terminating, we return its address to the client and the client will send the
+load_data request to the new Pod.
 
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
-A newly created dedicated worker is returned only after its Pod Ready condition is true and the Pod is not terminating.
+Once a task starts dedicated-worker creation, retries remain on that dedicated path until the worker is cleaned up.
 
 ### Shared pool scaling behavior
 
