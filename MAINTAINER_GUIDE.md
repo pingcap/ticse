@@ -515,22 +515,24 @@ Keyspace fairness and admission:
   from the active permit and returns a task with exhausted tokens to the fair
   scheduler. Explicit fair-CPU checkpoints are rate-limited to once per
   millisecond before reading the thread CPU clock or touching the shared token
-  bucket. A combined safe point passes one lazily sampled monotonic instant to
-  the independent wall-time and fair-CPU helpers. `FairCpuGuard` bypasses the
-  rate limit and charges any CPU used after the last completed checkpoint when
-  a dispatch ends, including when wall-time rescheduling makes the current poll
-  return `Pending`.
+  bucket. `tikv_util::cooperative_checkpoint` checks fair-CPU first. If that
+  check yields, it ends the safe point so the cached timestamp is not reused
+  after the await; otherwise the wall-time check reuses the same lazily sampled
+  monotonic instant. Each safe point therefore performs at most one scheduling
+  action. `FairCpuGuard` bypasses the rate limit and charges any CPU used after
+  the last completed checkpoint when a dispatch ends, including when wall-time
+  rescheduling makes the current poll return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
   contexts are absent. `RangesScanner` explicitly falls back to its original
   three-millisecond / 32-key checker when neither new context is active,
   preserving Tokio, remote-coprocessor, Analyze/Checksum, and other legacy
   coprocessor behavior.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
-  not fold scheduling policy into that capability. Async call sites select an
-  async implementation whenever the snapshot is not local or
-  `tikv_util::cooperative_safe_points_active()` reports a wall-time or fair-CPU
-  context, so cooperative safe points remain reachable without changing the
-  meaning of snapshot locality.
+  not fold scheduling policy into that capability. Point reads and scanner
+  construction use async implementations only for non-local snapshots.
+  Scanner iteration also uses its async implementation when cooperative safe
+  points are active, because bottom-level physical-entry checkpoints are not
+  present in its synchronous counterpart.
 - Each potentially long loop owns a local counter appropriate to its work:
   BatchGet checks between configured key batches, KV Scan and coprocessor range
   loops check between repeated calls, and executor checkpoints cover CPU work
@@ -542,11 +544,10 @@ Keyspace fairness and admission:
   iterator operation or lock-value parse remains non-interruptible and is
   charged at the next safe boundary.
 - Storage exposes online cadences for the range loop (32 operations), BatchGet
-  loop (32 keys), and bottom CloudStore fair-CPU accounting (512 iterator
-  entries). A request snapshots all three values at its start. The first two
-  cadences invoke both independent helpers; the bottom cadence controls only
-  fair-CPU accounting because its wall-time check runs at every bottom safe
-  point. Zero disables only the checkpoint owned by that setting.
+  loop (32 keys), and bottom CloudStore cooperative checks (512 iterator
+  entries). A request snapshots all three values at its start. All three
+  cadences invoke both independent helpers. Zero disables only the checkpoint
+  owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 

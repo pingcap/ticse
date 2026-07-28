@@ -13,6 +13,7 @@ use tidb_query_common::{
     Result, execute_stats::ExecSummaryCollectorEnabled, storage::IntervalRange,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+pub(crate) use tikv_util::cooperative_checkpoint;
 use tipb::FieldType;
 
 /// Combines an `ExecSummaryCollector` with another type. This inner type `T`
@@ -41,14 +42,6 @@ pub trait CoprRuntimeBudget: Send + Sync {
 
 /// Shared coprocessor runtime budget handle.
 pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
-
-pub(crate) async fn cooperative_checkpoint() {
-    let mut now = tikv_util::time::LazyInstant::default();
-    if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
-        return;
-    }
-    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
-}
 
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.

@@ -267,8 +267,8 @@
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
 
-## Number of bottom-level CloudStore entries between fair-CPU checkpoints. Set to 0 to disable only
-## this token checkpoint; wall-time rescheduling remains enabled.
+## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
+## checkpoints owned by CloudStore.
 # cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.

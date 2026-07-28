@@ -80,7 +80,8 @@ pub struct ReadRescheduleOptions {
     pub range_scan_reschedule_check_keys: usize,
     /// Number of BatchGet keys between fair-CPU checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between fair-CPU checkpoints.
+    /// Number of bottom-level CloudStore entries between cooperative
+    /// checkpoints.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
 }
 
@@ -260,9 +261,8 @@ pub struct Config {
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between fair-CPU checkpoints.
-    /// Zero disables only this token checkpoint; wall-time rescheduling remains
-    /// enabled.
+    /// Number of bottom-level CloudStore entries between cooperative
+    /// checkpoints. Zero disables checkpoints owned by CloudStore.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,

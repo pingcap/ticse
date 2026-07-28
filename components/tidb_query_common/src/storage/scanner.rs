@@ -5,12 +5,7 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
 use paste::paste;
-use tikv_util::{
-    cooperative_safe_points_active,
-    task_reschedule::reschedule_if_time_slice_exhausted,
-    time::{Instant, LazyInstant},
-    yatp_pool::yield_if_fair_cpu_exhausted,
-};
+use tikv_util::{cooperative_checkpoint, cooperative_safe_points_active, time::Instant};
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
@@ -156,7 +151,7 @@ impl Debug for IndexedKvPair {
 /// `try_sync(storage, get, (key))` will generate:
 ///
 /// ```text
-/// if storage.is_snapshot_sync() && !tikv_util::cooperative_safe_points_active() {
+/// if storage.is_snapshot_sync() {
 ///     storage.get(key)
 /// } else {
 ///     storage.get_async(key).await
@@ -164,14 +159,14 @@ impl Debug for IndexedKvPair {
 /// ```
 macro_rules! try_sync {
     ($expr:expr, $fn:ident) => {{
-        if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
+        if $expr.is_snapshot_sync() {
             $expr.$fn()
         } else {
             paste! {$expr.[<$fn _async>]().await }
         }
     }};
     ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
-        if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
+        if $expr.is_snapshot_sync() {
             $expr.$fn($($args),*)
         } else {
             paste! {$expr.[<$fn _async>]($($args),*).await }
@@ -186,7 +181,13 @@ macro_rules! begin_scan {
 }
 
 macro_rules! scan_next {
-    ($expr:expr) => {{ try_sync!($expr, scan_next) }};
+    ($expr:expr) => {{
+        if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
+            $expr.scan_next()
+        } else {
+            $expr.scan_next_async().await
+        }
+    }};
 }
 
 macro_rules! get {
@@ -236,11 +237,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         }
         self.keys_since_reschedule_check %= self.reschedule_check_keys;
 
-        let mut now = LazyInstant::default();
-        if reschedule_if_time_slice_exhausted(&mut now).await {
-            return;
-        }
-        yield_if_fair_cpu_exhausted(&mut now).await;
+        cooperative_checkpoint().await;
     }
 
     /// Fetches next row.

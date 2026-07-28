@@ -19,7 +19,7 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
     checkpoint_keys: usize,
 ) -> Result<Vec<Result<Option<Value>>>> {
     let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
-    let use_async_path = !store.is_snapshot_sync() || cooperative_safe_points_active;
+    let use_async_path = !store.is_snapshot_sync();
     let checkpoint_keys = if cooperative_safe_points_active {
         checkpoint_keys
     } else {
@@ -40,11 +40,7 @@ pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
             && processed_keys < keys.len()
             && processed_keys.is_multiple_of(checkpoint_keys)
         {
-            let mut now = tikv_util::time::LazyInstant::default();
-            if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
-                continue;
-            }
-            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
+            tikv_util::cooperative_checkpoint().await;
         }
     }
     Ok(results)
@@ -110,8 +106,9 @@ pub trait Store: Send {
 
     /// Returns whether the underlying snapshot can be read synchronously.
     ///
-    /// Callers must consider cooperative scheduling separately when choosing
-    /// between a synchronous method and its async counterpart.
+    /// An async method is also required for a local snapshot when that method
+    /// contains cooperative safe points that its synchronous counterpart
+    /// cannot reach.
     fn is_snapshot_sync(&self) -> bool {
         true
     }
@@ -199,11 +196,7 @@ pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
             keys_since_checkpoint += 1;
             if keys_since_checkpoint >= checkpoint_keys {
                 keys_since_checkpoint %= checkpoint_keys;
-                let mut now = tikv_util::time::LazyInstant::default();
-                if tikv_util::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await {
-                    continue;
-                }
-                tikv_util::yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await;
+                tikv_util::cooperative_checkpoint().await;
             }
         }
     }

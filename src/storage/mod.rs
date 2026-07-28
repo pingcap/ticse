@@ -719,12 +719,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let use_async_path = !snap_store.is_snapshot_sync()
-                        || tikv_util::cooperative_safe_points_active();
-                    let res = if use_async_path {
-                        snap_store.get_async(&key, &mut statistics).await
-                    } else {
+                    let res = if snap_store.is_snapshot_sync() {
                         snap_store.get(&key, &mut statistics)
+                    } else {
+                        snap_store.get_async(&key, &mut statistics).await
                     };
                     // map storage::txn::Error -> storage::Error
                     res.map_err(Error::from).inspect(|_| {
@@ -991,12 +989,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let use_async_path = !cloud_store.is_snapshot_sync()
-                                    || tikv_util::cooperative_safe_points_active();
-                                let v = if use_async_path {
-                                    cloud_store.get_async(&key, &mut stat).await
-                                } else {
+                                let v = if cloud_store.is_snapshot_sync() {
                                     cloud_store.get(&key, &mut stat)
+                                } else {
+                                    cloud_store.get_async(&key, &mut stat).await
                                 };
                                 if let Some(query_guard) = query_guard {
                                     query_guard.record();
@@ -1437,13 +1433,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         !ctx.get_not_fill_cache(),
                     )
                     .with_read_reschedule_options(read_reschedule_options);
-                    let use_async_path = !snap_store.is_snapshot_sync()
-                        || tikv_util::cooperative_safe_points_active();
-                    let mut scanner = if use_async_path {
-                        snap_store
-                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
-                            .await?
-                    } else {
+                    let mut scanner = if snap_store.is_snapshot_sync() {
                         snap_store.scanner(
                             reverse_scan,
                             key_only,
@@ -1451,6 +1441,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_key,
                             end_key,
                         )?
+                    } else {
+                        snap_store
+                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .await?
                     };
                     let res = txn::scan_with_reschedule(
                         &mut scanner,

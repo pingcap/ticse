@@ -958,10 +958,10 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         poll_started_at: StdInstant,
         install_reschedule_context: bool,
     ) -> Poll<D::Output> {
-        let reschedule_context =
+        let reschedule_context_guard =
             install_reschedule_context.then(|| PollRescheduleContextGuard::new(poll_started_at));
         let result = delegate.poll(cx);
-        drop(reschedule_context);
+        drop(reschedule_context_guard);
         result
     }
 
