@@ -1163,10 +1163,14 @@ pub mod offline_pd {
                         self.cluster_id
                     ))
                 })?;
-            parse_keyspace_meta(value)
+            let meta = parse_keyspace_meta(value)?;
+            validate_keyspace_identity(&meta, id, keyspace)?;
+            Ok(meta)
         }
 
-        pub fn get_all_keyspaces(&self) -> Result<HashMap<u32, KeyspaceMeta>> {
+        /// Loads all parseable keyspaces and counts metadata records that were
+        /// skipped.
+        pub fn get_all_keyspaces(&self) -> Result<(HashMap<u32, KeyspaceMeta>, usize)> {
             let mut res = HashMap::new();
 
             fail::fail_point!("offline_pd::mock_get_keyspace_by_name", |_| {
@@ -1177,19 +1181,24 @@ pub mod offline_pd {
                     meta.state = "ENABLED".to_owned();
                     res.insert(i, meta);
                 }
-                Ok(res.clone())
+                Ok((res.clone(), 0))
             });
 
+            let mut skipped = 0;
             let prefix = keyspace_meta_prefix_key(self.cluster_id);
             for (k, v) in self.etcd.range(prefix.clone()..) {
                 if !k.starts_with(&prefix) {
                     break;
                 }
-                let meta = parse_keyspace_meta(v)?;
-                res.insert(meta.id, meta);
+                match parse_keyspace_meta(v) {
+                    Ok(meta) => {
+                        res.insert(meta.id, meta);
+                    }
+                    Err(_) => skipped += 1,
+                }
             }
 
-            Ok(res)
+            Ok((res, skipped))
         }
     }
 
@@ -1230,5 +1239,69 @@ pub mod offline_pd {
             })?,
             config: proto.get_config().clone(),
         })
+    }
+
+    fn validate_keyspace_identity(
+        meta: &KeyspaceMeta,
+        expected_id: u32,
+        expected_name: &str,
+    ) -> Result<()> {
+        if (meta.id, meta.name.as_str()) != (expected_id, expected_name) {
+            return Err(Error::Incompatible(format!(
+                "backup metadata itself is inconsistent (this should be extremely rare): \
+                 keyspace name {:?} maps to ID {}, but the referenced metadata contains name {:?} \
+                 and ID {}",
+                expected_name, expected_id, meta.name, meta.id
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn test_get_keyspace_by_name_validates_metadata_identity() {
+            const CLUSTER_ID: u64 = 42;
+            const MAPPED_ID: u32 = 7;
+            const REQUESTED_NAME: &str = "requested";
+
+            for (case, metadata_id, metadata_name, accepted) in [
+                ("matching identity", MAPPED_ID, REQUESTED_NAME, true),
+                ("mismatched ID", MAPPED_ID + 1, REQUESTED_NAME, false),
+                ("mismatched name", MAPPED_ID, "other", false),
+                ("default identity", 0, "", false),
+            ] {
+                let mut proto = ProtoKeyspaceMeta::default();
+                proto.set_id(metadata_id);
+                proto.set_name(metadata_name.to_owned());
+                proto.set_state(KeyspaceState::Enabled);
+
+                let keyspace_meta = HashMap::from([
+                    (
+                        keyspace_id_key(REQUESTED_NAME, CLUSTER_ID),
+                        MAPPED_ID.to_string().into_bytes(),
+                    ),
+                    (
+                        super::super::keyspace_meta_key(MAPPED_ID, CLUSTER_ID),
+                        proto.write_to_bytes().unwrap(),
+                    ),
+                ]);
+                let pd = OfflinePd::new(CLUSTER_ID, keyspace_meta).await.unwrap();
+
+                let result = pd.get_keyspace_by_name(REQUESTED_NAME);
+                assert_eq!(result.is_ok(), accepted, "case: {case}, result: {result:?}");
+                if let Err(err) = result {
+                    assert!(
+                        err.to_string().contains(
+                            "backup metadata itself is inconsistent \
+                             (this should be extremely rare)"
+                        ),
+                        "case: {case}, error: {err}"
+                    );
+                }
+            }
+        }
     }
 }

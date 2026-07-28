@@ -1971,6 +1971,10 @@ pub mod v1x {
         pub backup_ts: u64,
         pub safe_ts: u64,
         pub keyspaces: Vec<KeyspaceBackupInfo>,
+        /// Number of keyspaces skipped because their metadata could not be
+        /// parsed.
+        #[serde(default)]
+        pub skipped_keyspace_count: usize,
     }
 
     #[derive(Debug, Default, Serialize, Deserialize)]
@@ -3297,7 +3301,7 @@ pub mod v1x {
 
     async fn build_backup_details(backup_meta: ClusterBackupMeta) -> Result<BackupDetails> {
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
-        let keyspaces = offline_pd.get_all_keyspaces()?;
+        let (keyspaces, skipped_keyspace_count) = offline_pd.get_all_keyspaces()?;
         let mut keyspace_sizes = HashMap::<u32, KeyspaceBackupInfo>::new();
         for store in backup_meta.stores.iter() {
             for (&keyspace_id, backup_size) in store.get_keyspace_size().iter() {
@@ -3323,6 +3327,7 @@ pub mod v1x {
             backup_ts: backup_meta.backup_ts,
             safe_ts: backup_meta.safe_ts,
             keyspaces: keyspace_sizes.into_values().collect(),
+            skipped_keyspace_count,
         })
     }
 
@@ -3357,7 +3362,7 @@ pub mod v1x {
         }
 
         #[tokio::test]
-        async fn test_backup_details_include_only_enabled_keyspaces() {
+        async fn test_backup_details_filter_keyspaces_and_count_parse_errors() {
             let mut backup_meta = ClusterBackupMeta::default();
             backup_meta.set_cluster_id(42);
             for (id, state) in [
@@ -3375,8 +3380,22 @@ pub mod v1x {
                     keyspace.write_to_bytes().unwrap(),
                 );
             }
+            backup_meta
+                .mut_keyspace_meta()
+                .insert(b"/pd/42/keyspaces/meta/00000006".to_vec(), vec![0xff]);
+            let mut negative_timestamp = kvproto::keyspacepb::KeyspaceMeta::default();
+            negative_timestamp.set_id(7);
+            negative_timestamp.set_name("ks7".to_owned());
+            negative_timestamp.set_created_at(-1);
+            backup_meta.mut_keyspace_meta().insert(
+                b"/pd/42/keyspaces/meta/00000007".to_vec(),
+                negative_timestamp.write_to_bytes().unwrap(),
+            );
 
-            for sizes in [[(1, 10), (2, 20), (5, 50)], [(1, 11), (3, 30), (4, 40)]] {
+            for sizes in [
+                [(1, 10), (2, 20), (5, 50), (6, 60)],
+                [(1, 11), (3, 30), (4, 40), (7, 70)],
+            ] {
                 let mut store = rfenginepb::StoreBackupMeta::default();
                 for (id, size) in sizes {
                     let mut backup_size = rfenginepb::BackupSize::default();
@@ -3393,6 +3412,7 @@ pub mod v1x {
             assert_eq!(keyspace.keyspace_name, "ks1");
             assert_eq!(keyspace.keyspace_state, "ENABLED");
             assert_eq!(keyspace.size, 21);
+            assert_eq!(details.skipped_keyspace_count, 2);
         }
 
         #[test]

@@ -718,7 +718,9 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace`: list all tasks.
 
 `GET /api/v1/x/backups?load_details=true` derives keyspace details from
-backed-up PD metadata and reports sizes only for `ENABLED` keyspaces.
+backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
+records that cannot be parsed are omitted, and each backup's details reports
+their number as `skipped_keyspace_count`.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

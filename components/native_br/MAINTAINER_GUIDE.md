@@ -264,6 +264,8 @@ accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
 `create_from_env` constructor relies on its caller to provide an offline client
 and a validated keyspace. New manifests retain the raw backed-up PD keyspace
 metadata while continuing to populate the legacy ID and name fields.
+Bulk metadata lookup for descriptive listing skips records that cannot be
+parsed and returns their count; exact-target lookup remains fail-closed.
 
 Offline file IDs come from a local TSO. New KVEngine files are written to the
 `new_tables` overlay, leaving source backup objects unchanged. For normal
