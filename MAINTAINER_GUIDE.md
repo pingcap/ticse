@@ -497,6 +497,57 @@ Keyspace fairness and admission:
   sustainable refill quantum is based on `refill-interval`. Retry paths must
   use the exhausted bucket's absolute next-refill deadline so waiters on the
   same bucket naturally share a timer boundary.
+- `ObserveReadPoolTaskFuture` installs a poll-scoped cooperative-reschedule
+  context whenever keyspace fairness is enabled. This rollout policy is kept at
+  the read-pool boundary; read-path helpers inspect only whether the context
+  exists. The context starts at the beginning of each `Future::poll`, is
+  discarded whenever that poll returns, and is rebuilt after `Pending`.
+  Deadline-bypassed tasks therefore still receive wall-time rescheduling even
+  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
+  and standalone remote-coprocessor execution do not.
+- `tikv_util::task_reschedule` owns only the poll's fixed three-millisecond
+  wall-time slice. Its context contains only `poll_started_at`, and its helper
+  performs a work-conserving Yatp reschedule when that slice expires. It does
+  not own a shared work counter or a forced-check/reset policy; each loop owns
+  the cadence at which it calls the helper.
+- Fair-CPU accounting is independent of wall-time rescheduling.
+  `tikv_util::yatp_pool::yield_if_fair_cpu_exhausted` consumes actual thread CPU
+  from the active permit and returns a task with exhausted tokens to the fair
+  scheduler. Explicit fair-CPU checkpoints are rate-limited to once per
+  millisecond before reading the thread CPU clock or touching the shared token
+  bucket. `tikv_util::cooperative_checkpoint` checks fair-CPU first. If that
+  check yields, it ends the safe point so the cached timestamp is not reused
+  after the await; otherwise the wall-time check reuses the same lazily sampled
+  monotonic instant. Each safe point therefore performs at most one scheduling
+  action. `FairCpuGuard` bypasses the rate limit and charges any CPU used after
+  the last completed checkpoint when a dispatch ends, including when wall-time
+  rescheduling makes the current poll return `Pending`.
+- The wall-time and fair-CPU helpers are independently inert when their own
+  contexts are absent. `RangesScanner` explicitly falls back to its original
+  three-millisecond / 32-key checker when neither new context is active,
+  preserving Tokio, remote-coprocessor, Analyze/Checksum, and other legacy
+  coprocessor behavior.
+- Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
+  not fold scheduling policy into that capability. Point reads and scanner
+  construction use async implementations only for non-local snapshots.
+  Scanner iteration also uses its async implementation when cooperative safe
+  points are active, because bottom-level physical-entry checkpoints are not
+  present in its synchronous counterpart.
+- Each potentially long loop owns a local counter appropriate to its work:
+  BatchGet checks between configured key batches, KV Scan and coprocessor range
+  loops check between repeated calls, and executor checkpoints cover CPU work
+  performed after scanning. These counters do not share or reset one another.
+  `CloudStoreScanner` also checkpoints while its initialization scans lock
+  entries and while `next_inner` skips bottom-level MVCC entries, so neither
+  loop can hide arbitrarily long physical scans inside one upper `next` call.
+  Physical lock/write entry deltas are accounted exactly once. A single engine
+  iterator operation or lock-value parse remains non-interruptible and is
+  charged at the next safe boundary.
+- Storage exposes online cadences for the range loop (32 operations), BatchGet
+  loop (32 keys), and bottom CloudStore cooperative checks (512 iterator
+  entries). A request snapshots all three values at its start. All three
+  cadences invoke both independent helpers. Zero disables only the checkpoint
+  owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 
