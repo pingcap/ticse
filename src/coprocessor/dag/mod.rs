@@ -42,6 +42,7 @@ where
     paging_size: Option<u64>,
     paging_size_bytes: Option<u64>,
     max_resp_size: u64,
+    reschedule_check_keys: usize,
 }
 
 impl<R, S> DagHandlerBuilder<R, S>
@@ -60,6 +61,7 @@ where
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
+        reschedule_check_keys: usize,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -73,6 +75,7 @@ where
             paging_size,
             paging_size_bytes,
             max_resp_size,
+            reschedule_check_keys,
         }
     }
 
@@ -96,6 +99,7 @@ where
             self.paging_size,
             self.paging_size_bytes,
             self.max_resp_size,
+            self.reschedule_check_keys,
         )?
         .into_boxed())
     }
@@ -164,6 +168,7 @@ impl BatchDagHandler {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
+        reschedule_check_keys: usize,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
@@ -180,6 +185,7 @@ impl BatchDagHandler {
                 paging_size_bytes,
                 max_resp_size,
                 snap,
+                reschedule_check_keys,
             )?,
             data_version,
         })
