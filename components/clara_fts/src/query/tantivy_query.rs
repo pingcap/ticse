@@ -122,11 +122,32 @@ pub(crate) fn lower_match_expr_query(
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
+    lower_match_expr_query_with_resolver(info, expr, &resolver)
+}
+
+pub(crate) fn lower_match_expr_query_for_indexed_and_brute_force(
+    info: &tipb::FtsQueryInfo,
+    expr: &FtsMatchExpr,
+    tracked_index_fields: &[FullTextIndexFieldDef],
+    index_layout: &crate::IndexLayout,
+) -> Result<(LoweredMatchExprQuery, tantivy::schema::Field)> {
+    validate_scored_match_expr(info, expr)?;
+    let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
+    let brute_force_match_field = resolve_brute_force_match_field(info, expr, &resolver)?;
+    let lowered = lower_match_expr_query_with_resolver(info, expr, &resolver)?;
+    Ok((lowered, brute_force_match_field))
+}
+
+fn lower_match_expr_query_with_resolver(
+    info: &tipb::FtsQueryInfo,
+    expr: &FtsMatchExpr,
+    resolver: &MatchFieldResolver,
+) -> Result<LoweredMatchExprQuery> {
     let mut bm25_terms = Vec::new();
     let query = lower_expr(
         expr,
         info.get_query_type(),
-        &resolver,
+        resolver,
         false,
         &mut bm25_terms,
     )?
@@ -134,6 +155,151 @@ pub(crate) fn lower_match_expr_query(
     bm25_terms.sort_unstable();
     bm25_terms.dedup();
     Ok(LoweredMatchExprQuery { query, bm25_terms })
+}
+
+fn resolve_brute_force_match_field(
+    info: &tipb::FtsQueryInfo,
+    expr: &FtsMatchExpr,
+    resolver: &MatchFieldResolver,
+) -> Result<tantivy::schema::Field> {
+    let mut brute_force_match = None;
+    validate_brute_force_compatible_node(expr, false, resolver, &mut brute_force_match)?;
+    let brute_force_match = brute_force_match.ok_or_else(|| {
+        anyhow!(
+            "FTS match_expr must contain exactly one non-filter brute-force match predicate, got 0"
+        )
+    })?;
+    validate_brute_force_match_predicate(info, brute_force_match, resolver)
+}
+
+fn validate_brute_force_compatible_node<'a>(
+    expr: &'a FtsMatchExpr,
+    inherited_filter: bool,
+    resolver: &MatchFieldResolver,
+    brute_force_match: &mut Option<&'a FtsMatchPredicate>,
+) -> Result<()> {
+    let effective_filter = inherited_filter || expr.score_mode == FtsScoreMode::Filter;
+    match &expr.kind {
+        FtsMatchExprKind::Match(predicate) => {
+            if effective_filter {
+                validate_indexed_filter_predicate(predicate, resolver)
+            } else if brute_force_match.replace(predicate).is_some() {
+                bail!(
+                    "FTS match_expr must contain exactly one non-filter brute-force match predicate, got more than 1"
+                )
+            } else {
+                Ok(())
+            }
+        }
+        FtsMatchExprKind::And(children) => {
+            for child in children {
+                validate_brute_force_compatible_node(
+                    child,
+                    effective_filter,
+                    resolver,
+                    brute_force_match,
+                )?;
+            }
+            Ok(())
+        }
+        FtsMatchExprKind::Or(children) => {
+            let had_brute_force_match = brute_force_match.is_some();
+            for child in children {
+                validate_brute_force_compatible_node(
+                    child,
+                    effective_filter,
+                    resolver,
+                    brute_force_match,
+                )?;
+            }
+            if !effective_filter && !had_brute_force_match && brute_force_match.is_some() {
+                bail!(
+                    "FTS match_expr scoring OR/NOT is not supported when indexed and brute-force search are combined"
+                );
+            }
+            Ok(())
+        }
+        FtsMatchExprKind::Not(_) => {
+            bail!(
+                "FTS match_expr NOT is not supported when indexed and brute-force search are combined"
+            )
+        }
+    }
+}
+
+fn validate_brute_force_match_predicate(
+    info: &tipb::FtsQueryInfo,
+    brute_force_match: &FtsMatchPredicate,
+    resolver: &MatchFieldResolver,
+) -> Result<tantivy::schema::Field> {
+    if brute_force_match.match_type != FtsMatchType::Word {
+        bail!("FTS brute-force match predicate must use FtsMatchWord");
+    }
+    if brute_force_match.fields.len() != 1 {
+        bail!(
+            "FTS brute-force match predicate must target exactly one field, got {}",
+            brute_force_match.fields.len()
+        );
+    }
+    if info.get_columns().len() != 1 {
+        bail!(
+            "FTS brute-force query must contain exactly one column, got {}",
+            info.get_columns().len()
+        );
+    }
+
+    let field_ref = &brute_force_match.fields[0];
+    let brute_force_col_id = info.get_columns()[0].get_column_id();
+    if field_ref.col_id != brute_force_col_id {
+        bail!(
+            "FTS match_expr column {} does not match brute-force query column {}",
+            field_ref.col_id,
+            brute_force_col_id
+        );
+    }
+    if brute_force_match.query_text != info.get_query_text() {
+        bail!("FTS match_expr query text does not match brute-force query text");
+    }
+    if field_ref.index_field != info.get_query_tokenizer() {
+        bail!(
+            "FTS match_expr analyzer {} does not match brute-force query tokenizer {}",
+            field_ref.index_field,
+            info.get_query_tokenizer()
+        );
+    }
+
+    let resolved = resolver.resolve(field_ref)?;
+    if info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
+        && !resolved.field_layout.enable_bm25()
+    {
+        bail!(
+            "scored FTS brute-force match field for column {} and analyzer {} does not have BM25 postings",
+            field_ref.col_id,
+            field_ref.index_field
+        );
+    }
+    Ok(resolved.field_layout.field())
+}
+
+fn validate_indexed_filter_predicate(
+    predicate: &FtsMatchPredicate,
+    resolver: &MatchFieldResolver,
+) -> Result<()> {
+    for field_ref in &predicate.fields {
+        let analyzer_type = analyzer_type(&resolver.resolve(field_ref)?.index_field)?;
+        match (predicate.match_type, analyzer_type) {
+            (FtsMatchType::Word, FullTextAnalyzerType::FtsAnalyzerExactValueV1)
+            | (FtsMatchType::Prefix, FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1) => {}
+            _ => {
+                bail!(
+                    "unsupported indexed FTS filter match {:?} on analyzer {}",
+                    predicate.match_type,
+                    field_ref.index_field
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn contains_positive_match(expr: &FtsMatchExpr) -> bool {

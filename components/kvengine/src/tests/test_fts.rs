@@ -9,7 +9,10 @@ use bytes::Bytes;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
 use collections::HashMap;
 use futures::executor::block_on;
-use kvenginepb::fts::FullTextIndexDef;
+use kvenginepb::fts::{
+    FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+    FullTextIndexFieldOption,
+};
 use rstest::rstest;
 use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
 use tikv_util::{config::ReadableSize, time::Instant};
@@ -31,12 +34,13 @@ use crate::{
         file::{File, InMemFile},
         fts::{
             EDedicatedFile, FtsCache, FtsDeltaCache, FtsDeltaKind, FtsLevels, IntPk,
-            OrderedPkIterator, PackedFile, PkReader, PkType, lp_key,
+            OrderedPkIterator, PackedFile, PkReader, PkType, lp_key, new_tracked_index_meta,
             test_util::{
                 SchemaBuilder, TestColumnarFileBuilder, TestDedicatedFileBuilder,
-                TestPackedFileBuilder, new_block, new_columnar, new_ded, new_packed,
+                TestPackedFileBuilder, doc, new_block, new_columnar, new_ded, new_packed,
                 new_write_batch,
             },
+            tracked_index_layout_from_tracked_meta,
         },
         schema_file::{Schema, SchemaFile, build_schema_file},
     },
@@ -3439,6 +3443,334 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
                 .is_none()
         );
     }
+}
+
+#[test]
+fn test_fts_reader_applies_exact_filter_to_persisted_and_delta_indexes() {
+    ::test_util::init_log_for_test();
+
+    fn index_field(
+        col_id: i64,
+        analyzer_type: FullTextAnalyzerType,
+        enable_bm25: bool,
+    ) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(analyzer_type);
+        option.set_enable_bm25(enable_bm25);
+        field.set_index_field_option(option);
+        field
+    }
+
+    fn match_expr(
+        sig: tipb::ScalarFuncSig,
+        score_mode: &str,
+        query_text: &str,
+        col_id: i64,
+        index_field: &str,
+    ) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        expr.set_val(
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "score_mode": score_mode,
+                "query_text": query_text,
+                "fields": [{
+                    "col_id": col_id,
+                    "index_field": index_field,
+                }],
+            }))
+            .unwrap(),
+        );
+        expr
+    }
+
+    fn and_expr(left: tipb::Expr, right: tipb::Expr) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::LogicalAnd);
+        expr.set_val(br#"{"version":1}"#.to_vec());
+        expr.set_children(vec![left, right].into());
+        expr
+    }
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 161;
+    let index_id = 3;
+    let payload_col_id = 1;
+    let text_col_id = 2;
+    let tenant_col_id = 3;
+    let index_fields = vec![
+        index_field(
+            text_col_id,
+            FullTextAnalyzerType::FtsAnalyzerStandardV1,
+            true,
+        ),
+        index_field(
+            tenant_col_id,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+        ),
+    ];
+    let mut index_def = FullTextIndexDef::new();
+    index_def.set_index_id(index_id);
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(payload_col_id, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .column(tenant_col_id, FieldTypeTp::String)
+        .fts_index(index_def.clone())
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+
+    let row_l0_id = id();
+    let row_l0 = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(1, 10, |datum| {
+                datum(101);
+                datum("alpha alpha persisted a");
+                datum("tenant-a");
+            });
+            row.v2(2, 10, |datum| {
+                datum(102);
+                datum("alpha persisted b");
+                datum("tenant-b");
+            });
+        })
+        .finish_as_sst_l0(row_l0_id);
+    let unconverted_l0_id = id();
+    let unconverted_l0 = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(3, 10, |datum| {
+                datum(103);
+                datum("alpha delta a");
+                datum("tenant-a");
+            });
+            row.v2(4, 10, |datum| {
+                datum(104);
+                datum("alpha delta b");
+                datum("tenant-b");
+            });
+        })
+        .finish_as_sst_l0(unconverted_l0_id);
+    let mem = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(5, 10, |datum| {
+                datum(105);
+                datum("alpha alpha alpha alpha writable b");
+                datum("tenant-b");
+            });
+        })
+        .finish_as_cf();
+
+    let tracked_meta = new_tracked_index_meta(
+        table_id,
+        index_id,
+        index_fields.clone(),
+        FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+    );
+    let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta).unwrap();
+    let fts_l0_id = id();
+    let fts_l0 = put_packed(
+        &engine,
+        fts_l0_id,
+        new_packed(fts_l0_id, 100).lp_int_with_index_fields(
+            table_id,
+            index_id,
+            vec![doc(1, 10, false, ""), doc(2, 10, false, "")],
+            index_fields,
+            tracked_layout.index_layout.clone(),
+            vec![
+                vec![
+                    Some("alpha alpha persisted a".to_string()),
+                    Some("tenant-a".to_string()),
+                ],
+                vec![
+                    Some("alpha persisted b".to_string()),
+                    Some("tenant-b".to_string()),
+                ],
+            ],
+        ),
+    );
+
+    let mut columnar_levels = ColumnarLevels::new();
+    columnar_levels.unconverted_l0s.push(unconverted_l0.clone());
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index_meta(table_id, index_id, tracked_meta);
+    fts_levels.mut_l0(|files| files.push(fts_l0));
+
+    let mut data_builder = ShardDataBuilder::new(shard.get_data());
+    data_builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    data_builder.set_l0_tbls(vec![row_l0, unconverted_l0]);
+    data_builder.set_mem_tbls(vec![mem]);
+    data_builder.set_columnar_levels(columnar_levels);
+    data_builder.set_columnar_table_ids(vec![table_id]);
+    data_builder.set_fts_levels(fts_levels);
+    shard.set_data(data_builder.build());
+
+    let scoring_match = match_expr(
+        tipb::ScalarFuncSig::FtsMatchWord,
+        "inherit",
+        "alpha",
+        text_col_id,
+        "STANDARD_V1",
+    );
+    let exact_filter = match_expr(
+        tipb::ScalarFuncSig::FtsMatchWord,
+        "filter",
+        "tenant-a",
+        tenant_col_id,
+        "EXACT_VALUE_V1",
+    );
+    let mut query_info = PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 0,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    }
+    .as_query_info();
+    query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    query_info
+        .mut_match_expr()
+        .push(and_expr(scoring_match, exact_filter));
+    let query = clara_fts::Query::new(query_info).unwrap();
+    let output_schema = table_schema.clone();
+    let delta_cache = FtsDeltaCache::new(ReadableSize::mb(64).0);
+    let snap = SnapAccess::new_with_fts_delta_cache(&shard, delta_cache.clone());
+    let runtime = engine.fs.get_runtime().handle().clone();
+    let mut reader = snap
+        .new_fts_reader(
+            &runtime,
+            table_id,
+            query,
+            output_schema.clone(),
+            20,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut actual = block_on(async {
+        reader.set_unbounded_handle_range().await.unwrap();
+        reader.read_all().await
+    });
+    actual.sort();
+
+    // Persisted and immutable-delta Tantivy sources are pruned to tenant-a.
+    // The writable row remains a safe superset for TiDB's residual Selection.
+    let expected = new_block::<IntPk>(&output_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha alpha persisted a");
+            datum("tenant-a");
+        });
+        row(3, 10, false, |datum| {
+            datum(103);
+            datum("alpha delta a");
+            datum("tenant-a");
+        });
+        row(5, 10, false, |datum| {
+            datum(105);
+            datum("alpha alpha alpha alpha writable b");
+            datum("tenant-b");
+        });
+    });
+    assert!(actual.eq(&expected));
+
+    // A high-scoring writable false positive must not evict valid indexed
+    // rows before TiDB applies its residual tenant filter. Tantivy still keeps
+    // its best filtered hit, while the mixed reader must retain every writable
+    // primary-match candidate.
+    let mut scored_query_info = PlainFtsQueryInfo {
+        query: "alpha".to_string(),
+        top_k: 1,
+        column_id: text_col_id,
+        index_id,
+        ..Default::default()
+    }
+    .as_query_info();
+    scored_query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+    scored_query_info.mut_match_expr().push(and_expr(
+        match_expr(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "alpha",
+            text_col_id,
+            "STANDARD_V1",
+        ),
+        match_expr(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "filter",
+            "tenant-a",
+            tenant_col_id,
+            "EXACT_VALUE_V1",
+        ),
+    ));
+    let scored_query = clara_fts::Query::new(scored_query_info).unwrap();
+    let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(payload_col_id, FieldTypeTp::LongLong)
+        .column(text_col_id, FieldTypeTp::String)
+        .column(tenant_col_id, FieldTypeTp::String)
+        .fts_score_column(false)
+        .fts_index(index_def)
+        .schema();
+    let mut scored_reader = snap
+        .new_fts_reader(
+            &runtime,
+            table_id,
+            scored_query,
+            scored_schema.clone(),
+            20,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut scored_actual = block_on(async {
+        scored_reader.set_unbounded_handle_range().await.unwrap();
+        scored_reader.read_all().await
+    });
+    scored_actual.sort();
+    let scored_expected = new_block::<IntPk>(&scored_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+            datum("alpha alpha persisted a");
+            datum("tenant-a");
+            datum(0.0);
+        });
+        row(5, 10, false, |datum| {
+            datum(105);
+            datum("alpha alpha alpha alpha writable b");
+            datum("tenant-b");
+            datum(0.0);
+        });
+    });
+    assert!(scored_actual.cols_eq(
+        &scored_expected,
+        true,
+        &[payload_col_id, text_col_id, tenant_col_id],
+    ));
+    let score_column = scored_actual.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+    let indexed_score = f64::from_le_bytes(score_column.get_value(0).unwrap().try_into().unwrap());
+    let writable_score = f64::from_le_bytes(score_column.get_value(1).unwrap().try_into().unwrap());
+    assert!(
+        writable_score > indexed_score,
+        "the regression fixture requires the writable false positive to outrank an indexed hit"
+    );
+
+    assert!(
+        delta_cache
+            .get(FtsDeltaKind::RowL0, unconverted_l0_id, table_id, index_id)
+            .is_some()
+    );
 }
 
 #[test]

@@ -120,7 +120,15 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             .unwrap_or_else(|_| empty_stringify_fn());
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
-        let top_k = super::effective_top_k(query).map(|k| k as u32);
+        // Tantivy sources execute filter-mode subtrees exactly and may safely
+        // retain their own TopK. Unindexed rows only evaluate the primary
+        // match, so a mixed-source TopK here could let a high-scoring false
+        // positive evict a valid indexed row before TiDB's residual filter.
+        let top_k = if query.has_filter_match_expr() {
+            None
+        } else {
+            super::effective_top_k(query).map(|k| k as u32)
+        };
         Ok(Self {
             inner,
             top_k,
