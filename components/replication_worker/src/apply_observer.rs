@@ -582,6 +582,24 @@ mod tests {
             observer.join_handles.values().map(Vec::len).sum::<usize>(),
             1
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !observer
+                .join_handles
+                .values()
+                .flatten()
+                .all(|handle| handle.is_finished())
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            observer
+                .join_handles
+                .values()
+                .flatten()
+                .all(|handle| handle.is_finished()),
+            "the old-value task should finish before the memtable is retired"
+        );
         drop(retired);
 
         let mut switch = WriteBatch::default();
