@@ -2,11 +2,11 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use bytes::Bytes;
@@ -16,8 +16,8 @@ use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
     v1x::{
-        Backup, BackupStatusResponse, PackedBackupView, S3Override, SlowBackupResponse,
-        SlowBackupType, TaskState,
+        Backup, BackupStatusResponse, DurabilityMode, PackedBackupView, S3Override,
+        SlowBackupResponse, TaskState,
     },
 };
 use collections::HashMap;
@@ -809,7 +809,7 @@ fn test_slow_backup() {
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
-    const BACKUP_STORE_FP: &str = "native_br::backup_store";
+    const SLOW_BACKUP_FP: &str = "native_br::slow_backup_cluster";
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -832,7 +832,9 @@ fn test_slow_backup() {
         pd_client
             .get_gc_service_safe_points()
             .iter()
-            .all(|safe_point| safe_point.service != "native_br")
+            .all(|safe_point| !safe_point
+                .service
+                .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX))
     );
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let mut client = cluster.new_client();
@@ -874,8 +876,35 @@ fn test_slow_backup() {
     };
     assert_regular_backup_rejected();
 
-    fail::cfg(BACKUP_STORE_FP, "pause").unwrap();
-    defer!(fail::remove(BACKUP_STORE_FP));
+    // Keep the initial TSO allocations in one second. The second request must
+    // wait for BackupWorker to allocate a different file name.
+    let fixed_tso_physical = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .saturating_add(Duration::from_secs(5))
+        .as_millis() as u64;
+    pd_client.set_tso(TimeStamp::compose(fixed_tso_physical, 0));
+
+    let slow_backup_calls = Arc::new(AtomicUsize::new(0));
+    let slow_backup_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let callback_calls = slow_backup_calls.clone();
+    let callback_gate = slow_backup_gate.clone();
+    fail::cfg_callback(SLOW_BACKUP_FP, move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+        let (released, condvar) = &*callback_gate;
+        let mut released = released.lock().unwrap();
+        while !*released {
+            released = condvar.wait(released).unwrap();
+        }
+    })
+    .unwrap();
+    let cleanup_gate = slow_backup_gate.clone();
+    defer!({
+        let (released, condvar) = &*cleanup_gate;
+        *released.lock().unwrap() = true;
+        condvar.notify_all();
+        fail::remove(SLOW_BACKUP_FP);
+    });
 
     let task = block_on(br_cli.slow_backup(1)).unwrap();
     info!("slow backup task created: {:?}", task);
@@ -888,6 +917,10 @@ fn test_slow_backup() {
             )
         },
         || "first slow backup did not reach backup step".to_string(),
+    );
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || slow_backup_calls.load(Ordering::SeqCst) > 0,
+        || "first slow backup did not start execution".to_string(),
     );
 
     let task = block_on(br_cli.slow_backup(2)).unwrap();
@@ -903,7 +936,31 @@ fn test_slow_backup() {
         || "second slow backup did not run concurrently".to_string(),
     );
 
-    fail::remove(BACKUP_STORE_FP);
+    // Both backup threads must reach the execution boundary before either is
+    // released.
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || slow_backup_calls.load(Ordering::SeqCst) >= 2,
+        || "slow backups did not execute concurrently".to_string(),
+    );
+    let slow_backup_safe_points = pd_client
+        .get_gc_service_safe_points()
+        .into_iter()
+        .filter(|safe_point| {
+            safe_point
+                .service
+                .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(slow_backup_safe_points.len(), 2);
+    assert_ne!(
+        slow_backup_safe_points[0].service,
+        slow_backup_safe_points[1].service
+    );
+
+    let (released, condvar) = &*slow_backup_gate;
+    *released.lock().unwrap() = true;
+    condvar.notify_all();
+    fail::remove(SLOW_BACKUP_FP);
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
             let task = block_on(br_cli.get_task_status(1)).unwrap();
@@ -934,7 +991,7 @@ fn test_slow_backup() {
         panic!("slow backup not done: {:?}", task);
     };
     let resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
-    assert_eq!(resp.backup_type, SlowBackupType::Heavy);
+    assert_eq!(resp.durability_mode, DurabilityMode::OnDemand);
     assert!(resp.path.contains("/backup/"), "{:?}", resp);
     assert!(resp.path.ends_with(".meta"), "{:?}", resp);
 
@@ -943,14 +1000,21 @@ fn test_slow_backup() {
         panic!("second slow backup not done: {:?}", second_task);
     };
     let second_resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
-    assert_eq!(second_resp.backup_type, SlowBackupType::Heavy);
-
-    let backup_safe_point = pd_client
-        .get_gc_service_safe_points()
-        .into_iter()
-        .find(|safe_point| safe_point.service == "native_br")
-        .expect("slow backup should install the native-BR service safepoint");
-    assert!(backup_safe_point.safe_point > 0);
+    assert_eq!(second_resp.durability_mode, DurabilityMode::OnDemand);
+    assert_ne!(resp.path, second_resp.path);
+    TryWaiter::timeout(10).interval(1).must_wait(
+        || {
+            pd_client
+                .get_gc_service_safe_points()
+                .iter()
+                .all(|safe_point| {
+                    !safe_point
+                        .service
+                        .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX)
+                })
+        },
+        || "slow backup safepoints were not removed".to_string(),
+    );
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();

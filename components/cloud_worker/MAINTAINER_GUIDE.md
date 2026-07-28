@@ -716,13 +716,12 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
-- `PUT /api/v1/x/task/slow_backup/<id>`: run a task that temporarily enables
-  lightweight backup when needed, takes a lightweight backup, then restores
-  the original per-store enable states. Tasks may run concurrently; each store's
-  rfengine worker coordinates shared slow-backup state and WAL flushing through
-  `/rfengine/backup` with `accept-slowness = true`.
-  The task pins the native-BR GC safepoint before capture and advances it after
-  the backup metadata is written successfully.
+- `PUT /api/v1/x/task/slow_backup/<id>`: enqueue a slow backup through
+  native_br's `BackupWorker`. The current implementation reports
+  `durability_mode = OnDemand`, indicating that stores establish remote
+  durability for the captured WAL boundaries on demand. See the native_br
+  guide for the cluster-level request lifecycle and the rfengine guide for the
+  store-side durability barrier.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

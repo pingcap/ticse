@@ -1981,17 +1981,26 @@ pub mod v1x {
         pub backup_name: String,
     }
 
+    /// Describes how remote durability is maintained for a backup.
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-    pub enum SlowBackupType {
-        Lightweight,
-        Heavy,
+    pub enum DurabilityMode {
+        /// Remote durability is maintained continuously before the request.
+        AlwaysOn,
+        /// The request waits for its captured boundary to become remotely
+        /// durable.
+        ///
+        /// Stores may temporarily enable their durability workers to satisfy
+        /// the request.
+        OnDemand,
     }
 
+    /// Result returned after a slow backup task completes.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct SlowBackupResponse {
+        /// Object-storage path of the cluster backup metadata.
         pub path: String,
-        #[serde(rename = "type")]
-        pub backup_type: SlowBackupType,
+        /// How remote durability was established for this backup.
+        pub durability_mode: DurabilityMode,
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2752,20 +2761,10 @@ pub mod v1x {
             task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
         });
         let backup_config = cfg.to_backup_config();
-        let pd_client = cx.pd_client.clone();
-        let (backup_path, _) = tokio::task::spawn_blocking(move || {
-            native_br::backup::slow_backup_cluster(
-                backup_config,
-                String::new(),
-                pd_client.as_ref(),
-                None,
-            )
-        })
-        .await
-        .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
+        let backup_path = cx.backup_worker.slow_backup(backup_config).await?;
         Ok(SlowBackupResponse {
             path: backup_path,
-            backup_type: SlowBackupType::Heavy,
+            durability_mode: DurabilityMode::OnDemand,
         })
     }
 

@@ -339,6 +339,7 @@ pub(crate) struct ObjectStorageWorker {
     runtime_enabled: bool,
     maintenance_snapshots_enabled: bool,
     pending_wal_durability: Vec<PendingWalDurability>,
+    exited_normally: bool,
 }
 
 impl ObjectStorageWorker {
@@ -391,6 +392,7 @@ impl ObjectStorageWorker {
             runtime_enabled: initially_enabled,
             maintenance_snapshots_enabled: initially_enabled,
             pending_wal_durability: Vec::new(),
+            exited_normally: false,
         }
     }
 
@@ -516,6 +518,7 @@ impl ObjectStorageWorker {
             if let ObjectStorageTask::Close = task {
                 info!("ObjectStorageWorker close");
                 self.complete_pending_wal_durability(false);
+                self.exited_normally = true;
                 return;
             }
             match task {
@@ -524,9 +527,8 @@ impl ObjectStorageWorker {
                         self.enable(epoch_id, false);
                     }
                 }
-                ObjectStorageTask::Disable { callback } => {
+                ObjectStorageTask::Disable => {
                     self.disable();
-                    callback();
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.runtime_enabled {
@@ -568,6 +570,10 @@ impl ObjectStorageWorker {
                     file_off,
                     callback,
                 } => {
+                    fail_point!(
+                        "rfengine::dfs_worker_exit_before_ensure_wal_durable",
+                        |_| ()
+                    );
                     self.handle_ensure_wal_durable(epoch_id, file_off, callback);
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
@@ -1278,6 +1284,14 @@ impl ObjectStorageWorker {
     }
 }
 
+impl Drop for ObjectStorageWorker {
+    fn drop(&mut self) {
+        if !self.exited_normally && self.healthy.is_healthy() {
+            self.healthy.set_unhealthy();
+        }
+    }
+}
+
 // More data will be appended to epoch_wal after call this, so return BytesMut.
 pub fn assemble_wal_chunks(chunks: Vec<Bytes>) -> Result<BytesMut> {
     let mut epoch_wal = BytesMut::new();
@@ -1413,15 +1427,12 @@ impl ChunkHeader {
 }
 
 pub(crate) type DfsResultCallback = Box<dyn FnOnce(bool) + Send>;
-pub(crate) type DfsCallback = Box<dyn FnOnce() + Send>;
 
 pub(crate) enum ObjectStorageTask {
     Enable {
         epoch_id: u32,
     },
-    Disable {
-        callback: DfsCallback,
-    },
+    Disable,
     Sync {
         epoch_id: u32,
         file_off: u64,
@@ -1446,7 +1457,7 @@ impl Debug for ObjectStorageTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ObjectStorageTask::Enable { .. } => f.write_str("ObjectStorageTask::Enable"),
-            ObjectStorageTask::Disable { .. } => f.write_str("ObjectStorageTask::Disable"),
+            ObjectStorageTask::Disable => f.write_str("ObjectStorageTask::Disable"),
             ObjectStorageTask::Sync { epoch_id, file_off } => f
                 .debug_struct("ObjectStorageTask::Sync")
                 .field("epoch_id", epoch_id)

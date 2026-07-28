@@ -624,7 +624,9 @@ impl RfEngineCore {
     ///
     /// When `BackupConfig::accept_slowness` is true, lightweight backup may be
     /// temporarily enabled. The captured WAL boundary is made remotely durable
-    /// and the original state is restored before the callback completes.
+    /// before the callback succeeds. Restoring a temporarily disabled DFS
+    /// worker is enqueued before the callback, but the callback does not
+    /// wait for that cleanup to finish.
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from

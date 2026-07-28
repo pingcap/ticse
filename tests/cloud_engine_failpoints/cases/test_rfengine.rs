@@ -5,6 +5,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -12,7 +13,7 @@ use std::{
 
 use api_version::ApiV2;
 use kvproto::kvrpcpb::Op;
-use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
+use rfengine::{BackupConfig, BackupTask, RFENGINE_DFS_WORKER_HEALTHY_GAUGE};
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec,
     client::{MutateOptions, PrewriteExt, TxnMutations},
@@ -24,7 +25,7 @@ use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
 
-use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
+use crate::cases::{FailpointGuard, i_to_key, i_to_keyspace_key, random_value_1kb};
 
 fn new_lock_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
@@ -106,6 +107,120 @@ fn test_rfengine_recover_from_unhealthy() {
     workload_handle.join().unwrap();
 
     client.verify_data_with_ref_store();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_slow_backup_completes_after_dfs_worker_exit() {
+    const DFS_WORKER_EXIT_FP: &str = "rfengine::dfs_worker_exit_before_ensure_wal_durable";
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("slow_backup_worker_exit");
+    let nodes = alloc_node_id_vec(1);
+    let node_id = nodes[0];
+    let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.wal_sync_dir = "${data-dir}/raft-wal".to_string();
+        conf.rfengine.lightweight_backup = false;
+        conf.rfengine.rlog_cache_size_threshold = ReadableSize(0);
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let raft = cluster.get_rfengine(node_id);
+
+    let _failpoint_guard = FailpointGuard::new().cfg(DFS_WORKER_EXIT_FP, "return");
+    let request_backup = || {
+        let (tx, rx) = mpsc::channel();
+        raft.backup(BackupTask::new(
+            Box::new(move |result| tx.send(result).unwrap()),
+            BackupConfig {
+                lightweight: true,
+                accept_slowness: true,
+                ..Default::default()
+            },
+        ));
+        rx
+    };
+
+    // Dropping the in-flight DFS callback must fail the active session.
+    let first_result = request_backup()
+        .recv_timeout(Duration::from_secs(10))
+        .expect("slow backup remained blocked after DFS worker exit");
+    assert!(
+        first_result
+            .unwrap_err()
+            .to_string()
+            .contains("failed to persist the required WAL boundary")
+    );
+    assert!(!raft.is_lightweight_backup_enabled());
+
+    // The failed session must not permanently block later requests.
+    let second_result = request_backup()
+        .recv_timeout(Duration::from_secs(10))
+        .expect("later slow backup remained blocked after DFS worker exit");
+    assert!(
+        second_result
+            .unwrap_err()
+            .to_string()
+            .contains("dfs worker is closed")
+    );
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_dfs_worker_exit_marks_enabled_worker_unhealthy() {
+    const DFS_WORKER_EXIT_FP: &str = "rfengine::dfs_worker_exit_before_ensure_wal_durable";
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("enabled_backup_worker_exit");
+    let nodes = alloc_node_id_vec(1);
+    let node_id = nodes[0];
+    let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.wal_sync_dir = "${data-dir}/raft-wal".to_string();
+        conf.rfengine.lightweight_backup = true;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let raft = cluster.get_rfengine(node_id);
+    must_wait(
+        || raft.is_dfs_worker_healthy(),
+        30,
+        || "wait for initially enabled DFS worker to become healthy".to_string(),
+    );
+
+    let _failpoint_guard = FailpointGuard::new().cfg(DFS_WORKER_EXIT_FP, "return");
+    let request_backup = |accept_slowness| {
+        let (tx, rx) = mpsc::channel();
+        raft.backup(BackupTask::new(
+            Box::new(move |result| tx.send(result).unwrap()),
+            BackupConfig {
+                lightweight: true,
+                accept_slowness,
+                ..Default::default()
+            },
+        ));
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("backup remained blocked after DFS worker exit")
+    };
+
+    let slow_backup_err = request_backup(true).unwrap_err();
+    assert!(
+        slow_backup_err
+            .to_string()
+            .contains("failed to persist the required WAL boundary")
+    );
+    must_wait(
+        || !raft.is_dfs_worker_healthy(),
+        10,
+        || "DFS worker remained healthy after exiting unexpectedly".to_string(),
+    );
+    assert!(raft.is_lightweight_backup_enabled());
+
+    assert!(matches!(
+        request_backup(false),
+        Err(rfengine::Error::DfsWorkerUnhealthy { .. })
+    ));
+
     cluster.stop();
     oss.shutdown();
 }

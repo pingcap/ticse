@@ -1,8 +1,11 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    cmp, fmt, mem,
-    sync::Arc,
+    cmp,
+    collections::{HashMap, HashSet},
+    fmt, mem,
+    sync::{Arc, Mutex},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,14 +14,16 @@ use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     config::ReadableDuration,
     error,
-    future::paired_future_callback,
+    future::{paired_future_callback, poll_future_notify},
     info,
     mpsc::paired_callback,
     retry::sleep_async,
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
     warn,
     worker::{LazyWorker, Runnable, RunnableWithTimer, Scheduler},
 };
+use uuid::Uuid;
 
 use crate::{
     backup,
@@ -32,6 +37,8 @@ use crate::{
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
+/// Prefix for task-specific GC safepoints held by in-flight slow backups.
+pub const SLOW_BACKUP_GC_SERVICE_PREFIX: &str = "native_br_slow_backup_";
 const MIN_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const MIN_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -43,16 +50,37 @@ pub struct InstantBackupResult {
 }
 
 type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<InstantBackupResult>>) + Send>;
+type SlowBackupCallback = Box<dyn FnOnce(Result<String>) + Send>;
 
 enum BackupTask {
-    InstantBackup { cb: InstantBackupCallback },
-    Stop { cb: Box<dyn FnOnce(()) + Send> },
+    InstantBackup {
+        cb: InstantBackupCallback,
+    },
+    SlowBackup {
+        config: BackupConfig,
+        cb: SlowBackupCallback,
+    },
+    RetrySlowBackup {
+        service_id: String,
+    },
+    SlowBackupFinished {
+        request: SlowBackupRequest,
+        backup_ts: u64,
+        backup_name: String,
+        result: Result<String>,
+    },
+    Stop {
+        cb: Box<dyn FnOnce(()) + Send>,
+    },
 }
 
 impl fmt::Display for BackupTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BackupTask::InstantBackup { .. } => write!(f, "instant backup"),
+            BackupTask::SlowBackup { .. } => write!(f, "slow backup"),
+            BackupTask::RetrySlowBackup { .. } => write!(f, "retry slow backup"),
+            BackupTask::SlowBackupFinished { .. } => write!(f, "slow backup finished"),
             BackupTask::Stop { .. } => write!(f, "stop"),
         }
     }
@@ -86,7 +114,13 @@ impl BackupWorker {
 
         let mut worker = LazyWorker::new("backup-worker");
         let scheduler = worker.scheduler();
-        let runner = BackupRunner::new(config, pd_client, periodic_backup_interval, batch_interval);
+        let runner = BackupRunner::new(
+            config,
+            pd_client,
+            periodic_backup_interval,
+            batch_interval,
+            scheduler.clone(),
+        );
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
@@ -107,6 +141,16 @@ impl BackupWorker {
             warn!("instant backup failed"; "error" => ?e);
             e.into()
         })
+    }
+
+    /// Runs a slow backup outside the backup runner after reserving its
+    /// second-based file name on the runner's serialized queue.
+    pub async fn slow_backup(&self, config: BackupConfig) -> Result<String> {
+        let (cb, fut) = paired_future_callback();
+        self.scheduler
+            .schedule(BackupTask::SlowBackup { config, cb })
+            .map_err(|_| Error::Stopped)?;
+        fut.await.map_err(|_| Error::Dropped)?
     }
 
     fn is_err_retryable(e: &Error) -> bool {
@@ -177,14 +221,18 @@ struct BackupRunner {
     pd_client: Arc<dyn PdClient>,
     periodic_backup_interval: Duration,
     batch_interval: Duration,
+    scheduler: Scheduler<BackupTask>,
 
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
+    last_allocated_backup_name: Option<String>,
+    reserved_backup_names: HashSet<String>,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
     pending_reqs: Vec<BackupRequest>,
     pending_batches: Vec<BackupBatch>,
+    pending_slow_reqs: HashMap<String, SlowBackupRequest>,
 
     stop: bool,
 }
@@ -195,6 +243,7 @@ impl BackupRunner {
         pd_client: Arc<dyn PdClient>,
         periodic_backup_interval: Duration,
         batch_interval: Duration,
+        scheduler: Scheduler<BackupTask>,
     ) -> Self {
         let pd_meta_provider = if config.backup_pd_meta_watch_cache_enabled {
             match PdMetaWatchCache::start(config.clone(), pd_client.clone()) {
@@ -216,12 +265,16 @@ impl BackupRunner {
             pd_client,
             periodic_backup_interval,
             batch_interval,
+            scheduler,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
+            last_allocated_backup_name: None,
+            reserved_backup_names: HashSet::new(),
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
             pending_batches: vec![],
+            pending_slow_reqs: HashMap::new(),
             stop: false,
         }
     }
@@ -252,8 +305,14 @@ impl BackupRunner {
         for req in self.pending_reqs.drain(..) {
             req.cb(Err(err.clone()));
         }
-        for req in self.pending_batches.drain(..).flat_map(|x| x.reqs) {
-            req.cb(Err(err.clone()));
+        for batch in mem::take(&mut self.pending_batches) {
+            self.release_backup_name(&batch.backup_name);
+            for req in batch.reqs {
+                req.cb(Err(err.clone()));
+            }
+        }
+        for (_, request) in mem::take(&mut self.pending_slow_reqs) {
+            request.finish(Err(Error::Stopped));
         }
     }
 
@@ -282,10 +341,16 @@ impl BackupRunner {
                 return;
             }
         };
+        let Some(backup_name) = self.try_reserve_backup_name(backup_ts) else {
+            warn!("backup worker: backup_ts conflict, retry"; "backup_ts" => backup_ts);
+            self.pending_reqs.extend(reqs);
+            return;
+        };
 
         let batch = BackupBatch {
             reqs,
             backup_ts,
+            backup_name,
             backup_time: Instant::now_coarse(),
         };
         self.last_backup_time = batch.backup_time;
@@ -304,10 +369,15 @@ impl BackupRunner {
             .collect::<Vec<_>>();
         let mut last_batch = batches.pop()?;
         // Merge batch.
-        for batch in batches {
-            // Get maximum for safe.
-            last_batch.backup_ts = cmp::max(batch.backup_ts, last_batch.backup_ts);
-            last_batch.reqs.extend(batch.reqs);
+        for mut batch in batches {
+            if batch.backup_ts > last_batch.backup_ts {
+                self.release_backup_name(&last_batch.backup_name);
+                batch.reqs.extend(last_batch.reqs);
+                last_batch = batch;
+            } else {
+                self.release_backup_name(&batch.backup_name);
+                last_batch.reqs.extend(batch.reqs);
+            }
         }
         Some(last_batch)
     }
@@ -316,19 +386,28 @@ impl BackupRunner {
         backup::get_backup_ts(self.pd_client.as_ref())
     }
 
+    fn try_reserve_backup_name(&mut self, backup_ts: u64) -> Option<String> {
+        let backup_name = IncrementalBackupFile::from_backup_ts(backup_ts)
+            .name()
+            .to_owned();
+        if self.last_allocated_backup_name.as_deref() == Some(&backup_name)
+            || !self.reserved_backup_names.insert(backup_name.clone())
+        {
+            return None;
+        }
+        self.last_allocated_backup_name = Some(backup_name.clone());
+        Some(backup_name)
+    }
+
+    fn release_backup_name(&mut self, backup_name: &str) {
+        let removed = self.reserved_backup_names.remove(backup_name);
+        debug_assert!(removed, "unreserved backup name {backup_name}");
+    }
+
     fn do_lightweight_backup(&mut self, batch: BackupBatch) {
         let backup_ts = batch.backup_ts;
-        if self.last_backup_ts > 0
-            && IncrementalBackupFile::from_backup_ts(self.last_backup_ts).name()
-                == IncrementalBackupFile::from_backup_ts(backup_ts).name()
-        {
-            warn!("backup worker: backup_ts conflict, retry";
-                "backup_ts" => backup_ts, "last_backup_ts" => self.last_backup_ts);
-            self.pending_reqs.extend(batch.reqs);
-            return;
-        }
-
-        info!("backup worker: start backup"; "backup_ts" => backup_ts);
+        info!("backup worker: start backup";
+            "backup_ts" => backup_ts, "backup_name" => &batch.backup_name);
         let res = backup::backup_cluster_with_ts_and_pd_meta_provider(
             self.config.clone(),
             BackupType::Lightweight,
@@ -347,10 +426,11 @@ impl BackupRunner {
         res: Result<(String, ClusterBackupMeta)>,
         batch: BackupBatch,
     ) {
+        self.release_backup_name(&batch.backup_name);
         match res {
             Ok((backup_path, backup_meta)) => {
                 info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
-                self.last_backup_ts = backup_ts;
+                self.last_backup_ts = cmp::max(self.last_backup_ts, backup_ts);
                 let safe_ts = backup_meta.safe_ts;
                 if self.periodic_backup_enabled() {
                     self.last_backup_meta = Some(backup_meta);
@@ -380,6 +460,129 @@ impl BackupRunner {
         }
     }
 
+    fn handle_slow_backup(&mut self, mut request: SlowBackupRequest) {
+        if request.safe_point.is_none() {
+            let safe_point =
+                SlowBackupSafePoint::new(self.pd_client.clone(), request.service_id.clone());
+            if let Err(err) =
+                backup::pin_service_safe_point_with_id(self.pd_client.as_ref(), &request.service_id)
+            {
+                drop(safe_point);
+                request.finish(Err(err));
+                return;
+            }
+            request.safe_point = Some(safe_point);
+        }
+
+        let backup_ts = match self.prepare_backup() {
+            Ok(backup_ts) => backup_ts,
+            Err(err) => {
+                request.finish(Err(err));
+                return;
+            }
+        };
+        let Some(backup_name) = self.try_reserve_backup_name(backup_ts) else {
+            info!("backup worker: slow backup name is already allocated, retry later";
+                "backup_ts" => backup_ts, "service_id" => &request.service_id);
+            let service_id = request.service_id.clone();
+            let previous = self.pending_slow_reqs.insert(service_id.clone(), request);
+            debug_assert!(previous.is_none(), "duplicate slow backup request");
+            self.schedule_slow_backup_retry(service_id);
+            return;
+        };
+
+        self.last_backup_time = Instant::now_coarse();
+        self.spawn_slow_backup(request, backup_ts, backup_name);
+    }
+
+    fn schedule_slow_backup_retry(&self, service_id: String) {
+        let scheduler = self.scheduler.clone();
+        poll_future_notify(async move {
+            sleep_async(MIN_BACKUP_INTERVAL).await;
+            let _ = scheduler.schedule_force(BackupTask::RetrySlowBackup { service_id });
+        });
+    }
+
+    fn spawn_slow_backup(
+        &mut self,
+        request: SlowBackupRequest,
+        backup_ts: u64,
+        backup_name: String,
+    ) {
+        let config = request.config.clone();
+        let request_slot = Arc::new(Mutex::new(Some(request)));
+        let thread_request_slot = request_slot.clone();
+        let pd_client = self.pd_client.clone();
+        let scheduler = self.scheduler.clone();
+        let completion_backup_name = backup_name.clone();
+
+        let spawn_result = thread::Builder::new()
+            .name("slow-backup".to_owned())
+            .spawn_wrapper(move || {
+                let mut request = thread_request_slot.lock().unwrap().take().unwrap();
+                let result = backup::slow_backup_cluster_with_ts(
+                    config,
+                    String::new(),
+                    pd_client.as_ref(),
+                    backup_ts,
+                    None,
+                )
+                .map(|(backup_path, _)| backup_path);
+                let result = request.release_safe_point(result);
+                let task = BackupTask::SlowBackupFinished {
+                    request,
+                    backup_ts,
+                    backup_name: completion_backup_name,
+                    result,
+                };
+                if let Err(err) = scheduler.schedule_force(task) {
+                    let BackupTask::SlowBackupFinished {
+                        request, result, ..
+                    } = err.into_inner()
+                    else {
+                        unreachable!();
+                    };
+                    request.finish(result);
+                }
+            });
+
+        if let Err(err) = spawn_result {
+            self.release_backup_name(&backup_name);
+            let request = request_slot.lock().unwrap().take().unwrap();
+            request.finish(Err(Error::BackupError(format!(
+                "failed to start slow backup thread: {err:?}"
+            ))));
+        }
+    }
+
+    fn handle_slow_backup_finished(
+        &mut self,
+        request: SlowBackupRequest,
+        backup_ts: u64,
+        backup_name: String,
+        result: Result<String>,
+    ) {
+        self.release_backup_name(&backup_name);
+        match &result {
+            Ok(backup_path) => {
+                self.last_backup_ts = cmp::max(self.last_backup_ts, backup_ts);
+                NATIVE_BR_BACKUP_SUCCESS.inc();
+                info!("backup worker: slow backup succeeded";
+                    "backup_ts" => backup_ts,
+                    "backup_name" => backup_name,
+                    "path" => backup_path);
+            }
+            Err(err) => {
+                NATIVE_BR_BACKUP_ERROR.inc();
+                error!("backup worker: slow backup failed";
+                    "backup_ts" => backup_ts,
+                    "backup_name" => backup_name,
+                    "err" => ?err);
+            }
+        }
+        request.finish(result);
+    }
+
     fn try_update_service_safe_point(&mut self, backup_ts: u64) {
         if let Err(err) = update_service_safe_point(self.pd_client.as_ref(), backup_ts) {
             error!("backup worker: update safepoint failed"; "err" => ?err);
@@ -403,6 +606,32 @@ impl Runnable for BackupRunner {
                     return;
                 }
                 self.handle_instant_backup(cb);
+            }
+            BackupTask::SlowBackup { config, cb } => {
+                let request = SlowBackupRequest::new(config, cb);
+                if self.stop {
+                    request.finish(Err(Error::Stopped));
+                    return;
+                }
+                self.handle_slow_backup(request);
+            }
+            BackupTask::RetrySlowBackup { service_id } => {
+                let Some(request) = self.pending_slow_reqs.remove(&service_id) else {
+                    return;
+                };
+                if self.stop {
+                    request.finish(Err(Error::Stopped));
+                    return;
+                }
+                self.handle_slow_backup(request);
+            }
+            BackupTask::SlowBackupFinished {
+                request,
+                backup_ts,
+                backup_name,
+                result,
+            } => {
+                self.handle_slow_backup_finished(request, backup_ts, backup_name, result);
             }
             BackupTask::Stop { cb } => {
                 self.stop = true;
@@ -477,7 +706,98 @@ impl Drop for BackupRequest {
 struct BackupBatch {
     reqs: Vec<BackupRequest>,
     backup_ts: u64,
+    backup_name: String,
     backup_time: Instant,
+}
+
+struct SlowBackupSafePoint {
+    pd_client: Arc<dyn PdClient>,
+    service_id: String,
+    active: bool,
+}
+
+impl SlowBackupSafePoint {
+    fn new(pd_client: Arc<dyn PdClient>, service_id: String) -> Self {
+        Self {
+            pd_client,
+            service_id,
+            active: true,
+        }
+    }
+
+    fn release(&mut self) -> Result<()> {
+        let result = backup::remove_service_safe_point(self.pd_client.as_ref(), &self.service_id);
+        if result.is_ok() {
+            self.active = false;
+        }
+        result
+    }
+}
+
+impl Drop for SlowBackupSafePoint {
+    fn drop(&mut self) {
+        if self.active {
+            if let Err(err) = self.release() {
+                error!("backup worker: failed to remove slow backup safepoint";
+                    "service_id" => &self.service_id, "err" => ?err);
+            }
+        }
+    }
+}
+
+struct SlowBackupRequest {
+    config: BackupConfig,
+    service_id: String,
+    safe_point: Option<SlowBackupSafePoint>,
+    cb: Option<SlowBackupCallback>,
+}
+
+impl SlowBackupRequest {
+    fn new(config: BackupConfig, cb: SlowBackupCallback) -> Self {
+        Self {
+            config,
+            service_id: format!("{SLOW_BACKUP_GC_SERVICE_PREFIX}{}", Uuid::new_v4()),
+            safe_point: None,
+            cb: Some(cb),
+        }
+    }
+
+    fn release_safe_point(&mut self, result: Result<String>) -> Result<String> {
+        let Some(mut safe_point) = self.safe_point.take() else {
+            return result;
+        };
+        match safe_point.release() {
+            Ok(()) => result,
+            Err(cleanup_err) => match result {
+                Ok(_) => Err(cleanup_err),
+                Err(backup_err) => {
+                    error!("backup worker: slow backup and safepoint cleanup failed";
+                        "service_id" => &self.service_id,
+                        "backup_err" => ?backup_err,
+                        "cleanup_err" => ?cleanup_err);
+                    Err(backup_err)
+                }
+            },
+        }
+    }
+
+    fn finish(mut self, result: Result<String>) {
+        let result = self.release_safe_point(result);
+        if let Some(cb) = self.cb.take() {
+            cb(result);
+        }
+    }
+}
+
+impl Drop for SlowBackupRequest {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cb.take() {
+            error!("backup worker: slow backup request dropped without callback";
+                "service_id" => &self.service_id);
+            let result = self.release_safe_point(Err(Error::Dropped));
+            cb(result);
+        }
+    }
 }
 
 #[cfg(test)]

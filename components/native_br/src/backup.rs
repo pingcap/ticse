@@ -187,35 +187,66 @@ pub fn execute_lightweight_backup(
     Ok(())
 }
 
-pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
-    if let Err(e) = block_on(pd_client.update_service_safe_point(
-        BACKUP_GC_SERVICE_NAME.to_string(),
+fn update_service_safe_point_with_id(
+    pd_client: &dyn PdClient,
+    service_id: &str,
+    safepoint: u64,
+    ttl: Duration,
+) -> Result<()> {
+    block_on(pd_client.update_service_safe_point(
+        service_id.to_string(),
         TimeStamp::from(safepoint),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
-    )) {
-        error!(
-            "fail to update gc service safepoint {safepoint}, err {:?}",
-            e
-        );
-        return Err(Error::PdError(e));
-    }
-    info!("update backup gc service safe point"; "safepoint" => safepoint);
+        ttl,
+    ))
+    .map_err(Error::PdError)?;
+    info!("update backup gc service safe point";
+        "service_id" => service_id, "safepoint" => safepoint);
     Ok(())
 }
 
-fn advance_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<u64> {
-    match update_service_safe_point(pd_client, safepoint) {
-        Ok(()) => Ok(safepoint),
-        Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-            requested,
-            current_minimal,
-        })) => {
-            debug_assert_eq!(requested, safepoint.into());
-            info!("backup service safe point has already advanced";
-                "current" => ?current_minimal);
-            Ok(current_minimal.into_inner())
+pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
+    update_service_safe_point_with_id(
+        pd_client,
+        BACKUP_GC_SERVICE_NAME,
+        safepoint,
+        BACKUP_SERVICE_SAFEPOINT_TTL,
+    )
+    .map_err(|err| {
+        error!("fail to update gc service safepoint";
+            "service_id" => BACKUP_GC_SERVICE_NAME,
+            "safepoint" => safepoint,
+            "err" => ?err);
+        err
+    })
+}
+
+/// Installs a service safepoint at the current GC safepoint.
+///
+/// The update is retried at PD's current minimum when GC advances between
+/// reading the GC safepoint and installing a new service. This retry is
+/// required for task-specific services because a rejected first update does
+/// not install the service.
+pub fn pin_service_safe_point_with_id(pd_client: &dyn PdClient, service_id: &str) -> Result<u64> {
+    let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
+    loop {
+        match update_service_safe_point_with_id(
+            pd_client,
+            service_id,
+            safe_point,
+            BACKUP_SERVICE_SAFEPOINT_TTL,
+        ) {
+            Ok(()) => return Ok(safe_point),
+            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                requested,
+                current_minimal,
+            })) => {
+                debug_assert_eq!(requested, safe_point.into());
+                safe_point = current_minimal.into_inner();
+                info!("backup service safe point advanced before it was pinned";
+                    "service_id" => service_id, "current" => safe_point);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -224,8 +255,22 @@ fn advance_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Resul
 /// If another native-BR operation already installed a newer safepoint, this
 /// returns that safepoint instead of moving it backwards.
 pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-    let gc_safe_point = block_on(pd_client.get_gc_safe_point())?;
-    advance_service_safe_point(pd_client, gc_safe_point)
+    pin_service_safe_point_with_id(pd_client, BACKUP_GC_SERVICE_NAME)
+}
+
+/// Removes a service safepoint immediately.
+pub fn remove_service_safe_point(pd_client: &dyn PdClient, service_id: &str) -> Result<()> {
+    update_service_safe_point_with_id(
+        pd_client,
+        service_id,
+        TimeStamp::max().into_inner(),
+        Duration::ZERO,
+    )
+    .map_err(|err| {
+        error!("fail to remove gc service safepoint";
+            "service_id" => service_id, "err" => ?err);
+        err
+    })
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
@@ -286,19 +331,22 @@ pub fn backup_cluster_with_ts(
     )
 }
 
-/// Creates a slow cluster backup while protecting its data from GC.
+/// Creates a slow cluster backup at an already allocated timestamp.
 ///
 /// Stores temporarily start lightweight backup when necessary and restore
 /// their original state after producing the store backup metadata.
-pub fn slow_backup_cluster(
+///
+/// The caller must pin a task-specific GC service safepoint before allocating
+/// `backup_ts` and remove it after this function returns.
+pub fn slow_backup_cluster_with_ts(
     config: BackupConfig,
     name: String,
     pd_client: &dyn PdClient,
+    backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    pin_service_safe_point(pd_client)?;
-    let backup_ts = get_backup_ts(pd_client)?;
-    let backup = backup_cluster_with_ts_and_pd_meta_provider_impl(
+    fail_point!("native_br::slow_backup_cluster");
+    backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         BackupType::Lightweight,
         name,
@@ -307,9 +355,7 @@ pub fn slow_backup_cluster(
         last_backup_meta,
         None,
         true,
-    )?;
-    advance_service_safe_point(pd_client, backup_ts)?;
-    Ok(backup)
+    )
 }
 
 pub fn backup_cluster_with_ts_and_pd_meta_provider(

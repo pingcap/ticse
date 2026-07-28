@@ -1032,9 +1032,8 @@ Cluster and region operations.
 - Major compaction and flush control.
 
 Storage engine operations.
-- `/rfengine/backup` handles regular and slow backup, plus WAL progress
-  tracking. `accept-slowness = true` delegates temporary DFS worker state
-  management and WAL flushing to rfengine.
+- `/rfengine/backup` handles regular and slow backup.
+- `/rfengine/track_wal_progress` reports async WAL progress.
 - Restore shard (ChangeSet based).
 - DFS file read and write helpers.
 - Columnar build and cleanup.
@@ -1042,7 +1041,6 @@ Storage engine operations.
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
 - Optional backup_ts waits are coordinated via ConcurrencyManager.
-- WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).
@@ -1227,8 +1225,9 @@ For backup.
 - Ensure concurrency manager backup ts is advanced.
 - If lightweight backup is disabled, use `accept-slowness = true` only when the
   caller accepts temporary enablement and the additional wait.
-- A backup accepting slowness waits for rfengine to restore the original store
-  state before responding.
+- A successful backup accepting slowness means the captured WAL durability
+  barrier completed; it does not mean asynchronous DFS disable cleanup has
+  completed.
 
 For restore.
 - Validate ChangeSet input and shard range coverage.

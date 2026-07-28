@@ -582,8 +582,8 @@ Tasks handled:
 - `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
 - `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
   `CompactWorker`.
-- When DFS is configured, it also spawns the DFS worker thread. The
-  `lightweight_backup` setting selects whether that worker starts enabled.
+- When `ServiceWorker` receives DFS configuration, it also spawns the DFS
+  worker thread.
 - `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
   but it still aggregates their results synchronously before touching MANIFEST.
 
@@ -602,49 +602,29 @@ Tasks handled:
 
 ## Lightweight backup and DFS worker
 
-Lightweight backup is enabled when:
+Lightweight backup starts enabled when:
 
 - `lightweight_backup = true`, and
-- DFS is configured with S3 access, and
-- The panic mark file is absent.
+- async WAL is enabled through `wal_sync_dir`, and
+- `disable_compaction = false`, and
+- a DFS handle is configured, and
+- the DFS worker panic-mark file is absent.
 
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
 Runtime state:
 
-- If DFS is configured, the DFS worker is created once and kept alive.
-- `lightweight_backup` config only selects the DFS worker's startup state.
-- Backup requests with `accept_slowness = false` do not change the configured
-  runtime state. If lightweight backup is disabled, the error tells callers to
-  opt into `accept_slowness`.
-- Backup requests with `accept_slowness = true` temporarily enable the worker
-  when it started disabled, freeze the current async-WAL boundary, and restore
-  the disabled state after that boundary is durable in object storage.
-- Disabling lightweight backup makes the worker stop accepting WAL, rotate,
-  flush, and snapshot work, and marks its health unhealthy.
-- Disabling lightweight backup also makes the rlog cache dormant. Cache reads
-  miss, cache writes are skipped, and the compact worker is asked to clear
-  existing cache entries.
-- Enabling lightweight backup reuses normal DFS worker initialization. If
-  remote WAL history cannot be rebuilt, the worker remains unhealthy and
-  requests a snapshot to establish a new remote baseline.
-- A temporarily enabled worker skips maintenance snapshots after successful
-  initialization and at periodic rotation boundaries. A recovery snapshot is
-  still requested when initialization cannot establish a valid remote history.
-- Backup requests are accepted only while lightweight backup is enabled and
-  the DFS worker is healthy.
-- `EnsureWalDurable` advances the DFS worker to the frozen boundary, forces the
-  open WAL chunk to object storage, waits for its upload, and reports whether
-  the boundary is covered by a valid restore baseline and continuous WAL.
-- A recovery snapshot is an internal way to satisfy `EnsureWalDurable`; regular
-  maintenance snapshots do not gate a slow backup.
-- Disabling after the barrier drains WAL uploads but does not wait for a
-  maintenance snapshot. Any required recovery snapshot has already completed
-  before the durability acknowledgement.
-- Durability and disable acknowledgements return through callbacks that enqueue
-  completion tasks on the service worker. Slow backup progress does not depend
-  on periodically polling DFS health or acknowledgement receivers.
+- `lightweight_backup` config selects the DFS worker's startup state. A worker
+  that starts disabled remains alive for slow-backup requests.
+- Regular requests with `accept_slowness = false` do not change runtime state
+  and succeed only while lightweight backup is enabled and healthy.
+- Requests with `accept_slowness = true` may enter the slow-backup flow while
+  the worker is disabled or unhealthy. The session and cleanup semantics are
+  described under "Lightweight backup (metadata only)".
+- When runtime lightweight backup is disabled, the shared flag also makes the
+  rlog cache dormant: reads miss and writes are skipped. State restoration asks
+  the compact worker to clear existing cache entries.
 
 ### WAL chunk format
 
@@ -781,14 +761,25 @@ The backup endpoint returns a minimal `StoreBackupMeta` with:
 Other fields (e.g., keyspace sizing) are filled by higher-level components
 outside rfengine.
 
-If the DFS worker is unhealthy, the backup request fails with a specific error.
-This surfaces the fact that WAL chunks or snapshots may be incomplete.
+If the DFS worker is unhealthy, a regular backup request fails with a specific
+error. This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
-`accept_slowness = true` freezes the current async-WAL epoch and offset when a
-store-side session starts. It queues later requests for the next session,
-ensures the frozen boundary is durable, builds metadata from that exact
-boundary, and restores the original disabled state. Concurrent slow backups
-share store-side sessions instead of being serialized by a cluster coordinator.
+`accept_slowness = true` may be submitted while the DFS worker is disabled or
+unhealthy. A store-side session freezes the current async-WAL epoch and offset.
+`EnsureWalDurable` advances to that boundary, flushes the open WAL chunk, waits
+for its upload, and verifies that a valid restore baseline covers the boundary.
+If remote WAL history cannot be rebuilt, the same barrier requests a recovery
+snapshot; maintenance snapshots do not gate the request.
+
+Requests accumulated while one session is active are grouped into the next
+session and share its boundary. Durability results return through callbacks
+tagged with the session ID. Dropping a callback reports failure, and stale
+session results are ignored.
+
+If the session temporarily enabled lightweight backup, the service worker
+restores the externally visible disabled state and enqueues
+`ObjectStorageTask::Disable` before completing backup callbacks. The callbacks
+wait for the durability result, but do not wait for DFS disable cleanup.
 
 ### Lightweight restore (snapshot + WAL replay)
 
@@ -867,7 +858,11 @@ Rationale:
 ### DFS worker unhealthy
 
 - Upload failures or missing chunks mark the worker unhealthy.
-- Unhealthy state blocks lightweight backups.
+- Unexpected worker exit marks a still-healthy worker unhealthy during drop.
+  Normal shutdown and an already-unhealthy worker do not report another
+  unhealthy transition.
+- Unhealthy state blocks regular lightweight backups. A slow backup may request
+  a recovery snapshot through its durability barrier.
 - A successful snapshot (with all WAL uploads) restores health.
 
 ### Snapshot lag
@@ -1085,13 +1080,15 @@ Actions:
 Symptoms:
 
 - `raft_engine_dfs_worker_healthy` drops to 0.
-- Backup endpoints return `DfsWorkerUnhealthy` errors.
+- Regular backup requests return `DfsWorkerUnhealthy` errors.
 
 Actions:
 
 - Check S3 availability and error logs.
 - Verify WAL chunk uploads are not failing due to memory limit.
-- Wait for the next snapshot boundary to recover health.
+- In continuously enabled mode, wait for the next snapshot boundary to recover
+  health. A slow backup can request a recovery snapshot through its durability
+  barrier.
 
 ### WAL corruption on startup
 

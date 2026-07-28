@@ -148,17 +148,24 @@ silent data loss.
 ### High-level sequence
 
 ```
-backup_worker -> backup_cluster -> backup_stores -> /rfengine/backup
+backup entry -> backup_stores -> /rfengine/backup
              \-> backup_pd_keyspace_meta (etcd)
              \-> write ClusterBackupMeta to S3
-             \-> update GC service safe point
 ```
 
 Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
-- **GC safe point update after success**: The safe point is only moved
-  after the backup completes, so failed backups do not block GC.
+- **GC protection follows the entry point**:
+  - `backup_cluster` advances the shared native-BR service safepoint only after
+    a successful backup.
+  - A periodic `BackupWorker` attempts to pin that shared service at
+    initialization and advances it after successful batches. When periodic
+    backup is disabled, instant requests do not manage the shared service
+    safepoint.
+  - A slow request pins a task-specific service before allocating `backup_ts`
+    and attempts to remove it before reporting completion, including failure
+    paths.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -166,9 +173,6 @@ Key design choices:
 
 `backup_cluster` drives the core flow and writes the meta file.
 Important logic that often surprises maintainers:
-- **Service safe point update** happens after a successful backup.
-  This means the first backup is not immediately usable for restore,
-  because the safe point was not set before it.
 - **Tolerated store errors** are allowed to a configured limit.
   The backup meta records tolerated stores to inform later restore logic.
 - **Missing stores are detected after fan-out** by comparing PD store
@@ -187,12 +191,11 @@ Why tolerate store errors at all?
   than to fail and block all backup progress.
 
 Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
-fan-out and metadata assembly. Store-side rfengine owns temporary enablement,
-health waiting, WAL flush completion, and state restoration. Cluster-side
-native_br does not serialize slow backups or issue separate DFS worker toggle
-requests. Before acquiring `backup_ts`, the slow path pins the native-BR service
-safepoint at the current GC safepoint. After the backup metadata is persisted,
-it advances the service safepoint to `backup_ts`.
+fan-out and metadata assembly. Store-side rfengine owns the durability barrier
+and runtime state; its guide documents those details. Cluster-side native_br
+keeps the task-specific safepoint described above until the backup body finishes
+and safepoint cleanup has been attempted. The worker and execution thread
+boundary is described below.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -236,20 +239,28 @@ Why use several explicit PD paths?
 ### Backup naming and conflict avoidance
 
 Incremental backup files are named by UTC second.
-Two subtle safeguards exist:
-- `backup_worker` enforces `MIN_BACKUP_INTERVAL` to avoid same-second names.
-- Batches are merged so requests within the same window share the same backup.
+For requests submitted through `BackupWorker`, its runner is the sole allocator
+for default second-based names:
+- Active reservations and the most recently allocated name are rejected across
+  instant, periodic, and slow requests.
+- Instant requests within the same batch window may share one backup.
+- A slow request with a conflicting name retains its safepoint and retries after
+  `MIN_BACKUP_INTERVAL`.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
 ### Backup worker batching and delay
 
-The worker exists because callers need a cheap "instant backup" API.
-Its behavior is more nuanced than it looks:
+The worker coordinates instant, periodic, and slow requests:
 - **batch_interval** controls when a batch is collected.
-- **backup_delay** defers execution to allow WAL flush to complete.
+- **backup_delay** defers instant and periodic batch execution to allow WAL
+  flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
+- For slow requests, the runner installs the safepoint, allocates `backup_ts`
+  and the file name, handles conflict retries, and records completion.
+- Each slow backup body runs on its own thread, so it does not block the runner
+  and may overlap other slow backup bodies.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks
