@@ -357,8 +357,6 @@ impl Query {
             &match_expr,
             tracked_index_fields,
             index_layout,
-            &schema,
-            &tokenizers,
         )?;
         let tokenizer = crate::TOKENIZERS
             .get("STANDARD_V1")

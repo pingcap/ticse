@@ -10,8 +10,8 @@ use tantivy::{
         AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur,
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
-    schema::{Field, FieldType, IndexRecordOption, Schema},
-    tokenizer::{TokenStream, TokenizerManager},
+    schema::{Field, IndexRecordOption},
+    tokenizer::{RawTokenizer, TextAnalyzer, TokenStream},
 };
 
 use super::{
@@ -183,23 +183,13 @@ pub(crate) fn lower_match_expr_query(
     expr: &FtsMatchExpr,
     tracked_index_fields: &[FullTextIndexFieldDef],
     index_layout: &crate::IndexLayout,
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
     let mut metadata =
         LoweringMetadata::new(info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore);
-    let query = lower_expr(
-        expr,
-        info.get_query_type(),
-        &resolver,
-        schema,
-        tokenizers,
-        &mut metadata,
-        false,
-    )?
-    .into_query();
+    let query =
+        lower_expr(expr, info.get_query_type(), &resolver, &mut metadata, false)?.into_query();
     let mut document_fields = metadata.document_fields.into_values().collect::<Vec<_>>();
     document_fields.sort_unstable_by_key(QueryDocumentField::field);
 
@@ -232,8 +222,6 @@ fn lower_expr(
     expr: &FtsMatchExpr,
     query_type: tipb::FtsQueryType,
     resolver: &MatchFieldResolver,
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     inside_const_score: bool,
 ) -> Result<LoweredQuery> {
@@ -245,14 +233,9 @@ fn lower_expr(
         && expr.score_mode != FtsScoreMode::Filter;
 
     let lowered = match &expr.kind {
-        FtsMatchExprKind::Match(predicate) => lower_match(
-            predicate,
-            resolver,
-            schema,
-            tokenizers,
-            metadata,
-            score_contributes,
-        )?,
+        FtsMatchExprKind::Match(predicate) => {
+            lower_match(predicate, resolver, metadata, score_contributes)?
+        }
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
                 .iter()
@@ -261,8 +244,6 @@ fn lower_expr(
                         child,
                         query_type,
                         resolver,
-                        schema,
-                        tokenizers,
                         metadata,
                         child_inside_const_score,
                     )
@@ -278,8 +259,6 @@ fn lower_expr(
                         child,
                         query_type,
                         resolver,
-                        schema,
-                        tokenizers,
                         metadata,
                         child_inside_const_score,
                     )
@@ -291,8 +270,6 @@ fn lower_expr(
             child,
             query_type,
             resolver,
-            schema,
-            tokenizers,
             metadata,
             child_inside_const_score,
         )?),
@@ -308,8 +285,6 @@ fn lower_expr(
 fn lower_match(
     predicate: &FtsMatchPredicate,
     resolver: &MatchFieldResolver,
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
 ) -> Result<LoweredQuery> {
@@ -319,8 +294,6 @@ fn lower_match(
         field_queries.push(lower_field_match(
             predicate,
             resolved,
-            schema,
-            tokenizers,
             metadata,
             score_contributes,
         )?);
@@ -331,8 +304,6 @@ fn lower_match(
 fn lower_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
 ) -> Result<LoweredQuery> {
@@ -403,10 +374,9 @@ fn lower_field_match(
             predicate,
             query_text,
             resolved.field_layout.field(),
+            &resolved.index_field,
             analyzer_type,
             record_option,
-            schema,
-            tokenizers,
             metadata,
             score_contributes,
         ),
@@ -546,14 +516,13 @@ fn lower_non_path_field_match(
     predicate: &FtsMatchPredicate,
     query_text: &str,
     field: tantivy::schema::Field,
+    index_field: &FullTextIndexFieldDef,
     analyzer_type: FullTextAnalyzerType,
     record_option: IndexRecordOption,
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
     metadata: &mut LoweringMetadata,
     score_contributes: bool,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_terms(schema, tokenizers, field, query_text)?;
+    let analyzed_terms = analyzed_terms(index_field, query_text)?;
     if analyzed_terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }
@@ -618,13 +587,8 @@ fn prefix_terms_query(
     ))
 }
 
-fn analyzed_terms(
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
-    field: Field,
-    query_text: &str,
-) -> Result<Vec<String>> {
-    let mut analyzer = text_analyzer(schema, tokenizers, field)?;
+fn analyzed_terms(index_field: &FullTextIndexFieldDef, query_text: &str) -> Result<Vec<String>> {
+    let mut analyzer = text_analyzer(index_field)?;
     let mut token_stream = analyzer.token_stream(query_text);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
@@ -637,25 +601,32 @@ fn analyzed_terms(
     Ok(terms)
 }
 
-fn text_analyzer(
-    schema: &Schema,
-    tokenizers: &TokenizerManager,
-    field: Field,
-) -> Result<tantivy::tokenizer::TextAnalyzer> {
-    let field_entry = schema.get_field_entry(field);
-    let FieldType::Str(options) = field_entry.field_type() else {
-        bail!("FTS field {:?} is not a text field", field_entry.name());
-    };
-    let indexing = options
-        .get_indexing_options()
-        .ok_or_else(|| anyhow!("FTS field {:?} is not indexed", field_entry.name()))?;
-    tokenizers.get(indexing.tokenizer()).ok_or_else(|| {
-        anyhow!(
-            "tokenizer {:?} for FTS field {:?} is not registered",
-            indexing.tokenizer(),
-            field_entry.name()
-        )
-    })
+fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
+    let option = index_field
+        .has_index_field_option()
+        .then(|| index_field.get_index_field_option())
+        .ok_or_else(|| {
+            anyhow!(
+                "missing index_field_option for fulltext index field with col_id {}",
+                index_field.get_col_id()
+            )
+        })?;
+    match option.get_analyzer_type() {
+        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
+            Ok(TextAnalyzer::from(RawTokenizer::default()))
+        }
+        FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
+        FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),
+        FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
+            Ok(crate::NgramV1Spec::from_option(option.get_ngram())?.text_analyzer())
+        }
+        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => Ok(TextAnalyzer::from(
+            crate::PathHierarchyTokenizer::new(option.get_path_hierarchy().get_delimiter())?,
+        )),
+        FullTextAnalyzerType::FtsAnalyzerUnspecified => {
+            bail!("missing analyzer type for fulltext index field")
+        }
+    }
 }
 
 fn analyzer_type(index_field: &FullTextIndexFieldDef) -> Result<FullTextAnalyzerType> {
