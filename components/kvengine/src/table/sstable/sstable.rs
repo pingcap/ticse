@@ -1156,6 +1156,7 @@ impl BlockCache {
     }
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
+        self.report_cache_lookup();
         match self {
             Self::Quick(cache) => match cache.0.get(key) {
                 Some(CacheItem::Block(bytes)) => Some(bytes),
@@ -1168,6 +1169,7 @@ impl BlockCache {
     /// Returns a cached index without inserting on miss. Used by cache-neutral
     /// (fill_cache=false) reads so they reuse a hot index but never pin one.
     fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
+        self.report_cache_lookup();
         match self {
             Self::Quick(cache) => match cache.0.get(key) {
                 Some(CacheItem::Index(index)) => Some(index),
@@ -1194,6 +1196,7 @@ impl BlockCache {
             self.report_cache_miss();
             init().map(|filter| CacheItem::Filter(Arc::new(filter)))
         };
+        self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
@@ -1221,6 +1224,7 @@ impl BlockCache {
             self.report_cache_miss();
             init().map(|index| CacheItem::Index(Arc::new(index)))
         };
+        self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
@@ -1240,6 +1244,7 @@ impl BlockCache {
             self.report_cache_miss();
             init().map(CacheItem::Block)
         };
+        self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
@@ -1275,6 +1280,7 @@ impl BlockCache {
             self.report_cache_miss();
             init.await.map(CacheItem::Block)
         };
+        self.report_cache_lookup();
         let res = match self {
             Self::None => init.await,
             Self::Quick(cache) => cache.0.get_or_insert_async(&key, init).await,
@@ -1322,6 +1328,13 @@ impl BlockCache {
                 Ok(())
             }
             Self::None => Err("block cache is disabled"),
+        }
+    }
+
+    #[inline]
+    fn report_cache_lookup(&self) {
+        if matches!(self, Self::Quick(_)) {
+            crate::metrics::ENGINE_CACHE_LOOKUP.inc();
         }
     }
 

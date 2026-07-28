@@ -105,6 +105,7 @@ use crate::{
     server::Config,
     storage::{
         self, Engine, Snapshot,
+        config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
@@ -505,6 +506,8 @@ pub struct Endpoint<E: Engine> {
     pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
+
+    read_reschedule_config: ReadRescheduleConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -739,6 +742,7 @@ impl<E: Engine> Endpoint<E> {
             read_limiter: None,
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
+            read_reschedule_config: ReadRescheduleConfig::default(),
         }
     }
 
@@ -796,6 +800,12 @@ impl<E: Engine> Endpoint<E> {
         self.set_remote_url(kvengine_config);
     }
 
+    /// Shares storage's online read-reschedule settings with local
+    /// coprocessor requests.
+    pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
+        self.read_reschedule_config = config;
+    }
+
     /// Installs the resource controller used by the coprocessor endpoint.
     ///
     /// This does not update an existing remote coprocessor context. Use
@@ -851,6 +861,9 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let cop_req = if self
             .remote_ctx
             .as_ref()
@@ -991,7 +1004,8 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -1000,6 +1014,7 @@ impl<E: Engine> Endpoint<E> {
                                 local_req_ctx.clone(),
                                 local_region_info_accessor,
                                 local_concurrency_manager,
+                                read_reschedule_options,
                             ),
                             local_req_ctx.deadline,
                             local_batch_row_limit,
@@ -1007,6 +1022,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
+                            read_reschedule_options.range_scan_reschedule_check_keys,
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -1098,6 +1114,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.clone(),
                         None,
                         concurrency_manager.clone(),
+                        read_reschedule_options,
                     );
                     db9::Db9DagHandler::new(
                         db9,
@@ -1105,6 +1122,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         max_resp_size,
                         extra_storage_accessor,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1153,6 +1171,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1201,6 +1220,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -2340,6 +2360,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
+                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2392,6 +2413,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 &req_ctx,
                 max_resp_size,
                 tidb_query_common::storage::StubAccessor::none(),
+                ReadRescheduleOptions::default(),
             )?)
         }
         REQ_TYPE_ANALYZE => {
@@ -2431,6 +2453,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2469,6 +2492,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2774,18 +2798,19 @@ pub struct ExtraSnapStoreAccessor<E> {
     concurrency_manager: ConcurrencyManager,
     store_id: u64,
     req_ctx: ReqContext,
+    read_reschedule_options: ReadRescheduleOptions,
     _phantom: PhantomData<fn() -> E>,
 }
 
 impl<E: Engine> ExtraSnapStoreAccessor<E> {
-    /// new creates an Optional EngineSnapshotStoreAccessor.
-    /// Please note that not all scenes are supported.
-    /// If the current request is not supported, a `None` value will be
-    /// returned to force the request to access the source region only.
+    /// Creates an accessor using a request-stable read-reschedule
+    /// configuration snapshot. Unsupported requests return `None` and access
+    /// only the source region.
     pub fn new(
         req_ctx: ReqContext,
         region_info_accessor: Option<RegionInfoAccessor>,
         concurrency_manager: ConcurrencyManager,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Option<Self> {
         match region_info_accessor {
             Some(region_info_accessor) => {
@@ -2810,6 +2835,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
                         concurrency_manager,
                         store_id,
                         req_ctx,
+                        read_reschedule_options,
                         _phantom: PhantomData,
                     });
                 }
@@ -2888,7 +2914,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
-        ))
+        )
+        .with_read_reschedule_options(self.read_reschedule_options))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -7399,7 +7426,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_some()
         );
@@ -7411,7 +7439,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7421,7 +7450,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7433,7 +7463,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7445,7 +7476,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7490,6 +7522,7 @@ mod tests {
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -7572,6 +7605,7 @@ mod tests {
                     self.get_req_ctx(),
                     Some(ri_accessor),
                     ConcurrencyManager::new(1.into()),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap()
             }
@@ -7759,6 +7793,7 @@ mod tests {
             def_req.into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
         let storage_accessor =
@@ -7820,9 +7855,13 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new(req.into(), Some(ri_accessor), cm.clone())
-                .unwrap();
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            req.into(),
+            Some(ri_accessor),
+            cm.clone(),
+            ReadRescheduleOptions::default(),
+        )
+        .unwrap();
 
         let key = Key::from_raw(b"key");
         let guard = block_on(cm.lock_key(&key));
