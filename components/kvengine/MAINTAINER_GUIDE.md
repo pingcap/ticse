@@ -973,8 +973,10 @@ Why:
     complete `FullTextIndexDef.index_fields` definitions and their order.
     Tantivy field names are `field_idx.to_string()`, and Tantivy field ids are
     the corresponding positions in that ordered list. A column ID may appear
-    more than once when the schema assigns multiple analyzers to the same
-    column; each occurrence remains a distinct physical field by ordinal.
+    more than once when the schema assigns different analyzers to the same
+    column, but one `(column ID, analyzer type)` pair may appear only once.
+    `FtsMatchFieldRef` carries the column ID and analyzer name; query routing
+    resolves them to the unique tracked field ordinal.
   - Tracked `index_fields` are physical index-format metadata. Their order,
     analyzer options, and BM25 settings are immutable for a (table id, index id),
     and stable-index builders and delta writers must use the same tracked values.
@@ -997,6 +999,35 @@ Invariants:
 
 - Watermark separates historical build from incremental maintenance;
 - Pending ids prevent incorrect coverage assumptions after merge.
+- Indexed filters come only from bounded, versioned
+  `FtsQueryInfo.match_expr` metadata. CSE does not infer search terms from
+  generic SQL equality, `IN`, or `LIKE` expressions. TiDB is responsible for
+  emitting a filter-mode FTS predicate only when its SQL semantics allow it.
+- Match-expression metadata is parsed once, then resolved for indexed and
+  brute-force search against the physical index layout. The current reader
+  accepts exactly one non-filter `FtsMatchWord` leaf for brute-force matching,
+  which must match the top-level query text, column, and tokenizer. Multiple
+  brute-force match leaves and scoring `OR`/`NOT` trees are rejected because
+  rows not yet covered by Tantivy cannot evaluate the complete expression.
+- Both brute-force match and filter fields are resolved by the unique
+  `(column ID, analyzer type)` pair. The shared AST parser bounds tree shape and
+  JSON bytes.
+- Filter match/analyzer combinations are validated during query resolution.
+  Executing a filter requires the multi-field index layout; legacy-body
+  indexes must be rebuilt before filter pushdown is enabled.
+- A scored brute-force match field must have `enable_bm25=true`; filter fields
+  may use either BM25-capable or basic postings because their scorer
+  contribution is forced to zero.
+- Tantivy-backed official and delta indexes execute the complete match-expression
+  tree; filter subtrees use constant-zero scoring. Rows not yet covered by
+  Tantivy evaluate only the validated brute-force match and therefore form a
+  safe superset, so TiDB must retain its final residual predicate.
+- Tantivy sources may apply Top-K after executing the complete filter tree, but
+  the combined indexed and brute-force reader disables its final Top-K when the
+  match-expression tree contains a filter subtree. A writable-row false
+  positive could otherwise evict a valid indexed row before TiDB applies the
+  residual filter, and the lost row could not be recovered. Mixed-source Top-K
+  can be restored once unindexed rows evaluate the same filter tree exactly.
 - Columnar L0 compaction must not compact away columnar L0 files that are not
   tracked by FTS yet (newer than watermark or explicitly pending), because the
   incremental indexer and read fallback rely on those L0 files.

@@ -62,6 +62,12 @@ struct QueryCore {
     /// Physical fields whose token totals are required by BM25.
     bm25_fields: Vec<Field>,
 
+    /// Maps brute-force match token indices to `bm25_terms` indices.
+    ///
+    /// Match-expression queries may also contain filter terms, so the two
+    /// vectors are not necessarily the same length.
+    brute_bm25_term_indices: Vec<usize>,
+
     /// For BruteScoredSearcher:
     /// Occurrence count per token, aligned with `query_tokens` order.
     /// Tantivy is calculating BM25 by summing token scores and if there are
@@ -150,6 +156,7 @@ impl Query {
             "query_terms_by_token_idx must align with query_tokens"
         );
         let bm25_terms = query_terms_by_token_idx.clone();
+        let brute_bm25_term_indices = (0..bm25_terms.len()).collect();
 
         Ok(Query(Arc::new(QueryCore {
             info,
@@ -161,6 +168,7 @@ impl Query {
             query_terms_by_token_idx,
             bm25_terms,
             bm25_fields: vec![field],
+            brute_bm25_term_indices,
             token_occurs,
             prepared_bm25: OnceLock::new(),
         })))
@@ -207,6 +215,32 @@ impl Query {
         )
     }
 
+    /// Resolves a match-expression query for indexed and brute-force search.
+    pub fn resolve_for_indexed_and_brute_force(
+        &self,
+        tracked_index_fields: &[FullTextIndexFieldDef],
+        index_layout: &crate::IndexLayout,
+    ) -> Result<Self> {
+        let match_expr = self
+            .0
+            .match_expr
+            .clone()
+            .ok_or_else(|| anyhow!("missing parsed match_expr on placeholder query"))?;
+        let (lowered, brute_force_match_field) =
+            tantivy_query::lower_match_expr_query_for_indexed_and_brute_force(
+                self.info(),
+                &match_expr,
+                tracked_index_fields,
+                index_layout,
+            )?;
+        Self::new_match_expr_from_lowered(
+            self.info().clone(),
+            match_expr,
+            lowered,
+            Some(brute_force_match_field),
+        )
+    }
+
     fn new_match_expr_placeholder(
         info: tipb::FtsQueryInfo,
         match_expr: FtsMatchExpr,
@@ -224,6 +258,7 @@ impl Query {
             query_terms_by_token_idx: Vec::new(),
             bm25_terms: Vec::new(),
             bm25_fields: Vec::new(),
+            brute_bm25_term_indices: Vec::new(),
             token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
@@ -241,6 +276,15 @@ impl Query {
             tracked_index_fields,
             index_layout,
         )?;
+        Self::new_match_expr_from_lowered(info, match_expr, lowered, None)
+    }
+
+    fn new_match_expr_from_lowered(
+        info: tipb::FtsQueryInfo,
+        match_expr: FtsMatchExpr,
+        lowered: tantivy_query::LoweredMatchExprQuery,
+        brute_force_match_field: Option<Field>,
+    ) -> Result<Self> {
         let mut bm25_fields = lowered
             .bm25_terms
             .iter()
@@ -248,20 +292,64 @@ impl Query {
             .collect::<Vec<_>>();
         bm25_fields.sort_unstable();
         bm25_fields.dedup();
-        let tokenizer = crate::TOKENIZERS
-            .get("STANDARD_V1")
-            .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
+        let (
+            field,
+            tokenizer,
+            query_tokens,
+            query_terms_by_token_idx,
+            brute_bm25_term_indices,
+            token_occurs,
+        ) = if let Some(field) = brute_force_match_field {
+            let mut legacy_info = info.clone();
+            legacy_info.mut_match_expr().clear();
+            let legacy_query = Self::new_with_field(legacy_info, field)?;
+            let brute_bm25_term_indices = legacy_query
+                .query_terms_by_token_idx()
+                .iter()
+                .map(|term| {
+                    lowered
+                        .bm25_terms
+                        .iter()
+                        .position(|candidate| candidate == term)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "brute-force match term is missing from FTS match_expr BM25 terms"
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                field,
+                legacy_query.0.query_tokenizer.clone(),
+                legacy_query.0.query_tokens.clone(),
+                legacy_query.0.query_terms_by_token_idx.clone(),
+                brute_bm25_term_indices,
+                legacy_query.0.token_occurs.clone(),
+            )
+        } else {
+            (
+                crate::SINGLE_TEXT_FIELD,
+                crate::TOKENIZERS
+                    .get("STANDARD_V1")
+                    .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?,
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         Ok(Query(Arc::new(QueryCore {
             info,
-            field: crate::SINGLE_TEXT_FIELD,
+            field,
             tantivy_query: Some(lowered.query),
             match_expr: Some(match_expr),
             query_tokenizer: tokenizer,
-            query_tokens: HashMap::new(),
-            query_terms_by_token_idx: Vec::new(),
+            query_tokens,
+            query_terms_by_token_idx,
             bm25_terms: lowered.bm25_terms,
             bm25_fields,
-            token_occurs: Vec::new(),
+            brute_bm25_term_indices,
+            token_occurs,
             prepared_bm25: OnceLock::new(),
         })))
     }
@@ -279,6 +367,28 @@ impl Query {
     #[inline]
     pub fn uses_match_expr(&self) -> bool {
         self.0.match_expr.is_some()
+    }
+
+    /// Returns whether the match expression contains a filter-mode subtree.
+    pub fn has_filter_match_expr(&self) -> bool {
+        fn contains_filter(expression: &FtsMatchExpr) -> bool {
+            if expression.score_mode == FtsScoreMode::Filter {
+                return true;
+            }
+            match &expression.kind {
+                FtsMatchExprKind::Match(_) => false,
+                FtsMatchExprKind::And(children) | FtsMatchExprKind::Or(children) => {
+                    children.iter().any(contains_filter)
+                }
+                FtsMatchExprKind::Not(child) => contains_filter(child),
+            }
+        }
+
+        self.0
+            .match_expr
+            .as_ref()
+            .map(contains_filter)
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -312,6 +422,11 @@ impl Query {
     #[inline]
     pub fn bm25_fields(&self) -> &[Field] {
         &self.0.bm25_fields
+    }
+
+    #[inline]
+    pub fn brute_bm25_term_indices(&self) -> &[usize] {
+        &self.0.brute_bm25_term_indices
     }
 
     /// Returns occurrence counts per token aligned to `query_tokens` ordering.
@@ -678,6 +793,197 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, 0);
         assert_eq!(results[0].score, 0.0);
+        Ok(())
+    }
+
+    fn and_expr(left: tipb::Expr, right: tipb::Expr) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::LogicalAnd);
+        expr.set_val(br#"{"version":1}"#.to_vec());
+        expr.set_children(vec![left, right].into());
+        expr
+    }
+
+    #[test]
+    fn test_match_expr_brute_force_match_ignores_filter_terms() -> Result<()> {
+        let brute_force_match_layout =
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", true);
+        let filter_layout =
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false);
+        let layout = crate::IndexLayout::new(vec![
+            filter_layout.clone(),
+            brute_force_match_layout.clone(),
+        ]);
+        let index_fields = vec![
+            exact_index_field(202, false),
+            standard_index_field(101, true),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([
+            (brute_force_match_layout.field(), "rust search"),
+            (filter_layout.field(), "tenant-a"),
+        ])?;
+        writer.add_document_fields([
+            (brute_force_match_layout.field(), "rust search"),
+            (filter_layout.field(), "tenant-b"),
+        ])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: 101,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(and_expr(
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                "rust",
+                vec![field_ref(101, "STANDARD_V1")],
+            ),
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "filter",
+                "tenant-a",
+                vec![field_ref(202, "EXACT_VALUE_V1")],
+            ),
+        ));
+        let query =
+            Query::new(info)?.resolve_for_indexed_and_brute_force(&index_fields, &layout)?;
+
+        let mut stats = Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+        assert_eq!(doc_ids(&indexed_results), vec![0]);
+
+        let mut brute = crate::BruteScoredSearcher::new(&query)?;
+        brute.add_document("rust search");
+        brute.add_document("other");
+        let mut brute_results = Vec::new();
+        brute.search(&mut brute_results)?;
+        assert_eq!(doc_ids(&brute_results), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_indexed_and_brute_force_rejects_match_mismatch() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            exact_index_field(202, false),
+        ];
+        let mut info = PlainFtsQueryInfo {
+            query: "different".to_string(),
+            column_id: 101,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.mut_match_expr().push(and_expr(
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                "rust",
+                vec![field_ref(101, "STANDARD_V1")],
+            ),
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "filter",
+                "tenant-a",
+                vec![field_ref(202, "EXACT_VALUE_V1")],
+            ),
+        ));
+
+        let error = Query::new(info)?
+            .resolve_for_indexed_and_brute_force(&index_fields, &layout)
+            .err()
+            .expect("brute-force query text mismatch must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("query text does not match brute-force query text")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_indexed_and_brute_force_rejects_unsupported_filter() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            standard_index_field(202, false),
+        ];
+        let mut info = PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: 101,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.mut_match_expr().push(and_expr(
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                "rust",
+                vec![field_ref(101, "STANDARD_V1")],
+            ),
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "filter",
+                "tenant-a",
+                vec![field_ref(202, "STANDARD_V1")],
+            ),
+        ));
+
+        let error = Query::new(info)?
+            .resolve_for_indexed_and_brute_force(&index_fields, &layout)
+            .err()
+            .expect("unsupported indexed filter must fail");
+        assert!(error.to_string().contains("unsupported indexed FTS filter"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_indexed_and_brute_force_rejects_multiple_match_leaves() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut info = PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: 101,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.mut_match_expr().push(and_expr(
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                "rust",
+                vec![field_ref(101, "STANDARD_V1")],
+            ),
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                "rust",
+                vec![field_ref(101, "STANDARD_V1")],
+            ),
+        ));
+
+        let error = Query::new(info)?
+            .resolve_for_indexed_and_brute_force(&index_fields, &layout)
+            .err()
+            .expect("multiple brute-force match leaves must fail");
+        assert!(error.to_string().contains("got more than 1"));
         Ok(())
     }
 

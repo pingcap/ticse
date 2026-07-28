@@ -3,8 +3,8 @@
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
-use clara_fts::index_for_test;
-use kvenginepb::fts::FullTextIndexDef;
+use clara_fts::{IndexLayout, TantivyIndexWriter, index_for_test};
+use kvenginepb::fts::{FullTextIndexDef, FullTextIndexFieldDef};
 use tidb_query_datatype::{
     Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -707,6 +707,13 @@ struct Lp {
     table_id: i64,
     index_id: i64,
     docs: DocSet,
+    custom_index: Option<CustomIndex>,
+}
+
+struct CustomIndex {
+    index_fields: Vec<FullTextIndexFieldDef>,
+    layout: IndexLayout,
+    values: Vec<Vec<Option<String>>>,
 }
 
 enum DocSet {
@@ -822,7 +829,39 @@ impl TestPackedFileBuilder {
             table_id,
             index_id,
             docs,
+            custom_index: None,
         });
+    }
+
+    /// Adds an int-handle LP backed by an explicit multi-field Tantivy layout.
+    /// This is intended for read-path tests that need non-legacy index fields.
+    pub fn lp_int_with_index_fields(
+        mut self,
+        table_id: i64,
+        index_id: i64,
+        docs: Vec<Doc<IntPk>>,
+        index_fields: Vec<FullTextIndexFieldDef>,
+        layout: IndexLayout,
+        values: Vec<Vec<Option<String>>>,
+    ) -> Self {
+        assert_eq!(docs.len(), values.len());
+        assert_eq!(index_fields.len(), layout.fields().len());
+        assert!(
+            values
+                .iter()
+                .all(|field_values| field_values.len() == layout.fields().len())
+        );
+        self.lps.push(Lp {
+            table_id,
+            index_id,
+            docs: DocSet::Int(docs),
+            custom_index: Some(CustomIndex {
+                index_fields,
+                layout,
+                values,
+            }),
+        });
+        self
     }
 
     fn into_bytes(self) -> (Bytes, u64) {
@@ -858,8 +897,33 @@ impl TestPackedFileBuilder {
                         }
                     }
                 }
-                let texts = lp.docs.texts();
-                let dir = index_for_test(&texts).unwrap().finalize_as_dir().unwrap();
+                let dir = if let Some(custom_index) = &lp.custom_index {
+                    let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
+                        &custom_index.index_fields,
+                        &custom_index.layout,
+                    )
+                    .unwrap();
+                    for values in &custom_index.values {
+                        let fields = custom_index
+                            .layout
+                            .fields()
+                            .iter()
+                            .zip(values)
+                            .filter_map(|(field, value)| {
+                                value.as_deref().map(|value| (field.field(), value))
+                            })
+                            .collect::<Vec<_>>();
+                        if fields.is_empty() {
+                            index_writer.add_null().unwrap();
+                        } else {
+                            index_writer.add_document_fields(fields).unwrap();
+                        }
+                    }
+                    index_writer.finalize_as_dir().unwrap()
+                } else {
+                    let texts = lp.docs.texts();
+                    index_for_test(&texts).unwrap().finalize_as_dir().unwrap()
+                };
                 builder.finish_lp(&dir).unwrap();
             }
             builder.finish(snap_version.into()).unwrap();
@@ -948,6 +1012,7 @@ impl TestDedicatedFileBuilder {
             table_id,
             index_id,
             docs,
+            custom_index: None,
         });
     }
 

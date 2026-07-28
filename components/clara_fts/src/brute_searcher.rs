@@ -139,18 +139,11 @@ impl BruteScoredSearcher {
             "score_document requires prepared BM25 statistics"
         );
 
-        // TODO: handle this in following PR.
-        if self.query.uses_match_expr() {
-            unimplemented!(
-                "prepared BM25 single-doc scoring is not supported for match_expr queries"
-            )
-        }
-
         let prepared = self.query.prepared_bm25().unwrap();
         debug_assert_eq!(
-            prepared.weights_by_token_idx().len(),
+            self.query.brute_bm25_term_indices().len(),
             self.query.query_tokens().len(),
-            "PreparedBm25 must be aligned to query_tokens"
+            "brute BM25 term mapping must be aligned to query_tokens"
         );
 
         self.buf_per_token_hits.fill(0);
@@ -173,12 +166,13 @@ impl BruteScoredSearcher {
         let token_occurs = self.query.token_occurs();
 
         let mut score = 0.0f32;
-        for idx in 0..weights.len() {
-            let tf = self.buf_per_token_hits[idx];
+        for (token_idx, &bm25_term_idx) in self.query.brute_bm25_term_indices().iter().enumerate() {
+            let tf = self.buf_per_token_hits[token_idx];
             if tf == 0 {
                 continue;
             }
-            score += weights[idx].score(fieldnorm_id, tf) * (token_occurs[idx] as f32);
+            score +=
+                weights[bm25_term_idx].score(fieldnorm_id, tf) * (token_occurs[token_idx] as f32);
         }
         score
     }

@@ -404,6 +404,22 @@ pub struct SnapAccessCore {
     read_columnar: bool,
 }
 
+fn validate_filter_index_layout(
+    query: &clara_fts::Query,
+    tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+) -> Result<()> {
+    if query.has_filter_match_expr()
+        && tracked_index_layout.field_layout
+            != kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+    {
+        return Err(Error::Other(
+            "indexed FTS filters require the multi-field index layout; rebuild the index before enabling filter pushdown"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
@@ -2073,8 +2089,9 @@ impl SnapAccessCore {
         let tracked_index_layout =
             crate::table::fts::tracked_index_layout_from_tracked_meta(&tracked_meta)
                 .map_err(|e| Error::Other(e.to_string().into()))?;
+        validate_filter_index_layout(&query, &tracked_index_layout)?;
         query
-            .resolve_with_index_layout(
+            .resolve_for_indexed_and_brute_force(
                 &tracked_index_layout.index_fields,
                 &tracked_index_layout.index_layout,
             )
@@ -2149,8 +2166,9 @@ impl SnapAccessCore {
                 tracked_index_layout.index_fields = index_fields;
             }
 
+            validate_filter_index_layout(&query, &tracked_index_layout)?;
             query
-                .resolve_with_index_layout(
+                .resolve_for_indexed_and_brute_force(
                     &tracked_index_layout.index_fields,
                     &tracked_index_layout.index_layout,
                 )
