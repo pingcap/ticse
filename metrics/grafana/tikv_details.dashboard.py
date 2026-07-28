@@ -854,6 +854,22 @@ Full""",
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Cluster ID Validation Failures",
+                description="The count of cluster ID validation failures per TiKV instance",
+                targets=[
+                    target(
+                        expr=expr_simple(
+                            "tikv_remote_worker_cluster_id_validation_failures_total"
+                        ),
+                        legend_format=r"{{instance}}-{{context}}-{{reason}}",
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
