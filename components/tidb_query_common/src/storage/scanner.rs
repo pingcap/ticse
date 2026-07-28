@@ -4,7 +4,7 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
 use paste::paste;
-use tikv_util::time::Instant;
+use tikv_util::{cooperative_checkpoint, cooperative_safe_points_active, time::Instant};
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
@@ -36,6 +36,8 @@ pub struct RangesScanner<T, F> {
     working_range_end_key: Vec<u8>,
 
     _phantom: PhantomData<F>,
+    reschedule_check_keys: usize,
+    keys_since_reschedule_check: usize,
     rescheduler: RescheduleChecker,
 }
 
@@ -76,6 +78,9 @@ pub struct RangesScannerOptions<T> {
     pub ranges: Vec<Range>,
     pub scan_backward_in_range: bool, // TODO: This can be const generics
     pub is_key_only: bool,            // TODO: This can be const generics
+    /// Number of completed point-get or scan-next operations between
+    /// cooperative checkpoints. Zero disables these caller-owned checks.
+    pub reschedule_check_keys: usize,
 }
 
 pub struct IndexedKvPair {
@@ -145,7 +150,7 @@ impl Debug for IndexedKvPair {
 /// `try_sync(storage, get, (key))` will generate:
 ///
 /// ```text
-/// if storage.is_sync() {
+/// if storage.is_snapshot_sync() {
 ///     storage.get(key)
 /// } else {
 ///     storage.get_async(key).await
@@ -153,14 +158,14 @@ impl Debug for IndexedKvPair {
 /// ```
 macro_rules! try_sync {
     ($expr:expr, $fn:ident) => {{
-        if $expr.is_sync() {
+        if $expr.is_snapshot_sync() {
             $expr.$fn()
         } else {
             paste! {$expr.[<$fn _async>]().await }
         }
     }};
     ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
-        if $expr.is_sync() {
+        if $expr.is_snapshot_sync() {
             $expr.$fn($($args),*)
         } else {
             paste! {$expr.[<$fn _async>]($($args),*).await }
@@ -175,7 +180,13 @@ macro_rules! begin_scan {
 }
 
 macro_rules! scan_next {
-    ($expr:expr) => {{ try_sync!($expr, scan_next) }};
+    ($expr:expr) => {{
+        if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
+            $expr.scan_next()
+        } else {
+            $expr.scan_next_async().await
+        }
+    }};
 }
 
 macro_rules! get {
@@ -191,6 +202,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges,
             scan_backward_in_range,
             is_key_only,
+            reschedule_check_keys,
         }: RangesScannerOptions<T>,
     ) -> RangesScanner<T, F> {
         let ranges_len = ranges.len();
@@ -208,8 +220,23 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             working_range_begin_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             working_range_end_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             _phantom: PhantomData,
+            reschedule_check_keys,
+            keys_since_reschedule_check: 0,
             rescheduler: RescheduleChecker::new(),
         }
+    }
+
+    async fn check_read_budget_after_storage_op(&mut self) {
+        if self.reschedule_check_keys == 0 {
+            return;
+        }
+        self.keys_since_reschedule_check = self.keys_since_reschedule_check.saturating_add(1);
+        if self.keys_since_reschedule_check < self.reschedule_check_keys {
+            return;
+        }
+        self.keys_since_reschedule_check %= self.reschedule_check_keys;
+
+        cooperative_checkpoint().await;
     }
 
     /// Fetches next row.
@@ -257,12 +284,29 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             if update_scanned_range {
                 self.update_scanned_range_from_scanned_row(&some_row);
             }
+
+            if cooperative_safe_points_active() {
+                // The read-pool observer installs the new context only for
+                // requests using the new fairness-compatible reschedule
+                // policy. This layer owns the loop over point gets and
+                // scan-next calls, including empty ranges, so it owns this
+                // local cadence as well. Wall-time and fair-CPU helpers each
+                // inspect their own context, so either capability can be
+                // active independently.
+                self.check_read_budget_after_storage_op().await;
+            } else if some_row.is_some() {
+                // Keep the legacy coroutine behavior for Tokio, remote
+                // coprocessor, fairness-disabled, and other callers without a
+                // poll-scoped context. In particular, a new range still
+                // forces the old wall-time check.
+                self.rescheduler.check_reschedule(force_check).await;
+            }
+
             if let Some(row) = some_row {
                 // Retrieved one row from point range or interval range.
                 if let Some(r) = self.scanned_rows_per_range.last_mut() {
                     *r += 1;
                 }
-                self.rescheduler.check_reschedule(force_check).await;
 
                 let row = IndexedKvPair::from_kv_pair::<F>(row)?;
                 return Ok(Some(row));
@@ -388,8 +432,11 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant as StdInstant;
+
     use api_version::ApiV1;
     use futures::executor::block_on;
+    use tikv_util::task_reschedule::PollRescheduleContextGuard;
 
     use super::*;
     use crate::storage::{IntervalRange, PointRange, Range, test_fixture::FixtureStorage};
@@ -403,6 +450,29 @@ mod tests {
             (b"foo_3", b"5"),
         ];
         FixtureStorage::from(data)
+    }
+
+    #[test]
+    fn test_reschedule_uses_local_context_cadence_or_legacy_fallback() {
+        let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
+        let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage: create_storage(),
+            ranges,
+            scan_backward_in_range: false,
+            is_key_only: false,
+            reschedule_check_keys: 2,
+        });
+
+        {
+            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            block_on(scanner.next()).unwrap().unwrap();
+            assert_eq!(scanner.keys_since_reschedule_check, 1);
+            block_on(scanner.next()).unwrap().unwrap();
+            assert_eq!(scanner.keys_since_reschedule_check, 0);
+            assert_eq!(scanner.rescheduler.prev_key_count, 0);
+        }
+        block_on(scanner.next()).unwrap().unwrap();
+        assert_eq!(scanner.rescheduler.prev_key_count, 1);
     }
 
     #[test]
@@ -421,6 +491,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -456,6 +527,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -486,6 +558,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: true,
+            reschedule_check_keys: 0,
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -525,6 +598,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
         let mut scanned_rows_per_range = Vec::new();
 
@@ -581,6 +655,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(scanner.peek_scanned_bytes_sum(), 0);
@@ -612,6 +687,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         let r = scanner.take_scanned_range();
@@ -631,6 +707,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -646,6 +723,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -661,6 +739,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -698,6 +777,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -742,6 +822,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         let r = scanner.take_scanned_range();
@@ -761,6 +842,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -776,6 +858,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -791,6 +874,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo_3");
@@ -826,6 +910,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"bar_2");
@@ -864,6 +949,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         // Only lower_inclusive is updated.
@@ -915,6 +1001,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         // Only lower_inclusive is updated.
@@ -969,6 +1056,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         // Only lower_inclusive is updated.
@@ -1018,6 +1106,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
+            reschedule_check_keys: 0,
         });
 
         // Lower_inclusive is updated. Upper_exclusive is not update.
