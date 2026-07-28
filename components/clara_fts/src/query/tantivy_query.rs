@@ -529,17 +529,13 @@ fn lower_non_path_field_match(
 
     match predicate.match_type {
         FtsMatchType::Word => {
-            let term_queries = analyzed_terms
+            let lowered_queries = analyzed_terms
                 .iter()
                 .map(|term_text| {
                     let term = Term::from_field_text(field, term_text);
                     metadata.record_bm25_term(term.clone());
-                    word_term_query(term, record_option)
+                    LoweredQuery::Query(Box::new(TermQuery::new(term, record_option)))
                 })
-                .collect::<Vec<_>>();
-            let lowered_queries = term_queries
-                .into_iter()
-                .map(LoweredQuery::Query)
                 .collect::<Vec<_>>();
             Ok(match analyzer_type {
                 FullTextAnalyzerType::FtsAnalyzerNgramV1 => lower_and(lowered_queries),
@@ -558,13 +554,6 @@ fn lower_non_path_field_match(
             )))
         }
     }
-}
-
-fn word_term_query(
-    term: Term,
-    record_option: IndexRecordOption,
-) -> Box<dyn TantivyQuery + 'static> {
-    Box::new(TermQuery::new(term, record_option))
 }
 
 fn prefix_terms_query(
