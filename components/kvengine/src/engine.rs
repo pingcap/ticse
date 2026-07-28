@@ -44,7 +44,10 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, ENGINE_PENDING_FREE_MEM_BYTES,
+        ENGINE_PENDING_FREE_MEM_TABLES, PREPARE_COUNTER_VEC,
+    },
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -1678,6 +1681,14 @@ pub enum FreeMemMsg {
 pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     let mut tables: collections::HashMap<*const CfTableCore, CfTable> = HashMap::default();
 
+    fn update_pending_metrics(tables: &collections::HashMap<*const CfTableCore, CfTable>) {
+        let bytes = tables
+            .values()
+            .map(|table| table.skip_list_size())
+            .sum::<usize>();
+        ENGINE_PENDING_FREE_MEM_BYTES.set(bytes as i64);
+        ENGINE_PENDING_FREE_MEM_TABLES.set(tables.len() as i64);
+    }
     fn free_table(tbl: &CfTable) {
         for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
             txn_file.expire_ttl_cache();
@@ -1693,6 +1704,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
             }
             true
         });
+        update_pending_metrics(tables);
     }
 
     loop {
@@ -1701,6 +1713,8 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
             match free_rx.recv() {
                 Ok(msg) => msg,
                 Err(_) => {
+                    ENGINE_PENDING_FREE_MEM_BYTES.set(0);
+                    ENGINE_PENDING_FREE_MEM_TABLES.set(0);
                     info!("Engine free mem worker channel disconnected, stopping");
                     return;
                 }
@@ -1714,6 +1728,8 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    ENGINE_PENDING_FREE_MEM_BYTES.set(0);
+                    ENGINE_PENDING_FREE_MEM_TABLES.set(0);
                     info!("Engine free mem worker channel disconnected, stopping");
                     return;
                 }
@@ -1728,10 +1744,13 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
                     check_and_free_mem(&mut tables);
                     let ptr = Arc::as_ptr(&tbl.core);
                     tables.insert(ptr, tbl);
+                    update_pending_metrics(&tables);
                 }
             }
             FreeMemMsg::Stop => {
                 drop(tables);
+                ENGINE_PENDING_FREE_MEM_BYTES.set(0);
+                ENGINE_PENDING_FREE_MEM_TABLES.set(0);
                 info!("Engine free mem worker receive stop msg and stop now");
                 return;
             }

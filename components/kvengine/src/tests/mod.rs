@@ -331,6 +331,70 @@ fn test_collect_store_usage_stats_matches_full_stats() {
 }
 
 #[test]
+fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+            opts.max_mem_table_size = 128 * 1024 * 1024;
+        });
+    let shard = engine.get_shard(1).unwrap();
+
+    load_data(
+        0,
+        1000,
+        1,
+        applier_tx.clone(),
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+    let retired = shard.get_writable_mem_table();
+    let retired_size = retired.size();
+    assert!(retired_size > 0);
+
+    let held_snapshot = shard.new_snap_access();
+    switch_mem_table(&applier_tx);
+
+    let flushed = try_wait(
+        || {
+            shard
+                .get_data()
+                .mem_tbls
+                .iter()
+                .all(|table| !Arc::ptr_eq(&table.core, &retired.core))
+        },
+        10,
+    );
+    assert!(flushed, "retired memtable was not removed after flush");
+
+    let active_size = engine.collect_store_usage_stats().mem_tables_size;
+    let retired_refs = Arc::strong_count(&retired.core);
+    let pending_metrics_ready = try_wait(
+        || {
+            crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get() == retired_size as i64
+                && crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get() == 1
+        },
+        10,
+    );
+    println!(
+        "PROBE5501 active_bytes={} retired_bytes={} retired_refs={} pending_metric_bytes={} pending_metric_tables={}",
+        active_size,
+        retired_size,
+        retired_refs,
+        crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get(),
+        crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get(),
+    );
+    assert!(
+        retired_refs >= 3,
+        "snapshot and free worker should still retain the flushed memtable"
+    );
+    assert!(
+        pending_metrics_ready,
+        "pending-free metrics did not expose the retired memtable"
+    );
+
+    drop(held_snapshot);
+}
+
+#[test]
 fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     ::test_util::init_log_for_test();
     let ks_safe_point_v2_cache = Arc::new(DashMap::new());
