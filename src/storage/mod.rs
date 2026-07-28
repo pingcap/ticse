@@ -88,7 +88,7 @@ use pd_client::FeatureGate;
 use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor,
-    store::{ReadStats, TxnExt, WriteStats, util::build_key_range},
+    store::{ReadStats, TxnExt, WriteStats, is_load_based_split_enabled, util::build_key_range},
 };
 use rand::prelude::*;
 use resource_metering::{
@@ -129,7 +129,7 @@ use crate::{
         sync_read_pool_metrics_to_current_tracker,
     },
     storage::{
-        config::Config,
+        config::{Config, ReadRescheduleConfig},
         kv::{Modify, WriteData, with_tls_engine},
         lock_manager::{LockManager, MockLockManager},
         metrics::{CommandKind, *},
@@ -196,7 +196,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
-    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
+    read_reschedule_config: ReadRescheduleConfig,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -227,7 +227,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             enable_get_in_read_pool: self.enable_get_in_read_pool,
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
-            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
+            read_reschedule_config: self.read_reschedule_config.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -315,9 +315,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
-            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
-                config.batch_get_fairness_checkpoint_keys,
-            )),
+            read_reschedule_config: ReadRescheduleConfig::new(config),
             api_version: config.api_version(),
             resource_tag_factory,
             sync_read_stats_reporter,
@@ -338,9 +336,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.concurrency_manager.clone()
     }
 
-    /// Returns the online BatchGet fairness checkpoint setting.
-    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
-        self.batch_get_fairness_checkpoint_keys.clone()
+    /// Returns the shared online read-reschedule configuration.
+    pub fn get_read_reschedule_config(&self) -> ReadRescheduleConfig {
+        self.read_reschedule_config.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -644,6 +642,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
         async move {
+            let defer_read_query = is_load_based_split_enabled();
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
@@ -690,14 +689,26 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let is_sync = snapshot.is_sync() && !force_get_read_pool();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
-                tls_collect_query(
-                    ctx.get_region_id(),
-                    ctx.get_peer(),
-                    key.as_encoded(),
-                    key.as_encoded(),
-                    false,
-                    QueryKind::Get,
-                );
+                // Borrow the request key so an async Get does not retain a second
+                // encoded point range while the read is in flight.
+                let query_guard = if defer_read_query {
+                    Some(ReadQueryGuard::new_batch(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        std::slice::from_ref(&key),
+                        QueryKind::Get,
+                    ))
+                } else {
+                    tls_collect_query(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        key.as_encoded(),
+                        key.as_encoded(),
+                        false,
+                        QueryKind::Get,
+                    );
+                    None
+                };
                 let begin_instant = Instant::now();
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();
@@ -708,7 +719,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let res = if snap_store.is_sync() {
+                    let res = if snap_store.is_snapshot_sync() {
                         snap_store.get(&key, &mut statistics)
                     } else {
                         snap_store.get_async(&key, &mut statistics).await
@@ -719,6 +730,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                 };
                 metrics::tls_collect_scan_details(CMD, &statistics);
+                if let Some(query_guard) = query_guard {
+                    query_guard.record();
+                }
                 metrics::tls_collect_read_flow(
                     ctx.get_region_id(),
                     Some(key.as_encoded()),
@@ -854,6 +868,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         clear_tls_tracker_token();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
+                let defer_read_query = is_load_based_split_enabled();
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                     .get(CMD)
@@ -872,17 +887,26 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let mut ctx = req.take_context();
                     let source = ctx.take_request_source();
                     let region_id = ctx.get_region_id();
-                    let peer = ctx.get_peer();
 
                     let key = Key::from_raw(req.get_key());
-                    tls_collect_query(
-                        region_id,
-                        peer,
-                        key.as_encoded(),
-                        key.as_encoded(),
-                        false,
-                        QueryKind::Get,
-                    );
+                    let query_guard = if defer_read_query {
+                        Some(ReadQueryGuard::new(
+                            region_id,
+                            ctx.get_peer(),
+                            build_key_range(key.as_encoded(), key.as_encoded(), false),
+                            QueryKind::Get,
+                        ))
+                    } else {
+                        tls_collect_query(
+                            region_id,
+                            ctx.get_peer(),
+                            key.as_encoded(),
+                            key.as_encoded(),
+                            false,
+                            QueryKind::Get,
+                        );
+                        None
+                    };
                     record_network_in_bytes(req.get_key().len() as u64);
 
                     Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
@@ -930,6 +954,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         access_locks,
                         region_id,
+                        query_guard,
                         id,
                         source,
                         tracker,
@@ -945,7 +970,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         fill_cache,
                         bypass_locks,
                         _access_locks,
-                        _region_id,
+                        region_id,
+                        query_guard,
                         id,
                         source,
                         tracker,
@@ -955,6 +981,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     match snap_res {
                         Ok(snapshot) => {
                             if snapshot.get_kvengine_snap().is_some() {
+                                let buckets = snapshot.ext().get_buckets();
                                 let cloud_store = CloudStore::new(
                                     snapshot,
                                     start_ts.into_inner(),
@@ -962,11 +989,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = if cloud_store.is_sync() {
+                                let v = if cloud_store.is_snapshot_sync() {
                                     cloud_store.get(&key, &mut stat)
                                 } else {
                                     cloud_store.get_async(&key, &mut stat).await
                                 };
+                                if let Some(query_guard) = query_guard {
+                                    query_guard.record();
+                                }
+                                metrics::tls_collect_read_flow(
+                                    region_id,
+                                    Some(key.as_encoded()),
+                                    Some(key.as_encoded()),
+                                    &stat,
+                                    buckets.as_ref(),
+                                );
                                 statistics.add(&stat);
                                 let value_size = v
                                     .as_ref()
@@ -1056,24 +1093,34 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        // Capture the online value once so one request keeps a stable
-        // checkpoint interval while it is running.
-        let batch_get_checkpoint_keys = self
-            .batch_get_fairness_checkpoint_keys
-            .load(Ordering::Relaxed);
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
-                let mut key_ranges = vec![];
-                for key in &keys {
-                    key_ranges.push(build_key_range(key.as_encoded(), key.as_encoded(), false));
-                }
-                tls_collect_query_batch(
-                    ctx.get_region_id(),
-                    ctx.get_peer(),
-                    key_ranges,
-                    QueryKind::Get,
-                );
+                let query_guard = if is_load_based_split_enabled() {
+                    Some(ReadQueryGuard::new_batch(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        &keys,
+                        QueryKind::Get,
+                    ))
+                } else {
+                    let key_ranges = keys
+                        .iter()
+                        .map(|key| {
+                            build_key_range(key.as_encoded(), key.as_encoded(), false)
+                        })
+                        .collect();
+                    tls_collect_query_batch(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        key_ranges,
+                        QueryKind::Get,
+                    );
+                    None
+                };
                 with_tls_tracker(|tracker| {
                     record_network_in_bytes(tracker.metrics.grpc_req_size);
                 });
@@ -1116,25 +1163,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
-                        let res = snap_store
-                            .batch_get_async(
-                                &keys,
-                                &mut statistics,
-                                Some(batch_get_checkpoint_keys),
-                            )
-                            .await;
+                        let res = snap_store.batch_get(&keys, &mut statistics).await;
+                        // `Drop` records the query and releases the borrow before
+                        // `keys` is moved into the response.
+                        drop(query_guard);
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
                                 .into_iter()
                                 .zip(keys)
                                 .enumerate()
-                                .filter(|&(i, (ref v, ref k))| {
+                                .filter(|&(i, (ref v, ref key))| {
                                     metrics::tls_collect_read_flow(
                                         ctx.get_region_id(),
-                                        Some(k.as_encoded()),
-                                        Some(k.as_encoded()),
+                                        Some(key.as_encoded()),
+                                        Some(key.as_encoded()),
                                         &statistics[i],
                                         buckets.as_ref(),
                                     );
@@ -1275,26 +1320,36 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
 
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
-                {
-                    let end_key = match &end_key {
-                        Some(k) => k.as_encoded().as_slice(),
-                        None => &[],
-                    };
+                let query_end = end_key
+                    .as_ref()
+                    .map_or(&[][..], |key| key.as_encoded().as_slice());
+                let query_guard = if is_load_based_split_enabled() {
+                    Some(ReadQueryGuard::new(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        build_key_range(start_key.as_encoded(), query_end, reverse_scan),
+                        QueryKind::Scan,
+                    ))
+                } else {
                     tls_collect_query(
                         ctx.get_region_id(),
                         ctx.get_peer(),
                         start_key.as_encoded(),
-                        end_key,
+                        query_end,
                         reverse_scan,
                         QueryKind::Scan,
                     );
-                    with_tls_tracker(|tracker| {
-                        record_network_in_bytes(tracker.metrics.grpc_req_size);
-                    });
-                }
+                    None
+                };
+                with_tls_tracker(|tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
@@ -1376,27 +1431,34 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
-                    );
-                    let (mut scanner, res) = if snap_store.is_sync() {
-                        let mut scanner = snap_store.scanner(
+                    )
+                    .with_read_reschedule_options(read_reschedule_options);
+                    let mut scanner = if snap_store.is_snapshot_sync() {
+                        snap_store.scanner(
                             reverse_scan,
                             key_only,
                             false,
                             start_key,
                             end_key,
-                        )?;
-                        let res = scanner.scan(limit, sample_step);
-                        (scanner, res)
+                        )?
                     } else {
-                        let mut scanner = snap_store
+                        snap_store
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
-                            .await?;
-                        let res = scanner.scan_async(limit, sample_step).await;
-                        (scanner, res)
+                            .await?
                     };
+                    let res = txn::scan_with_reschedule(
+                        &mut scanner,
+                        limit,
+                        sample_step,
+                        read_reschedule_options.range_scan_reschedule_check_keys,
+                    )
+                    .await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
+                    if let Some(query_guard) = query_guard {
+                        query_guard.record();
+                    }
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(key_range.get_start_key()),
@@ -1458,6 +1520,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             thread_rng().next_u64(),
+            ReadPoolTaskOptions::default()
+                .with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
         );
 
         async move {
@@ -1514,23 +1578,33 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let res = self.read_pool.spawn_handle(
             async move {
-                if let Some(start_key) = &start_key {
-                    let end_key = match &end_key {
-                        Some(k) => k.as_encoded().as_slice(),
-                        None => &[],
-                    };
-                    tls_collect_query(
-                        ctx.get_region_id(),
-                        ctx.get_peer(),
-                        start_key.as_encoded(),
-                        end_key,
-                        false,
-                        QueryKind::Scan,
-                    );
+                let defer_read_query = is_load_based_split_enabled();
+                let query_guard = start_key.as_ref().and_then(|start_key| {
+                    let query_end = end_key
+                        .as_ref()
+                        .map_or(&[][..], |key| key.as_encoded().as_slice());
                     with_tls_tracker(|tracker| {
                         record_network_in_bytes(tracker.metrics.grpc_req_size);
                     });
-                }
+                    if defer_read_query {
+                        Some(ReadQueryGuard::new(
+                            ctx.get_region_id(),
+                            ctx.get_peer(),
+                            build_key_range(start_key.as_encoded(), query_end, false),
+                            QueryKind::Scan,
+                        ))
+                    } else {
+                        tls_collect_query(
+                            ctx.get_region_id(),
+                            ctx.get_peer(),
+                            start_key.as_encoded(),
+                            query_end,
+                            false,
+                            QueryKind::Scan,
+                        );
+                        None
+                    }
+                });
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -1616,8 +1690,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         };
                         locks.push(lock_info);
                     }
-
                     metrics::tls_collect_scan_details(CMD, &statistics);
+                    if let Some(query_guard) = query_guard {
+                        query_guard.record();
+                    }
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         start_key.as_ref().map(|key| key.as_encoded().as_slice()),
@@ -3602,18 +3678,18 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct BatchGetFairCpuTestState {
+    struct FairCpuCheckpointTestState {
         pending: AtomicBool,
         yielded: AtomicBool,
         pending_prechecks: AtomicUsize,
         admissions: AtomicUsize,
     }
 
-    struct BatchGetFairCpuTestPermit {
-        state: Arc<BatchGetFairCpuTestState>,
+    struct FairCpuCheckpointTestPermit {
+        state: Arc<FairCpuCheckpointTestState>,
     }
 
-    impl FairCpuPermit for BatchGetFairCpuTestPermit {
+    impl FairCpuPermit for FairCpuCheckpointTestPermit {
         fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
             if cpu_delta_us == 0 || self.state.yielded.swap(true, Ordering::SeqCst) {
                 return FairCpuBudgetAction::Continue;
@@ -3623,11 +3699,11 @@ mod tests {
         }
     }
 
-    struct BatchGetFairCpuTestController {
-        state: Arc<BatchGetFairCpuTestState>,
+    struct FairCpuCheckpointTestController {
+        state: Arc<FairCpuCheckpointTestState>,
     }
 
-    impl FairQueueAdmissionController for BatchGetFairCpuTestController {
+    impl FairQueueAdmissionController for FairCpuCheckpointTestController {
         fn precheck(&self) -> FairQueueAdmissionResult {
             if self.state.pending.load(Ordering::SeqCst) {
                 self.state.pending_prechecks.fetch_add(1, Ordering::SeqCst);
@@ -3645,27 +3721,25 @@ mod tests {
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
             self.state.admissions.fetch_add(1, Ordering::SeqCst);
-            FairAdmitOutcome::Admitted(Box::new(BatchGetFairCpuTestPermit {
+            FairAdmitOutcome::Admitted(Box::new(FairCpuCheckpointTestPermit {
                 state: self.state.clone(),
             }))
         }
     }
 
-    fn wait_for_batch_get_fair_cpu_state(condition: impl Fn() -> bool) {
+    fn wait_for_fair_cpu_checkpoint_state(condition: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !condition() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for batch-get fair CPU state"
+                "timed out waiting for fair CPU checkpoint state"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     #[test]
-    fn test_batch_get_with_fair_cpu_checkpoints_preserves_results_across_chunks() {
-        const CHECKPOINT_KEYS: usize = 2;
-
+    fn test_batch_get_without_reschedule_context_preserves_results() {
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3674,45 +3748,40 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
-            .map(|index| match index % 3 {
-                0 => Key::from_raw(b"b"),
-                1 => Key::from_raw(b"missing"),
-                _ => Key::from_raw(b"a"),
-            })
-            .collect();
-        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
-            let mut statistics = Vec::new();
-            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
-                &snap_store,
-                &keys,
-                &mut statistics,
-                checkpoint_keys,
-            ))
-            .unwrap();
+        let keys = vec![
+            Key::from_raw(b"b"),
+            Key::from_raw(b"missing"),
+            Key::from_raw(b"a"),
+        ];
+        let mut statistics = Vec::new();
+        let results = block_on(txn::batch_get_with_reschedule(
+            &snap_store,
+            &keys,
+            &mut statistics,
+            0,
+        ))
+        .unwrap();
 
-            assert_eq!(results.len(), keys.len());
-            assert_eq!(statistics.len(), keys.len());
-            for (index, result) in results.iter().enumerate() {
-                let expected = match index % 3 {
-                    0 => Some(b"bb".as_slice()),
-                    1 => None,
-                    _ => Some(b"aa".as_slice()),
-                };
-                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
-            }
-        }
+        assert_eq!(statistics.len(), keys.len());
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
+        );
+        assert!(results[1].as_ref().unwrap().is_none());
+        assert_eq!(
+            results[2].as_ref().unwrap().as_deref(),
+            Some(b"aa".as_slice())
+        );
     }
 
     #[test]
     fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 1;
-        const CHECKPOINT_KEYS: usize = 2;
-        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
+        const KEY_COUNT: usize = 33;
 
-        let state = Arc::new(BatchGetFairCpuTestState::default());
-        let controller = Arc::new(BatchGetFairCpuTestController {
+        let state = Arc::new(FairCpuCheckpointTestState::default());
+        let controller = Arc::new(FairCpuCheckpointTestController {
             state: state.clone(),
         });
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
@@ -3750,24 +3819,20 @@ mod tests {
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
-        // Start a batch with one key left after the first checkpoint.
+        // Start a batch with one key left after the first sampled safe point.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
-                    &snap_store,
-                    &keys,
-                    &mut statistics,
-                    CHECKPOINT_KEYS,
-                )
-                .await;
+                let results =
+                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics, 32).await;
                 result_tx.send((results, statistics)).unwrap();
             },
             CommandPri::Normal,
@@ -3779,7 +3844,7 @@ mod tests {
 
         // Debt must return the task to the fair queue before the remaining key
         // can run. Releasing the controller then requires a second admission.
-        wait_for_batch_get_fair_cpu_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        wait_for_fair_cpu_checkpoint_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
         assert!(state.yielded.load(Ordering::SeqCst));
         assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
         assert!(matches!(
@@ -3799,6 +3864,102 @@ mod tests {
                 .iter()
                 .all(|result| { result.as_ref().unwrap().as_deref() == Some(b"aa".as_slice()) })
         );
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_scan_fair_cpu_debt_yields_at_unified_safe_point() {
+        const KEYSPACE_ID: u32 = 42;
+        const TASK_ID: u64 = 2;
+        const KEY_COUNT: usize = 3;
+        const LIMIT: usize = 2;
+
+        let state = Arc::new(FairCpuCheckpointTestState::default());
+        let controller = Arc::new(FairCpuCheckpointTestController {
+            state: state.clone(),
+        });
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix("scan-fair-cpu-test")
+            .thread_count(1, 1, 1);
+        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
+        let read_pool = ReadPoolHandle::Yatp {
+            remote: pool.remote().clone(),
+            keyspace_fair_queue: Some(keyspace_fair_queue),
+            fair_global_cpu_admission_enabled: true,
+            fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
+            fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            keyspace_metrics: None,
+            running_tasks: IntGauge::new(
+                "scan_fair_cpu_test_running_tasks",
+                "Scan fair CPU test running tasks",
+            )
+            .unwrap(),
+            running_threads: IntGauge::new(
+                "scan_fair_cpu_test_running_threads",
+                "Scan fair CPU test running threads",
+            )
+            .unwrap(),
+            max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
+            pool_size: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let mut snap_store = FixtureStore::new(
+            (0..KEY_COUNT)
+                .map(|index| {
+                    let key = format!("k{index:03}").into_bytes();
+                    (Key::from_raw(&key), Ok(key))
+                })
+                .collect(),
+        );
+        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
+        let (result_tx, result_rx) = channel();
+
+        // The upper scan loop owns this one-next cadence, so it must yield
+        // before the final sampled result.
+        let spawned = read_pool.spawn_handle_with_options(
+            async move {
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
+                {
+                    let timer = ThreadTime::now();
+                    while timer.elapsed() < Duration::from_millis(2) {
+                        std::hint::black_box(());
+                    }
+                }
+                let mut scanner = scanner;
+                let results = txn::scan_with_reschedule(&mut scanner, LIMIT, 2, 1).await;
+                result_tx.send(results).unwrap();
+            },
+            CommandPri::Normal,
+            KEYSPACE_ID,
+            TASK_ID,
+            ReadPoolTaskOptions::default().with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
+        );
+
+        wait_for_fair_cpu_checkpoint_state(|| state.pending_prechecks.load(Ordering::SeqCst) > 0);
+        assert!(state.yielded.load(Ordering::SeqCst));
+        assert_eq!(state.admissions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        state.pending.store(false, Ordering::SeqCst);
+        block_on(spawned).unwrap();
+        let results = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(results.len(), LIMIT);
+        let first = results[0].as_ref().unwrap();
+        assert_eq!(first.0.as_slice(), b"k000");
+        assert_eq!(first.1.as_slice(), b"k000");
+        let last = results.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.0.as_slice(), b"k002");
+        assert_eq!(last.1.as_slice(), b"k002");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
