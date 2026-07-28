@@ -332,6 +332,13 @@ impl WorkerPod {
         }
     }
 
+    fn from_existing(name: String) -> Self {
+        Self {
+            name,
+            ..Default::default()
+        }
+    }
+
     fn init(&mut self, task_id: &str, pod: &Pod) {
         let Some(ready_condition) = worker_pod_ready_condition(pod) else {
             return;
@@ -613,7 +620,7 @@ impl WorkerScaler {
             let task_id = parse_task_id_by_pod_name(name.as_str());
             assert!(!task_id.is_empty());
             info!("load pod {}", name);
-            let worker_pod = WorkerPod::new(name);
+            let worker_pod = WorkerPod::from_existing(name);
             self.pods_map
                 .insert(task_id, Arc::new(RwLock::new(worker_pod)));
         }
@@ -1491,15 +1498,6 @@ impl WorkerScaler {
             || worker_pod.pending_expired(now_timestamp, DEFAULT_WORKER_PENDING_TIMEOUT_SEC)
     }
 
-    async fn worker_pending_expired(&self, task_id: &str, now_timestamp: i64) -> bool {
-        let Some(locked_worker_pod) = self.worker_pod(task_id) else {
-            return false;
-        };
-        let worker_pod = locked_worker_pod.read().await;
-        worker_pod.cleanup
-            || worker_pod.pending_expired(now_timestamp, DEFAULT_WORKER_PENDING_TIMEOUT_SEC)
-    }
-
     async fn worker_cleanup_requested(&self, task_id: &str) -> bool {
         let Some(locked_worker_pod) = self.worker_pod(task_id) else {
             return false;
@@ -1528,9 +1526,6 @@ impl WorkerScaler {
             }
             Err(err) => {
                 warn!("{} get pod {} err {:?}", task_id, pod_name, err);
-                if self.worker_pending_expired(task_id, now_timestamp).await {
-                    self.clean_up_task(task_id).await;
-                }
                 return;
             }
         };
@@ -1782,6 +1777,43 @@ impl WorkerScaler {
         }
     }
 
+    /// Waits for a tracked dedicated worker without creating a new reservation.
+    ///
+    /// `Ok(None)` means no reservation exists or it was removed while waiting.
+    pub(crate) async fn wait_for_existing_dedicated_worker(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>> {
+        self.wait_for_existing_dedicated_worker_with_timeout(
+            task_id,
+            Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn wait_for_existing_dedicated_worker_with_timeout(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>> {
+        if !self.pods_map.contains_key(task_id) {
+            return Ok(None);
+        }
+        if let Some(addr) = self
+            .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, timeout)
+            .await
+        {
+            return Ok(Some(addr));
+        }
+        if self.pods_map.contains_key(task_id) {
+            return Err(Error::CheckError(format!(
+                "dedicated worker {} is not ready",
+                task_id
+            )));
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
         self.get_worker_addr_by_task_id_with_dedicated_timeout(
             task_id,
@@ -1810,17 +1842,13 @@ impl WorkerScaler {
         task_id: &str,
         dedicated_timeout: Duration,
     ) -> Option<String> {
-        // A tracked dedicated worker owns the task even before its Service is ready.
-        if self.pods_map.contains_key(task_id) {
-            if let Some(addr) = self
-                .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, dedicated_timeout)
-                .await
-            {
-                return Some(addr);
-            }
-            if self.pods_map.contains_key(task_id) {
-                return None;
-            }
+        match self
+            .wait_for_existing_dedicated_worker_with_timeout(task_id, dedicated_timeout)
+            .await
+        {
+            Ok(Some(addr)) => return Some(addr),
+            Ok(None) => {}
+            Err(_) => return None,
         }
         if self.config.shared_pool_enabled {
             return self.get_shared_worker_addr_by_task_id(task_id).await;
@@ -1946,20 +1974,11 @@ impl WorkerScaler {
         data_size_gb: usize,
         dedicated_timeout: Duration,
     ) -> Result<String> {
-        // Keep the assignment dedicated across readiness timeouts and retries.
-        if self.pods_map.contains_key(task_id) {
-            if let Some(addr) = self
-                .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, dedicated_timeout)
-                .await
-            {
-                return Ok(addr);
-            }
-            if self.pods_map.contains_key(task_id) {
-                return Err(Error::CheckError(format!(
-                    "dedicated worker {} is not ready",
-                    task_id
-                )));
-            }
+        if let Some(addr) = self
+            .wait_for_existing_dedicated_worker_with_timeout(task_id, dedicated_timeout)
+            .await?
+        {
+            return Ok(addr);
         }
 
         if self.config.shared_pool_enabled {
@@ -2800,6 +2819,28 @@ mod tests {
     }
 
     #[test]
+    fn test_recovered_worker_arms_pending_deadline_after_unready_observation() {
+        let now_timestamp = chrono::Utc::now().timestamp();
+        let mut worker_pod = WorkerPod::from_existing("recovered-worker".to_string());
+
+        assert!(!worker_pod.pending_expired(
+            now_timestamp + DEFAULT_WORKER_PENDING_TIMEOUT_SEC,
+            DEFAULT_WORKER_PENDING_TIMEOUT_SEC
+        ));
+
+        worker_pod.mark_pending(now_timestamp);
+
+        assert!(!worker_pod.pending_expired(
+            now_timestamp + DEFAULT_WORKER_PENDING_TIMEOUT_SEC - 1,
+            DEFAULT_WORKER_PENDING_TIMEOUT_SEC
+        ));
+        assert!(worker_pod.pending_expired(
+            now_timestamp + DEFAULT_WORKER_PENDING_TIMEOUT_SEC,
+            DEFAULT_WORKER_PENDING_TIMEOUT_SEC
+        ));
+    }
+
+    #[test]
     fn test_worker_pod_ready_condition_rejects_non_ready_pod() {
         let pod_name = new_worker_pod_name("1-task-not-ready-0");
         let mut pod = ready_pod(&pod_name);
@@ -3098,6 +3139,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_kubernetes_get_error_does_not_trigger_pending_cleanup() {
+        let task_id = "1-task-kubernetes-get-error-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    kube_error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        let mut worker_pod = WorkerPod::new(pod_name);
+        worker_pod.state = WorkerPodState::Pending {
+            since: chrono::Utc::now().timestamp() - DEFAULT_WORKER_PENDING_TIMEOUT_SEC - 1,
+        };
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), Arc::new(RwLock::new(worker_pod)));
+
+        worker_scaler.maybe_clean_up(task_id).await;
+
+        let worker_pod = worker_scaler.worker_pod(task_id).unwrap();
+        let worker_pod = worker_pod.read().await;
+        assert!(!worker_pod.cleanup);
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
+    }
+
+    #[tokio::test]
     async fn test_try_get_pending_dedicated_worker_does_not_fall_back_to_shared_pool() {
         let task_id = "1-task-pending-probe-0";
         let pod_name = new_worker_pod_name(task_id);
@@ -3167,6 +3239,28 @@ mod tests {
         assert!(worker_scaler.pods_map.contains_key(task_id));
         let requests = requests.lock().unwrap();
         assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pending_dedicated_worker_remains_owned_when_shared_pool_disabled() {
+        let task_id = "1-task-pending-shared-disabled-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| {
+                panic!("unexpected kubernetes request: {:?}", request)
+            });
+        worker_scaler.pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::new(pod_name))),
+        );
+
+        let result = worker_scaler
+            .wait_for_existing_dedicated_worker_with_timeout(task_id, Duration::ZERO)
+            .await;
+
+        assert!(matches!(result, Err(crate::error::Error::CheckError(_))));
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -637,8 +637,11 @@ The scaler tracks each task in memory using `WorkerPod`:
   returns to `Pending`.
 - Request-side address lookup reads only the in-memory state. It does not query
   Kubernetes, so Kubernetes API latency does not enter the load-data request path.
-- A continuously Pending entry is removed after ten minutes. Reconciliation
-  retries do not reset this deadline.
+- A newly reserved worker starts its Pending deadline immediately. An entry
+  recovered after scaler restart starts the deadline only after reconciliation
+  definitively observes that its Pod is missing or unready.
+- A continuously Pending entry is removed after ten minutes. Kubernetes API
+  errors preserve the reservation and do not advance it into cleanup.
 - Cleanup retains the Service, PVCs, and reservation until Kubernetes confirms
   that the StatefulSet is gone. A delete response that only starts termination
   keeps the entry non-routable and is retried by the next reconciliation.
@@ -679,10 +682,12 @@ Reasoning:
   progress, the reservation and dependent resources stay intact and cleanup is
   retried so another worker cannot receive the same task.
 - While a dedicated entry is Pending, retries remain on the dedicated path and
-  do not fall back to the shared pool. After the bounded Pending deadline,
-  resources and the entry are cleaned up only after StatefulSet deletion is
-  confirmed, allowing assignment to be retried without racing a terminating
-  StatefulSet.
+  do not fall back to the shared pool or local execution. This ownership rule
+  applies even when the shared pool is disabled and the current local task load
+  no longer meets the dedicated-worker threshold. After the bounded Pending
+  deadline, resources and the entry are cleaned up only after StatefulSet
+  deletion is confirmed, allowing assignment to be retried without racing a
+  terminating StatefulSet.
 - Task initialization performs a single immediate cache probe before assignment,
   so a Pending worker does not consume two consecutive readiness wait windows.
 
