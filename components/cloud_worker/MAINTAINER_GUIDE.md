@@ -622,12 +622,19 @@ The scaler adds extra PVC templates:
 ### Tracking and cleanup logic
 
 The scaler tracks each task in memory using `WorkerPod`:
+- A dedicated worker starts in `Pending` and becomes `Ready` only after the
+  current Pod is Ready and not terminating. The Ready state records the Pod UID
+  so a replacement Pod is initialized as a new ready instance.
 - `started_at` is set from the Ready transition time. If Kubernetes omits that
   timestamp, initialization uses the local time when Ready is observed so the
   cleanup warm-up window is not shortened.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
+- If a Ready Pod becomes unready, terminating, or missing, its cached Service
+  address is invalidated immediately and the entry returns to `Pending`.
+- A continuously Pending entry is removed after ten minutes. Reconciliation
+  retries do not reset this deadline.
 
 A task is cleaned up when:
 - The worker reports no tasks (GCed by worker).
@@ -660,9 +667,14 @@ Reasoning:
 - Worker creation completes only when the dedicated pod's Ready condition is
   true and the pod is not terminating. Pod phase alone does not guarantee that
   the worker can serve requests.
-- Once a task has a dedicated worker entry, retries remain on the dedicated
-  path until that entry is explicitly cleaned up. They do not fall back to the
-  shared pool while the dedicated worker is still pending.
+- StatefulSet or Service creation failure cleans the new reservation and any
+  partially created resources. If StatefulSet deletion cannot be confirmed, the
+  reservation remains dedicated so another worker cannot receive the same task.
+- While a dedicated entry is Pending, retries remain on the dedicated path and
+  do not fall back to the shared pool. After the bounded Pending deadline,
+  resources and the entry are cleaned up, allowing assignment to be retried.
+- Task initialization performs a single immediate cache probe before assignment,
+  so a Pending worker does not consume two consecutive readiness wait windows.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder

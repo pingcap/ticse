@@ -56,6 +56,7 @@ const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
+const DEFAULT_WORKER_PENDING_TIMEOUT_SEC: i64 = DEFAULT_WAIT_POD_READY_TIMEOUT as i64 * 2;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 0;
@@ -284,9 +285,22 @@ pub(crate) struct WorkerScalerCore {
     security_mgr: Arc<SecurityManager>,
 }
 
+#[derive(Clone, Debug)]
+enum WorkerPodState {
+    Pending { since: i64 },
+    Ready { pod_uid: Option<String> },
+}
+
+impl Default for WorkerPodState {
+    fn default() -> Self {
+        Self::Pending { since: 0 }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkerPod {
     name: String,
+    state: WorkerPodState,
     started_at: i64,
     updated_at: i64,
     svc_name: String,
@@ -303,15 +317,29 @@ impl WorkerPod {
     fn new(name: String) -> Self {
         Self {
             name,
+            state: WorkerPodState::Pending {
+                since: chrono::Utc::now().timestamp(),
+            },
             ..Default::default()
         }
     }
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
-        self.name = pod.name_any();
         let Some(ready_condition) = worker_pod_ready_condition(pod) else {
             return;
         };
+        let pod_uid = pod.metadata.uid.clone();
+        if matches!(
+            &self.state,
+            WorkerPodState::Ready {
+                pod_uid: current_uid
+            } if current_uid == &pod_uid
+        ) && !self.svc_name.is_empty()
+        {
+            return;
+        }
+
+        self.name = pod.name_any();
         let ready_at = ready_condition
             .last_transition_time
             .as_ref()
@@ -320,6 +348,40 @@ impl WorkerPod {
         self.started_at = ready_at;
         self.updated_at = ready_at;
         self.svc_name = new_worker_svc_name(task_id);
+        self.query_failures = 0;
+        WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
+            .with_label_values(&[&self.name])
+            .reset();
+        self.state = WorkerPodState::Ready { pod_uid };
+    }
+
+    fn mark_pending(&mut self, now_timestamp: i64) {
+        self.svc_name.clear();
+        match self.state {
+            WorkerPodState::Pending { ref mut since } => {
+                if *since == 0 {
+                    *since = now_timestamp;
+                }
+            }
+            WorkerPodState::Ready { .. } => {
+                self.state = WorkerPodState::Pending {
+                    since: now_timestamp,
+                };
+            }
+        }
+    }
+
+    fn pending_expired(&self, now_timestamp: i64, timeout_sec: i64) -> bool {
+        match self.state {
+            WorkerPodState::Pending { since } if since > 0 => {
+                now_timestamp.saturating_sub(since) >= timeout_sec
+            }
+            WorkerPodState::Pending { .. } | WorkerPodState::Ready { .. } => false,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self.state, WorkerPodState::Ready { .. }) && !self.svc_name.is_empty()
     }
 
     fn update_task_states(
@@ -812,15 +874,17 @@ impl WorkerScaler {
             )));
         }
 
-        match self.pods_map.entry(task_id.to_string()) {
+        let new_reservation = match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
+                false
             }
             Entry::Vacant(e) => {
                 let pod_name = new_worker_pod_name(task_id);
                 e.insert(Arc::new(RwLock::new(WorkerPod::new(pod_name))));
+                true
             }
-        }
+        };
 
         let sts_config = get_sts_config(data_size_gb, &self.config);
         let sts_name = new_worker_sts_name(task_id);
@@ -834,7 +898,11 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create sts {}, error {}", sts_name, e.to_string());
-                return Err(Error::K8sError(e.to_string()));
+                let error = e.to_string();
+                if new_reservation {
+                    self.clean_up_task(task_id).await;
+                }
+                return Err(Error::K8sError(error));
             }
         }
 
@@ -854,7 +922,11 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create svc {}, error {}", svc_name, e.to_string());
-                return Err(Error::K8sError(e.to_string()));
+                let error = e.to_string();
+                if new_reservation {
+                    self.clean_up_task(task_id).await;
+                }
+                return Err(Error::K8sError(error));
             }
         }
         info!("created sts {:?} with svc {:?}", sts_name, svc_name);
@@ -864,11 +936,14 @@ impl WorkerScaler {
             .await
         {
             Ok(pod) => {
-                let locked_worker_pod = self.pods_map.get(task_id).unwrap().clone();
+                let Some(locked_worker_pod) = self.worker_pod(task_id) else {
+                    return Err(Error::CheckError(format!(
+                        "worker {} reservation expired",
+                        task_id
+                    )));
+                };
                 let mut worker_pod = locked_worker_pod.write().await;
-                if worker_pod.started_at == 0 {
-                    worker_pod.init(task_id, &pod);
-                }
+                worker_pod.init(task_id, &pod);
                 Ok(())
             }
             Err(err) => {
@@ -1187,24 +1262,35 @@ impl WorkerScaler {
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
 
-            let pod = self.pod_api.get(&pod_name).await?;
-            if worker_pod_ready_condition(&pod).is_some() {
-                return Ok(pod);
+            match self.pod_api.get(&pod_name).await {
+                Ok(pod) if worker_pod_ready_condition(&pod).is_some() => return Ok(pod),
+                Ok(_) => {}
+                Err(kube::Error::Api(err)) if err.code == 404 => {}
+                Err(err) => return Err(err),
             }
         }
     }
 
-    async fn delete_sts(&self, task_id: &str) {
+    async fn delete_sts(&self, task_id: &str) -> bool {
         let sts_name = new_worker_sts_name(task_id);
-        if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
-            warn!("delete sts {} err {:?}", sts_name, err);
+        match self.sts_api.delete(&sts_name, &Default::default()).await {
+            Ok(_) => true,
+            Err(kube::Error::Api(err)) if err.code == 404 => true,
+            Err(err) => {
+                warn!("delete sts {} err {:?}", sts_name, err);
+                false
+            }
         }
     }
 
     async fn delete_svc(&self, task_id: &str) {
         let svc_name = new_worker_svc_name(task_id);
-        if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
-            warn!("delete sts {} err {:?}", svc_name, err);
+        match self.svc_api.delete(&svc_name, &Default::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(err)) if err.code == 404 => {}
+            Err(err) => {
+                warn!("delete svc {} err {:?}", svc_name, err);
+            }
         }
     }
 
@@ -1238,8 +1324,12 @@ impl WorkerScaler {
 
     async fn delete_pvc_by_names(&self, pvc_names: Vec<String>) {
         for pvc_name in &pvc_names {
-            if let Err(err) = self.pvc_api.delete(pvc_name, &Default::default()).await {
-                warn!("delete pvc {} err {:?}", pvc_name, err);
+            match self.pvc_api.delete(pvc_name, &Default::default()).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(err)) if err.code == 404 => {}
+                Err(err) => {
+                    warn!("delete pvc {} err {:?}", pvc_name, err);
+                }
             }
         }
     }
@@ -1362,24 +1452,57 @@ impl WorkerScaler {
         None
     }
 
+    fn worker_pod(&self, task_id: &str) -> Option<Arc<RwLock<WorkerPod>>> {
+        self.pods_map
+            .get(task_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    async fn mark_worker_pending(&self, task_id: &str, now_timestamp: i64) -> bool {
+        let Some(locked_worker_pod) = self.worker_pod(task_id) else {
+            return false;
+        };
+        let mut worker_pod = locked_worker_pod.write().await;
+        worker_pod.mark_pending(now_timestamp);
+        worker_pod.cleanup
+            || worker_pod.pending_expired(now_timestamp, DEFAULT_WORKER_PENDING_TIMEOUT_SEC)
+    }
+
+    async fn worker_pending_expired(&self, task_id: &str, now_timestamp: i64) -> bool {
+        let Some(locked_worker_pod) = self.worker_pod(task_id) else {
+            return false;
+        };
+        let worker_pod = locked_worker_pod.read().await;
+        worker_pod.cleanup
+            || worker_pod.pending_expired(now_timestamp, DEFAULT_WORKER_PENDING_TIMEOUT_SEC)
+    }
+
     async fn maybe_clean_up(&self, task_id: &str) {
         info!("try to clean up {}", task_id);
         let pod_name = new_worker_pod_name(task_id);
+        let now_timestamp = chrono::Utc::now().timestamp();
         let pod = match self.pod_api.get(&pod_name).await {
             Ok(pod) => pod,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                warn!("{} pod {} is missing", task_id, pod_name);
+                if self.mark_worker_pending(task_id, now_timestamp).await {
+                    self.clean_up_task(task_id).await;
+                }
+                return;
+            }
             Err(err) => {
                 warn!("{} get pod {} err {:?}", task_id, pod_name, err);
+                if self.worker_pending_expired(task_id, now_timestamp).await {
+                    self.clean_up_task(task_id).await;
+                }
                 return;
             }
         };
-        let is_running = pod
-            .status
-            .as_ref()
-            .and_then(|status| status.phase.as_deref())
-            == Some("Running")
-            && pod.metadata.deletion_timestamp.is_none();
-        if !is_running {
-            warn!("{} is not running", pod_name);
+        if worker_pod_ready_condition(&pod).is_none() {
+            warn!("{} is not ready", pod_name);
+            if self.mark_worker_pending(task_id, now_timestamp).await {
+                self.clean_up_task(task_id).await;
+            }
             return;
         }
 
@@ -1388,32 +1511,31 @@ impl WorkerScaler {
             warn!("check svc {} err {:?}", svc_name, err);
             return;
         }
-        let locked_worker_pod = self.pods_map.get(task_id).unwrap().clone();
-        let mut worker_pod = locked_worker_pod.write().await;
-        if worker_pod.started_at == 0 {
+        let Some(locked_worker_pod) = self.worker_pod(task_id) else {
+            return;
+        };
+        let (should_cleanup, worker_addr, worker_pod_name) = {
+            let mut worker_pod = locked_worker_pod.write().await;
             worker_pod.init(task_id, &pod);
-        }
+            (
+                worker_pod.cleanup,
+                self.get_worker_addr(&worker_pod),
+                worker_pod.name.clone(),
+            )
+        };
 
-        // `canceled` flag will be set. We did not clean up the task
-        // immediately, this way we can ensure that the pod can survive for
-        // `CLEAN_UP_WORKER_TICK_INTERVAL` after completion.
-        if worker_pod.cleanup {
+        if should_cleanup {
             self.clean_up_task(task_id).await;
             return;
         }
-        let worker_addr = self.get_worker_addr(&worker_pod);
-        if worker_addr.is_none() {
+        let Some(worker_addr) = worker_addr else {
             error!("{} cann't get worker addr", task_id);
             return;
-        }
-        let worker_pod_name = worker_pod.name.clone();
-        // release lock
-        drop(worker_pod);
+        };
 
         let tasks = self
-            .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
+            .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr)
             .await;
-        let now_timestamp = chrono::Utc::now().timestamp();
 
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(
@@ -1428,10 +1550,17 @@ impl WorkerScaler {
 
     async fn clean_up_task(&self, task_id: &str) {
         info!("{} task is being cleaned up in scaler", task_id);
-        self.delete_sts(task_id).await;
+        let sts_deleted = self.delete_sts(task_id).await;
         self.delete_svc(task_id).await;
         self.delete_pvc(task_id).await;
-        self.pods_map.remove(task_id);
+        if sts_deleted {
+            self.pods_map.remove(task_id);
+        } else {
+            warn!(
+                "{} task reservation is retained because StatefulSet deletion was not confirmed",
+                task_id
+            );
+        }
     }
 
     pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
@@ -1540,10 +1669,10 @@ impl WorkerScaler {
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
-        let svc_name = worker_pod.svc_name.as_str();
-        if svc_name.is_empty() {
+        if !worker_pod.is_ready() {
             return None;
         }
+        let svc_name = worker_pod.svc_name.as_str();
         self.security_mgr
             .build_uri(format!(
                 "{}.{}.svc.cluster.local:{}/load_data",
@@ -1561,6 +1690,53 @@ impl WorkerScaler {
         .await
     }
 
+    async fn current_dedicated_worker_addr(&self, task_id: &str) -> Option<String> {
+        let pod_name = new_worker_pod_name(task_id);
+        let now_timestamp = chrono::Utc::now().timestamp();
+        let pod = match self.pod_api.get(&pod_name).await {
+            Ok(pod) => pod,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                if self.mark_worker_pending(task_id, now_timestamp).await {
+                    self.clean_up_task(task_id).await;
+                }
+                return None;
+            }
+            Err(err) => {
+                warn!("{} get pod {} err {:?}", task_id, pod_name, err);
+                if self.worker_pending_expired(task_id, now_timestamp).await {
+                    self.clean_up_task(task_id).await;
+                    return None;
+                }
+                let locked_worker_pod = self.worker_pod(task_id)?;
+                let worker_pod = locked_worker_pod.read().await;
+                let should_cleanup = worker_pod.cleanup;
+                let worker_addr = self.get_worker_addr(&worker_pod);
+                drop(worker_pod);
+                if should_cleanup {
+                    self.clean_up_task(task_id).await;
+                    return None;
+                }
+                return worker_addr;
+            }
+        };
+        if worker_pod_ready_condition(&pod).is_none() {
+            if self.mark_worker_pending(task_id, now_timestamp).await {
+                self.clean_up_task(task_id).await;
+            }
+            return None;
+        }
+
+        let locked_worker_pod = self.worker_pod(task_id)?;
+        let mut worker_pod = locked_worker_pod.write().await;
+        worker_pod.init(task_id, &pod);
+        if worker_pod.cleanup {
+            drop(worker_pod);
+            self.clean_up_task(task_id).await;
+            return None;
+        }
+        self.get_worker_addr(&worker_pod)
+    }
+
     async fn get_dedicated_worker_addr_by_task_id_with_timeout(
         &self,
         task_id: &str,
@@ -1568,12 +1744,11 @@ impl WorkerScaler {
     ) -> Option<String> {
         let start = Instant::now();
         loop {
-            {
-                let locked_worker_pod = self.pods_map.get(task_id)?;
-                let worker_pod = locked_worker_pod.read().await;
-                if !worker_pod.svc_name.is_empty() {
-                    return self.get_worker_addr(&worker_pod);
-                }
+            if let Some(addr) = self.current_dedicated_worker_addr(task_id).await {
+                return Some(addr);
+            }
+            if !self.pods_map.contains_key(task_id) {
+                return None;
             }
             if start.saturating_elapsed() > timeout {
                 warn!("{} wait for load data worker timeout", task_id);
@@ -1591,6 +1766,21 @@ impl WorkerScaler {
         .await
     }
 
+    pub(crate) async fn try_get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        if self.pods_map.contains_key(task_id) {
+            return self.current_dedicated_worker_addr(task_id).await;
+        }
+        if !self.config.shared_pool_enabled {
+            return None;
+        }
+        let pod_name = self
+            .shared_task_map
+            .get(task_id)
+            .map(|entry| entry.value().clone())?;
+        self.get_shared_worker_addr_by_pod_name_if_ready(&pod_name)
+            .await
+    }
+
     async fn get_worker_addr_by_task_id_with_dedicated_timeout(
         &self,
         task_id: &str,
@@ -1598,9 +1788,15 @@ impl WorkerScaler {
     ) -> Option<String> {
         // A tracked dedicated worker owns the task even before its Service is ready.
         if self.pods_map.contains_key(task_id) {
-            return self
+            if let Some(addr) = self
                 .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, dedicated_timeout)
-                .await;
+                .await
+            {
+                return Some(addr);
+            }
+            if self.pods_map.contains_key(task_id) {
+                return None;
+            }
         }
         if self.config.shared_pool_enabled {
             return self.get_shared_worker_addr_by_task_id(task_id).await;
@@ -1734,7 +1930,12 @@ impl WorkerScaler {
             {
                 return Ok(addr);
             }
-            return self.assign_dedicated_worker(task_id, data_size_gb).await;
+            if self.pods_map.contains_key(task_id) {
+                return Err(Error::CheckError(format!(
+                    "dedicated worker {} is not ready",
+                    task_id
+                )));
+            }
         }
 
         if self.config.shared_pool_enabled {
@@ -2176,11 +2377,12 @@ mod tests {
     use tower::service_fn;
 
     use crate::worker_scaler::{
-        DEFAULT_NAMESPACE, SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT,
-        WorkerPod, WorkerScaler, WorkerScalerConfig, WorkerScalerCore, find_sts_config,
-        gen_default_shared_sts_configs, gen_default_sts_configs, get_shared_sts_config,
-        new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
-        parse_task_id_by_pvc_name, shared_desired_replicas, worker_pod_ready_condition,
+        DEFAULT_NAMESPACE, DEFAULT_WORKER_PENDING_TIMEOUT_SEC, SharedWorkerPod, StsConfig,
+        WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerPodState, WorkerScaler,
+        WorkerScalerConfig, WorkerScalerCore, find_sts_config, gen_default_shared_sts_configs,
+        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
+        worker_pod_ready_condition,
     };
 
     #[derive(Clone, Debug)]
@@ -2211,12 +2413,51 @@ mod tests {
         )
     }
 
+    fn kube_error_response(status: StatusCode, reason: &str) -> Response<Body> {
+        json_response(
+            status,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Failure",
+                "message": reason,
+                "reason": reason,
+                "code": status.as_u16(),
+            }),
+        )
+    }
+
+    fn kube_success_response() -> Response<Body> {
+        json_response(
+            StatusCode::OK,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Success",
+                "code": 200,
+            }),
+        )
+    }
+
+    fn empty_pvc_list_response() -> Response<Body> {
+        json_response(
+            StatusCode::OK,
+            json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaimList",
+                "metadata": {},
+                "items": [],
+            }),
+        )
+    }
+
     fn ready_pod_json(pod_name: &str) -> Value {
         json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
                 "name": pod_name,
+                "uid": format!("{}-uid", pod_name),
             },
             "status": {
                 "conditions": [{
@@ -2225,6 +2466,12 @@ mod tests {
                 }],
             },
         })
+    }
+
+    fn terminating_ready_pod_json(pod_name: &str) -> Value {
+        let mut pod = ready_pod_json(pod_name);
+        pod["metadata"]["deletionTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        pod
     }
 
     fn worker_sts_template() -> StatefulSet {
@@ -2328,12 +2575,25 @@ mod tests {
     fn ready_pod(pod_name: &str) -> Pod {
         let mut pod = Pod::default();
         pod.metadata.name = Some(pod_name.to_string());
+        pod.metadata.uid = Some(format!("{}-uid", pod_name));
         pod.status = Some(Default::default());
         pod.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
             status: "True".to_string(),
             type_: "Ready".to_string(),
             ..Default::default()
         }]);
+        pod
+    }
+
+    fn ready_pod_with_uid(
+        pod_name: &str,
+        pod_uid: &str,
+        ready_at: chrono::DateTime<chrono::Utc>,
+    ) -> Pod {
+        let mut pod = ready_pod(pod_name);
+        pod.metadata.uid = Some(pod_uid.to_string());
+        pod.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].last_transition_time =
+            Some(Time(ready_at));
         pod
     }
 
@@ -2518,6 +2778,338 @@ mod tests {
         assert!(worker_pod_ready_condition(&pod).is_none());
     }
 
+    #[test]
+    fn test_worker_pod_reinitializes_for_replacement_uid() {
+        let task_id = "1-task-replaced-pod-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let first_ready_at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let mut worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.init(
+            task_id,
+            &ready_pod_with_uid(&pod_name, "first-uid", first_ready_at),
+        );
+        worker_pod.query_failures = 3;
+
+        let same_pod_ready_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        worker_pod.init(
+            task_id,
+            &ready_pod_with_uid(&pod_name, "first-uid", same_pod_ready_at),
+        );
+        assert_eq!(worker_pod.started_at, first_ready_at.timestamp());
+        assert_eq!(worker_pod.query_failures, 3);
+
+        let replacement_ready_at = chrono::Utc::now();
+        worker_pod.init(
+            task_id,
+            &ready_pod_with_uid(&pod_name, "replacement-uid", replacement_ready_at),
+        );
+        assert_eq!(worker_pod.started_at, replacement_ready_at.timestamp());
+        assert_eq!(worker_pod.updated_at, replacement_ready_at.timestamp());
+        assert_eq!(worker_pod.query_failures, 0);
+        assert!(matches!(
+            worker_pod.state,
+            WorkerPodState::Ready { ref pod_uid } if pod_uid.as_deref() == Some("replacement-uid")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_create_worker_failure_removes_new_reservation() {
+        let task_id = "1-task-create-failed-0";
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::POST if request.uri.contains("/statefulsets") => {
+                    kube_error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                Method::DELETE => kube_success_response(),
+                Method::GET if request.uri.contains("/persistentvolumeclaims") => {
+                    empty_pvc_list_response()
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+
+        let result = worker_scaler.create_worker(task_id, 1).await;
+
+        assert!(result.is_err());
+        assert!(!worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[1].method, Method::DELETE);
+        assert_eq!(requests[2].method, Method::DELETE);
+        assert_eq!(requests[3].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_service_creation_failure_removes_new_reservation() {
+        let task_id = "1-task-service-create-failed-0";
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::POST if request.uri.contains("/statefulsets") => already_exists_response(),
+                Method::POST if request.uri.contains("/services") => {
+                    kube_error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                Method::DELETE => kube_success_response(),
+                Method::GET if request.uri.contains("/persistentvolumeclaims") => {
+                    empty_pvc_list_response()
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+
+        let result = worker_scaler.create_worker(task_id, 1).await;
+
+        assert!(result.is_err());
+        assert!(!worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[1].method, Method::POST);
+        assert_eq!(requests[2].method, Method::DELETE);
+        assert_eq!(requests[3].method, Method::DELETE);
+        assert_eq!(requests[4].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_failure_retains_dedicated_reservation() {
+        let task_id = "1-task-cleanup-failed-0";
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::POST if request.uri.contains("/statefulsets") => {
+                    kube_error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                Method::DELETE if request.uri.contains("/statefulsets") => {
+                    kube_error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                Method::DELETE if request.uri.contains("/services") => kube_success_response(),
+                Method::GET if request.uri.contains("/persistentvolumeclaims") => {
+                    empty_pvc_list_response()
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+
+        let result = worker_scaler.create_worker(task_id, 1).await;
+
+        assert!(result.is_err());
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, Method::POST);
+        assert_eq!(requests[1].method, Method::DELETE);
+        assert_eq!(requests[2].method, Method::DELETE);
+        assert_eq!(requests[3].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_terminating_dedicated_worker_invalidates_cached_address() {
+        let task_id = "1-task-terminating-ready-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let response_pod_name = pod_name.clone();
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => json_response(
+                    StatusCode::OK,
+                    terminating_ready_pod_json(&response_pod_name),
+                ),
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        let mut worker_pod = WorkerPod::new(pod_name);
+        worker_pod.init(task_id, &ready_pod(&new_worker_pod_name(task_id)));
+        assert!(worker_scaler.get_worker_addr(&worker_pod).is_some());
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), Arc::new(RwLock::new(worker_pod)));
+
+        let worker_addr = worker_scaler
+            .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, Duration::ZERO)
+            .await;
+
+        assert!(worker_addr.is_none());
+        let worker_pod = worker_scaler.worker_pod(task_id).unwrap();
+        let worker_pod = worker_pod.read().await;
+        assert!(!worker_pod.is_ready());
+        assert!(worker_pod.svc_name.is_empty());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_missing_dedicated_worker_invalidates_cached_address() {
+        let task_id = "1-task-missing-ready-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(Default::default(), move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    kube_error_response(StatusCode::NOT_FOUND, "NotFound")
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        let mut worker_pod = WorkerPod::new(pod_name);
+        worker_pod.init(task_id, &ready_pod(&new_worker_pod_name(task_id)));
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), Arc::new(RwLock::new(worker_pod)));
+
+        let worker_addr = worker_scaler
+            .get_dedicated_worker_addr_by_task_id_with_timeout(task_id, Duration::ZERO)
+            .await;
+
+        assert!(worker_addr.is_none());
+        let worker_pod = worker_scaler.worker_pod(task_id).unwrap();
+        let worker_pod = worker_pod.read().await;
+        assert!(!worker_pod.is_ready());
+        assert!(worker_pod.svc_name.is_empty());
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_try_get_pending_dedicated_worker_does_not_fall_back_to_shared_pool() {
+        let task_id = "1-task-pending-probe-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let response_pod_name = pod_name.clone();
+        let config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        };
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(config, move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    let mut pod = ready_pod_json(&response_pod_name);
+                    pod["status"]["conditions"][0]["status"] = json!("False");
+                    json_response(StatusCode::OK, pod)
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        worker_scaler.pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::new(pod_name))),
+        );
+        let shared_pod_name = "ldw-shared-0";
+        worker_scaler
+            .shared_task_map
+            .insert(task_id.to_string(), shared_pod_name.to_string());
+        worker_scaler.shared_pods.insert(
+            shared_pod_name.to_string(),
+            Arc::new(RwLock::new(SharedWorkerPod {
+                is_running: true,
+                ..Default::default()
+            })),
+        );
+
+        let worker_addr = worker_scaler.try_get_worker_addr_by_task_id(task_id).await;
+
+        assert!(worker_addr.is_none());
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_pending_dedicated_worker_timeout_does_not_start_a_second_wait() {
+        let task_id = "1-task-pending-timeout-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let response_pod_name = pod_name.clone();
+        let config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        };
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(config, move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    let mut pod = ready_pod_json(&response_pod_name);
+                    pod["status"]["conditions"][0]["status"] = json!("False");
+                    json_response(StatusCode::OK, pod)
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        worker_scaler.pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::new(pod_name))),
+        );
+        let shared_pod_name = "ldw-shared-0";
+        worker_scaler
+            .shared_task_map
+            .insert(task_id.to_string(), shared_pod_name.to_string());
+        worker_scaler.shared_pods.insert(
+            shared_pod_name.to_string(),
+            Arc::new(RwLock::new(SharedWorkerPod {
+                is_running: true,
+                ..Default::default()
+            })),
+        );
+
+        let result = worker_scaler
+            .assign_worker_with_fallback_with_dedicated_timeout(task_id, 1, Duration::ZERO)
+            .await;
+
+        assert!(matches!(result, Err(crate::error::Error::CheckError(_))));
+        assert!(worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
+    }
+
+    #[tokio::test]
+    async fn test_expired_pending_dedicated_worker_falls_back_to_shared_pool() {
+        let task_id = "1-task-pending-expired-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let expected_pod_path = format!("/pods/{}", pod_name);
+        let config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        };
+        let (worker_scaler, requests) =
+            new_mock_worker_scaler(config, move |request| match request.method {
+                Method::GET if request.uri.contains(&expected_pod_path) => {
+                    kube_error_response(StatusCode::NOT_FOUND, "NotFound")
+                }
+                Method::DELETE => kube_success_response(),
+                Method::GET if request.uri.contains("/persistentvolumeclaims") => {
+                    empty_pvc_list_response()
+                }
+                _ => panic!("unexpected kubernetes request: {:?}", request),
+            });
+        let mut worker_pod = WorkerPod::new(pod_name);
+        worker_pod.state = WorkerPodState::Pending {
+            since: chrono::Utc::now().timestamp() - DEFAULT_WORKER_PENDING_TIMEOUT_SEC - 1,
+        };
+        worker_scaler
+            .pods_map
+            .insert(task_id.to_string(), Arc::new(RwLock::new(worker_pod)));
+        let shared_pod_name = "ldw-shared-0";
+        worker_scaler
+            .shared_task_map
+            .insert(task_id.to_string(), shared_pod_name.to_string());
+        worker_scaler.shared_pods.insert(
+            shared_pod_name.to_string(),
+            Arc::new(RwLock::new(SharedWorkerPod {
+                is_running: true,
+                ..Default::default()
+            })),
+        );
+
+        let worker_addr = worker_scaler
+            .get_worker_addr_by_task_id_with_dedicated_timeout(task_id, Duration::ZERO)
+            .await
+            .unwrap();
+
+        assert!(worker_addr.contains(shared_pod_name));
+        assert!(!worker_scaler.pods_map.contains_key(task_id));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, Method::GET);
+        assert_eq!(requests[1].method, Method::DELETE);
+        assert_eq!(requests[2].method, Method::DELETE);
+        assert_eq!(requests[3].method, Method::GET);
+    }
+
     #[tokio::test]
     async fn test_pending_dedicated_worker_retry_does_not_fall_back_to_shared_pool() {
         let task_id = "1-task-dedicated-retry-0";
@@ -2562,10 +3154,8 @@ mod tests {
         assert!(worker_addr.contains(&new_worker_svc_name(task_id)));
         assert!(!worker_addr.contains(shared_pod_name));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].method, Method::POST);
-        assert_eq!(requests[1].method, Method::POST);
-        assert_eq!(requests[2].method, Method::GET);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::GET);
     }
 
     #[test]
