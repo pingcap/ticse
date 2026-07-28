@@ -189,12 +189,14 @@ impl ColumnarTableReader {
             .unwrap_or_default();
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
+        let encryption_fid = columnar_file.encryption_fid();
         let handle_reader = ColumnarColumnReader::new(
             file.clone(),
             table_meta.handle_column.clone(),
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_fid,
             packs_filter.clone(),
         )?;
         let version_reader = ColumnarColumnReader::new(
@@ -203,6 +205,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_fid,
             packs_filter.clone(),
         )?;
         let columns_readers = schema
@@ -222,6 +225,7 @@ impl ColumnarTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         packs_filter,
                     )
                 } else {
@@ -232,6 +236,7 @@ impl ColumnarTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         packs_filter,
                     )
                 }
@@ -436,9 +441,16 @@ impl ColumnarColumnReader {
         is_default_val: bool,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_fid: u64,
         packs_filter: Option<Arc<FilterOpResults>>,
     ) -> table::Result<ColumnarColumnReader> {
-        let pack_loader = PackLoader::new(file, col_meta.clone(), encryption_key, encryption_ver);
+        let pack_loader = PackLoader::new(
+            file,
+            col_meta.clone(),
+            encryption_key,
+            encryption_ver,
+            encryption_fid,
+        );
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
             parse_default_val(&col_meta.col_info)?
@@ -615,6 +627,7 @@ struct PackLoader {
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+    encryption_fid: u64,
 }
 
 impl PackLoader {
@@ -623,6 +636,7 @@ impl PackLoader {
         col_meta: Arc<ColumnMeta>,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_fid: u64,
     ) -> PackLoader {
         PackLoader {
             file,
@@ -632,6 +646,7 @@ impl PackLoader {
             segment_content_offset: 0,
             encryption_key,
             encryption_ver,
+            encryption_fid,
             compressed_buf: vec![],
             uncompressed_buf: avec![],
         }
@@ -726,7 +741,7 @@ impl PackLoader {
                 })?;
             encryption_key.decrypt(
                 decryption_buf,
-                self.file.id(),
+                self.encryption_fid,
                 pack_offset,
                 &mut self.compressed_buf,
             );
@@ -3534,6 +3549,7 @@ impl ColumnarCleanTableReader {
     ) -> table::Result<Self> {
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
+        let encryption_fid = columnar_file.encryption_fid();
         let columns_readers = schema
             .columns
             .iter()
@@ -3546,6 +3562,7 @@ impl ColumnarCleanTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         None,
                     )
                 } else {
@@ -3556,6 +3573,7 @@ impl ColumnarCleanTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_fid,
                         None,
                     )
                 }
@@ -4397,6 +4415,40 @@ pub mod tests {
             block_on(reader.read(&mut block, 100)).unwrap();
             verify_with_ref_rows(&block, &ref_rows);
         }
+    }
+
+    #[test]
+    fn test_encrypted_columnar_uses_origin_fid_after_file_id_remap() {
+        const ORIGIN_FILE_ID: u64 = 10;
+        const REMAPPED_FILE_ID: u64 = 20;
+
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let encryption_key = new_test_encryption_key();
+        let (file, mut ref_rows) = build_table_with_encryption(
+            ORIGIN_FILE_ID,
+            std::slice::from_ref(&schema),
+            100,
+            150,
+            100,
+            false,
+            Some(encryption_key.clone()),
+        );
+        let file_data = file.read_all().unwrap();
+        let remapped_file: Arc<dyn File> = Arc::new(InMemFile::new(REMAPPED_FILE_ID, file_data));
+        let columnar_file =
+            ColumnarFile::open(remapped_file, None, ColumnarMetaCache::default()).unwrap();
+
+        assert_eq!(columnar_file.id(), REMAPPED_FILE_ID);
+        assert_eq!(columnar_file.get_origin_fid(), Some(ORIGIN_FILE_ID));
+
+        let mut reader =
+            ColumnarTableReader::new(&columnar_file, schema.clone(), None, Some(encryption_key))
+                .unwrap();
+        block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
+        let mut block = Block::new(&schema);
+        block_on(reader.read(&mut block, 100)).unwrap();
+        verify_with_ref_rows(&block, &ref_rows.pop().unwrap());
     }
 
     #[test]
