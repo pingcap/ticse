@@ -348,9 +348,11 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     );
     let retired = shard.get_writable_mem_table();
     let retired_size = retired.size();
+    let retired_core = Arc::downgrade(&retired.core);
     assert!(retired_size > 0);
 
     let held_snapshot = shard.new_snap_access();
+    drop(retired);
     switch_mem_table(&applier_tx);
 
     let flushed = try_wait(
@@ -359,14 +361,14 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
                 .get_data()
                 .mem_tbls
                 .iter()
-                .all(|table| !Arc::ptr_eq(&table.core, &retired.core))
+                .all(|table| !retired_core.ptr_eq(&Arc::downgrade(&table.core)))
         },
         10,
     );
     assert!(flushed, "retired memtable was not removed after flush");
 
     let active_size = engine.collect_store_usage_stats().mem_tables_size;
-    let retired_refs = Arc::strong_count(&retired.core);
+    let retired_refs = retired_core.strong_count();
     let pending_metrics_ready = try_wait(
         || {
             crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get() == retired_size as i64
@@ -383,7 +385,7 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
         crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get(),
     );
     assert!(
-        retired_refs >= 3,
+        retired_refs >= 2,
         "snapshot and free worker should still retain the flushed memtable"
     );
     assert!(
@@ -392,6 +394,18 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     );
 
     drop(held_snapshot);
+    let released = try_wait(
+        || {
+            retired_core.upgrade().is_none()
+                && crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get() == 0
+                && crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get() == 0
+        },
+        10,
+    );
+    assert!(
+        released,
+        "retired memtable should be released after the snapshot is dropped"
+    );
 }
 
 #[test]
