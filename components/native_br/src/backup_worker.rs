@@ -2,7 +2,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{HashSet, VecDeque},
     fmt, mem,
     sync::{Arc, Mutex},
     thread,
@@ -23,7 +23,6 @@ use tikv_util::{
     warn,
     worker::{LazyWorker, Runnable, RunnableWithTimer, Scheduler},
 };
-use uuid::Uuid;
 
 use crate::{
     backup,
@@ -37,8 +36,6 @@ use crate::{
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
-/// Prefix for task-specific GC safepoints held by in-flight slow backups.
-pub const SLOW_BACKUP_GC_SERVICE_PREFIX: &str = "native_br_slow_backup_";
 const MIN_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const MIN_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -60,9 +57,7 @@ enum BackupTask {
         config: BackupConfig,
         cb: SlowBackupCallback,
     },
-    RetrySlowBackup {
-        service_id: String,
-    },
+    RetrySlowBackup,
     SlowBackupFinished {
         request: SlowBackupRequest,
         backup_ts: u64,
@@ -79,7 +74,7 @@ impl fmt::Display for BackupTask {
         match self {
             BackupTask::InstantBackup { .. } => write!(f, "instant backup"),
             BackupTask::SlowBackup { .. } => write!(f, "slow backup"),
-            BackupTask::RetrySlowBackup { .. } => write!(f, "retry slow backup"),
+            BackupTask::RetrySlowBackup => write!(f, "retry slow backup"),
             BackupTask::SlowBackupFinished { .. } => write!(f, "slow backup finished"),
             BackupTask::Stop { .. } => write!(f, "stop"),
         }
@@ -232,7 +227,8 @@ struct BackupRunner {
 
     pending_reqs: Vec<BackupRequest>,
     pending_batches: Vec<BackupBatch>,
-    pending_slow_reqs: HashMap<String, SlowBackupRequest>,
+    pending_slow_reqs: VecDeque<SlowBackupRequest>,
+    gc_barrier: BackupGcBarrier,
 
     stop: bool,
 }
@@ -274,7 +270,8 @@ impl BackupRunner {
             pd_meta_provider,
             pending_reqs: vec![],
             pending_batches: vec![],
-            pending_slow_reqs: HashMap::new(),
+            pending_slow_reqs: VecDeque::new(),
+            gc_barrier: BackupGcBarrier::default(),
             stop: false,
         }
     }
@@ -311,8 +308,8 @@ impl BackupRunner {
                 req.cb(Err(err.clone()));
             }
         }
-        for (_, request) in mem::take(&mut self.pending_slow_reqs) {
-            request.finish(Err(Error::Stopped));
+        for request in mem::take(&mut self.pending_slow_reqs) {
+            self.finish_slow_backup_request(request, None, Err(Error::Stopped));
         }
     }
 
@@ -461,33 +458,23 @@ impl BackupRunner {
     }
 
     fn handle_slow_backup(&mut self, mut request: SlowBackupRequest) {
-        if request.safe_point.is_none() {
-            let safe_point =
-                SlowBackupSafePoint::new(self.pd_client.clone(), request.service_id.clone());
-            if let Err(err) =
-                backup::pin_service_safe_point_with_id(self.pd_client.as_ref(), &request.service_id)
-            {
-                drop(safe_point);
-                request.finish(Err(err));
-                return;
-            }
-            request.safe_point = Some(safe_point);
+        if let Err(err) = self.register_slow_backup_gc_blocker(&mut request) {
+            request.finish(Err(err));
+            return;
         }
 
         let backup_ts = match self.prepare_backup() {
             Ok(backup_ts) => backup_ts,
             Err(err) => {
-                request.finish(Err(err));
+                self.finish_slow_backup_request(request, None, Err(err));
                 return;
             }
         };
         let Some(backup_name) = self.try_reserve_backup_name(backup_ts) else {
             info!("backup worker: slow backup name is already allocated, retry later";
-                "backup_ts" => backup_ts, "service_id" => &request.service_id);
-            let service_id = request.service_id.clone();
-            let previous = self.pending_slow_reqs.insert(service_id.clone(), request);
-            debug_assert!(previous.is_none(), "duplicate slow backup request");
-            self.schedule_slow_backup_retry(service_id);
+                "backup_ts" => backup_ts);
+            self.pending_slow_reqs.push_back(request);
+            self.schedule_slow_backup_retry();
             return;
         };
 
@@ -495,11 +482,11 @@ impl BackupRunner {
         self.spawn_slow_backup(request, backup_ts, backup_name);
     }
 
-    fn schedule_slow_backup_retry(&self, service_id: String) {
+    fn schedule_slow_backup_retry(&self) {
         let scheduler = self.scheduler.clone();
         poll_future_notify(async move {
             sleep_async(MIN_BACKUP_INTERVAL).await;
-            let _ = scheduler.schedule_force(BackupTask::RetrySlowBackup { service_id });
+            let _ = scheduler.schedule_force(BackupTask::RetrySlowBackup);
         });
     }
 
@@ -519,7 +506,13 @@ impl BackupRunner {
         let spawn_result = thread::Builder::new()
             .name("slow-backup".to_owned())
             .spawn_wrapper(move || {
-                let mut request = thread_request_slot.lock().unwrap().take().unwrap();
+                let request = thread_request_slot.lock().unwrap().take().unwrap();
+                let completion = SlowBackupCompletion::new(
+                    scheduler,
+                    request,
+                    backup_ts,
+                    completion_backup_name,
+                );
                 let result = backup::slow_backup_cluster_with_ts(
                     config,
                     String::new(),
@@ -528,30 +521,19 @@ impl BackupRunner {
                     None,
                 )
                 .map(|(backup_path, _)| backup_path);
-                let result = request.release_safe_point(result);
-                let task = BackupTask::SlowBackupFinished {
-                    request,
-                    backup_ts,
-                    backup_name: completion_backup_name,
-                    result,
-                };
-                if let Err(err) = scheduler.schedule_force(task) {
-                    let BackupTask::SlowBackupFinished {
-                        request, result, ..
-                    } = err.into_inner()
-                    else {
-                        unreachable!();
-                    };
-                    request.finish(result);
-                }
+                completion.finish(result);
             });
 
         if let Err(err) = spawn_result {
             self.release_backup_name(&backup_name);
             let request = request_slot.lock().unwrap().take().unwrap();
-            request.finish(Err(Error::BackupError(format!(
-                "failed to start slow backup thread: {err:?}"
-            ))));
+            self.finish_slow_backup_request(
+                request,
+                None,
+                Err(Error::BackupError(format!(
+                    "failed to start slow backup thread: {err:?}"
+                ))),
+            );
         }
     }
 
@@ -563,6 +545,7 @@ impl BackupRunner {
         result: Result<String>,
     ) {
         self.release_backup_name(&backup_name);
+        let completed_backup_ts = result.as_ref().ok().map(|_| backup_ts);
         match &result {
             Ok(backup_path) => {
                 self.last_backup_ts = cmp::max(self.last_backup_ts, backup_ts);
@@ -580,11 +563,46 @@ impl BackupRunner {
                     "err" => ?err);
             }
         }
-        request.finish(result);
+        self.finish_slow_backup_request(request, completed_backup_ts, result);
+    }
+
+    fn register_slow_backup_gc_blocker(&mut self, request: &mut SlowBackupRequest) -> Result<()> {
+        if request.blocks_gc_barrier {
+            return Ok(());
+        }
+        backup::pin_service_safe_point(self.pd_client.as_ref())?;
+        self.gc_barrier.add_slow_backup();
+        request.blocks_gc_barrier = true;
+        Ok(())
     }
 
     fn try_update_service_safe_point(&mut self, backup_ts: u64) {
-        if let Err(err) = update_service_safe_point(self.pd_client.as_ref(), backup_ts) {
+        let Some(safe_point) = self.gc_barrier.request_update(backup_ts) else {
+            info!("backup worker: defer gc barrier update for slow backup";
+                "safe_point" => backup_ts,
+                "slow_backup_blockers" => self.gc_barrier.slow_backup_blockers);
+            return;
+        };
+        self.update_service_safe_point_now(safe_point);
+    }
+
+    fn finish_slow_backup_request(
+        &mut self,
+        mut request: SlowBackupRequest,
+        completed_backup_ts: Option<u64>,
+        result: Result<String>,
+    ) {
+        if request.blocks_gc_barrier {
+            request.blocks_gc_barrier = false;
+            if let Some(safe_point) = self.gc_barrier.finish_slow_backup(completed_backup_ts) {
+                self.update_service_safe_point_now(safe_point);
+            }
+        }
+        request.finish(result);
+    }
+
+    fn update_service_safe_point_now(&mut self, safe_point: u64) {
+        if let Err(err) = update_service_safe_point(self.pd_client.as_ref(), safe_point) {
             error!("backup worker: update safepoint failed"; "err" => ?err);
             NATIVE_BR_BACKUP_ERROR.inc();
         }
@@ -615,12 +633,12 @@ impl Runnable for BackupRunner {
                 }
                 self.handle_slow_backup(request);
             }
-            BackupTask::RetrySlowBackup { service_id } => {
-                let Some(request) = self.pending_slow_reqs.remove(&service_id) else {
+            BackupTask::RetrySlowBackup => {
+                let Some(request) = self.pending_slow_reqs.pop_front() else {
                     return;
                 };
                 if self.stop {
-                    request.finish(Err(Error::Stopped));
+                    self.finish_slow_backup_request(request, None, Err(Error::Stopped));
                     return;
                 }
                 self.handle_slow_backup(request);
@@ -710,45 +728,116 @@ struct BackupBatch {
     backup_time: Instant,
 }
 
-struct SlowBackupSafePoint {
-    pd_client: Arc<dyn PdClient>,
-    service_id: String,
-    active: bool,
+/// Returns a started slow backup to a live `BackupRunner`, including unwind
+/// paths, so its file reservation and shared GC blocker are released.
+struct SlowBackupCompletion {
+    scheduler: Scheduler<BackupTask>,
+    request: Option<SlowBackupRequest>,
+    backup_ts: u64,
+    backup_name: String,
+    result: Option<Result<String>>,
 }
 
-impl SlowBackupSafePoint {
-    fn new(pd_client: Arc<dyn PdClient>, service_id: String) -> Self {
+impl SlowBackupCompletion {
+    fn new(
+        scheduler: Scheduler<BackupTask>,
+        request: SlowBackupRequest,
+        backup_ts: u64,
+        backup_name: String,
+    ) -> Self {
         Self {
-            pd_client,
-            service_id,
-            active: true,
+            scheduler,
+            request: Some(request),
+            backup_ts,
+            backup_name,
+            result: None,
         }
     }
 
-    fn release(&mut self) -> Result<()> {
-        let result = backup::remove_service_safe_point(self.pd_client.as_ref(), &self.service_id);
-        if result.is_ok() {
-            self.active = false;
-        }
-        result
+    fn finish(mut self, result: Result<String>) {
+        self.result = Some(result);
     }
 }
 
-impl Drop for SlowBackupSafePoint {
+impl Drop for SlowBackupCompletion {
     fn drop(&mut self) {
-        if self.active {
-            if let Err(err) = self.release() {
-                error!("backup worker: failed to remove slow backup safepoint";
-                    "service_id" => &self.service_id, "err" => ?err);
-            }
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let task = BackupTask::SlowBackupFinished {
+            request,
+            backup_ts: self.backup_ts,
+            backup_name: mem::take(&mut self.backup_name),
+            result: self.result.take().unwrap_or(Err(Error::Dropped)),
+        };
+        if let Err(err) = self.scheduler.schedule_force(task) {
+            let BackupTask::SlowBackupFinished {
+                request, result, ..
+            } = err.into_inner()
+            else {
+                unreachable!();
+            };
+            request.finish(result);
         }
+    }
+}
+
+/// Coordinates this `BackupRunner`'s updates to the shared `native_br` GC
+/// barrier.
+///
+/// Slow backups allocate their timestamps after registering a blocker. While
+/// any blocker exists, successful backup timestamps are accumulated without
+/// advancing the barrier. The final blocker releases the maximum accumulated
+/// timestamp. Updates issued by other `BackupRunner` instances are outside
+/// this state.
+#[derive(Default)]
+struct BackupGcBarrier {
+    slow_backup_blockers: usize,
+    deferred_safe_point: Option<u64>,
+}
+
+impl BackupGcBarrier {
+    fn add_slow_backup(&mut self) {
+        self.slow_backup_blockers = self
+            .slow_backup_blockers
+            .checked_add(1)
+            .expect("slow backup GC blocker count overflow");
+    }
+
+    fn request_update(&mut self, safe_point: u64) -> Option<u64> {
+        if self.slow_backup_blockers == 0 {
+            return Some(safe_point);
+        }
+        self.defer_update(safe_point);
+        None
+    }
+
+    fn finish_slow_backup(&mut self, completed_backup_ts: Option<u64>) -> Option<u64> {
+        if let Some(backup_ts) = completed_backup_ts {
+            self.defer_update(backup_ts);
+        }
+        self.slow_backup_blockers = self
+            .slow_backup_blockers
+            .checked_sub(1)
+            .expect("finishing slow backup without a GC blocker");
+        if self.slow_backup_blockers == 0 {
+            self.deferred_safe_point.take()
+        } else {
+            None
+        }
+    }
+
+    fn defer_update(&mut self, safe_point: u64) {
+        self.deferred_safe_point = Some(
+            self.deferred_safe_point
+                .map_or(safe_point, |current| cmp::max(current, safe_point)),
+        );
     }
 }
 
 struct SlowBackupRequest {
     config: BackupConfig,
-    service_id: String,
-    safe_point: Option<SlowBackupSafePoint>,
+    blocks_gc_barrier: bool,
     cb: Option<SlowBackupCallback>,
 }
 
@@ -756,33 +845,15 @@ impl SlowBackupRequest {
     fn new(config: BackupConfig, cb: SlowBackupCallback) -> Self {
         Self {
             config,
-            service_id: format!("{SLOW_BACKUP_GC_SERVICE_PREFIX}{}", Uuid::new_v4()),
-            safe_point: None,
+            blocks_gc_barrier: false,
             cb: Some(cb),
         }
     }
 
-    fn release_safe_point(&mut self, result: Result<String>) -> Result<String> {
-        let Some(mut safe_point) = self.safe_point.take() else {
-            return result;
-        };
-        match safe_point.release() {
-            Ok(()) => result,
-            Err(cleanup_err) => match result {
-                Ok(_) => Err(cleanup_err),
-                Err(backup_err) => {
-                    error!("backup worker: slow backup and safepoint cleanup failed";
-                        "service_id" => &self.service_id,
-                        "backup_err" => ?backup_err,
-                        "cleanup_err" => ?cleanup_err);
-                    Err(backup_err)
-                }
-            },
-        }
-    }
-
     fn finish(mut self, result: Result<String>) {
-        let result = self.release_safe_point(result);
+        if self.blocks_gc_barrier {
+            warn!("slow backup completed after losing its BackupRunner GC barrier state");
+        }
         if let Some(cb) = self.cb.take() {
             cb(result);
         }
@@ -792,10 +863,8 @@ impl SlowBackupRequest {
 impl Drop for SlowBackupRequest {
     fn drop(&mut self) {
         if let Some(cb) = self.cb.take() {
-            error!("backup worker: slow backup request dropped without callback";
-                "service_id" => &self.service_id);
-            let result = self.release_safe_point(Err(Error::Dropped));
-            cb(result);
+            error!("backup worker: slow backup request dropped without callback");
+            cb(Err(Error::Dropped));
         }
     }
 }
@@ -825,5 +894,49 @@ mod tests {
             BackupRunner::init_service_safe_point(&pd_client).unwrap(),
             2000
         );
+    }
+
+    #[test]
+    fn test_slow_backups_defer_shared_gc_barrier_update() {
+        test_util::init_log_for_test();
+
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        pd_client.set_bootstrap(true);
+        pd_client.set_gc_safe_point(1000).unwrap();
+        let worker = LazyWorker::<BackupTask>::new("test-backup-gc-barrier");
+        let mut runner = BackupRunner::new(
+            BackupConfig::default(),
+            pd_client.clone(),
+            Duration::ZERO,
+            MIN_BATCH_INTERVAL,
+            worker.scheduler(),
+        );
+
+        let mut new_blocked_request = || {
+            let mut request = SlowBackupRequest::new(BackupConfig::default(), Box::new(|_| {}));
+            runner
+                .register_slow_backup_gc_blocker(&mut request)
+                .unwrap();
+            request
+        };
+        let first = new_blocked_request();
+        let second = new_blocked_request();
+        runner.try_update_service_safe_point(3000);
+
+        let native_br_safe_point = || {
+            pd_client
+                .get_gc_service_safe_points()
+                .into_iter()
+                .find(|safe_point| safe_point.service == "native_br")
+                .unwrap()
+                .safe_point
+        };
+        assert_eq!(native_br_safe_point(), 1000);
+
+        runner.finish_slow_backup_request(first, Some(2000), Ok("first".to_owned()));
+        assert_eq!(native_br_safe_point(), 1000);
+
+        runner.finish_slow_backup_request(second, Some(2500), Ok("second".to_owned()));
+        assert_eq!(native_br_safe_point(), 3000);
     }
 }

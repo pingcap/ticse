@@ -187,31 +187,14 @@ pub fn execute_lightweight_backup(
     Ok(())
 }
 
-fn update_service_safe_point_with_id(
-    pd_client: &dyn PdClient,
-    service_id: &str,
-    safepoint: u64,
-    ttl: Duration,
-) -> Result<()> {
-    block_on(pd_client.update_service_safe_point(
-        service_id.to_string(),
-        TimeStamp::from(safepoint),
-        ttl,
-    ))
-    .map_err(Error::PdError)?;
-    info!("update backup gc service safe point";
-        "service_id" => service_id, "safepoint" => safepoint);
-    Ok(())
-}
-
 pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
-    update_service_safe_point_with_id(
-        pd_client,
-        BACKUP_GC_SERVICE_NAME,
-        safepoint,
+    block_on(pd_client.update_service_safe_point(
+        BACKUP_GC_SERVICE_NAME.to_string(),
+        TimeStamp::from(safepoint),
         BACKUP_SERVICE_SAFEPOINT_TTL,
-    )
+    ))
     .map_err(|err| {
+        let err = Error::PdError(err);
         error!("fail to update gc service safepoint";
             "service_id" => BACKUP_GC_SERVICE_NAME,
             "safepoint" => safepoint,
@@ -223,18 +206,11 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 /// Installs a service safepoint at the current GC safepoint.
 ///
 /// The update is retried at PD's current minimum when GC advances between
-/// reading the GC safepoint and installing a new service. This retry is
-/// required for task-specific services because a rejected first update does
-/// not install the service.
-pub fn pin_service_safe_point_with_id(pd_client: &dyn PdClient, service_id: &str) -> Result<u64> {
+/// reading the GC safepoint and installing the shared native-BR service.
+pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
     let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
     loop {
-        match update_service_safe_point_with_id(
-            pd_client,
-            service_id,
-            safe_point,
-            BACKUP_SERVICE_SAFEPOINT_TTL,
-        ) {
+        match update_service_safe_point(pd_client, safe_point) {
             Ok(()) => return Ok(safe_point),
             Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
                 requested,
@@ -243,34 +219,11 @@ pub fn pin_service_safe_point_with_id(pd_client: &dyn PdClient, service_id: &str
                 debug_assert_eq!(requested, safe_point.into());
                 safe_point = current_minimal.into_inner();
                 info!("backup service safe point advanced before it was pinned";
-                    "service_id" => service_id, "current" => safe_point);
+                    "service_id" => BACKUP_GC_SERVICE_NAME, "current" => safe_point);
             }
             Err(err) => return Err(err),
         }
     }
-}
-
-/// Installs the native-BR service safepoint at the current GC safepoint.
-///
-/// If another native-BR operation already installed a newer safepoint, this
-/// returns that safepoint instead of moving it backwards.
-pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
-    pin_service_safe_point_with_id(pd_client, BACKUP_GC_SERVICE_NAME)
-}
-
-/// Removes a service safepoint immediately.
-pub fn remove_service_safe_point(pd_client: &dyn PdClient, service_id: &str) -> Result<()> {
-    update_service_safe_point_with_id(
-        pd_client,
-        service_id,
-        TimeStamp::max().into_inner(),
-        Duration::ZERO,
-    )
-    .map_err(|err| {
-        error!("fail to remove gc service safepoint";
-            "service_id" => service_id, "err" => ?err);
-        err
-    })
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
@@ -336,8 +289,9 @@ pub fn backup_cluster_with_ts(
 /// Stores temporarily start lightweight backup when necessary and restore
 /// their original state after producing the store backup metadata.
 ///
-/// The caller must pin a task-specific GC service safepoint before allocating
-/// `backup_ts` and remove it after this function returns.
+/// The caller must register a blocker on `BackupWorker`'s shared native-BR GC
+/// barrier before allocating `backup_ts` and retain it until this function
+/// returns.
 pub fn slow_backup_cluster_with_ts(
     config: BackupConfig,
     name: String,

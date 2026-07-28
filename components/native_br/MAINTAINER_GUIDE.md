@@ -163,9 +163,13 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-  - A slow request pins a task-specific service before allocating `backup_ts`
-    and attempts to remove it before reporting completion, including failure
-    paths.
+  - A slow request registers a blocker on the shared `native_br` service before
+    allocating `backup_ts`. `BackupRunner` defers every service-safepoint
+    advance issued by that runner while any slow blocker remains, then advances
+    to the maximum deferred successful backup timestamp when the final blocker
+    finishes.
+    This blocker set covers one `BackupRunner`; independent worker processes
+    and direct `backup_cluster` callers do not participate in it.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -193,9 +197,8 @@ Why tolerate store errors at all?
 Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
 fan-out and metadata assembly. Store-side rfengine owns the durability barrier
 and runtime state; its guide documents those details. Cluster-side native_br
-keeps the task-specific safepoint described above until the backup body finishes
-and safepoint cleanup has been attempted. The worker and execution thread
-boundary is described below.
+keeps the shared GC barrier blocked as described above until the backup body
+finishes. The worker and execution thread boundary is described below.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -244,8 +247,8 @@ for default second-based names:
 - Active reservations and the most recently allocated name are rejected across
   instant, periodic, and slow requests.
 - Instant requests within the same batch window may share one backup.
-- A slow request with a conflicting name retains its safepoint and retries after
-  `MIN_BACKUP_INTERVAL`.
+- A slow request with a conflicting name retains its shared-barrier blocker and
+  retries after `MIN_BACKUP_INTERVAL`.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
@@ -257,10 +260,16 @@ The worker coordinates instant, periodic, and slow requests:
 - **backup_delay** defers instant and periodic batch execution to allow WAL
   flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
-- For slow requests, the runner installs the safepoint, allocates `backup_ts`
-  and the file name, handles conflict retries, and records completion.
+- For slow requests, the runner blocks the shared `native_br` barrier, allocates
+  `backup_ts` and the file name, handles conflict retries, and records
+  completion. Regular and completed slow-backup barrier advances are deferred
+  while any slow body remains active.
 - Each slow backup body runs on its own thread, so it does not block the runner
-  and may overlap other slow backup bodies.
+  and may overlap other slow backup bodies. A completion guard returns the
+  request to a live runner during unwinding as well, so its file-name
+  reservation and GC-barrier blocker are released on panic paths. If the runner
+  has already stopped, the shared PD barrier remains at its conservative value
+  until its TTL expires.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks

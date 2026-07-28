@@ -832,9 +832,7 @@ fn test_slow_backup() {
         pd_client
             .get_gc_service_safe_points()
             .iter()
-            .all(|safe_point| !safe_point
-                .service
-                .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX))
+            .all(|safe_point| safe_point.service != "native_br")
     );
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let mut client = cluster.new_client();
@@ -942,20 +940,13 @@ fn test_slow_backup() {
         || slow_backup_calls.load(Ordering::SeqCst) >= 2,
         || "slow backups did not execute concurrently".to_string(),
     );
-    let slow_backup_safe_points = pd_client
+    let native_br_safe_points = pd_client
         .get_gc_service_safe_points()
         .into_iter()
-        .filter(|safe_point| {
-            safe_point
-                .service
-                .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX)
-        })
+        .filter(|safe_point| safe_point.service == "native_br")
         .collect::<Vec<_>>();
-    assert_eq!(slow_backup_safe_points.len(), 2);
-    assert_ne!(
-        slow_backup_safe_points[0].service,
-        slow_backup_safe_points[1].service
-    );
+    assert_eq!(native_br_safe_points.len(), 1);
+    let pinned_safe_point = native_br_safe_points[0].safe_point;
 
     let (released, condvar) = &*slow_backup_gate;
     *released.lock().unwrap() = true;
@@ -1002,19 +993,13 @@ fn test_slow_backup() {
     let second_resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
     assert_eq!(second_resp.durability_mode, DurabilityMode::OnDemand);
     assert_ne!(resp.path, second_resp.path);
-    TryWaiter::timeout(10).interval(1).must_wait(
-        || {
-            pd_client
-                .get_gc_service_safe_points()
-                .iter()
-                .all(|safe_point| {
-                    !safe_point
-                        .service
-                        .starts_with(native_br::backup_worker::SLOW_BACKUP_GC_SERVICE_PREFIX)
-                })
-        },
-        || "slow backup safepoints were not removed".to_string(),
-    );
+    let native_br_safe_points = pd_client
+        .get_gc_service_safe_points()
+        .into_iter()
+        .filter(|safe_point| safe_point.service == "native_br")
+        .collect::<Vec<_>>();
+    assert_eq!(native_br_safe_points.len(), 1);
+    assert!(native_br_safe_points[0].safe_point > pinned_safe_point);
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();
