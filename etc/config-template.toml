@@ -259,8 +259,17 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
-## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
-# batch-get-fairness-checkpoint-keys = 128
+## Number of range-scan keys between reschedule checks. Set to 0 to disable checkpoints owned by
+## the range-scan caller.
+# range-scan-reschedule-check-keys = 32
+
+## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
+## the BatchGet loop.
+# batch-get-fairness-checkpoint-keys = 32
+
+## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
+## checkpoints owned by CloudStore.
+# cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger

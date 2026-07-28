@@ -131,7 +131,7 @@ use crate::{
         sync_read_pool_metrics_to_current_tracker,
     },
     storage::{
-        config::Config,
+        config::{Config, ReadRescheduleConfig},
         kv::{Modify, WriteData, with_tls_engine},
         lock_manager::{LockManager, MockLockManager},
         metrics::{CommandKind, *},
@@ -189,7 +189,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     // Fields below are storage configurations.
     max_key_size: usize,
-    batch_get_fairness_checkpoint_keys: Arc<atomic::AtomicUsize>,
+    read_reschedule_config: ReadRescheduleConfig,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -217,7 +217,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             read_pool: self.read_pool.clone(),
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
-            batch_get_fairness_checkpoint_keys: self.batch_get_fairness_checkpoint_keys.clone(),
+            read_reschedule_config: self.read_reschedule_config.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
@@ -299,9 +299,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
-            batch_get_fairness_checkpoint_keys: Arc::new(atomic::AtomicUsize::new(
-                config.batch_get_fairness_checkpoint_keys,
-            )),
+            read_reschedule_config: ReadRescheduleConfig::new(config),
             api_version: config.api_version(),
             resource_tag_factory,
             _phantom: PhantomData,
@@ -321,9 +319,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.concurrency_manager.clone()
     }
 
-    /// Returns the online BatchGet fairness checkpoint setting.
-    pub fn get_batch_get_fairness_checkpoint_keys(&self) -> Arc<atomic::AtomicUsize> {
-        self.batch_get_fairness_checkpoint_keys.clone()
+    /// Returns the shared online read-reschedule configuration.
+    pub fn get_read_reschedule_config(&self) -> ReadRescheduleConfig {
+        self.read_reschedule_config.clone()
     }
 
     pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
@@ -662,7 +660,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let res = if snap_store.is_sync() {
+                    let res = if snap_store.is_snapshot_sync() {
                         snap_store.get(&key, &mut statistics)
                     } else {
                         snap_store.get_async(&key, &mut statistics).await
@@ -917,7 +915,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = if cloud_store.is_sync() {
+                                let v = if cloud_store.is_snapshot_sync() {
                                     cloud_store.get(&key, &mut stat)
                                 } else {
                                     cloud_store.get_async(&key, &mut stat).await
@@ -1004,11 +1002,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        // Capture the online value once so one request keeps a stable
-        // checkpoint interval while it is running.
-        let batch_get_checkpoint_keys = self
-            .batch_get_fairness_checkpoint_keys
-            .load(Ordering::Relaxed);
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1064,15 +1060,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
-                        let res = snap_store
-                            .batch_get(
-                                &keys,
-                                &mut statistics,
-                                Some(batch_get_checkpoint_keys),
-                            )
-                            .await;
+                        let res = snap_store.batch_get(&keys, &mut statistics).await;
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
                                 .into_iter()
@@ -1223,6 +1214,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
@@ -1324,9 +1318,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         start_ts.into_inner(),
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
-                    );
-                    let is_sync = snap_store.is_sync();
-                    let mut scanner = if is_sync {
+                    )
+                    .with_read_reschedule_options(read_reschedule_options);
+                    let mut scanner = if snap_store.is_snapshot_sync() {
                         snap_store.scanner(
                             reverse_scan,
                             key_only,
@@ -1339,7 +1333,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .scanner_async(reverse_scan, key_only, false, start_key, end_key)
                             .await?
                     };
-                    let res = scanner.scan(limit, sample_step).await;
+                    let res = txn::scan_with_reschedule(
+                        &mut scanner,
+                        limit,
+                        sample_step,
+                        read_reschedule_options.range_scan_reschedule_check_keys,
+                    )
+                    .await;
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -3378,9 +3378,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_without_fair_cpu_dispatch_preserves_results() {
-        const CHECKPOINT_KEYS: usize = 2;
-
+    fn test_batch_get_without_reschedule_context_preserves_results() {
         let snap_store = FixtureStore::new(
             vec![
                 (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
@@ -3389,44 +3387,37 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let keys: Vec<_> = (0..CHECKPOINT_KEYS + 1)
-            .map(|index| match index % 3 {
-                0 => Key::from_raw(b"b"),
-                1 => Key::from_raw(b"missing"),
-                _ => Key::from_raw(b"a"),
-            })
-            .collect();
-        // Without an active fair-CPU dispatch, the configured checkpoint
-        // interval is intentionally inert.
-        for checkpoint_keys in [CHECKPOINT_KEYS, 0] {
-            let mut statistics = Vec::new();
-            let results = block_on(txn::batch_get_with_fair_cpu_checkpoints_async(
-                &snap_store,
-                &keys,
-                &mut statistics,
-                checkpoint_keys,
-            ))
-            .unwrap();
+        let keys = vec![
+            Key::from_raw(b"b"),
+            Key::from_raw(b"missing"),
+            Key::from_raw(b"a"),
+        ];
+        let mut statistics = Vec::new();
+        let results = block_on(txn::batch_get_with_reschedule(
+            &snap_store,
+            &keys,
+            &mut statistics,
+            0,
+        ))
+        .unwrap();
 
-            assert_eq!(results.len(), keys.len());
-            assert_eq!(statistics.len(), keys.len());
-            for (index, result) in results.iter().enumerate() {
-                let expected = match index % 3 {
-                    0 => Some(b"bb".as_slice()),
-                    1 => None,
-                    _ => Some(b"aa".as_slice()),
-                };
-                assert_eq!(result.as_ref().unwrap().as_deref(), expected);
-            }
-        }
+        assert_eq!(statistics.len(), keys.len());
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
+        );
+        assert!(results[1].as_ref().unwrap().is_none());
+        assert_eq!(
+            results[2].as_ref().unwrap().as_deref(),
+            Some(b"aa".as_slice())
+        );
     }
 
     #[test]
     fn test_batch_get_fair_cpu_debt_yields_and_readmits_before_remaining_key() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 1;
-        const CHECKPOINT_KEYS: usize = 2;
-        const KEY_COUNT: usize = CHECKPOINT_KEYS + 1;
+        const KEY_COUNT: usize = 33;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3467,24 +3458,20 @@ mod tests {
         let keys = vec![Key::from_raw(b"a"); KEY_COUNT];
         let (result_tx, result_rx) = channel();
 
-        // Start a batch with one key left after the first checkpoint.
+        // Start a batch with one key left after the first sampled safe point.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut statistics = Vec::new();
-                let results = txn::batch_get_with_fair_cpu_checkpoints_async(
-                    &snap_store,
-                    &keys,
-                    &mut statistics,
-                    CHECKPOINT_KEYS,
-                )
-                .await;
+                let results =
+                    txn::batch_get_with_reschedule(&snap_store, &keys, &mut statistics, 32).await;
                 result_tx.send((results, statistics)).unwrap();
             },
             CommandPri::Normal,
@@ -3520,10 +3507,11 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fair_cpu_debt_yields_after_scanned_entries() {
+    fn test_scan_fair_cpu_debt_yields_at_unified_safe_point() {
         const KEYSPACE_ID: u32 = 42;
         const TASK_ID: u64 = 2;
-        const SCANNED_ENTRIES_PER_NEXT: usize = 513;
+        const KEY_COUNT: usize = 3;
+        const LIMIT: usize = 2;
 
         let state = Arc::new(FairCpuCheckpointTestState::default());
         let controller = Arc::new(FairCpuCheckpointTestController {
@@ -3557,32 +3545,30 @@ mod tests {
         };
 
         let mut snap_store = FixtureStore::new(
-            vec![
-                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
-                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
-                (Key::from_raw(b"c"), Ok(b"cc".to_vec())),
-            ]
-            .into_iter()
-            .collect(),
+            (0..KEY_COUNT)
+                .map(|index| {
+                    let key = format!("k{index:03}").into_bytes();
+                    (Key::from_raw(&key), Ok(key))
+                })
+                .collect(),
         );
-        let mut scanner = snap_store.scanner(false, false, false, None, None).unwrap();
-        // Model multiple underlying MVCC entries visited for each visible key.
-        scanner.set_scanned_mvcc_entries_per_next(SCANNED_ENTRIES_PER_NEXT);
+        let scanner = snap_store.scanner(false, false, false, None, None).unwrap();
         let (result_tx, result_rx) = channel();
 
-        // The first visible key crosses the entry checkpoint. The task must
-        // yield before sampling skips `b` and scanning `c` completes the result.
+        // The upper scan loop owns this one-next cadence, so it must yield
+        // before the final sampled result.
         let spawned = read_pool.spawn_handle_with_options(
             async move {
-                // Keep the checkpoint delta above the thread CPU timer resolution.
+                // Cross the production checkpoint interval before the first
+                // sampled safe point.
                 {
                     let timer = ThreadTime::now();
-                    while timer.elapsed() < Duration::from_micros(20) {
+                    while timer.elapsed() < Duration::from_millis(2) {
                         std::hint::black_box(());
                     }
                 }
                 let mut scanner = scanner;
-                let results = scanner.scan(2, 2).await;
+                let results = txn::scan_with_reschedule(&mut scanner, LIMIT, 2, 1).await;
                 result_tx.send(results).unwrap();
             },
             CommandPri::Normal,
@@ -3606,13 +3592,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), LIMIT);
         let first = results[0].as_ref().unwrap();
-        assert_eq!(first.0.as_slice(), b"a");
-        assert_eq!(first.1.as_slice(), b"aa");
-        let second = results[1].as_ref().unwrap();
-        assert_eq!(second.0.as_slice(), b"c");
-        assert_eq!(second.1.as_slice(), b"cc");
+        assert_eq!(first.0.as_slice(), b"k000");
+        assert_eq!(first.1.as_slice(), b"k000");
+        let last = results.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.0.as_slice(), b"k002");
+        assert_eq!(last.1.as_slice(), b"k002");
         assert_eq!(state.admissions.load(Ordering::SeqCst), 2);
     }
 
