@@ -749,7 +749,9 @@ Slow backup uses `/rfengine/backup` with `accept-slowness = true`. Each store
 temporarily runs its DFS worker when needed without changing the configured
 lightweight backup state, freezes and remotely persists a specific WAL boundary
 before responding, and stops the worker when no durability request remains.
-Concurrent slow-backup tasks share that store-side lifecycle.
+Concurrent slow-backup tasks share that store-side lifecycle. Once that run
+uploads a snapshot, a later durability request below the run's earliest
+uploaded snapshot epoch is rejected.
 
 ### 13.2 WAL and snapshot artifacts
 

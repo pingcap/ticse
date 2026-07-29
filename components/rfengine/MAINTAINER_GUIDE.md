@@ -666,6 +666,10 @@ Runtime enable state:
 - The worker accepts WAL, rotate, flush, and snapshot work when either
   `Configured` or pending durability work is present. Health is tracked
   separately and becomes true after initialization or snapshot recovery.
+- `Progress` is reset at each worker start and stop. Its optional snapshot
+  lower bound records the smallest snapshot epoch uploaded during that run.
+  `EnsureWalDurable` rejects a request below this epoch because the new snapshot
+  cannot prove that older backup boundary is restorable.
 
 Snapshot state:
 
@@ -777,8 +781,13 @@ snapshot; maintenance snapshots do not gate the request.
 
 Requests accumulated while one session is active are grouped into the next
 session and share its boundary. Durability results return through callbacks
-tagged with the session ID. Dropping a callback reports failure, and stale
-session results are ignored.
+tagged with the session ID. A failure carries its DFS-side reason through the
+service worker to the backup response. Dropping a callback reports a specific
+failure, and stale session results are ignored.
+
+After the worker uploads a snapshot, later durability requests cannot move
+below the smallest snapshot epoch uploaded in the same worker run. This avoids
+reporting an older boundary as durable only because a newer snapshot exists.
 
 An `EnsureWalDurable` request starts an unconfigured DFS worker without changing
 the externally visible lightweight backup configuration. After the last

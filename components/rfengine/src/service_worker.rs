@@ -89,7 +89,7 @@ pub(crate) enum ServiceTask {
     Backup(BackupTask),
     SlowBackupDurable {
         session_id: u64,
-        durable: bool,
+        result: Result<()>,
     },
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
@@ -142,27 +142,29 @@ impl SlowBackupDurabilityNotifier {
 
     // Prefer `notify`, which consumes the notifier. This helper only exists
     // because `Drop::drop` can access the notifier through `&mut self`.
-    fn send(&mut self, durable: bool) {
+    fn send(&mut self, result: Result<()>) {
         let Some(task_sender) = self.task_sender.take() else {
             return;
         };
         let task = ServiceTask::SlowBackupDurable {
             session_id: self.session_id,
-            durable,
+            result,
         };
         if let Err(SendError(task)) = task_sender.send(task) {
             warn!("send slow backup result failed"; "task" => ?task);
         }
     }
 
-    fn notify(mut self, durable: bool) {
-        self.send(durable);
+    fn notify(mut self, result: Result<()>) {
+        self.send(result);
     }
 }
 
 impl Drop for SlowBackupDurabilityNotifier {
     fn drop(&mut self) {
-        self.send(false);
+        self.send(Err(Error::Dfs(
+            "DFS worker dropped the durability callback before completion".to_string(),
+        )));
     }
 }
 
@@ -351,11 +353,8 @@ impl ServiceWorker {
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
-                ServiceTask::SlowBackupDurable {
-                    session_id,
-                    durable,
-                } => {
-                    self.handle_slow_backup_durable(session_id, durable);
+                ServiceTask::SlowBackupDurable { session_id, result } => {
+                    self.handle_slow_backup_durable(session_id, result);
                 }
                 ServiceTask::Rotate {
                     epoch_id,
@@ -667,7 +666,7 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_slow_backup_durable(&mut self, session_id: u64, durable: bool) {
+    fn handle_slow_backup_durable(&mut self, session_id: u64, result: Result<()>) {
         // A callback dropped after a synchronous send failure can arrive after
         // its session was failed and a later session was started.
         if self
@@ -681,17 +680,17 @@ impl ServiceWorker {
             return;
         };
         let required = session.required;
+        let failure_reason = result.err().map(|err| err.to_string());
         let completions = session
             .requests
             .into_iter()
             .map(|mut task| {
                 task.file_off = required.offset;
-                let result = if durable {
-                    Ok(self.lightweight_backup_meta(required))
-                } else {
-                    Err(Error::Backup(
-                        "DFS worker failed to persist the required WAL boundary".to_string(),
-                    ))
+                let result = match failure_reason.as_ref() {
+                    None => Ok(self.lightweight_backup_meta(required)),
+                    Some(reason) => Err(Error::Backup(format!(
+                        "DFS worker failed to persist the required WAL boundary: {reason}"
+                    ))),
                 };
                 (task, result)
             })

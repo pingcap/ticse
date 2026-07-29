@@ -145,11 +145,16 @@ fn test_slow_backup_completes_after_dfs_worker_exit() {
     let first_result = request_backup()
         .recv_timeout(Duration::from_secs(10))
         .expect("slow backup remained blocked after DFS worker exit");
+    let first_error = first_result.unwrap_err().to_string();
     assert!(
-        first_result
-            .unwrap_err()
-            .to_string()
-            .contains("failed to persist the required WAL boundary")
+        first_error.contains("failed to persist the required WAL boundary"),
+        "{}",
+        first_error
+    );
+    assert!(
+        first_error.contains("dropped the durability callback before completion"),
+        "{}",
+        first_error
     );
     assert!(!raft.is_lightweight_backup_enabled());
 
