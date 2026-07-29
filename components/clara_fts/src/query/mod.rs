@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     Term,
-    query::{BooleanQuery, EmptyQuery, Occur, Query as TantivyQuery, TermQuery},
+    query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
     schema::{Field, Schema},
     tokenizer::TokenizerManager,
 };
@@ -59,24 +59,33 @@ struct QueryCore {
     info: tipb::FtsQueryInfo,
     field: Field,
 
-    /// For indexed searcher.
-    tantivy_query: Box<dyn TantivyQuery + 'static>,
+    /// Executable query for indexed search and single-document evaluation.
+    ///
+    /// `None` is only valid when `match_expr` is present and still needs
+    /// index-layout resolution.
+    tantivy_query: Option<Box<dyn TantivyQuery + 'static>>,
 
     /// Parsed match-expression metadata when this query uses the new
     /// multi-field representation. Placeholder queries must be resolved with an
     /// index layout before they can be executed by Tantivy.
     match_expr: Option<FtsMatchExpr>,
-    match_expr_resolved: bool,
 
     /// Physical schema and analyzers used to prepare external documents.
     ///
     /// It is absent only on unresolved match-expression placeholders.
     physical_context: Option<QueryPhysicalContext>,
 
-    /// Deduplicated terms that may request BM25 statistics.
+    /// Deduplicated terms that may request BM25 document frequencies.
+    ///
+    /// Terms are sorted by Tantivy's [`Term`] order. Each term's index is its
+    /// canonical slot in BM25 document-frequency arrays and supports direct
+    /// binary lookup.
     bm25_terms: Vec<Term>,
 
-    /// Deduplicated fields that may request total token counts.
+    /// Deduplicated physical fields that may request BM25 token totals.
+    ///
+    /// Fields are sorted by Tantivy's [`Field`] order for deterministic
+    /// iteration.
     bm25_fields: Vec<Field>,
 
     /// Prepared shard BM25 statistics for this query (if available).
@@ -184,9 +193,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field,
-            tantivy_query: Box::new(BooleanQuery::new(subqueries)),
+            tantivy_query: Some(Box::new(BooleanQuery::new(subqueries))),
             match_expr: None,
-            match_expr_resolved: false,
             physical_context: Some(QueryPhysicalContext {
                 schema,
                 tokenizers,
@@ -253,7 +261,7 @@ impl Query {
         tracked_index_fields: &[FullTextIndexFieldDef],
         index_layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        if !self.uses_match_expr() || self.is_match_expr_resolved() {
+        if self.0.tantivy_query.is_some() {
             return Ok(self.clone());
         }
         let match_expr = self
@@ -276,9 +284,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field: crate::SINGLE_TEXT_FIELD,
-            tantivy_query: Box::new(EmptyQuery),
+            tantivy_query: None,
             match_expr: Some(match_expr),
-            match_expr_resolved: false,
             physical_context: None,
             bm25_terms: Vec::new(),
             bm25_fields: Vec::new(),
@@ -307,9 +314,8 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             field: crate::SINGLE_TEXT_FIELD,
-            tantivy_query: lowered.query,
+            tantivy_query: Some(lowered.query),
             match_expr: Some(match_expr),
-            match_expr_resolved: true,
             physical_context: Some(QueryPhysicalContext {
                 schema,
                 tokenizers,
@@ -329,11 +335,6 @@ impl Query {
     #[inline]
     pub fn uses_match_expr(&self) -> bool {
         self.0.match_expr.is_some()
-    }
-
-    #[inline]
-    pub fn is_match_expr_resolved(&self) -> bool {
-        self.0.match_expr_resolved
     }
 
     #[inline]
@@ -378,7 +379,7 @@ impl Query {
         &self.0.bm25_terms
     }
 
-    /// Returns deduplicated fields that may request BM25 token totals.
+    /// Returns deduplicated, sorted fields that may request BM25 token totals.
     #[inline]
     pub fn bm25_fields(&self) -> &[Field] {
         &self.0.bm25_fields
@@ -390,10 +391,9 @@ impl Query {
     /// against an index layout.
     #[inline]
     pub fn tantivy_query(&self) -> Result<&(dyn TantivyQuery + 'static)> {
-        if self.uses_match_expr() && !self.is_match_expr_resolved() {
-            bail!("match_expr query must be resolved with an index layout before execution");
-        }
-        Ok(&self.0.tantivy_query)
+        self.0.tantivy_query.as_deref().ok_or_else(|| {
+            anyhow!("match_expr query must be resolved with an index layout before execution")
+        })
     }
 
     /// Returns the prepared BM25 statistics if available.

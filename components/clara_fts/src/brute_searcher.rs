@@ -123,11 +123,7 @@ impl BruteScoredSearcher {
             }
             query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
         }
-        if query.uses_match_expr() && !query.is_match_expr_resolved() {
-            return Err(anyhow!(
-                "match_expr query must be resolved with an index layout before brute-force evaluation"
-            ));
-        }
+        query.tantivy_query()?;
         Ok(Self {
             query: query.clone(),
             evaluator_state: None,

@@ -153,9 +153,6 @@ impl IndexReader {
     /// The returned documents do not have a pre-defined order.
     #[inline]
     pub fn search_new(&self, query: &crate::Query) -> Result<ResultIter> {
-        if query.uses_match_expr() && !query.is_match_expr_resolved() {
-            bail!("match_expr query must be resolved with an index layout before search");
-        }
         match query.info().get_query_type() {
             tipb::FtsQueryType::FtsQueryTypeNoScore => self.search_no_score(query),
             tipb::FtsQueryType::FtsQueryTypeWithScore => self.search_scored(query),
