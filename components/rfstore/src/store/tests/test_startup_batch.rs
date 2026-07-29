@@ -254,10 +254,10 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 fn test_cold_peer_completes_startup_batch_without_leader() {
     let _test_guard = StartupBatchTestGuard::new();
 
-    let (engines, _tmp_dir) = new_test_engines();
-    let mut region = initial_region(1, 1, 1);
+    let mut region = cold_test_region();
     region.mut_peers().push(new_peer(2, 2));
     region.mut_peers().push(new_peer(3, 3));
+    let (engines, _tmp_dir) = new_test_engines_with_region(&region);
     let mut peer_fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
     peer_fsm.startup_state.manage_as_inactive();
     assert!(peer_fsm.startup_state.activate());

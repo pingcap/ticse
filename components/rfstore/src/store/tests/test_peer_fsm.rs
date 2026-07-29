@@ -56,14 +56,25 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
-    build_test_env_with_local_role(cfg, metapb::PeerRole::Voter)
+    build_test_env_with_region_and_role(cfg, initial_region(1, 1, 1), metapb::PeerRole::Voter)
 }
 
-fn build_test_env_with_local_role(
+fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
+    build_cold_test_env_with_local_role(cfg, metapb::PeerRole::Voter)
+}
+
+fn build_cold_test_env_with_local_role(
     cfg: TestConfig,
     local_role: metapb::PeerRole,
 ) -> (PeerFsm, RaftContext, TempDir) {
-    let mut region = initial_region(1, 1, 1);
+    build_test_env_with_region_and_role(cfg, cold_test_region(), local_role)
+}
+
+fn build_test_env_with_region_and_role(
+    cfg: TestConfig,
+    mut region: metapb::Region,
+    local_role: metapb::PeerRole,
+) -> (PeerFsm, RaftContext, TempDir) {
     region.mut_peers()[0].set_role(local_role);
     append_peer(&mut region, 2, 2);
     append_peer(&mut region, 3, 3);
@@ -290,7 +301,7 @@ fn wait_cold_leader_probe_timeout(fsm: &mut PeerFsm, raft_ctx: &RaftContext) {
 fn test_cold_leader_probe_response_cancels_campaign() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     let (_sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
 
     let probe_id = fsm
@@ -322,7 +333,7 @@ fn test_cold_leader_probe_response_cancels_campaign() {
 fn test_cold_leader_probe_timeout_rejects_delayed_response() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     let (sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
 
     wait_cold_leader_probe_timeout(&mut fsm, &raft_ctx);
@@ -361,7 +372,7 @@ fn test_cold_learner_leader_probe_timeout_validates_peer_without_retrying_campai
     set_properties(Some(GroupProperties::default()));
     let mut pd_worker = LazyWorker::new("test-pd-worker");
     let pd_scheduler = pd_worker.scheduler();
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_local_role(
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env_with_local_role(
         TestConfig {
             pd_scheduler: Some(pd_scheduler.clone()),
         },
@@ -399,7 +410,7 @@ fn test_cold_learner_leader_probe_timeout_validates_peer_without_retrying_campai
 fn test_cold_leader_pings_lagging_replica_and_sends_periodic_heartbeat() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
     fsm.peer.raft_group.raft.state = Leader;
@@ -481,7 +492,7 @@ fn test_cold_follower_stale_check_validates_peer() {
     set_properties(Some(GroupProperties::default()));
     let mut pd_worker = LazyWorker::new("test-pd-worker");
     let pd_scheduler = pd_worker.scheduler();
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig {
         pd_scheduler: Some(pd_scheduler.clone()),
     });
     let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -521,7 +532,7 @@ fn test_cold_follower_stale_check_validates_peer() {
 fn test_cold_foreground_read_preempts_leader_probe() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     let (_sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
     let req = new_valid_read_request(&fsm, CmdType::Get);
     let response = cold_probe_response(&fsm, &probe, 2);
@@ -561,7 +572,7 @@ fn test_cold_foreground_read_preempts_leader_probe() {
 fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     fsm.peer.pending_merge_state = Some(Default::default());
 
@@ -576,7 +587,7 @@ fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
 fn test_uncommitted_log_only_keeps_cold_leader_temp_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
 
     start_peer(&mut fsm, &mut raft_ctx);
@@ -597,7 +608,7 @@ fn test_uncommitted_log_only_keeps_cold_leader_temp_regular() {
 fn test_enable_follower_policy_keeps_leader_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
 
     start_peer(&mut fsm, &mut raft_ctx);
@@ -623,7 +634,7 @@ fn test_enable_follower_policy_keeps_leader_regular() {
 fn test_cold_startup_with_unexpired_raft_lease_enters_temp_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     let mut heartbeat = raft::eraftpb::Message::default();
     heartbeat.set_msg_type(MessageType::MsgHeartbeat);
@@ -646,7 +657,7 @@ fn test_cold_startup_with_unexpired_raft_lease_enters_temp_regular() {
 fn test_cold_startup_with_expired_vote_lease_enters_cold() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     let mut heartbeat = raft::eraftpb::Message::default();
     heartbeat.set_msg_type(MessageType::MsgHeartbeat);
@@ -671,7 +682,7 @@ fn test_cold_leaderless_reads_share_campaign() {
     set_properties(Some(GroupProperties::default()));
 
     for cmd_type in [CmdType::Get, CmdType::Snap, CmdType::ReadIndex] {
-        let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
         let req = new_valid_read_request(&fsm, cmd_type);
         fsm.peer.saturate_election_elapsed();
         fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
@@ -704,7 +715,7 @@ fn test_cold_leaderless_reads_share_campaign() {
 fn test_invalid_cold_leaderless_get_does_not_start_campaign() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     let current_term = fsm.peer.term();
     fsm.peer.saturate_election_elapsed();
     fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
@@ -726,7 +737,7 @@ fn test_invalid_cold_leaderless_get_does_not_start_campaign() {
 fn test_cold_get_with_cached_leader_starts_probe() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     let req = new_valid_read_request(&fsm, CmdType::Get);
     fsm.peer.insert_peer_cache(new_peer(2, 2));
     fsm.peer.raft_group.raft.leader_id = 2;
@@ -752,7 +763,7 @@ fn test_cold_get_with_cached_leader_starts_probe() {
 fn test_cold_tick_probes_confirmed_down_leader_store() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     let transport = MockTransport::new();
     let sent_messages = transport.messages.clone();
@@ -813,7 +824,7 @@ fn test_cold_tick_probes_confirmed_down_leader_store() {
 fn test_cold_read_timeout_starts_campaign_and_returns_stale() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     raft_ctx.cfg.raft_base_tick_interval = ReadableDuration::millis(1);
     raft_ctx.cfg.raft_election_timeout_ticks = 1;
@@ -854,7 +865,7 @@ fn test_cold_read_timeout_starts_campaign_and_returns_stale() {
 fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
     fsm.ticker.update_peer_ticker(&raft_ctx.cfg);
@@ -892,7 +903,7 @@ fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
 fn test_cold_candidate_stays_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     fsm.peer.raft_group.raft.pre_vote = false;
     fsm.peer.saturate_election_elapsed();
@@ -910,7 +921,7 @@ fn test_cold_candidate_stays_regular() {
 fn test_temp_regular_follower_tick_does_not_campaign() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     assert_eq!(fsm.peer.raft_group.raft.state, Follower);
     fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
 
@@ -935,7 +946,7 @@ fn test_temp_regular_follower_tick_does_not_campaign() {
 fn test_temp_regular_quiescing_leader_skips_raft_tick() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.become_candidate();
     fsm.peer.raft_group.raft.become_leader();
     fsm.peer.raft_group.raft.tick();
@@ -958,7 +969,7 @@ fn test_temp_regular_quiescing_leader_skips_raft_tick() {
 fn test_temp_regular_leader_with_progress_runs_normal_raft_tick() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.become_candidate();
     fsm.peer.raft_group.raft.become_leader();
     fsm.peer.raft_group.raft.tick();
@@ -978,7 +989,7 @@ fn test_temp_regular_leader_with_progress_runs_normal_raft_tick() {
 fn test_cold_leader_transfer_enters_temp_regular_and_runs_raft_tick() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     fsm.peer.raft_group.raft.become_candidate();
     fsm.peer.raft_group.raft.become_leader();
@@ -1011,7 +1022,7 @@ fn test_cold_leader_transfer_enters_temp_regular_and_runs_raft_tick() {
 fn test_cold_tick_obligation_tracks_active_replica_progress() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.become_candidate();
     fsm.peer.raft_group.raft.become_leader();
     let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
