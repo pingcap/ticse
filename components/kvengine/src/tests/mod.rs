@@ -307,6 +307,24 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 }
 
 #[test]
+fn test_shard_registry_reclaims_single_replaced_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_shard_ref = Arc::downgrade(&old_shard);
+    let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    let replaced_shard = engine.insert_shard(Arc::new(new_shard));
+    drop(old_shard);
+    drop(replaced_shard);
+
+    assert!(
+        old_shard_ref.upgrade().is_none(),
+        "a replaced shard should not wait for another registry retirement"
+    );
+}
+
+#[test]
 fn test_collect_store_usage_stats_matches_full_stats() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
