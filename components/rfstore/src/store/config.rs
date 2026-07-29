@@ -738,7 +738,10 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(16),
+            // The Crossbeam memtable supports values larger than the legacy 16 MiB
+            // arena limit. Mixed-version deployments must override this to 16 MiB
+            // until every store has been upgraded.
+            raft_entry_max_size: ReadableSize::mb(128),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -1511,6 +1514,8 @@ mod tests {
 
     #[test]
     fn test_validate_raft_entry_max_size() {
+        assert_eq!(Config::new().raft_entry_max_size, ReadableSize::mb(128));
+
         let validate = |size| {
             let mut cfg = Config::new();
             cfg.raft_entry_max_size = size;

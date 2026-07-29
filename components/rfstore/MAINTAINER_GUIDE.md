@@ -1155,7 +1155,8 @@ Worker pools and batching.
   independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
-- `raft_entry_max_size` defaults to 16 MiB and accepts values up to 200 MiB.
+- `raft_entry_max_size` defaults to 128 MiB and accepts values up to 200 MiB,
+  so normal deployments do not need to configure it to accept large entries.
   The upper bound leaves framing headroom below rfengine's 256 MiB WAL-batch
   limit. Raft workers account for both normal and custom proposal payloads,
   including idle-peer wakeups. If an inbox batch already exceeds the worker
@@ -1165,10 +1166,10 @@ Worker pools and batching.
   covers one Raft-worker overshoot (including a received append message) plus
   one IO-worker merge and leaves 16 MiB below rfengine's hard limit for
   metadata and framing.
-- Raising `raft_entry_max_size` increases proposal, Raft-log, transport, and
-  apply memory amplification. Keep the default unless large entries are
-  required, and only raise it after every replica has been upgraded to a build
-  whose kvengine memtable uses Crossbeam SkipMap.
+- Large entries increase proposal, Raft-log, transport, and apply memory
+  amplification. During a rolling upgrade from the arena memtable, override
+  `raft_entry_max_size` to 16 MiB until every replica uses the Crossbeam
+  memtable. The option remains available as a rollout and incident fallback.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.
