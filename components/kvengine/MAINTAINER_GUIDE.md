@@ -1284,27 +1284,18 @@ Why:
 
 - DFS loading is bounded by a global semaphore.
 - Per-request concurrency also limits file load parallelism.
-- Full-file memory is bounded by one shared `DfsLoadLimiter` quota derived from
-  `kvengine.dfs-load-memory-ratio`.
-  - Required engine loads may wait for this quota.
-  - Status-server remote-cache responses borrow unused quota without waiting
-    and return HTTP 503 when it is unavailable.
-  - Opportunistic cache reads yield while a required engine load is waiting and
-    are rejected when the latest process RSS plus current shared-quota
-    reservations and the new allocation reaches the existing memory throttling
-    level. Including current reservations closes the RSS sampling window,
-    conservatively double-counting buffers already reflected in RSS.
-  - The cache response keeps the shared memory guard until its HTTP body
-    completes or is dropped, so outgoing source buffers and incoming DFS loads
-    cannot independently consume separate full quotas.
+- Full-file buffers share one `DfsLoadLimiter` quota. Required engine loads may
+  wait; opportunistic cache responses use only spare capacity and yield to
+  waiting required loads.
+- Callers hold the byte reservation for the source buffer's lifetime. `/dfs`
+  responses transfer it to the HTTP body so completion or drop releases it.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
   body streaming loops).
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
-- `RemoteCachedDfs` treats remote-cache failures as misses and falls back to its
-  inner DFS. Admission HTTP 503 is expected control flow and is logged at debug
-  level; transport, body, and unexpected HTTP failures remain warnings.
+- `RemoteCachedDfs` treats admission HTTP 503 as a cache miss and falls back to
+  its inner DFS.
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.

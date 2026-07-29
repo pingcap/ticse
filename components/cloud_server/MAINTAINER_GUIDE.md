@@ -1066,43 +1066,18 @@ Design note.
 
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
-The DFS file read path uses two coordinated admission limits:
-- an atomic in-flight request limit bounds sockets, blocking tasks, and
-  per-request overhead;
-- kvengine's shared `DfsLoadLimiter` bounds complete source buffers together
-  with other DFS full-file loads.
-The request limit is online configurable as
-`server.dfs-file-read-concurrency` and defaults to 64. Each request reads the
-latest value before atomically acquiring an owned request guard, so shrinking
-does not interrupt active responses and growing affects later requests. The
-memory capacity reuses `kvengine.dfs-load-memory-ratio` instead of defining a
-status-server-specific memory pool.
+The DFS file read path combines a configurable in-flight request limit with
+kvengine's shared `DfsLoadLimiter`.
 
 Why.
 - DFS file reads can be large and block the runtime.
-- A request count alone cannot distinguish small range reads from large
-  full-file reads.
-- Byte admission happens before the source buffer is allocated.
-- Cache reads use non-blocking, opportunistic reservations from the shared DFS
-  quota. Required engine loads retain priority and may wait for that quota.
-- A cache read is also rejected when the latest process RSS plus existing
-  shared DFS reservations and the new allocation would reach the process
-  memory throttling level. Including existing reservations closes the RSS
-  sampling window and is intentionally conservative near this last-resort
-  threshold.
-- Normal files query their size before admission so full and ranged reads share
-  one obvious validation path. Txn chunks are always charged by complete chunk
-  size because their read path ignores range parameters.
-- Admission is non-blocking; overload returns HTTP 503 so remote-cache clients
-  can fall back to their inner DFS without an unbounded wait queue.
+- Request count bounds per-request overhead; byte admission bounds full source
+  buffers and rejects cache reads near the process memory throttling level.
+- Cache admission does not wait and returns HTTP 503 so clients can fall back
+  without delaying required engine loads.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
-
-Lifetime invariant.
-- The request guard enters the blocking task before file-size lookup and read.
-- The byte guard is acquired after validating the requested size and before
-  allocating the source buffer.
-- Both guards move into the response body and are released only on completion,
-  cancellation, or body drop.
+- Request and byte guards are acquired before allocating the source buffer and
+  stay with the response body until completion, cancellation, or drop.
 
 ### Store info cache
 Store stats are cached with a TTL.
