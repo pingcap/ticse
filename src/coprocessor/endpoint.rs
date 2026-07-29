@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use ::tracker::{
@@ -99,11 +99,13 @@ use crate::{
         *,
     },
     read_pool::{
-        ReadPoolHandle, ReadPoolTaskPollCpuRecorder, sync_read_pool_metrics_to_current_tracker,
+        FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
+        sync_read_pool_metrics_to_current_tracker,
     },
     server::Config,
     storage::{
         self, Engine, Snapshot,
+        config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
@@ -115,8 +117,6 @@ use crate::{
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT: u8 = 1;
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX: u8 = 2;
 
 #[derive(Clone)]
 pub struct CpuThrottleMetricsContext {
@@ -365,8 +365,6 @@ fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
 struct CoprReadPoolPollCpuRecorder {
     keyspace_id: u32,
     region_id: u64,
-    request_deadline: StdInstant,
-    fair_global_cpu_task_type: u8,
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
@@ -388,16 +386,12 @@ impl CoprReadPoolPollCpuRecorder {
     fn new(
         keyspace_id: u32,
         region_id: u64,
-        request_deadline: StdInstant,
-        fair_global_cpu_task_type: u8,
         resource_debug: bool,
         resource_publisher: Arc<dyn ResourcePublisher>,
     ) -> Self {
         Self {
             keyspace_id,
             region_id,
-            request_deadline,
-            fair_global_cpu_task_type,
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
@@ -415,18 +409,6 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
     fn observe_poll_cpu_time(&self, cpu_time: Duration) {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
-    }
-
-    fn request_deadline(&self) -> Option<StdInstant> {
-        Some(self.request_deadline)
-    }
-
-    fn uses_fair_global_cpu_gate(&self) -> bool {
-        true
-    }
-
-    fn fair_global_cpu_task_type(&self) -> Option<u8> {
-        Some(self.fair_global_cpu_task_type)
     }
 
     fn finish(&self) {
@@ -530,6 +512,8 @@ pub struct Endpoint<E: Engine> {
     pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
+
+    read_reschedule_config: ReadRescheduleConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -764,6 +748,7 @@ impl<E: Engine> Endpoint<E> {
             read_limiter: None,
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
+            read_reschedule_config: ReadRescheduleConfig::default(),
         }
     }
 
@@ -798,6 +783,12 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares storage's online read-reschedule settings with local
+    /// coprocessor requests.
+    pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
+        self.read_reschedule_config = config;
     }
 
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
@@ -850,6 +841,9 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let cop_req = if self
             .remote_ctx
             .as_ref()
@@ -993,7 +987,8 @@ impl<E: Engine> Endpoint<E> {
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -1002,6 +997,7 @@ impl<E: Engine> Endpoint<E> {
                                 local_req_ctx.clone(),
                                 local_region_info_accessor,
                                 local_concurrency_manager,
+                                read_reschedule_options,
                             ),
                             local_req_ctx.deadline,
                             local_batch_row_limit,
@@ -1009,6 +1005,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
+                            read_reschedule_options.range_scan_reschedule_check_keys,
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -1100,6 +1097,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.clone(),
                         None,
                         concurrency_manager.clone(),
+                        read_reschedule_options,
                     );
                     db9::Db9DagHandler::new(
                         db9,
@@ -1107,6 +1105,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         max_resp_size,
                         extra_storage_accessor,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1155,6 +1154,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1203,6 +1203,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1604,6 +1605,12 @@ impl<E: Engine> Endpoint<E> {
         let keyspace_id = req_ctx.context.keyspace_id;
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
+        #[cfg(feature = "testexport")]
+        let task_id = crate::read_pool::test_util::mock_spawn_task_id(
+            req_ctx.context.get_resource_group_tag(),
+            req_ctx.context.get_region_id(),
+        )
+        .unwrap_or(task_id);
         let request_deadline = req_ctx.deadline.to_std_instant();
         let key_ranges: Vec<_> = req_ctx
             .ranges
@@ -1639,30 +1646,26 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = oneshot::channel();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
+        let fair_cpu_task_type = match req_tag {
+            ReqTag::select => Some(FairCpuTaskType::DagSelect),
+            ReqTag::index => Some(FairCpuTaskType::DagIndex),
+            _ => None,
+        };
         let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
-            if !read_limiter.is_cpu_throttle_enabled() {
+            if !read_limiter.is_cpu_throttle_enabled() || fair_cpu_task_type.is_none() {
                 return None;
             }
-            let fair_global_cpu_task_type = match req_tag {
-                ReqTag::select => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
-                ReqTag::index => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX,
-                _ => return None,
-            };
             resource_publisher.as_ref().map(|publisher| {
                 Arc::new(CoprReadPoolPollCpuRecorder::new(
                     keyspace_id,
                     region_id,
-                    request_deadline,
-                    fair_global_cpu_task_type,
                     resource_debug,
                     publisher.clone(),
                 ))
             })
         });
-        let fair_global_cpu_gate_active = self.read_pool.uses_fair_global_cpu_gate()
-            && poll_cpu_recorder
-                .as_ref()
-                .is_some_and(|recorder| recorder.uses_fair_global_cpu_gate());
+        let fair_global_cpu_gate_active =
+            self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
             tracker,
             r.handler_builder,
@@ -1682,6 +1685,12 @@ impl<E: Engine> Endpoint<E> {
             sync_read_pool_metrics_to_current_tracker(true);
             let _ = tx.send(res);
         });
+        let task_options = match (poll_cpu_recorder.as_ref(), fair_cpu_task_type) {
+            (Some(recorder), Some(task_type)) => ReadPoolTaskOptions::default()
+                .with_poll_cpu_recorder(recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>)
+                .with_fair_cpu_admission(task_type, Some(request_deadline)),
+            _ => ReadPoolTaskOptions::default(),
+        };
         let res = self.read_pool_spawn_with_memory_quota_check(
             allocated_bytes,
             remote_dispatch_precharge_bytes,
@@ -1690,7 +1699,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             keyspace_id,
             task_id,
-            poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            task_options,
         );
         TrackedFuture::new(async move {
             res?;
@@ -1773,7 +1782,11 @@ impl<E: Engine> Endpoint<E> {
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-                        tracker.write_scan_detail(res.mut_exec_details_v2().mut_scan_detail_v2());
+                        let exec_details_v2 = res.mut_exec_details_v2();
+                        tracker.write_scan_detail(exec_details_v2.mut_scan_detail_v2());
+                        if let Some(details) = tracker.read_pool_task_details() {
+                            exec_details_v2.set_read_pool_task_details(details);
+                        }
                     });
                     res
                 }
@@ -1845,6 +1858,13 @@ impl<E: Engine> Endpoint<E> {
                                 make_error_batch_response(&mut response, e);
                             }
                         }
+                        GLOBAL_TRACKERS.with_tracker(cur_tracker, |tracker| {
+                            if let Some(details) = tracker.read_pool_task_details() {
+                                response
+                                    .mut_exec_details_v2()
+                                    .set_read_pool_task_details(details);
+                            }
+                        });
                         GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
@@ -2021,7 +2041,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             keyspace_id,
             task_id,
-            None,
+            ReadPoolTaskOptions::default(),
         )?;
         Ok(rx)
     }
@@ -2142,7 +2162,7 @@ impl<E: Engine> Endpoint<E> {
         priority: kvrpcpb::CommandPri,
         keyspace_id: u32,
         task_id: u64,
-        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_options: ReadPoolTaskOptions,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2159,7 +2179,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, keyspace_id, task_id, poll_cpu_recorder)
+            .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
@@ -2331,6 +2351,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
+                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2383,6 +2404,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 &req_ctx,
                 max_resp_size,
                 tidb_query_common::storage::StubAccessor::none(),
+                ReadRescheduleOptions::default(),
             )?)
         }
         REQ_TYPE_ANALYZE => {
@@ -2422,6 +2444,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2460,6 +2483,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2497,7 +2521,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_time_detail_v2(time_detail_v2);
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
-    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
+    with_tls_tracker(|tracker| {
+        tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
+        if let Some(details) = tracker.read_pool_task_details() {
+            exec_details_v2.set_read_pool_task_details(details);
+        }
+    });
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
 }
@@ -2516,6 +2545,12 @@ pub async fn prefetch_ia_remote_segments(
         debug_assert!(false, "IA must be enabled when snap is async");
         return Ok(None);
     };
+    fail_point!("prefetch_ia_remote_segments_err", |action| {
+        match action.as_deref() {
+            Some("deadline") => Err(Error::DeadlineExceeded),
+            _ => Err(box_err!("injected prefetch segments failure")),
+        }
+    });
 
     let mut segments = vec![];
     let mut total_segments = 0;
@@ -2754,18 +2789,19 @@ pub struct ExtraSnapStoreAccessor<E> {
     concurrency_manager: ConcurrencyManager,
     store_id: u64,
     req_ctx: ReqContext,
+    read_reschedule_options: ReadRescheduleOptions,
     _phantom: PhantomData<fn() -> E>,
 }
 
 impl<E: Engine> ExtraSnapStoreAccessor<E> {
-    /// new creates an Optional EngineSnapshotStoreAccessor.
-    /// Please note that not all scenes are supported.
-    /// If the current request is not supported, a `None` value will be
-    /// returned to force the request to access the source region only.
+    /// Creates an accessor using a request-stable read-reschedule
+    /// configuration snapshot. Unsupported requests return `None` and access
+    /// only the source region.
     pub fn new(
         req_ctx: ReqContext,
         region_info_accessor: Option<RegionInfoAccessor>,
         concurrency_manager: ConcurrencyManager,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Option<Self> {
         match region_info_accessor {
             Some(region_info_accessor) => {
@@ -2790,6 +2826,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
                         concurrency_manager,
                         store_id,
                         req_ctx,
+                        read_reschedule_options,
                         _phantom: PhantomData,
                     });
                 }
@@ -2874,7 +2911,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // So here we force to set it to `false` to avoid caching the cop response when
             // any other region snapshot is accessed in a request.
             false,
-        ))
+        )
+        .with_read_reschedule_options(self.read_reschedule_options))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -7241,12 +7279,9 @@ mod tests {
             CoprReadPoolConfig::default_for_test(),
         );
         let read_limiter = copr.read_limiter.clone().unwrap();
-        let request_deadline = StdInstant::now() + Duration::from_secs(2);
         let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
             1,
             0,
-            request_deadline,
-            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
             false,
             copr.resource_publisher.clone().unwrap(),
         ));
@@ -7511,7 +7546,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_some()
         );
@@ -7523,7 +7559,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7533,7 +7570,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7545,7 +7583,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7557,7 +7596,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7602,6 +7642,7 @@ mod tests {
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -7684,6 +7725,7 @@ mod tests {
                     self.get_req_ctx(),
                     Some(ri_accessor),
                     ConcurrencyManager::new(1.into()),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap()
             }
@@ -7871,6 +7913,7 @@ mod tests {
             def_req.into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
         let storage_accessor =
@@ -7932,9 +7975,13 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new(req.into(), Some(ri_accessor), cm.clone())
-                .unwrap();
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            req.into(),
+            Some(ri_accessor),
+            cm.clone(),
+            ReadRescheduleOptions::default(),
+        )
+        .unwrap();
 
         let key = Key::from_raw(b"key");
         let guard = block_on(cm.lock_key(&key));

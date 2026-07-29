@@ -9,9 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tikv::read_pool::{
-    ReadPoolTaskPollCpuRecorder, TaskDispatchProfile, TaskPollProfile, YatpPollEventTracker,
-};
+use tikv::read_pool::{TaskDispatchProfile, TaskPollProfile, YatpPollEventTracker};
 
 use crate::metrics::{SlowPollReport, SlowTaskReport, TaskPollMetrics};
 
@@ -49,7 +47,6 @@ impl TaskResultHandle {
 
 /// The independent observers installed on one simulated task.
 pub struct TaskObservers {
-    pub poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     pub poll_tracker: Box<TaskPollObserver>,
     pub result_handle: TaskResultHandle,
 }
@@ -65,13 +62,8 @@ impl TaskObservers {
         slow_threshold: Duration,
         completion_tx: Sender<TaskCompletion>,
         task_poll_metrics: TaskPollMetrics,
-        fair_global_cpu_admission_metadata: Option<(u8, Instant)>,
     ) -> Self {
         let task_result = Arc::new(AtomicU8::new(TASK_RESULT_UNKNOWN));
-        let poll_cpu_recorder = fair_global_cpu_admission_metadata.map(|metadata| {
-            Arc::new(TaskAdmissionMetadataRecorder { metadata })
-                as Arc<dyn ReadPoolTaskPollCpuRecorder>
-        });
         let poll_tracker = Box::new(TaskPollObserver {
             task_id,
             runtime_id,
@@ -89,35 +81,11 @@ impl TaskObservers {
             slow_trace: (slow_threshold > Duration::ZERO).then(SlowTraceState::new),
         });
         Self {
-            poll_cpu_recorder,
             poll_tracker,
             result_handle: TaskResultHandle {
                 result: task_result,
             },
         }
-    }
-}
-
-/// Supplies the metadata consumed by fair-global CPU admission. Poll CPU and
-/// task completion are observed by `TaskPollObserver` instead.
-#[derive(Debug)]
-struct TaskAdmissionMetadataRecorder {
-    metadata: (u8, Instant),
-}
-
-impl ReadPoolTaskPollCpuRecorder for TaskAdmissionMetadataRecorder {
-    fn observe_poll_cpu_time(&self, _cpu_time: Duration) {}
-
-    fn request_deadline(&self) -> Option<Instant> {
-        Some(self.metadata.1)
-    }
-
-    fn uses_fair_global_cpu_gate(&self) -> bool {
-        true
-    }
-
-    fn fair_global_cpu_task_type(&self) -> Option<u8> {
-        Some(self.metadata.0)
     }
 }
 
@@ -334,8 +302,6 @@ mod tests {
 
     use super::*;
 
-    const FAIR_GLOBAL_CPU_TASK_TYPE: u8 = 7;
-
     fn test_poll_metrics(runtime_id: usize) -> TaskPollMetrics {
         TaskPollMetrics::new(runtime_id).unwrap()
     }
@@ -355,9 +321,7 @@ mod tests {
             Duration::from_millis(5),
             completion_tx,
             poll_metrics.clone(),
-            None,
         );
-        assert!(observers.poll_cpu_recorder.is_none());
         let mut tracker = observers.poll_tracker;
 
         let first_dispatch = submitted_at + Duration::from_millis(3);
@@ -447,17 +411,8 @@ mod tests {
             let now = Instant::now();
             let (completion_tx, completion_rx) = mpsc::channel();
             let poll_metrics = test_poll_metrics(101 + completed as usize);
-            let observers = TaskObservers::new(
-                1,
-                0,
-                0,
-                now,
-                now,
-                threshold,
-                completion_tx,
-                poll_metrics,
-                None,
-            );
+            let observers =
+                TaskObservers::new(1, 0, 0, now, now, threshold, completion_tx, poll_metrics);
             let mut tracker = observers.poll_tracker;
             tracker.record_poll_start(&TaskDispatchProfile {
                 schedule_time: Some(now),
@@ -494,7 +449,6 @@ mod tests {
             Duration::ZERO,
             completion_tx,
             poll_metrics.clone(),
-            None,
         );
         let mut tracker = observers.poll_tracker;
         tracker.record_poll_start(&TaskDispatchProfile {
@@ -522,9 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn test_admission_metadata_recorder_is_independent_from_completion() {
+    fn test_poll_observer_drop_reports_cancelled_completion() {
         let now = Instant::now();
-        let deadline = now + Duration::from_secs(1);
         let (completion_tx, completion_rx) = mpsc::channel();
         let observers = TaskObservers::new(
             1,
@@ -535,21 +488,10 @@ mod tests {
             Duration::ZERO,
             completion_tx,
             test_poll_metrics(104),
-            Some((FAIR_GLOBAL_CPU_TASK_TYPE, deadline)),
         );
-        let recorder = observers.poll_cpu_recorder.unwrap();
-        assert!(recorder.uses_fair_global_cpu_gate());
-        assert_eq!(
-            recorder.fair_global_cpu_task_type(),
-            Some(FAIR_GLOBAL_CPU_TASK_TYPE)
-        );
-        assert_eq!(recorder.request_deadline(), Some(deadline));
 
-        // Dropping the tracker before a final poll sends one cancelled fallback
-        // completion; the metadata recorder has no completion responsibility.
         drop(observers.poll_tracker);
         assert!(!completion_rx.recv().unwrap().completed);
-        recorder.finish();
         completion_rx.try_recv().unwrap_err();
     }
 }

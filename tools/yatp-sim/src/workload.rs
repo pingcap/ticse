@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use cpu_time::ThreadTime;
 use kvproto::kvrpcpb::CommandPri;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tikv::read_pool::{ReadPoolHandle, YatpPollEventTracker};
+use tikv::read_pool::{FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, YatpPollEventTracker};
 use tikv_util::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
 
 use crate::{
@@ -30,7 +30,6 @@ use crate::{
 
 const MAX_READY_COMPLETIONS_PER_TICK: usize = 1_024;
 const CPU_TIME_CHECK_BATCH_SIZE: usize = 64;
-const FAIR_GLOBAL_CPU_TASK_TYPE: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct GeneratorEvent {
@@ -444,7 +443,6 @@ impl<'a> WorkloadRunner<'a> {
             .context("YATP task ID overflow")?;
         let task_poll_metrics = self.metrics.task_poll_metrics(runtime_id);
         let TaskObservers {
-            poll_cpu_recorder,
             poll_tracker,
             result_handle,
         } = TaskObservers::new(
@@ -456,10 +454,15 @@ impl<'a> WorkloadRunner<'a> {
             task_config.slow_threshold.0,
             completion_tx,
             task_poll_metrics,
-            fair_global_cpu_request_deadline.map(|deadline| (FAIR_GLOBAL_CPU_TASK_TYPE, deadline)),
         );
         let poll_tracker = poll_tracker as Box<dyn YatpPollEventTracker + Send>;
-        let spawn_result = self.handle.spawn_with_observers(
+        let mut task_options =
+            ReadPoolTaskOptions::default().with_poll_tracker_observer(poll_tracker);
+        if let Some(deadline) = fair_global_cpu_request_deadline {
+            task_options =
+                task_options.with_fair_cpu_admission(FairCpuTaskType::DagSelect, Some(deadline));
+        }
+        let spawn_result = self.handle.spawn_with_options(
             async move {
                 let completed = run_task(task_config, identity, cancelled, admit_interval_us).await;
                 result_handle.record(completed);
@@ -467,8 +470,7 @@ impl<'a> WorkloadRunner<'a> {
             priority,
             keyspace_id,
             task_id,
-            poll_cpu_recorder,
-            Some(poll_tracker),
+            task_options,
         );
         if let Err(error) = spawn_result {
             return Err(error).context("failed to submit task to YATP");
@@ -690,13 +692,10 @@ async fn run_task(
             });
             slice.cpu_target = slice.cpu_target.min(remaining_task_cpu);
 
-            let action = run_slice(
-                &poll_started_at,
-                slice,
-                &cancelled,
-                admit_interval,
-                fair_cpu_checkpoint,
-            );
+            let action = run_slice(&poll_started_at, slice, &cancelled, admit_interval, || {
+                let mut now = tikv_util::time::LazyInstant::default();
+                fair_cpu_checkpoint(&mut now)
+            });
             (action, poll_started_at.elapsed(), task_cpu_target)
         };
         if action == SliceRunAction::Cancelled {

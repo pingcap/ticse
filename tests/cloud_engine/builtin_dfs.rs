@@ -169,3 +169,37 @@ fn test_builtin_dfs_meta() {
     info!("All tests completed successfully!");
     ctx.stop();
 }
+
+#[test]
+fn test_builtin_dfs_streamed_full_and_range_read() {
+    let ctx = BuiltinDfsTestContext::new();
+    let file_id = 12346u64;
+    let file_data = (0..2 * 1024 * 1024 + 37)
+        .map(|i| (i % u8::MAX as usize) as u8)
+        .collect::<Vec<_>>();
+
+    // Create a file large enough to span multiple response chunks.
+    ctx.create_file(file_id, &file_data);
+
+    // Verify the existing BuiltinDfs client can consume the full streamed body.
+    let full_data = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.read_file(file_id, ctx.opts))
+        .expect("Failed to read full file via BuiltinDfs");
+    assert_eq!(full_data.as_ref(), file_data.as_slice());
+
+    // Verify a range crossing a response chunk boundary is unchanged.
+    let start_off = 123usize;
+    let end_off = 1024 * 1024 + 456;
+    let range_opts = ctx
+        .opts
+        .with_start_off(start_off as u64)
+        .with_end_off(end_off as u64);
+    let range_data = ctx
+        .runtime
+        .block_on(ctx.builtin_dfs.read_file(file_id, range_opts))
+        .expect("Failed to read file range via BuiltinDfs");
+    assert_eq!(range_data.as_ref(), &file_data[start_off..end_off]);
+
+    ctx.stop();
+}
