@@ -743,7 +743,7 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_SST_ITERATOR_RETAINED_BLOCK_BYTES: IntGauge = register_int_gauge!(
         "kv_engine_sst_iterator_retained_block_bytes",
-        "Logical lower bound of SST data-block bytes retained by block iterators; shared allocations are counted once per iterator reference",
+        "Reference-weighted SST data-block bytes retained by block iterators; shared allocations are counted once per iterator reference",
     )
     .unwrap();
     pub static ref ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES: IntGauge = register_int_gauge!(
