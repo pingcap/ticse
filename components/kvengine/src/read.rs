@@ -2716,7 +2716,7 @@ impl Drop for SnapAccessCore {
             .sub(self.owner_arena_capacity);
         ENGINE_SNAPSHOT_OWNER_HOLD_DURATION
             .with_label_values(&[self.owner])
-            .observe(self.owner_created_at.elapsed().as_secs_f64());
+            .observe(self.owner_created_at.saturating_elapsed().as_secs_f64());
     }
 }
 
