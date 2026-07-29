@@ -32,6 +32,9 @@ lazy_static! {
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
+    // Tantivy initializes one analyzer slot per schema field and requests its
+    // fallback `default` tokenizer even for numeric and bytes fields.
+    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
     manager.register(
         "EXACT_VALUE_V1",
         TextAnalyzer::from(RawTokenizer::default()),

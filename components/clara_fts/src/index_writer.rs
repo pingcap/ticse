@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     directory::{Directory, RamDirectory},
@@ -20,14 +20,25 @@ use tantivy::{
 };
 
 use crate::{
-    TrackedDirectory,
+    PhysicalFieldType, PhysicalIndexSchema, TrackedDirectory,
     physical_index_analysis::{build_physical_index_analysis, legacy_index_field},
 };
+
+/// A document value matching the type declared by `PhysicalIndexSchema`.
+#[derive(Clone, Debug)]
+pub enum PhysicalFieldValue<'a> {
+    Text(&'a str),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Bytes(Vec<u8>),
+}
 
 pub struct TantivyIndexWriter<D: Directory> {
     index_writer: tantivy::SingleSegmentIndexWriter,
     dir: D,
     default_field: tantivy::schema::Field,
+    physical_schema: PhysicalIndexSchema,
 }
 
 impl<D: Directory> TantivyIndexWriter<D> {
@@ -44,17 +55,18 @@ impl<D: Directory> TantivyIndexWriter<D> {
         dir: D,
         layout: &crate::IndexLayout,
     ) -> Result<Self> {
-        let (schema, tokenizers) =
-            build_physical_index_analysis(index_fields, layout)?.into_parts();
+        // Build the physical schema once before accepting the first document.
+        let (physical_schema, tokenizers) = build_physical_index_analysis(index_fields, layout)?;
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(tokenizers)
-            .schema(schema)
+            .schema(physical_schema.tantivy_schema().clone())
             .single_segment_index_writer(dir.box_clone(), 32_000_000_000)?;
-        let default_field = layout.first_field().field();
+        let default_field = physical_schema.index_layout().first_field().field();
         Ok(Self {
             index_writer,
             dir,
             default_field,
+            physical_schema,
         })
     }
 
@@ -83,9 +95,55 @@ impl<D: Directory> TantivyIndexWriter<D> {
     where
         I: IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
     {
+        self.add_document_values(
+            fields
+                .into_iter()
+                .map(|(field, text)| (field, PhysicalFieldValue::Text(text))),
+        )
+    }
+
+    pub fn add_document_values<'a, I>(&mut self, fields: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (tantivy::schema::Field, PhysicalFieldValue<'a>)>,
+    {
         let mut doc = TantivyDocument::new();
-        for (field, text) in fields {
-            doc.add_text(field, text);
+        for (field, value) in fields {
+            let field_layout = self
+                .physical_schema
+                .index_layout()
+                .fields()
+                .get(field.field_id() as usize)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "field {} is absent from physical FTS schema",
+                        field.field_id()
+                    )
+                })?;
+            match (field_layout.field_type(), value) {
+                (PhysicalFieldType::Text, PhysicalFieldValue::Text(value)) => {
+                    doc.add_text(field, value)
+                }
+                (PhysicalFieldType::I64, PhysicalFieldValue::I64(value)) => {
+                    doc.add_i64(field, value)
+                }
+                (PhysicalFieldType::U64, PhysicalFieldValue::U64(value)) => {
+                    doc.add_u64(field, value)
+                }
+                (PhysicalFieldType::F64, PhysicalFieldValue::F64(value)) => {
+                    doc.add_f64(field, value)
+                }
+                (PhysicalFieldType::Bytes, PhysicalFieldValue::Bytes(value)) => {
+                    doc.add_bytes(field, value)
+                }
+                (expected, actual) => {
+                    bail!(
+                        "value {:?} does not match physical field type {:?} for field {}",
+                        actual,
+                        expected,
+                        field.field_id()
+                    );
+                }
+            }
         }
         self.index_writer.add_document(doc)?;
         Ok(())
@@ -126,6 +184,11 @@ impl TantivyIndexWriter<TrackedDirectory<RamDirectory>> {
         let dir = TrackedDirectory::wrap(RamDirectory::default());
         TantivyIndexWriter::new_with_index_fields(index_fields, dir, layout)
     }
+
+    #[inline]
+    pub fn physical_schema(&self) -> &PhysicalIndexSchema {
+        &self.physical_schema
+    }
 }
 
 /// Helper function to build a Tantivy index in memory for testing purposes.
@@ -164,11 +227,9 @@ mod tests {
         index_fields: &[FullTextIndexFieldDef],
         layout: &crate::IndexLayout,
     ) -> Result<Schema> {
-        Ok(
-            crate::physical_index_analysis::build_physical_index_analysis(index_fields, layout)?
-                .into_parts()
-                .0,
-        )
+        let physical_schema =
+            crate::physical_index_analysis::build_physical_index_analysis(index_fields, layout)?.0;
+        Ok(physical_schema.tantivy_schema().clone())
     }
 
     fn build_schema(tokenizer_name: &str, layout: &crate::IndexLayout) -> Result<Schema> {
@@ -532,6 +593,75 @@ mod tests {
             searcher.doc_freq(&tantivy::Term::from_field_text(
                 Field::from_field_id(3),
                 "database::table",
+            ))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_native_physical_values() -> Result<()> {
+        let field_types = [
+            crate::PhysicalFieldType::I64,
+            crate::PhysicalFieldType::U64,
+            crate::PhysicalFieldType::F64,
+            crate::PhysicalFieldType::Bytes,
+        ];
+        let layout = crate::IndexLayout::new(
+            field_types
+                .iter()
+                .enumerate()
+                .map(|(field_idx, field_type)| {
+                    crate::SingleFieldLayout::new_with_field_type_and_bm25(
+                        Field::from_field_id(field_idx as u32),
+                        field_idx.to_string(),
+                        *field_type,
+                        false,
+                    )
+                })
+                .collect(),
+        );
+        let index_fields = field_types
+            .iter()
+            .map(|_| {
+                index_field(
+                    kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+                    false,
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut writer =
+            TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_values([
+            (Field::from_field_id(0), PhysicalFieldValue::I64(-7)),
+            (Field::from_field_id(1), PhysicalFieldValue::U64(7)),
+            (Field::from_field_id(2), PhysicalFieldValue::F64(7.5)),
+            (
+                Field::from_field_id(3),
+                PhysicalFieldValue::Bytes(b"seven".to_vec()),
+            ),
+        ])?;
+
+        let index = writer.finalize()?;
+        layout.validate_schema(&index.schema())?;
+        let searcher = index.reader()?.searcher();
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_i64(Field::from_field_id(0), -7))?,
+            1
+        );
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_u64(Field::from_field_id(1), 7))?,
+            1
+        );
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_f64(Field::from_field_id(2), 7.5,))?,
+            1
+        );
+        assert_eq!(
+            searcher.doc_freq(&tantivy::Term::from_field_bytes(
+                Field::from_field_id(3),
+                b"seven",
             ))?,
             1
         );
