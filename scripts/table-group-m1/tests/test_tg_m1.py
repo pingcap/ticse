@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,16 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(16, gate["gate_f1"]["formal"]["clients"])
         self.assertEqual(600, gate["gate_f1"]["formal"]["warm_up_seconds"])
         self.assertEqual(1800, gate["gate_f1"]["formal"]["measurement_seconds"])
+
+    def test_gate_f1_kvproto_patch_matches_workspace_dependency(self) -> None:
+        cargo_toml = (SCRIPT_DIR.parents[1] / "Cargo.toml").read_text()
+        dependency = re.search(
+            r'^kvproto = \{ git = "([^"]+)"',
+            cargo_toml,
+            flags=re.MULTILINE,
+        )
+        self.assertIsNotNone(dependency)
+        self.assertEqual(dependency.group(1), tg_m1.KVPROTO_GIT_SOURCE)
 
     def test_gate_f1_config_rejects_17_clients(self) -> None:
         gate = json.loads((SCRIPT_DIR / "config/gate-f1.json").read_text())

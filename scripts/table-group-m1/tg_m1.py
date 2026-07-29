@@ -46,6 +46,7 @@ GATE_U6_SQL_RETAINED_MEMORY_BUDGET_BYTES = 768 * 1024**2
 GATE_U6_CSE_BLOCK_CACHE_BYTES = 6 * GIB
 GATE_U6_CSE_MEMORY_USAGE_LIMIT_BYTES = 10 * GIB
 GATE_U6_PROCESS_RSS_INCREMENT_LIMIT_BYTES = 12 * GIB
+KVPROTO_GIT_SOURCE = "https://github.com/dbsid/kvproto.git"
 TPCC_TRANSACTION_NAMES = (
     "delivery",
     "new-order",
@@ -5005,7 +5006,7 @@ def command_gate_f1_run(args: argparse.Namespace, config: dict[str, Any]) -> Non
         "cargo",
         f"+{config['tools']['rust_toolchain']}",
         "--config",
-        'patch."https://github.com/dbsid/kvproto".kvproto.path="/mnt/nvme/table-group-m1/src/kvproto"',
+        f'patch."{KVPROTO_GIT_SOURCE}".kvproto.path="/mnt/nvme/table-group-m1/src/kvproto"',
         "test",
         "--manifest-path",
         str(remote_repository / "Cargo.toml"),
