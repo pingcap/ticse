@@ -14,6 +14,32 @@ This repository contains the storage engine, the Raft integration layer, the
 server runtime, worker services, operational tools, tests, and design notes
 for that architecture.
 
+## EPIC: Table Group M1 delivers 3.64x TPCC throughput
+
+> **EPIC OPTIMIZATION MILESTONE:** the formal 16-thread Gate U7 run reached
+> **90,826.7 tpmC**, or **3.64x** the frozen TiUP nightly baseline of
+> **24,949.1 tpmC**. This clears the milestone's 3x throughput gate.
+
+| Result | TiUP nightly baseline | Table Group M1 | Improvement |
+| --- | ---: | ---: | ---: |
+| TPCC throughput | 24,949.1 tpmC | **90,826.7 tpmC** | **3.64x (+264%)** |
+| New Order P99 | 37.7 ms | **8.9 ms** | **76% lower** |
+
+The candidate used one PD and one CSE process, with no TiDB or TiProxy. Its
+embedded MySQL, planner, executor, and local one-participant 1PC path served
+100 TPCC warehouses at exactly 16 client threads. The sealed formal run passed
+all transaction P99 gates, zero-error and zero-2PC checks, full dataset checks,
+an in-place CSE restart, and independent fail-closed evidence validation.
+
+This is an epic single-node OLTP optimization result and the first Table Group
+milestone. It is deliberately scoped to the formal Gate U7 topology and should
+not be read as a claim for every production topology or workload.
+
+See the [benchmark procedure](scripts/table-group-m1/README.md) and the
+[machine-readable result summary](scripts/table-group-m1/results/gate-u7-formal-07fa82e007-a.json)
+for the exact profile, source pins, latency results, restart evidence, and
+reproduction commands.
+
 > For the product-level overview of the managed architecture, see
 > [TiDB X Architecture](https://docs.pingcap.com/tidbcloud/tidb-x-architecture/).
 

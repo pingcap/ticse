@@ -93,6 +93,145 @@ workload and check command to contain the literal `--threads 16`. The formal
 profile uses a 60-second warm-up and a 300-second measurement; the mechanics
 profile is intentionally short and can validate harness mechanics only.
 
+### Formal result: an epic 3.64x milestone
+
+The sealed formal run `gate-u7-formal-07fa82e007-a` is valid and Gate eligible.
+It delivered **90,826.7 tpmC**, versus the frozen TiUP nightly baseline of
+24,949.1 tpmC: **3.64x throughput, or a 264% increase**. This is an epic
+optimization milestone for the direct Table Group architecture.
+
+| Metric | Nightly baseline | Table Group M1 | Gate result |
+| --- | ---: | ---: | --- |
+| Throughput | 24,949.1 tpmC | **90,826.7 tpmC** | PASS, 3.64x |
+| Delivery P99 | 100.7 ms | **27.3 ms** | PASS |
+| New Order P99 | 37.7 ms | **8.9 ms** | PASS |
+| Order Status P99 | 25.2 ms | **4.2 ms** | PASS |
+| Payment P99 | 28.3 ms | **5.8 ms** | PASS |
+| Stock Level P99 | 32.5 ms | **9.4 ms** | PASS |
+
+The formal profile used 100 warehouses, exactly 16 threads, a 60-second
+warm-up, and a 300-second measurement. The candidate topology was one PD plus
+one CSE with one replica and no TiDB or TiProxy. The comparison baseline used
+one PD, one TiKV, and one TiDB with one replica. Its frozen reference run used
+a 600-second warm-up and a 1,800-second measurement. The result is therefore a
+specific milestone comparison under the pinned profiles, not a universal
+production performance claim.
+
+The result also passed all four dataset checks with zero invalid rows: 1,200
+warehouse/plan pairs after prepare, 1,200 before the run, 1,100 after the run,
+and 1,100 after restart. CSE recovered the same catalog from the same data
+directory with the same binary in 2.72 seconds. The measured run had no
+workload errors and no cgroup OOM-event delta. The independent validator
+returned `valid=true`, `gate_eligible=true`, and `violations=[]`.
+
+The machine-readable summary, including source and binary hashes, is
+[`results/gate-u7-formal-07fa82e007-a.json`](results/gate-u7-formal-07fa82e007-a.json).
+
+### End-to-end formal procedure
+
+Run all control commands from the clean CSE worktree. First pin and synchronize
+the source, then run CSE compilation and quality gates on `web3-i4i`:
+
+```bash
+cd /Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-cloud-storage-engine
+
+scripts/table-group-m1/tg-m1 pin
+scripts/table-group-m1/tg-m1 sync
+
+ssh web3-i4i \
+  'cd /mnt/nvme/table-group-m1/src/cloud-storage-engine && \
+   make format && \
+   make clippy && \
+   make release && \
+   python3 -m unittest discover -s scripts/table-group-m1/tests -p "test_*.py" -v'
+```
+
+Freeze the exact CSE, kvproto, and PD commits into a run-local configuration.
+The formal validator rejects a dirty source tree or any SHA mismatch:
+
+```bash
+BASE_CONFIG=scripts/table-group-m1/config/gate-u7.json
+CSE_SHA=$(git rev-parse HEAD)
+KVPROTO_REPO=$(jq -r '.paths.repositories.kvproto.local' "$BASE_CONFIG")
+PD_REPO=$(jq -r '.paths.repositories.pd.local' "$BASE_CONFIG")
+KVPROTO_SHA=$(git -C "$KVPROTO_REPO" rev-parse HEAD)
+PD_SHA=$(git -C "$PD_REPO" rev-parse HEAD)
+RUN="gate-u7-formal-$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
+CONFIG="target/${RUN}.json"
+
+install -d target
+jq \
+  --arg cse "$CSE_SHA" \
+  --arg kvproto "$KVPROTO_SHA" \
+  --arg pd "$PD_SHA" \
+  '.gate_u7.source_pins = {cse: $cse, kvproto: $kvproto, pd: $pd}' \
+  "$BASE_CONFIG" > "$CONFIG"
+```
+
+Run the formal gate and then invoke the validator independently against the
+sealed bundle:
+
+```bash
+scripts/table-group-m1/tg-m1 gate-u7-run \
+  --config "$CONFIG" \
+  --profile formal \
+  --run "$RUN"
+
+python3 scripts/table-group-m1/tg_m1.py gate-u7-validate \
+  --config "$CONFIG" \
+  --run "$RUN"
+```
+
+One `gate-u7-run` invocation performs and records this complete sequence:
+
+1. Verify the host, pinned repositories, binaries, resource limits, ports, and
+   absence of competing build or database processes.
+2. Start exactly one owned PD and one owned CSE, create the Table Group, and
+   prepare all 100 warehouses through the embedded MySQL endpoint.
+3. Inspect Table Group ownership and run all 12 TPCC consistency plans for all
+   warehouses.
+4. Restart CSE once to refresh the timestamp lease, then repeat the full
+   pre-run consistency check.
+5. Run the fixed 60-second warm-up and 300-second measured TPCC workload with
+   literal `--threads 16`, collecting counters, process inventories, RSS, and
+   telemetry throughout.
+6. Run the post-workload consistency check, inspect catalog/Region/Table Group
+   ownership, gracefully restart the same CSE binary on the same data
+   directory, and run the post-restart check.
+7. Stop only the owned units, verify that processes and ports are released,
+   write `bundle-index.json` last, and fail closed on any missing, changed, or
+   invalid artifact.
+
+To audit the historical formal result, recreate its exact source pins and run
+the independent validator without modifying the sealed evidence:
+
+```bash
+install -d target
+jq \
+  '.gate_u7.source_pins = {
+    cse: "07fa82e007ee21eb02c1489833e8c7326a629dd0",
+    kvproto: "b69b6b2956e3e2ef121072a28f21120882ad1993",
+    pd: "3819d5f0e0f86ce388a08937c5cfab5be58859c2"
+  }' \
+  scripts/table-group-m1/config/gate-u7.json \
+  > target/gate-u7-final-07fa82e007.json
+
+python3 scripts/table-group-m1/tg_m1.py gate-u7-validate \
+  --config target/gate-u7-final-07fa82e007.json \
+  --run gate-u7-formal-07fa82e007-a
+```
+
+The expected validator result is:
+
+```json
+{
+  "gate_eligible": true,
+  "schema_version": "1.0",
+  "valid": true,
+  "violations": []
+}
+```
+
 Run mechanics after source, format, and focused tests are clean:
 
 ```bash
