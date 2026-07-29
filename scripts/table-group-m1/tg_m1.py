@@ -5005,7 +5005,7 @@ def command_gate_f1_run(args: argparse.Namespace, config: dict[str, Any]) -> Non
         "cargo",
         f"+{config['tools']['rust_toolchain']}",
         "--config",
-        'patch."https://github.com/tidbcloud/kvproto".kvproto.path="/mnt/nvme/table-group-m1/src/kvproto"',
+        'patch."https://github.com/dbsid/kvproto".kvproto.path="/mnt/nvme/table-group-m1/src/kvproto"',
         "test",
         "--manifest-path",
         str(remote_repository / "Cargo.toml"),
