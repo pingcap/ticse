@@ -721,7 +721,10 @@ It runs inside the worker process and handles:
   `durability_mode = OnDemand`, indicating that stores establish remote
   durability for the captured WAL boundaries on demand. See the native_br
   guide for the cluster-level request lifecycle and the rfengine guide for the
-  store-side durability barrier.
+  store-side durability barrier. Slow backups use the independently configured
+  `native-br.slow-backup-timeout` (10 minutes by default), because temporarily
+  starting a DFS worker or uploading a recovery snapshot can exceed the instant
+  backup timeout.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

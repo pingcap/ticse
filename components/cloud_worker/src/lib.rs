@@ -1144,6 +1144,13 @@ impl Config {
             skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
     }
+
+    fn to_slow_backup_config(&self) -> BackupConfig {
+        let mut config = self.to_backup_config();
+        config.timeout = self.native_br.slow_backup_timeout;
+        config
+    }
+
     pub fn to_restore_config(&self) -> RestoreConfig {
         let tolerate_err = usize::from(self.native_br.restore_tolerate_err);
         RestoreConfig {
@@ -1241,6 +1248,32 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_backup_timeout_is_selected_by_mode() {
+        let mut cfg = Config::default();
+        cfg.native_br.instant_backup_timeout = ReadableDuration::secs(80);
+        cfg.native_br.slow_backup_timeout = ReadableDuration::minutes(7);
+
+        let cases = [
+            (
+                "instant",
+                cfg.to_backup_config(),
+                ReadableDuration::secs(40),
+            ),
+            (
+                "slow",
+                cfg.to_slow_backup_config(),
+                ReadableDuration::minutes(7),
+            ),
+        ];
+        for (mode, backup_config, expected_timeout) in cases {
+            assert_eq!(
+                backup_config.timeout, expected_timeout,
+                "unexpected {mode} backup timeout"
+            );
+        }
     }
 
     #[test]

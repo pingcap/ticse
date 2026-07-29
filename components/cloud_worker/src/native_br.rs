@@ -1262,6 +1262,9 @@ pub struct NativeBrConfig {
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
+    /// The timeout budget for a slow backup, including store-side on-demand
+    /// WAL durability.
+    pub slow_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
     /// Interval for gathering backup requests as a batch.
@@ -1317,6 +1320,7 @@ impl Default for NativeBrConfig {
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
+            slow_backup_timeout: ReadableDuration::minutes(10),
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
@@ -2760,7 +2764,7 @@ pub mod v1x {
         cx.with_task(task_id, |task| {
             task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
         });
-        let backup_config = cfg.to_backup_config();
+        let backup_config = cfg.to_slow_backup_config();
         let backup_path = cx.backup_worker.slow_backup(backup_config).await?;
         Ok(SlowBackupResponse {
             path: backup_path,
