@@ -247,19 +247,23 @@ struct PendingWalDurability {
 
 #[derive(Default)]
 struct RecoveryAnchor {
-    snapshot_epoch: Option<u32>,
+    // A snapshot delayed to epoch N, together with its required WAL, restores
+    // the logical position at the beginning of epoch N + 1.
+    last_fully_covered_epoch: Option<u32>,
 }
 
 impl RecoveryAnchor {
-    fn establish(&mut self, snapshot_epoch: u32) {
-        self.snapshot_epoch = Some(
-            self.snapshot_epoch
-                .map_or(snapshot_epoch, |epoch| epoch.min(snapshot_epoch)),
+    fn establish(&mut self, last_fully_covered_epoch: u32) {
+        self.last_fully_covered_epoch = Some(
+            self.last_fully_covered_epoch
+                .map_or(last_fully_covered_epoch, |epoch| {
+                    epoch.min(last_fully_covered_epoch)
+                }),
         );
     }
 
     fn invalidate(&mut self) {
-        self.snapshot_epoch = None;
+        self.last_fully_covered_epoch = None;
     }
 }
 
@@ -363,7 +367,8 @@ pub(crate) struct ObjectStorageWorker {
     // Changed only by Enable and Disable. Pending durability requests can run
     // the worker without changing this configured state.
     configured: bool,
-    // The earliest known snapshot followed by a continuous remote WAL chain.
+    // The earliest known fully covered epoch. Its snapshot and continuous
+    // remote WAL chain reconstruct the beginning of the following epoch.
     // Reset when the worker stops or the chain is broken.
     recovery_anchor: RecoveryAnchor,
     pending_wal_durability: Vec<PendingWalDurability>,
@@ -433,7 +438,7 @@ impl ObjectStorageWorker {
         let store_id = self.wait_for_bootstrapped();
         debug_assert!(store_id > 0);
         info!("{}: dfs worker start init.", store_id);
-        let Some(snapshot_epoch) = self.init_snapshot() else {
+        let Some(snapshot_delayed_to_epoch) = self.init_snapshot() else {
             return Err(Error::Dfs(
                 "no snapshot available to establish a recovery anchor".to_string(),
             ));
@@ -493,7 +498,7 @@ impl ObjectStorageWorker {
             self.reset(check_epoch);
             break;
         }
-        self.recovery_anchor.establish(snapshot_epoch);
+        self.recovery_anchor.establish(snapshot_delayed_to_epoch);
         Ok(())
     }
 
@@ -806,28 +811,26 @@ impl ObjectStorageWorker {
     }
 
     fn check_wal_durability(&self, epoch_id: u32, file_off: u64) -> WalDurability {
-        let Some(snapshot_epoch) = self.recovery_anchor.snapshot_epoch else {
+        let Some(last_fully_covered_epoch) = self.recovery_anchor.last_fully_covered_epoch else {
             return WalDurability::Pending;
         };
-        if epoch_id < snapshot_epoch {
+        if epoch_id <= last_fully_covered_epoch {
             error!(
-                "{}: reject WAL durability request before the recovery anchor",
+                "{}: reject WAL durability request not after the recovery anchor",
                 self.get_engine_id();
                 "required_epoch" => epoch_id,
-                "recovery_anchor_epoch" => snapshot_epoch,
+                "recovery_anchor_last_fully_covered_epoch" => last_fully_covered_epoch,
             );
             return WalDurability::Rejected(Error::Dfs(format!(
-                "required WAL epoch {epoch_id} precedes the recovery anchor snapshot epoch \
-                 {snapshot_epoch}"
+                "required WAL epoch {epoch_id} does not follow the recovery anchor's last fully \
+                 covered epoch {last_fully_covered_epoch}"
             )));
         }
         if !self.healthy.is_healthy() || !self.buf.is_empty() || !self.background_uploads.is_empty()
         {
             return WalDurability::Pending;
         }
-        if epoch_id <= self.persisted_snap_delayed_to_epoch
-            || (epoch_id, file_off) <= (self.epoch_id, self.start_off)
-        {
+        if (epoch_id, file_off) <= (self.epoch_id, self.start_off) {
             WalDurability::Durable
         } else {
             WalDurability::Pending
@@ -1253,6 +1256,21 @@ impl ObjectStorageWorker {
         self.persisted_snap_delayed_to_epoch + MAX_EPOCH_BACKWARD <= self.epoch_id
     }
 
+    fn has_complete_uploaded_wal_epoch(&self, epoch_id: u32) -> bool {
+        let mut chunks = Vec::new();
+        for (chunk, success) in &self.upload_results {
+            if chunk.epoch != epoch_id {
+                continue;
+            }
+            if !success {
+                return false;
+            }
+            chunks.push(chunk.clone());
+        }
+        chunks.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        get_integral_wal_chunks(&chunks, epoch_id).2
+    }
+
     fn handle_snapshot(&mut self, prepared_snap: PreparedSnapshot) {
         let uploading_wal_epoch = self.uploading_wal_epoch().unwrap_or(u32::MAX);
         if prepared_snap.get_delayed_to_epoch() >= uploading_wal_epoch {
@@ -1271,21 +1289,24 @@ impl ObjectStorageWorker {
         let prepared_rlog_obj = prepared_snap.rlog_obj;
         let epoch_id = store_meta.epoch;
         self.upload_results.retain(|(wal, _)| wal.epoch > epoch_id);
-        // Make sure all the delayed wal chunks has been successfully written to
-        // Dfs So we can be sure the snapshot is valid.
-        let all_delayed_epoch_persisted = self
-            .upload_results
-            .iter()
-            .all(|(wal, ok)| *ok || wal.epoch > delayed_to_epoch_id);
-        if !all_delayed_epoch_persisted {
-            debug_assert!(!self.healthy.is_healthy());
+        let incomplete_wal_epoch = if epoch_id < delayed_to_epoch_id {
+            (epoch_id + 1..=delayed_to_epoch_id)
+                .find(|epoch| !self.has_complete_uploaded_wal_epoch(*epoch))
+        } else {
+            None
+        };
+        if let Some(incomplete_wal_epoch) = incomplete_wal_epoch {
             error!(
-                "{}: skip persist snapshot as delayed wal failed to upload",
-                engine_id
+                "{}: skip persist snapshot as delayed WAL coverage is incomplete",
+                engine_id;
+                "snapshot_epoch" => epoch_id,
+                "delayed_to_epoch" => delayed_to_epoch_id,
+                "incomplete_wal_epoch" => incomplete_wal_epoch,
             );
             self.snapshot_state = SnapshotState::Idle;
             self.fail_pending_wal_durability(format!(
-                "a delayed WAL chunk required by snapshot {delayed_to_epoch_id} failed to upload"
+                "WAL epoch {incomplete_wal_epoch} required by snapshot \
+                 {delayed_to_epoch_id} is not completely uploaded"
             ));
             return;
         }
@@ -2192,10 +2213,20 @@ mod tests {
 
         worker.recovery_anchor.establish(100);
         worker.recovery_anchor.establish(105);
+        assert!(matches!(
+            worker.check_wal_durability(105, u64::MAX),
+            WalDurability::Pending
+        ));
 
         for (epoch_id, expected_error) in [
-            (99, Some("precedes the recovery anchor snapshot epoch 100")),
-            (100, None),
+            (
+                99,
+                Some("does not follow the recovery anchor's last fully covered epoch 100"),
+            ),
+            (
+                100,
+                Some("does not follow the recovery anchor's last fully covered epoch 100"),
+            ),
             (101, None),
         ] {
             let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -2218,7 +2249,7 @@ mod tests {
         assert!(matches!(worker.snapshot_state, SnapshotState::Idle));
 
         worker.set_unhealthy(105);
-        assert!(worker.recovery_anchor.snapshot_epoch.is_none());
+        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
         assert!(matches!(
             worker.check_wal_durability(105, u64::MAX),
             WalDurability::Pending
@@ -2228,11 +2259,11 @@ mod tests {
 
     #[test]
     fn test_init_requires_recovery_anchor() {
-        let snapshot_epoch = 100;
+        let snapshot_delayed_to_epoch = 100;
         let (_, rx) = tikv_util::mpsc::unbounded();
         let (tx, _) = tikv_util::mpsc::unbounded();
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let service_epoch = Arc::new(AtomicU32::new(snapshot_epoch + 1));
+        let service_epoch = Arc::new(AtomicU32::new(snapshot_delayed_to_epoch + 1));
         let mut worker = ObjectStorageWorker::new(
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
@@ -2250,7 +2281,7 @@ mod tests {
             ),
             dfs.clone(),
             true,
-            snapshot_epoch + 1,
+            snapshot_delayed_to_epoch + 1,
             4,
             Arc::new(AtomicU64::new(1)),
             Healthy::default(),
@@ -2261,18 +2292,157 @@ mod tests {
         );
 
         assert!(worker.init().is_err());
-        assert!(worker.recovery_anchor.snapshot_epoch.is_none());
+        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
 
-        dfs.set_listed_keys([format!("/{}", crate::snapshot_rlog_key(1, snapshot_epoch))]);
+        dfs.set_listed_keys([format!(
+            "/{}",
+            crate::snapshot_rlog_key(1, snapshot_delayed_to_epoch)
+        )]);
         worker.init().unwrap();
-        assert_eq!(worker.recovery_anchor.snapshot_epoch, Some(snapshot_epoch));
+        assert_eq!(
+            worker.recovery_anchor.last_fully_covered_epoch,
+            Some(snapshot_delayed_to_epoch)
+        );
 
         worker.recovery_anchor.invalidate();
-        worker.epoch_id = snapshot_epoch + 2;
-        service_epoch.store(snapshot_epoch + 6, Ordering::SeqCst);
+        worker.epoch_id = snapshot_delayed_to_epoch + 2;
+        service_epoch.store(snapshot_delayed_to_epoch + 6, Ordering::SeqCst);
         assert!(worker.init().is_err());
-        assert!(worker.recovery_anchor.snapshot_epoch.is_none());
+        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
         worker.exited_normally = true;
+    }
+
+    fn new_snapshot_state_test_worker(
+        dfs: Arc<SnapshotUploadTestDfs>,
+        store_id: u64,
+        epoch_id: u32,
+    ) -> ObjectStorageWorker {
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                1024 * 1024,
+                0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                1,
+                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                None,
+            ),
+            dfs,
+            true,
+            epoch_id,
+            4,
+            Arc::new(AtomicU64::new(store_id)),
+            Healthy::default(),
+            rx,
+            tx,
+            Arc::new(AtomicU32::new(epoch_id)),
+            Arc::new(DfsMeter::default()),
+        )
+    }
+
+    fn new_prepared_snapshot(
+        store_id: u64,
+        manifest_epoch: u32,
+        delayed_epochs: u32,
+    ) -> PreparedSnapshot {
+        let mut manifest = rfenginepb::ChangeSet::default();
+        manifest.set_epoch_id(manifest_epoch);
+        manifest.set_delayed_epoches(delayed_epochs);
+        let mut store_meta = StoreBackupMeta::default();
+        store_meta.set_store_id(store_id);
+        store_meta.set_epoch(manifest_epoch);
+        store_meta.set_manifest(manifest);
+        PreparedSnapshot {
+            store_meta,
+            rlog_obj: PreparedSnapshotRlogObject::Inline {
+                key: crate::snapshot_rlog_key(store_id, manifest_epoch + delayed_epochs),
+                data: Bytes::from_static(b"snapshot"),
+            },
+        }
+    }
+
+    #[test]
+    fn test_snapshot_is_not_published_without_delayed_wal_coverage() {
+        const STORE_ID: u64 = 1;
+        const MANIFEST_EPOCH: u32 = 97;
+        const DELAYED_EPOCHS: u32 = 2;
+        const BACKUP_EPOCH: u32 = 100;
+
+        let dfs = Arc::new(SnapshotUploadTestDfs::new());
+        let mut worker = new_snapshot_state_test_worker(dfs.clone(), STORE_ID, BACKUP_EPOCH);
+        let snapshot_rlog_key = crate::snapshot_rlog_key(STORE_ID, MANIFEST_EPOCH + DELAYED_EPOCHS);
+
+        // WAL epochs 98 and 99 have no upload records, so the prepared
+        // snapshot must not become remotely discoverable.
+        worker.handle_snapshot(new_prepared_snapshot(
+            STORE_ID,
+            MANIFEST_EPOCH,
+            DELAYED_EPOCHS,
+        ));
+        worker.wait_snap_and_recover_healthy();
+
+        let upload_calls = dfs.calls();
+        let recovery_anchor = worker.recovery_anchor.last_fully_covered_epoch;
+        worker.exited_normally = true;
+        assert!(
+            !upload_calls.iter().any(|call| matches!(
+                call,
+                UploadCall::Put { key, .. } if key == &snapshot_rlog_key
+            )),
+            "snapshot rlog was published without delayed WAL coverage: {:?}",
+            upload_calls
+        );
+        assert!(
+            recovery_anchor.is_none(),
+            "snapshot without delayed WAL coverage established recovery anchor {:?}",
+            recovery_anchor
+        );
+    }
+
+    #[test]
+    fn test_snapshot_is_published_with_complete_delayed_wal_coverage() {
+        const STORE_ID: u64 = 1;
+        const MANIFEST_EPOCH: u32 = 97;
+        const DELAYED_EPOCHS: u32 = 2;
+        const BACKUP_EPOCH: u32 = 100;
+
+        let dfs = Arc::new(SnapshotUploadTestDfs::new());
+        let mut worker = new_snapshot_state_test_worker(dfs.clone(), STORE_ID, BACKUP_EPOCH);
+        let delayed_to_epoch = MANIFEST_EPOCH + DELAYED_EPOCHS;
+        for epoch_id in MANIFEST_EPOCH + 1..=delayed_to_epoch {
+            let chunk = last_wal_chunk_file_key(STORE_ID, epoch_id, 0, 4096)
+                .try_into()
+                .unwrap();
+            worker.upload_results.push_back((chunk, true));
+        }
+
+        worker.handle_snapshot(new_prepared_snapshot(
+            STORE_ID,
+            MANIFEST_EPOCH,
+            DELAYED_EPOCHS,
+        ));
+        worker.wait_snap_and_recover_healthy();
+
+        let snapshot_rlog_key = crate::snapshot_rlog_key(STORE_ID, delayed_to_epoch);
+        let upload_calls = dfs.calls();
+        let recovery_anchor = worker.recovery_anchor.last_fully_covered_epoch;
+        worker.exited_normally = true;
+        assert!(
+            upload_calls.iter().any(|call| matches!(
+                call,
+                UploadCall::Put { key, .. } if key == &snapshot_rlog_key
+            )),
+            "snapshot rlog was not published with complete delayed WAL coverage: {:?}",
+            upload_calls
+        );
+        assert_eq!(recovery_anchor, Some(delayed_to_epoch));
     }
 
     fn generate_random_bytes(size: usize) -> Vec<u8> {

@@ -674,12 +674,15 @@ Runtime enable state:
 - The worker accepts WAL, rotate, flush, and snapshot work when either
   `Configured` or pending durability work is present. Health is tracked
   separately and becomes true after initialization or snapshot recovery.
-- `RecoveryAnchor` records the earliest known uploaded snapshot followed by a
-  continuous remote WAL chain. Initialization establishes it only after finding
-  a snapshot and validating the subsequent WAL. A WAL continuity failure
-  invalidates it, and a successful recovery snapshot establishes a new anchor.
+- `RecoveryAnchor` records the earliest known fully covered epoch. A snapshot
+  delayed to epoch N plus its required WAL represents the logical position at
+  the beginning of epoch N + 1. Initialization establishes the anchor only
+  after finding a snapshot and validating the subsequent WAL. A WAL continuity
+  failure invalidates it, and a successful recovery snapshot establishes a new
+  anchor.
 - Without a recovery anchor, `EnsureWalDurable` remains pending and requests a
-  recovery snapshot. A request below an established anchor is rejected.
+  recovery snapshot. A request at or before the anchor's fully covered epoch is
+  rejected.
 
 Snapshot state:
 
@@ -749,7 +752,10 @@ The snapshot is prepared by the compaction worker:
 
 The DFS worker then:
 
-- Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
+- Verifies every WAL epoch after the snapshot manifest through
+  `delayed_to_epoch` has a successful, contiguous chunk chain from offset zero
+  through a `.last` chunk. A missing upload record is incomplete coverage, not
+  success.
 - Uploads snapshot meta first.
 - Uploads the inline rlog object or completes the multipart rlog object last.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
@@ -799,7 +805,9 @@ The worker reports a WAL boundary durable only when it has a recovery anchor
 and the WAL remains continuous from that snapshot through the requested
 boundary. Initialization may recover the anchor from existing remote objects.
 A WAL gap clears it; a later recovery snapshot establishes a new anchor.
-Requests below the anchor are rejected.
+Requests at or before the anchor's fully covered epoch are rejected.
+The snapshot epoch alone never satisfies a requested `(epoch, offset)` boundary:
+the WAL prefix through that exact boundary must also be uploaded.
 
 An `EnsureWalDurable` request starts an unconfigured DFS worker without changing
 the externally visible lightweight backup configuration. After the last
