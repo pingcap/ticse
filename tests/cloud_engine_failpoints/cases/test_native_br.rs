@@ -16,8 +16,8 @@ use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
     v1x::{
-        Backup, BackupStatusResponse, DurabilityMode, PackedBackupView, S3Override,
-        SlowBackupResponse, TaskState,
+        Backup, BackupStatusResponse, ClusterDfsWorkerState, DurabilityMode, PackedBackupView,
+        S3Override, SlowBackupResponse, TaskState,
     },
 };
 use collections::HashMap;
@@ -845,7 +845,7 @@ fn test_slow_backup() {
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
 
-    let assert_regular_backup_rejected = || {
+    let request_regular_backup = || {
         let store = pd_client
             .get_all_stores(true)
             .unwrap()
@@ -864,7 +864,10 @@ fn test_slow_backup() {
         ))
         .body(Body::from(serde_json::to_vec(&config).unwrap()))
         .unwrap();
-        let response = runtime.block_on(Client::new().request(request)).unwrap();
+        runtime.block_on(Client::new().request(request)).unwrap()
+    };
+    let assert_regular_backup_rejected = || {
+        let response = request_regular_backup();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = runtime
             .block_on(hyper::body::to_bytes(response.into_body()))
@@ -921,6 +924,24 @@ fn test_slow_backup() {
         || "first slow backup did not start execution".to_string(),
     );
 
+    // Enable continuous lightweight backup through the cluster API while the
+    // slow backup remains in flight, then verify regular backup is admitted.
+    let enabling = block_on(br_cli.set_dfs_worker_enabled(true)).unwrap();
+    assert_eq!(enabling.state, ClusterDfsWorkerState::Enabled);
+    assert_eq!(enabling.stores.len(), nodes.len());
+    assert!(
+        enabling
+            .stores
+            .iter()
+            .all(|store| store.available && store.enabled == Some(true))
+    );
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| status.ready),
+        || "enabled DFS workers did not become ready".to_string(),
+    );
+    let response = request_regular_backup();
+    assert_eq!(response.status(), StatusCode::OK);
+
     let task = block_on(br_cli.slow_backup(2)).unwrap();
     info!("second slow backup task created: {:?}", task);
     TryWaiter::timeout(10).interval(1).must_wait(
@@ -940,6 +961,16 @@ fn test_slow_backup() {
         || slow_backup_calls.load(Ordering::SeqCst) >= 2,
         || "slow backups did not execute concurrently".to_string(),
     );
+
+    // Disable continuous lightweight backup before allowing both slow backups
+    // to use the on-demand DFS workers.
+    let disabling = block_on(br_cli.set_dfs_worker_enabled(false)).unwrap();
+    assert_eq!(disabling.state, ClusterDfsWorkerState::Disabled);
+    assert!(!disabling.ready);
+    assert!(disabling.stores.iter().all(|store| {
+        store.available && store.enabled == Some(false) && store.running == Some(false)
+    }));
+
     let native_br_safe_points = pd_client
         .get_gc_service_safe_points()
         .into_iter()
@@ -1015,10 +1046,13 @@ fn test_slow_backup() {
 
     TryWaiter::timeout(10).interval(1).must_wait(
         || {
-            nodes.iter().all(|node_id| {
-                !cluster
-                    .get_rfengine(*node_id)
-                    .is_lightweight_backup_enabled()
+            block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| {
+                status.state == ClusterDfsWorkerState::Disabled
+                    && status.stores.iter().all(|store| {
+                        store.available
+                            && store.enabled == Some(false)
+                            && store.running == Some(false)
+                    })
             })
         },
         || "slow backup did not restore the original DFS worker states".to_string(),

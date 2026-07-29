@@ -1034,6 +1034,8 @@ Cluster and region operations.
 Storage engine operations.
 - `/rfengine/backup` handles regular and slow backup.
 - `/rfengine/track_wal_progress` reports async WAL progress.
+- `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
+  `healthy`; `POST /rfengine/dfs_worker` accepts `{"enabled": bool}`.
 - Restore shard (ChangeSet based).
 - DFS file read and write helpers.
 - Columnar build and cleanup.

@@ -1656,14 +1656,16 @@ pub mod v1x {
         ops::Add,
         path::Path,
         sync::Arc,
+        time::Duration,
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
-    use futures::{TryStreamExt, stream::FuturesUnordered};
+    use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
+    use kvproto::metapb::Store;
     use native_br::{
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
@@ -1680,6 +1682,7 @@ pub mod v1x {
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
+    use rfengine::service_worker::DfsWorkerStatus;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
         Deserialize, Deserializer, Serialize,
@@ -1983,6 +1986,64 @@ pub mod v1x {
     #[derive(Debug, Serialize, Deserialize)]
     pub struct CreateLightweightBackupResponse {
         pub backup_name: String,
+    }
+
+    /// Aggregate runtime enable state of cluster DFS workers.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ClusterDfsWorkerState {
+        Enabled,
+        Disabled,
+        Mixed,
+        Unknown,
+    }
+
+    /// Runtime DFS worker status reported for one store.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct StoreDfsWorkerStatus {
+        /// Store ID assigned by PD.
+        pub store_id: u64,
+        /// Whether a valid runtime status was fetched from this store.
+        pub available: bool,
+        /// Runtime lightweight-backup configuration, or `None` when
+        /// unavailable.
+        pub enabled: Option<bool>,
+        /// Whether configured or on-demand DFS work is active.
+        pub running: Option<bool>,
+        /// Whether the store has a continuous remote recovery chain.
+        pub healthy: Option<bool>,
+        /// Store-specific request failure, if any.
+        pub error: Option<String>,
+    }
+
+    /// Aggregate runtime DFS worker status for the TiKV stores in a cluster.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct ClusterDfsWorkerStatus {
+        /// Aggregate enable state across stores.
+        pub state: ClusterDfsWorkerState,
+        /// Whether every store is reachable and ready for regular lightweight
+        /// backup.
+        pub ready: bool,
+        /// Per-store statuses sorted by store ID.
+        pub stores: Vec<StoreDfsWorkerStatus>,
+    }
+
+    impl ClusterDfsWorkerStatus {
+        fn reached_enabled(&self, enabled: bool) -> bool {
+            !self.stores.is_empty()
+                && self
+                    .stores
+                    .iter()
+                    .all(|store| store.available && store.enabled == Some(enabled))
+        }
+    }
+
+    /// Request body for changing cluster DFS worker runtime state.
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetDfsWorkerRequest {
+        /// Desired runtime lightweight-backup state.
+        pub enabled: bool,
     }
 
     /// Describes how remote durability is maintained for a backup.
@@ -2986,6 +3047,22 @@ pub mod v1x {
                 ),
                 _ => method_not_allowed(&ctx),
             },
+            [.., "cluster", "dfs_worker"] => match method {
+                Method::GET => (
+                    handle_get_cluster_dfs_worker(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_get_cluster_dfs_worker",
+                ),
+                Method::POST => {
+                    let res = match handle_set_cluster_dfs_worker(ctx).await {
+                        Ok((status, status_code)) => make_json_response(status_code, &status),
+                        Err(err) => err.0,
+                    };
+                    (res, "x_set_cluster_dfs_worker")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             _ => not_found(&ctx),
         };
 
@@ -3304,6 +3381,159 @@ pub mod v1x {
         })
     }
 
+    const DFS_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    impl StoreDfsWorkerStatus {
+        fn from_status(store_id: u64, status: DfsWorkerStatus) -> Self {
+            Self {
+                store_id,
+                available: true,
+                enabled: Some(status.enabled),
+                running: Some(status.running),
+                healthy: Some(status.healthy),
+                error: None,
+            }
+        }
+
+        fn from_error(store_id: u64, error: impl ToString) -> Self {
+            Self {
+                store_id,
+                available: false,
+                enabled: None,
+                running: None,
+                healthy: None,
+                error: Some(error.to_string()),
+            }
+        }
+
+        fn ready(&self) -> bool {
+            self.available
+                && self.enabled == Some(true)
+                && self.running == Some(true)
+                && self.healthy == Some(true)
+        }
+    }
+
+    fn aggregate_dfs_worker_statuses(
+        mut stores: Vec<StoreDfsWorkerStatus>,
+    ) -> ClusterDfsWorkerStatus {
+        stores.sort_by_key(|store| store.store_id);
+        let state = if stores.is_empty() || stores.iter().any(|store| !store.available) {
+            ClusterDfsWorkerState::Unknown
+        } else if stores.iter().all(|store| store.enabled == Some(true)) {
+            ClusterDfsWorkerState::Enabled
+        } else if stores.iter().all(|store| store.enabled == Some(false)) {
+            ClusterDfsWorkerState::Disabled
+        } else {
+            ClusterDfsWorkerState::Mixed
+        };
+        let ready = !stores.is_empty() && stores.iter().all(StoreDfsWorkerStatus::ready);
+        ClusterDfsWorkerStatus {
+            state,
+            ready,
+            stores,
+        }
+    }
+
+    fn get_dfs_worker_stores(pdc: &Arc<dyn PdClient>) -> Result<Vec<Store>> {
+        let mut stores = crate::get_all_stores_except_tiflash(pdc)?;
+        stores.sort_by_key(|store| store.id);
+        Ok(stores)
+    }
+
+    async fn request_store_dfs_worker(
+        store: Store,
+        enabled: Option<bool>,
+        security_mgr: Arc<security::SecurityManager>,
+        client: security::HttpClient,
+    ) -> StoreDfsWorkerStatus {
+        let store_id = store.id;
+        let uri =
+            match security_mgr.build_uri(format!("{}/rfengine/dfs_worker", store.status_address)) {
+                Ok(uri) => uri,
+                Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
+            };
+        let request = match enabled {
+            Some(enabled) => Request::post(uri)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&SetDfsWorkerRequest { enabled }).unwrap(),
+                )),
+            None => Request::get(uri).body(Body::empty()),
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
+        };
+        match send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await {
+            Ok((status_code, body)) if status_code.is_success() => {
+                match serde_json::from_slice(&body) {
+                    Ok(status) => StoreDfsWorkerStatus::from_status(store_id, status),
+                    Err(err) => StoreDfsWorkerStatus::from_error(store_id, err),
+                }
+            }
+            Ok((status_code, body)) => StoreDfsWorkerStatus::from_error(
+                store_id,
+                format!(
+                    "store returned {}: {}",
+                    status_code,
+                    String::from_utf8_lossy(&body)
+                ),
+            ),
+            Err(err) => StoreDfsWorkerStatus::from_error(store_id, err),
+        }
+    }
+
+    async fn collect_cluster_dfs_worker_status(
+        pdc: &Arc<dyn PdClient>,
+        enabled: Option<bool>,
+    ) -> Result<ClusterDfsWorkerStatus> {
+        let stores = get_dfs_worker_stores(pdc)?;
+        let security_mgr = pdc.get_security_mgr();
+        let client = security_mgr
+            .http_client(hyper::Client::builder())
+            .map_err(|err| Error::Other(box_err!("failed to create http client: {}", err)))?;
+        let mut requests = FuturesUnordered::new();
+        for store in stores {
+            requests.push(request_store_dfs_worker(
+                store,
+                enabled,
+                security_mgr.clone(),
+                client.clone(),
+            ));
+        }
+        let mut statuses = Vec::with_capacity(requests.len());
+        while let Some(status) = requests.next().await {
+            statuses.push(status);
+        }
+        Ok(aggregate_dfs_worker_statuses(statuses))
+    }
+
+    async fn handle_get_cluster_dfs_worker(
+        cx: HttpRequestContext,
+    ) -> HttpResult<ClusterDfsWorkerStatus> {
+        collect_cluster_dfs_worker_status(&cx.br.context.pd_client, None)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn handle_set_cluster_dfs_worker(
+        cx: HttpRequestContext,
+    ) -> HttpResult<(ClusterDfsWorkerStatus, StatusCode)> {
+        let body = hyper::body::to_bytes(cx.raw_req.into_body()).await?;
+        let request: SetDfsWorkerRequest = serde_json::from_slice(&body)
+            .map_err(|err| Error::CheckError(format!("invalid request body: {err}")))?;
+        let status =
+            collect_cluster_dfs_worker_status(&cx.br.context.pd_client, Some(request.enabled))
+                .await?;
+        let status_code = if status.reached_enabled(request.enabled) {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        Ok((status, status_code))
+    }
+
     async fn flush_all_wal(pdc: &Arc<dyn PdClient>) -> Result<()> {
         let mut stores = pdc.get_all_stores(true)?;
         stores.retain(|store| {
@@ -3431,6 +3661,109 @@ pub mod v1x {
                 bucket: Some("target-bucket".to_owned()),
                 prefix: Some("target-prefix".to_owned()),
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
+            }
+        }
+
+        #[test]
+        fn test_aggregate_dfs_worker_runtime_states() {
+            fn available(
+                store_id: u64,
+                enabled: bool,
+                running: bool,
+                healthy: bool,
+            ) -> StoreDfsWorkerStatus {
+                StoreDfsWorkerStatus {
+                    store_id,
+                    available: true,
+                    enabled: Some(enabled),
+                    running: Some(running),
+                    healthy: Some(healthy),
+                    error: None,
+                }
+            }
+
+            let cases = [
+                (
+                    "no stores",
+                    vec![],
+                    ClusterDfsWorkerState::Unknown,
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    "all ready",
+                    vec![
+                        available(2, true, true, true),
+                        available(1, true, true, true),
+                    ],
+                    ClusterDfsWorkerState::Enabled,
+                    true,
+                    true,
+                    false,
+                ),
+                (
+                    "enabled but unhealthy",
+                    vec![
+                        available(1, true, true, true),
+                        available(2, true, true, false),
+                    ],
+                    ClusterDfsWorkerState::Enabled,
+                    false,
+                    true,
+                    false,
+                ),
+                (
+                    "all disabled",
+                    vec![
+                        available(1, false, false, false),
+                        available(2, false, true, true),
+                    ],
+                    ClusterDfsWorkerState::Disabled,
+                    false,
+                    false,
+                    true,
+                ),
+                (
+                    "mixed",
+                    vec![
+                        available(1, true, true, true),
+                        available(2, false, false, false),
+                    ],
+                    ClusterDfsWorkerState::Mixed,
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    "unavailable store",
+                    vec![
+                        available(1, true, true, true),
+                        StoreDfsWorkerStatus::from_error(2, "request timed out"),
+                    ],
+                    ClusterDfsWorkerState::Unknown,
+                    false,
+                    false,
+                    false,
+                ),
+            ];
+
+            for (name, stores, expected_state, expected_ready, enable_reached, disable_reached) in
+                cases
+            {
+                let status = aggregate_dfs_worker_statuses(stores);
+                assert_eq!(status.state, expected_state, "{name}");
+                assert_eq!(status.ready, expected_ready, "{name}");
+                assert_eq!(status.reached_enabled(true), enable_reached, "{name}");
+                assert_eq!(status.reached_enabled(false), disable_reached, "{name}");
+                assert!(
+                    status
+                        .stores
+                        .windows(2)
+                        .all(|stores| stores[0].store_id < stores[1].store_id),
+                    "{name}: {:?}",
+                    status.stores
+                );
             }
         }
 
@@ -3782,7 +4115,10 @@ pub mod test_utils {
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
-        v1x::{CreateLightweightBackupResponse, FlushResult},
+        v1x::{
+            ClusterDfsWorkerStatus, CreateLightweightBackupResponse, FlushResult,
+            SetDfsWorkerRequest,
+        },
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -4152,6 +4488,24 @@ pub mod test_utils {
                         .await
                 ))
             })
+        }
+
+        /// Queries runtime DFS worker state for the cluster.
+        pub async fn get_dfs_worker_status(&self) -> HttpResult<ClusterDfsWorkerStatus> {
+            self.inner.get("api/v1/x/cluster/dfs_worker").await
+        }
+
+        /// Changes runtime lightweight-backup state for the cluster.
+        pub async fn set_dfs_worker_enabled(
+            &self,
+            enabled: bool,
+        ) -> HttpResult<ClusterDfsWorkerStatus> {
+            self.inner
+                .post(
+                    "api/v1/x/cluster/dfs_worker",
+                    &SetDfsWorkerRequest { enabled },
+                )
+                .await
         }
     }
 }

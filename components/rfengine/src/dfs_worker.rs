@@ -558,11 +558,13 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
-                ObjectStorageTask::Enable { epoch_id } => {
+                ObjectStorageTask::Enable { epoch_id, callback } => {
                     self.set_configured(epoch_id);
+                    let _ = callback.send(Ok(()));
                 }
-                ObjectStorageTask::Disable => {
+                ObjectStorageTask::Disable { callback } => {
                     self.clear_configured();
+                    let _ = callback.send(Ok(()));
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.should_run() {
@@ -1606,14 +1608,13 @@ impl ChunkHeader {
 pub(crate) type DfsResultCallback = Box<dyn FnOnce(Result<()>) + Send>;
 
 pub(crate) enum ObjectStorageTask {
-    // Reserved for runtime configuration changes. Startup state is passed to
-    // `ObjectStorageWorker::new`, so static configs do not construct them.
-    #[allow(dead_code)]
     Enable {
         epoch_id: u32,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
     },
-    #[allow(dead_code)]
-    Disable,
+    Disable {
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Sync {
         epoch_id: u32,
         file_off: u64,
@@ -1638,7 +1639,7 @@ impl Debug for ObjectStorageTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ObjectStorageTask::Enable { .. } => f.write_str("ObjectStorageTask::Enable"),
-            ObjectStorageTask::Disable => f.write_str("ObjectStorageTask::Disable"),
+            ObjectStorageTask::Disable { .. } => f.write_str("ObjectStorageTask::Disable"),
             ObjectStorageTask::Sync { epoch_id, file_off } => f
                 .debug_struct("ObjectStorageTask::Sync")
                 .field("epoch_id", epoch_id)

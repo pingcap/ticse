@@ -572,6 +572,8 @@ Tasks handled:
 - `Rotate` (trigger compaction and DFS rotation)
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
+- `GetDfsWorkerStatus` (serialized runtime enable/running/health query)
+- `SetLightweightBackup` (runtime enable/disable)
 - `Backup` (lightweight backup metadata, with optional slow handling)
 - `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
@@ -617,8 +619,13 @@ Runtime state:
 
 - `lightweight_backup` config is the DFS worker's `Configured` state. A worker
   that is not configured remains alive for slow-backup requests.
+- Runtime control may change `Configured` without changing the static config;
+  restart restores the static value. Repeated requests for the current value
+  are idempotent.
 - The worker runs while it is configured or has a pending `EnsureWalDurable`
   request. Finishing the last request stops an unconfigured worker.
+- Disabling preserves pending durability requests. Enabling while one is
+  pending keeps the worker configured after that request completes.
 - Regular requests with `accept_slowness = false` do not change configured
   state and succeed only while lightweight backup is configured and healthy.
 - Requests with `accept_slowness = true` may enter the slow-backup flow while
@@ -626,7 +633,8 @@ Runtime state:
   described under "Lightweight backup (metadata only)".
 - When lightweight backup is not configured, the shared flag also makes the
   rlog cache dormant: reads miss and writes are skipped. A temporary DFS run
-  does not enable or populate the cache.
+  does not enable or populate the cache. Runtime disable also clears cached
+  entries before a later re-enable.
 
 ### WAL chunk format
 

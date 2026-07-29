@@ -47,7 +47,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    service_worker::{ServiceTask, ServiceWorker, WalProgress},
+    service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -620,6 +620,28 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
+    /// Returns the serialized runtime state of the DFS worker.
+    pub async fn get_dfs_worker_status(&self) -> Result<DfsWorkerStatus> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(Error::Other("service worker is closed".to_string())))
+    }
+
+    /// Enables or disables lightweight backup for this process at runtime.
+    ///
+    /// The static configuration is used again after the process restarts.
+    pub async fn set_lightweight_backup_enabled(&self, enabled: bool) -> Result<()> {
+        let (callback, receiver) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::SetLightweightBackup { enabled, callback });
+        receiver.await.unwrap_or_else(|_| {
+            Err(Error::Other(
+                "DFS worker dropped the runtime configuration task".to_string(),
+            ))
+        })
+    }
+
     /// Creates backup metadata for the requested WAL position.
     ///
     /// When `BackupConfig::accept_slowness` is true, the DFS worker may run
@@ -660,6 +682,12 @@ impl RfEngineCore {
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
+                ServiceTask::SetLightweightBackup { callback, .. } => {
+                    let _ = callback.send(Err(Error::Other(err_msg)));
+                }
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }

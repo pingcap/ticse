@@ -716,6 +716,12 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+- `GET /api/v1/x/cluster/dfs_worker`: aggregate runtime DFS worker state for
+  all non-tombstone TiKV stores.
+- `POST /api/v1/x/cluster/dfs_worker` with `{"enabled": bool}`: idempotently
+  change runtime lightweight-backup state on those stores. The response is
+  `200` when every store reaches the requested enable value and `503` for a
+  partial result. Per-store errors are retained, and no rollback is attempted.
 - `PUT /api/v1/x/task/slow_backup/<id>`: enqueue a slow backup through
   native_br's `BackupWorker`. The current implementation reports
   `durability_mode = OnDemand`, indicating that stores establish remote

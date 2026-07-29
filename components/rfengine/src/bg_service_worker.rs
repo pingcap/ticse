@@ -370,6 +370,9 @@ impl CompactWorker {
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
+                CompactTask::ClearRlogCache => {
+                    self.rlog_cache.write().unwrap().clear();
+                }
                 CompactTask::Close => return,
             }
         }
@@ -1051,6 +1054,7 @@ pub(crate) enum CompactTask {
         wb: Arc<Vec<PeerBatch>>,
     },
     PrepareSnapshot,
+    ClearRlogCache,
     Close,
 }
 

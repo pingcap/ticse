@@ -2567,6 +2567,48 @@ impl StatusServer {
         }
     }
 
+    async fn get_rfengine_dfs_worker_status(
+        engine: &rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        Ok(match engine.get_dfs_worker_status().await {
+            Ok(status) => json_response(StatusCode::OK, &status),
+            Err(err) => {
+                error!("rfengine dfs worker status error: {:?}", err);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            }
+        })
+    }
+
+    async fn set_rfengine_dfs_worker(
+        req: Request<Body>,
+        engine: &rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SetDfsWorkerRequest {
+            enabled: bool,
+        }
+
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let request: SetDfsWorkerRequest = match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(err) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("bad request: {err}"),
+                ));
+            }
+        };
+        if let Err(err) = engine.set_lightweight_backup_enabled(request.enabled).await {
+            error!("set rfengine dfs worker error: {:?}", err);
+            return Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                err.to_string(),
+            ));
+        }
+        Self::get_rfengine_dfs_worker_status(engine).await
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -3573,11 +3615,16 @@ impl StatusServer {
                                 }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/wal_chunk") {
+                                if path == "/rfengine/dfs_worker" {
+                                    Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
+                                } else if path.starts_with("/rfengine/wal_chunk") {
                                     Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await
                                 }
+                            }
+                            (Method::POST, "/rfengine/dfs_worker") => {
+                                Self::set_rfengine_dfs_worker(req, &ctx.rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(req, ctx).await

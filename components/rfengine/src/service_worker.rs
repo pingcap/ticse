@@ -66,6 +66,18 @@ pub struct WalProgress {
     pub offset: u64,
 }
 
+/// Runtime state of the DFS worker.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DfsWorkerStatus {
+    /// Whether lightweight backup is enabled by runtime or static
+    /// configuration.
+    pub enabled: bool,
+    /// Whether the worker is actively serving configured or on-demand work.
+    pub running: bool,
+    /// Whether the worker currently has a continuous remote recovery chain.
+    pub healthy: bool,
+}
+
 pub(crate) enum ServiceTask {
     Dump {
         epoch_id: u32,
@@ -75,6 +87,9 @@ pub(crate) enum ServiceTask {
     },
     GetProgress {
         callback: Box<dyn FnOnce(Result<WalProgress>) + Send>,
+    },
+    GetDfsWorkerStatus {
+        callback: tokio::sync::oneshot::Sender<Result<DfsWorkerStatus>>,
     },
     Rotate {
         epoch_id: u32,
@@ -93,6 +108,10 @@ pub(crate) enum ServiceTask {
     },
     Truncates(Vec<Vec<RaftLogBlock>>),
     Upload(NotifyOnDrop),
+    SetLightweightBackup {
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Close {
         force: bool,
     },
@@ -103,6 +122,9 @@ impl fmt::Debug for ServiceTask {
         match self {
             ServiceTask::Dump { .. } => write!(f, "ServiceTask::Dump"),
             ServiceTask::GetProgress { .. } => write!(f, "ServiceTask::GetProgress"),
+            ServiceTask::GetDfsWorkerStatus { .. } => {
+                write!(f, "ServiceTask::GetDfsWorkerStatus")
+            }
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
@@ -112,6 +134,9 @@ impl fmt::Debug for ServiceTask {
                 .finish(),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
             ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
+            ServiceTask::SetLightweightBackup { enabled, .. } => {
+                write!(f, "ServiceTask::SetLightweightBackup({enabled})")
+            }
             ServiceTask::Close { force } => write!(f, "ServiceTask::Close({})", force),
         }
     }
@@ -350,6 +375,9 @@ impl ServiceWorker {
                 ServiceTask::GetProgress { callback } => {
                     self.handle_get_progress(callback);
                 }
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    let _ = callback.send(Ok(self.dfs_worker_status()));
+                }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
@@ -367,6 +395,9 @@ impl ServiceWorker {
                 ServiceTask::Upload(sender) => {
                     self.handle_flush(sender);
                 }
+                ServiceTask::SetLightweightBackup { enabled, callback } => {
+                    self.handle_set_lightweight_backup(enabled, callback);
+                }
                 ServiceTask::Close { force } => {
                     self.fail_slow_backups("service worker is closed");
                     self.handle_close(force);
@@ -383,6 +414,19 @@ impl ServiceWorker {
 
     fn is_dfs_worker_running(&self) -> bool {
         self.is_lightweight_enabled() || self.active_slow_backup.is_some()
+    }
+
+    fn dfs_worker_status(&self) -> DfsWorkerStatus {
+        let running = self.is_dfs_worker_running()
+            && self
+                .dfs_worker_handle
+                .as_ref()
+                .is_some_and(|handle| !handle.handle.is_finished());
+        DfsWorkerStatus {
+            enabled: self.is_lightweight_enabled(),
+            running,
+            healthy: self.dfs_worker_healthy.is_healthy(),
+        }
     }
 
     fn get_engine_id(&self) -> u64 {
@@ -576,6 +620,54 @@ impl ServiceWorker {
         self.compact_worker_handle.try_send(CompactTask::Close);
         let join_handle = self.compact_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
+    }
+
+    fn handle_set_lightweight_backup(
+        &mut self,
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
+        if self.is_lightweight_enabled() == enabled {
+            let _ = callback.send(Ok(()));
+            return;
+        }
+
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            let _ = callback.send(Err(Error::Backup("dfs worker is not set".to_string())));
+            return;
+        };
+
+        if enabled {
+            let Some(async_writer) = self.async_wal_writer.as_ref() else {
+                let _ = callback.send(Err(Error::Backup(
+                    "async wal writer is not set".to_string(),
+                )));
+                return;
+            };
+            let task = ObjectStorageTask::Enable {
+                epoch_id: async_writer.epoch_id,
+                callback,
+            };
+            self.lightweight.store(true, Ordering::SeqCst);
+            if let Err(SendError(ObjectStorageTask::Enable { callback, .. })) =
+                dfs_worker_handle.send(task)
+            {
+                self.lightweight.store(false, Ordering::SeqCst);
+                let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));
+            }
+        } else {
+            let task = ObjectStorageTask::Disable { callback };
+            self.lightweight.store(false, Ordering::SeqCst);
+            if let Err(SendError(ObjectStorageTask::Disable { callback })) =
+                dfs_worker_handle.send(task)
+            {
+                self.lightweight.store(true, Ordering::SeqCst);
+                let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));
+                return;
+            }
+            self.compact_worker_handle
+                .try_send(CompactTask::ClearRlogCache);
+        }
     }
 
     fn slow_backup_dfs_callback(&self, session_id: u64) -> DfsResultCallback {

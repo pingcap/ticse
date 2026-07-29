@@ -466,6 +466,12 @@ impl RlogCache {
         self.configured.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.clear();
+        }
+    }
+
     pub(crate) fn cache_size(&self) -> u64 {
         if !self.is_configured() {
             return 0;

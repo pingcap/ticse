@@ -187,6 +187,81 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
 }
 
 #[test]
+fn test_runtime_toggle_during_slow_backup() {
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_runtime_toggle_slow_backup");
+
+    let mut rf_cfg = rfengine::RfEngineConfig::default();
+    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
+    rf_cfg.target_file_size = ReadableSize::kb(512);
+    rf_cfg.lightweight_backup = false;
+    rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
+    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
+    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+
+    let dir = temp_dir.path().join("raftdb");
+    let dfs = new_dfs_from_config(dfs_conf);
+    let raft = open_engine(&dir, &rf_cfg, dfs);
+    init_raft_data(&raft);
+    assert_eq!(
+        futures::executor::block_on(raft.get_dfs_worker_status()).unwrap(),
+        rfengine::service_worker::DfsWorkerStatus {
+            enabled: false,
+            running: false,
+            healthy: false,
+        }
+    );
+
+    // Enabling during an on-demand run must keep the worker configured after
+    // that slow backup completes.
+    oss.set_put_delay("wal_chunks", Duration::from_secs(1));
+    let backup_while_enabling = start_backup(&raft, true);
+    assert!(matches!(
+        backup_while_enabling.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let on_demand_status = futures::executor::block_on(raft.get_dfs_worker_status()).unwrap();
+    assert!(!on_demand_status.enabled);
+    assert!(on_demand_status.running);
+    futures::executor::block_on(raft.set_lightweight_backup_enabled(true)).unwrap();
+    let enabled_status = futures::executor::block_on(raft.get_dfs_worker_status()).unwrap();
+    assert!(enabled_status.enabled);
+    assert!(enabled_status.running);
+    oss.set_put_delay("wal_chunks", Duration::ZERO);
+    recv_backup(backup_while_enabling, "slow backup while enabling").unwrap();
+    wait_health(&raft, true, "worker remains enabled after slow backup");
+
+    // Disabling must preserve an in-flight durability request, then stop after
+    // the request completes.
+    let mut entry_index = 1;
+    oss.set_put_delay("wal_chunks", Duration::from_secs(1));
+    let next_epoch = raft.get_epoch_offset().0 + 1;
+    write_wal_to_epoch(&raft, &mut entry_index, 64 * 1024, next_epoch);
+    let backup_while_disabling = start_backup(&raft, true);
+    assert!(matches!(
+        backup_while_disabling.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    futures::executor::block_on(raft.set_lightweight_backup_enabled(false)).unwrap();
+    let disabling_status = futures::executor::block_on(raft.get_dfs_worker_status()).unwrap();
+    assert!(!disabling_status.enabled);
+
+    oss.set_put_delay("wal_chunks", Duration::ZERO);
+    recv_backup(backup_while_disabling, "slow backup while disabling").unwrap();
+    wait_health(&raft, false, "worker stops after disabled slow backup");
+    assert_eq!(
+        futures::executor::block_on(raft.get_dfs_worker_status()).unwrap(),
+        rfengine::service_worker::DfsWorkerStatus {
+            enabled: false,
+            running: false,
+            healthy: false,
+        }
+    );
+
+    raft.stop_worker(false);
+    oss.shutdown();
+}
+
+#[test]
 fn test_slow_backup_restores_from_dfs_without_source_wal() {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("rfengine_slow_backup_restore");
 
