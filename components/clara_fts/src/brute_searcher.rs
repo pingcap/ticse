@@ -94,13 +94,15 @@ impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
     }
 
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        Ok(self
-            .terms
-            .iter()
-            .position(|query_term| query_term == term)
-            .map_or(0, |term_idx| {
-                self.doc_freqs_by_term_idx[term_idx].min(self.total_docs.max(1))
-            }))
+        match self.terms.binary_search(term) {
+            Ok(term_idx) => Ok(self.doc_freqs_by_term_idx[term_idx].min(self.total_docs.max(1))),
+            // Every term requested by Tantivy must have a statistics slot, even
+            // when it is absent from the corpus and its document frequency is
+            // zero. A missing slot therefore indicates incomplete query metadata.
+            Err(_) => Err(TantivyError::InvalidArgument(format!(
+                "BM25 document frequency is not available for term {term:?}"
+            ))),
+        }
     }
 }
 
@@ -368,6 +370,35 @@ mod tests {
             text,
         );
         document
+    }
+
+    #[test]
+    fn batch_bm25_doc_freq_distinguishes_absent_term_from_missing_metadata() -> Result<()> {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            ..Default::default()
+        });
+        let total_tokens_by_field = HashMap::from([(query.field(), 0)]);
+        let doc_freqs_by_term_idx = [0];
+        let statistics = BatchBm25Statistics {
+            terms: query.bm25_terms(),
+            total_docs: 1,
+            total_tokens_by_field: &total_tokens_by_field,
+            doc_freqs_by_term_idx: &doc_freqs_by_term_idx,
+        };
+
+        assert_eq!(
+            Bm25StatisticsProvider::doc_freq(&statistics, &query.bm25_terms()[0])?,
+            0
+        );
+        let uncollected_term = Term::from_field_text(query.field(), "search");
+        assert!(
+            Bm25StatisticsProvider::doc_freq(&statistics, &uncollected_term)
+                .unwrap_err()
+                .to_string()
+                .contains("BM25 document frequency is not available")
+        );
+        Ok(())
     }
 
     #[test]
