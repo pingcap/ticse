@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use chrono::Utc;
 use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey};
 use futures::{TryStreamExt, stream::FuturesUnordered};
@@ -270,6 +271,67 @@ fn packed_meta_path(
         cluster_id,
         keyspace.name,
     )
+}
+
+fn validate_packed_keyspace(packed: &PackedBackup, keyspace: &KeyspaceMeta) -> Result<()> {
+    if packed.get_keyspace_id() != keyspace.id || packed.get_keyspace_name() != keyspace.name {
+        return Err(Error::Incompatible(format!(
+            "packed backup metadata does not match selected keyspace {}",
+            keyspace.id
+        )));
+    }
+    if packed.get_shards().is_empty() {
+        return Err(Error::Incompatible(format!(
+            "packed backup for keyspace {} contains no shards",
+            keyspace.id
+        )));
+    }
+
+    let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace.id);
+    for shard in packed.get_shards() {
+        validate_packed_shard_range(shard, keyspace.id, &keyspace_start, &keyspace_end)?;
+    }
+    Ok(())
+}
+
+fn validate_and_encode_packed_keyspace(
+    packed: &PackedBackup,
+    keyspace: &KeyspaceMeta,
+) -> Result<Vec<u8>> {
+    validate_packed_keyspace(packed, keyspace)?;
+    Ok(protobuf::Message::write_to_bytes(packed).unwrap())
+}
+
+fn validate_packed_shard_range(
+    shard: &ChangeSet,
+    keyspace_id: u32,
+    keyspace_start: &[u8],
+    keyspace_end: &[u8],
+) -> Result<()> {
+    let mut current = shard;
+    loop {
+        if !current.has_snapshot() {
+            return Err(Error::Incompatible(format!(
+                "packed shard {} has no canonical snapshot for keyspace {}",
+                current.get_shard_id(),
+                keyspace_id
+            )));
+        }
+        let snapshot = current.get_snapshot();
+        let outer_start = snapshot.get_outer_start();
+        let outer_end = snapshot.get_outer_end();
+        if outer_start >= outer_end || outer_start < keyspace_start || outer_end > keyspace_end {
+            return Err(Error::Incompatible(format!(
+                "packed shard {} has a range outside keyspace {}",
+                current.get_shard_id(),
+                keyspace_id
+            )));
+        }
+        if !current.has_parent() {
+            return Ok(());
+        }
+        current = current.get_parent();
+    }
 }
 
 fn list_completed_meta_paths(
@@ -1187,10 +1249,10 @@ impl PackContext {
         log_context: &KeyspaceLogContext,
     ) -> Result<(String, PackedBackup)> {
         let manifest = self.create_pack(keyspace, log_context).await?;
+        let json_content = validate_and_encode_packed_keyspace(&manifest, keyspace)?;
         let phase_log = log_context.phase(PHASE_PUBLISH_MANIFEST);
         slog::info!(phase_log.logger, "pack backup phase started");
         let output_path = self.packed_backup_path(save_to, keyspace);
-        let json_content = protobuf::Message::write_to_bytes(&manifest).unwrap();
         if let Err(err) = self
             .dfs
             .base_fs()
@@ -1950,6 +2012,114 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             ..keyspace(id, name)
+        }
+    }
+
+    fn packed_backup_for(keyspace: &KeyspaceMeta) -> PackedBackup {
+        let mut packed = PackedBackup::new();
+        packed.set_keyspace_id(keyspace.id);
+        packed.set_keyspace_name(keyspace.name.clone());
+        packed
+    }
+
+    fn shard_for_keyspace(keyspace_id: u32, shard_id: u64) -> ChangeSet {
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let mut shard = ChangeSet::new();
+        shard.set_shard_id(shard_id);
+        shard.mut_snapshot().set_outer_start(keyspace_start);
+        shard.mut_snapshot().set_outer_end(keyspace_end);
+        shard
+    }
+
+    #[test]
+    fn test_validate_and_encode_packed_keyspace_rejects_invalid_metadata_and_shards() {
+        let keyspace = keyspace(7, "tenant-7");
+        let mut valid = packed_backup_for(&keyspace);
+        valid.mut_shards().push(shard_for_keyspace(keyspace.id, 1));
+
+        let mut wrong_id = valid.clone();
+        wrong_id.set_keyspace_id(keyspace.id + 1);
+
+        let mut wrong_name = valid.clone();
+        wrong_name.set_keyspace_name("another-keyspace".to_owned());
+
+        let no_shards = packed_backup_for(&keyspace);
+
+        let mut no_snapshot = packed_backup_for(&keyspace);
+        let mut shard = ChangeSet::new();
+        shard.set_shard_id(1);
+        no_snapshot.mut_shards().push(shard);
+
+        let mut initial_flush = valid.clone();
+        let snapshot = initial_flush.mut_shards()[0].take_snapshot();
+        initial_flush.mut_shards()[0].set_initial_flush(snapshot);
+
+        let mut restore_shard = valid.clone();
+        let snapshot = restore_shard.mut_shards()[0].take_snapshot();
+        restore_shard.mut_shards()[0].set_restore_shard(snapshot);
+
+        let mut foreign_range = packed_backup_for(&keyspace);
+        foreign_range
+            .mut_shards()
+            .push(shard_for_keyspace(keyspace.id + 1, 1));
+
+        let mut empty_range = valid.clone();
+        let outer_start = empty_range.get_shards()[0]
+            .get_snapshot()
+            .get_outer_start()
+            .to_vec();
+        empty_range.mut_shards()[0]
+            .mut_snapshot()
+            .set_outer_end(outer_start);
+
+        let mut foreign_parent = valid.clone();
+        foreign_parent.mut_shards()[0].set_parent(shard_for_keyspace(keyspace.id + 1, 2));
+
+        let cases = [
+            ("valid", valid, None),
+            ("wrong ID", wrong_id, Some("metadata does not match")),
+            ("wrong name", wrong_name, Some("metadata does not match")),
+            ("no shards", no_shards, Some("contains no shards")),
+            (
+                "no snapshot",
+                no_snapshot,
+                Some("has no canonical snapshot"),
+            ),
+            (
+                "initial flush",
+                initial_flush,
+                Some("has no canonical snapshot"),
+            ),
+            (
+                "restore shard",
+                restore_shard,
+                Some("has no canonical snapshot"),
+            ),
+            (
+                "foreign shard range",
+                foreign_range,
+                Some("range outside keyspace"),
+            ),
+            (
+                "empty shard range",
+                empty_range,
+                Some("range outside keyspace"),
+            ),
+            (
+                "foreign parent range",
+                foreign_parent,
+                Some("range outside keyspace"),
+            ),
+        ];
+        for (case, packed, expected_error) in cases {
+            let result = validate_and_encode_packed_keyspace(&packed, &keyspace);
+            match expected_error {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(expected_error) => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains(expected_error), "{case}: {err:?}");
+                }
+            }
         }
     }
 

@@ -744,6 +744,11 @@ resolution, flush, and manifest creation therefore remain independent for each
 keyspace. Batch execution resets through the same ordered keyspace list used to
 construct the shared RfEngine baseline.
 
+Before publishing a manifest, batch pack verifies that its keyspace ID and name
+match the selected `KeyspaceMeta`, and that every top-level and parent snapshot
+range is non-empty and contained in that keyspace's API v2 range. A mismatch
+fails the batch before the manifest object is written.
+
 If the restored RfEngine baseline contains no shard for a selected keyspace,
 batch execution records it in `empty_keyspaces` and continues without publishing
 a manifest. Other reset and packing errors remain fail-fast. A baseline-only
