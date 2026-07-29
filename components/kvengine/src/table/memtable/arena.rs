@@ -125,7 +125,7 @@ impl Arena {
             total_size,
             rand_id,
         };
-        ENGINE_ARENA_COUNT.inc();
+        ENGINE_ARENA_COUNT.with_label_values(&["all"]).inc();
         arena
     }
 
@@ -210,8 +210,10 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        ENGINE_ARENA_CAPACITY_BYTES.sub(self.capacity() as i64);
-        ENGINE_ARENA_COUNT.dec();
+        ENGINE_ARENA_CAPACITY_BYTES
+            .with_label_values(&["all"])
+            .sub(self.capacity() as i64);
+        ENGINE_ARENA_COUNT.with_label_values(&["all"]).dec();
     }
 }
 
@@ -266,7 +268,9 @@ impl ArenaSegment {
         self.blocks[new_block_idx].store(new_block, Ordering::Release);
         self.block_idx
             .store(new_block_idx as u32, Ordering::Release);
-        ENGINE_ARENA_CAPACITY_BYTES.add(new_block_size as i64);
+        ENGINE_ARENA_CAPACITY_BYTES
+            .with_label_values(&["all"])
+            .add(new_block_size as i64);
         ENGINE_ARENA_GROW_DURATION_HISTOGRAM.observe(elapsed_secs(timer))
     }
 

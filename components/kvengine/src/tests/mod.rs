@@ -363,6 +363,7 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     );
     let retired = shard.get_writable_mem_table();
     let retired_size = retired.size();
+    let retired_capacity = retired.arena_capacity();
     let retired_core = Arc::downgrade(&retired.core);
     assert!(retired_size > 0);
 
@@ -383,6 +384,13 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     assert!(flushed, "retired memtable was not removed after flush");
 
     let active_size = engine.collect_store_usage_stats().mem_tables_size;
+    let global_arena_capacity = crate::metrics::ENGINE_ARENA_CAPACITY_BYTES
+        .with_label_values(&["all"])
+        .get();
+    let active_arena_capacity = crate::metrics::ENGINE_ARENA_CAPACITY_BYTES
+        .with_label_values(&["current"])
+        .get();
+    let hidden_arena_capacity = global_arena_capacity - active_arena_capacity;
     let retired_refs = retired_core.strong_count();
     let pending_metrics_ready = try_wait(
         || {
@@ -392,12 +400,15 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
         10,
     );
     println!(
-        "PROBE5501 active_bytes={} retired_bytes={} retired_refs={} pending_metric_bytes={} pending_metric_tables={}",
+        "PROBE5501 active_bytes={} retired_bytes={} retired_refs={} pending_metric_bytes={} pending_metric_tables={} global_arena_capacity={} active_arena_capacity={} hidden_arena_capacity={}",
         active_size,
         retired_size,
         retired_refs,
         crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get(),
         crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get(),
+        global_arena_capacity,
+        active_arena_capacity,
+        hidden_arena_capacity,
     );
     assert!(
         retired_refs >= 2,
@@ -406,6 +417,10 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     assert!(
         pending_metrics_ready,
         "pending-free metrics did not expose the retired memtable"
+    );
+    assert!(
+        hidden_arena_capacity >= retired_capacity as i64,
+        "the retired arena should be absent from current-shard capacity"
     );
 
     drop(held_snapshot);

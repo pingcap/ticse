@@ -427,14 +427,16 @@ lazy_static! {
         "Flushed mem tables waiting for outstanding references",
     )
     .unwrap();
-    pub static ref ENGINE_ARENA_CAPACITY_BYTES: IntGauge = register_int_gauge!(
+    pub static ref ENGINE_ARENA_CAPACITY_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_arena_capacity_bytes",
-        "Allocated capacity of all live memtable arenas",
+        "Allocated capacity of memtable arenas by scope",
+        &["scope"],
     )
     .unwrap();
-    pub static ref ENGINE_ARENA_COUNT: IntGauge = register_int_gauge!(
+    pub static ref ENGINE_ARENA_COUNT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_arena_count",
-        "Number of live memtable arenas",
+        "Number of memtable arenas by scope",
+        &["scope"],
     )
     .unwrap();
     pub static ref ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE: IntGauge = register_int_gauge!(

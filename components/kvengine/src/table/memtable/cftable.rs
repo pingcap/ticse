@@ -149,6 +149,10 @@ impl CfTableCore {
         self.arena.capacity()
     }
 
+    pub fn arena_identity(&self) -> usize {
+        Arc::as_ptr(&self.arena) as usize
+    }
+
     pub fn set_snap_version(&self, snap_ver: SnapVersion) {
         self.snap_ver.store(snap_ver)
     }

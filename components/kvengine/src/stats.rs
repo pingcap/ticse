@@ -17,8 +17,8 @@ use crate::{
     CF_LEVELS, COLUMNAR_LEVELS, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, MajorCompactionType,
     NUM_CFS, WRITE_CF,
     metrics::{
-        ENGINE_FILE_GC_OBSOLETE_OVERLAP, ENGINE_FILE_GC_OBSOLETE_RATIO,
-        ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
+        ENGINE_ARENA_CAPACITY_BYTES, ENGINE_ARENA_COUNT, ENGINE_FILE_GC_OBSOLETE_OVERLAP,
+        ENGINE_FILE_GC_OBSOLETE_RATIO, ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
         ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
@@ -321,6 +321,8 @@ impl super::Engine {
     /// and only reads live memtable state on demand.
     pub fn collect_store_usage_stats(&self) -> StoreUsageStats {
         let mut store_stats = StoreUsageStats::default();
+        let mut active_arenas = HashSet::new();
+        let mut active_arena_capacity = 0;
         let max_mem_table_size = self.opts.max_mem_table_size;
         let region_huge_mem_table_bytes =
             (max_mem_table_size > 0).then(|| ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM.local());
@@ -332,6 +334,11 @@ impl super::Engine {
                 continue;
             };
             let data = shard.get_data();
+            for mem_tbl in &data.mem_tbls {
+                if active_arenas.insert(mem_tbl.arena_identity()) {
+                    active_arena_capacity += mem_tbl.arena_capacity();
+                }
+            }
             let mem_table_size = data
                 .mem_tbls
                 .iter()
@@ -383,6 +390,12 @@ impl super::Engine {
             }
         }
 
+        ENGINE_ARENA_CAPACITY_BYTES
+            .with_label_values(&["current"])
+            .set(active_arena_capacity as i64);
+        ENGINE_ARENA_COUNT
+            .with_label_values(&["current"])
+            .set(active_arenas.len() as i64);
         if let Some(region_huge_mem_table_bytes) = region_huge_mem_table_bytes {
             region_huge_mem_table_bytes.flush();
         }
