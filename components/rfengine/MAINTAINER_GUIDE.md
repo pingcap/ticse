@@ -37,6 +37,17 @@ RfEngine has three layers of durability and access:
 Think of the WAL as the short-term journal, rlog files as long-term segments,
 and the MANIFEST as the index tying everything together.
 
+### Retained-log capacity estimate
+
+The local transaction admission path may ask rfengine for a retained-log
+estimate for one exact `(keyspace_id, region_id, peer_id)` identity. The
+estimate is read-only and O(1) over the recovered in-memory peer metadata and
+the current manifest/rlog summary; it must not scan WAL files, open new
+iterators, or perform object-storage IO. Missing, tombstoned, ambiguous, or
+identity-mismatched peers return `None`, which makes capacity admission fail
+closed. The value is an estimate for bounded admission and telemetry, not a
+durability or recovery decision.
+
 ## Directory and module map (what to read first)
 
 - `engine.rs`:

@@ -1,0 +1,24 @@
+[package]
+name = "opensrv-mysql"
+version = "0.7.0"
+authors = ["Databend Authors <opensource@datafuselabs.com>"]
+description = "Bindings for emulating a MySQL/MariaDB server."
+license = "Apache-2.0"
+repository = "https://github.com/datafuselabs/opensrv"
+edition = "2021"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+async-trait = "0.1.52"
+byteorder = "1.4.3"
+chrono = "0.4.20"
+mysql_common = { version = "0.32.0", default-features = false, features = ["chrono"] }
+nom = "7.1.0"
+tokio = { version = "1.17.0", features = ["io-util", "io-std", "rt-multi-thread"] }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[features]
+default = []

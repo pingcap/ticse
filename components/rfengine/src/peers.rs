@@ -23,6 +23,8 @@ use crate::{
     region_state_key,
 };
 
+pub(crate) const RETAINED_LOG_ENTRY_OVERHEAD_BYTES: u64 = 32;
+
 pub struct RaftPeers {
     /// The primary directory holding engine data (e.g. WAL, rlog files).
     pub(crate) dir: PathBuf,
@@ -286,6 +288,33 @@ impl RaftPeers {
             .get(&peer_id)
             .map(|data| data.read().unwrap().get_stats())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn estimate_retained_log_bytes(
+        &self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        rlog_file_size: u64,
+    ) -> Option<u64> {
+        let peers = self.peers.pin();
+        let peer = peers.get(&peer_id)?.read().unwrap();
+        if peer.truncated_idx == TRUNCATE_ALL_INDEX
+            || peer.region_id != region_id
+            || peer.keyspace_id != keyspace_id
+        {
+            return None;
+        }
+
+        let in_memory_bytes = (peer.raft_logs.size() as u64).saturating_add(
+            (peer.raft_logs.len() as u64).saturating_mul(RETAINED_LOG_ENTRY_OVERHEAD_BYTES),
+        );
+        let rlog_file_count = self
+            .peer_rlog_files
+            .load()
+            .get(&peer_id)
+            .map_or(0, VecDeque::len) as u64;
+        Some(in_memory_bytes.saturating_add(rlog_file_count.saturating_mul(rlog_file_size)))
     }
 
     /// Returns the log index up to which logs should be truncated for the given

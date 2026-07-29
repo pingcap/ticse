@@ -56,6 +56,7 @@ use tikv_util::{
 };
 
 use crate::{
+    embedded_sql::Config as EmbeddedSqlConfig,
     import::Config as ImportConfig,
     server::{
         CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, gc_worker::GcConfig,
@@ -2779,6 +2780,10 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub storage: StorageConfig,
 
+    /// Restart-only configuration for the in-process MySQL listener.
+    #[online_config(skip)]
+    pub embedded_sql: EmbeddedSqlConfig,
+
     #[online_config(skip)]
     pub pd: PdConfig,
 
@@ -2894,6 +2899,7 @@ impl Default for TikvConfig {
             rfengine: RfEngineConfig::default(),
             kvengine: KvEngineConfig::default(),
             storage: StorageConfig::default(),
+            embedded_sql: EmbeddedSqlConfig::default(),
             security: SecurityConfig::default(),
             import: ImportConfig::default(),
             backup: BackupConfig::default(),
@@ -2945,6 +2951,51 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        self.embedded_sql.validate()?;
+        if self.embedded_sql.enabled {
+            if self.storage.api_version() != ApiVersion::V2 {
+                return Err("embedded-sql requires storage.api-version = 2".into());
+            }
+            let local_transaction = &self.storage.local_transaction;
+            if !local_transaction.enabled {
+                return Err(
+                    "embedded-sql requires storage.local-transaction.enabled = true".into(),
+                );
+            }
+            if self.embedded_sql.required_local_transaction_concurrency()
+                > local_transaction.max_concurrent_transactions
+            {
+                return Err(
+                    "embedded-sql workload concurrency must not exceed storage.local-transaction.max-concurrent-transactions"
+                        .into(),
+                );
+            }
+            if self.embedded_sql.max_parameter_bytes.0 > local_transaction.max_mutation_bytes.0 {
+                return Err(
+                    "embedded-sql.max-parameter-bytes must not exceed storage.local-transaction.max-mutation-bytes"
+                        .into(),
+                );
+            }
+            let maximum_encoded_key_bytes =
+                self.embedded_sql
+                    .maximum_encoded_fixture_key_bytes()
+                    .ok_or("embedded-sql maximum fixture key size overflows")?;
+            if maximum_encoded_key_bytes > local_transaction.max_key_size.0 {
+                return Err(
+                    "embedded-sql maximum encoded fixture key must not exceed storage.local-transaction.max-key-size"
+                        .into(),
+                );
+            }
+            if self.embedded_sql.max_value_bytes.0 > local_transaction.max_value_size.0 {
+                return Err(
+                    "embedded-sql.max-value-bytes must not exceed storage.local-transaction.max-value-size"
+                        .into(),
+                );
+            }
+            self.embedded_sql
+                .tpcc
+                .validate_local_transaction(local_transaction)?;
+        }
         if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {
@@ -5167,6 +5218,114 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    fn enabled_embedded_sql_config() -> TikvConfig {
+        let mut cfg = TikvConfig::default();
+        cfg.storage.set_api_version(ApiVersion::V2);
+        cfg.storage.local_transaction.enabled = true;
+        cfg.embedded_sql.enabled = true;
+        cfg.embedded_sql.region_id = 1;
+        cfg.embedded_sql.allow_empty_password = true;
+        cfg
+    }
+
+    fn enabled_tpcc_sql_config() -> TikvConfig {
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.embedded_sql.max_connections = 33;
+        cfg.embedded_sql.max_prepared_statements = 128;
+        cfg.embedded_sql.max_sql_bytes = ReadableSize::mb(2);
+        cfg.embedded_sql.max_parameters = 135;
+        cfg.embedded_sql.max_parameter_bytes = ReadableSize::mb(1);
+        cfg.embedded_sql.tpcc.enabled = true;
+        cfg.storage.local_transaction.max_mutations = 4096;
+        cfg
+    }
+
+    #[test]
+    fn test_embedded_sql_tikv_config_dependencies() {
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.validate().unwrap();
+
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.storage.set_api_version(ApiVersion::V1);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("storage.api-version = 2"));
+
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.storage.local_transaction.enabled = false;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("storage.local-transaction.enabled = true"));
+    }
+
+    #[test]
+    fn test_embedded_sql_tikv_config_resource_bounds() {
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.storage.local_transaction.max_concurrent_transactions = 15;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-concurrent-transactions"));
+
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.storage.local_transaction.max_key_size = ReadableSize(
+            cfg.embedded_sql
+                .maximum_encoded_fixture_key_bytes()
+                .unwrap()
+                - 1,
+        );
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-key-size"));
+
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.storage.local_transaction.max_value_size = ReadableSize(1024 * 1024 - 1);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-value-size"));
+
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.embedded_sql.max_value_bytes = ReadableSize::kb(256);
+        cfg.storage.local_transaction.max_value_size = ReadableSize::kb(256);
+        cfg.storage.local_transaction.max_mutation_bytes = ReadableSize::kb(512);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-mutation-bytes"));
+    }
+
+    #[test]
+    fn test_tpcc_tikv_config_requires_the_exact_u4_profile() {
+        enabled_tpcc_sql_config().validate().unwrap();
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_concurrent_transactions = 15;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-concurrent-transactions"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_mutations = 4095;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-mutations = 4096"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_mutation_bytes = ReadableSize::mb(15);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-mutation-bytes = 16MiB"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_key_size = ReadableSize::kb(7);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-key-size = 8KiB"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_value_size = ReadableSize::mb(3);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-value-size = 4MiB"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_scan_keys = 4095;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("scan-page-keys"));
+
+        let mut cfg = enabled_tpcc_sql_config();
+        cfg.storage.local_transaction.max_scan_bytes = ReadableSize::mb(15);
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("scan-page-bytes"));
     }
 
     #[test]

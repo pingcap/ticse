@@ -38,6 +38,7 @@ extern crate tikv_util;
 
 pub mod config;
 pub mod coprocessor;
+pub mod embedded_sql;
 pub mod import;
 pub mod read_pool;
 pub mod server;

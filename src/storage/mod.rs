@@ -51,8 +51,10 @@ pub mod config;
 pub mod config_manager;
 pub mod errors;
 pub mod kv;
+pub mod local_txn;
 pub mod lock_manager;
 pub(crate) mod metrics;
+pub mod table_group_codec;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
 #[cfg(feature = "testexport")]
 pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
@@ -1754,6 +1756,26 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         cmd: TypedCommand<T>,
         callback: Callback<T>,
     ) -> Result<()> {
+        self.sched_txn_command_with_response_policy(cmd, callback, false)
+    }
+
+    /// Schedules a transaction command whose successful callback must wait for
+    /// apply completion, even when the ordinary command enables an earlier
+    /// response optimization.
+    pub(in crate::storage) fn sched_txn_command_on_applied<T: StorageCallbackType>(
+        &self,
+        cmd: TypedCommand<T>,
+        callback: Callback<T>,
+    ) -> Result<()> {
+        self.sched_txn_command_with_response_policy(cmd, callback, true)
+    }
+
+    fn sched_txn_command_with_response_policy<T: StorageCallbackType>(
+        &self,
+        cmd: TypedCommand<T>,
+        callback: Callback<T>,
+        wait_for_apply: bool,
+    ) -> Result<()> {
         use crate::storage::txn::commands::{
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
@@ -1825,7 +1847,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         fail_point!("storage_drop_message", |_| Ok(()));
         cmd.incr_cmd_metric();
-        self.sched.run_cmd(cmd, T::callback(callback));
+        if wait_for_apply {
+            self.sched.run_cmd_on_applied(cmd, T::callback(callback));
+        } else {
+            self.sched.run_cmd(cmd, T::callback(callback));
+        }
 
         Ok(())
     }
@@ -2096,8 +2122,28 @@ impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
         self.snapshot.iter(cf, iter_opt)
     }
 
+    fn lower_bound(&self) -> Option<&[u8]> {
+        self.snapshot.lower_bound()
+    }
+
+    fn upper_bound(&self) -> Option<&[u8]> {
+        self.snapshot.upper_bound()
+    }
+
     fn ext(&self) -> Self::Ext<'_> {
         TxnTestSnapshotExt(&self.txn_ext)
+    }
+
+    fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        self.snapshot.get_kvengine_snap()
+    }
+
+    fn get_value_cache(&self) -> Option<&kvengine::ValueCache> {
+        self.snapshot.get_value_cache()
+    }
+
+    fn is_sync(&self) -> bool {
+        self.snapshot.is_sync()
     }
 }
 

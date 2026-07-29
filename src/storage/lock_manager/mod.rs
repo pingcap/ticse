@@ -175,7 +175,7 @@ pub trait LockManager: Clone + Send + Sync + 'static {
 #[derive(Clone)]
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
-    waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
+    waiters: Arc<Mutex<HashMap<LockWaitToken, (TimeStamp, KeyLockWaitInfo, CancellationCallback)>>>,
 }
 
 impl MockLockManager {
@@ -205,7 +205,7 @@ impl LockManager for MockLockManager {
         _region_id: u64,
         _region_epoch: RegionEpoch,
         _term: u64,
-        _start_ts: TimeStamp,
+        start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
         _is_first_lock: bool,
         _timeout: Option<WaitTimeout>,
@@ -214,7 +214,7 @@ impl LockManager for MockLockManager {
     ) {
         self.waiters
             .lock()
-            .insert(token, (wait_info, cancel_callback));
+            .insert(token, (start_ts, wait_info, cancel_callback));
     }
 
     fn update_wait_for(&self, _updated_items: Vec<UpdateWaitForEvent>) {}
@@ -233,14 +233,14 @@ impl LockManager for MockLockManager {
 impl MockLockManager {
     pub fn simulate_timeout_all(&self) {
         let mut map = self.waiters.lock();
-        for (_, (wait_info, cancel_callback)) in map.drain() {
+        for (_, (_, wait_info, cancel_callback)) in map.drain() {
             let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
     }
 
     pub fn simulate_timeout(&self, token: LockWaitToken) {
-        if let Some((wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
+        if let Some((_, wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
             let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
             cancel_callback(StorageError::from(TxnError::from(error)));
         }
@@ -252,5 +252,43 @@ impl MockLockManager {
             .iter()
             .map(|(&token, _)| token)
             .collect()
+    }
+
+    pub fn simulate_deadlock(&self, token: LockWaitToken) {
+        if let Some((start_ts, wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
+            let error = MvccError::from(MvccErrorInner::Deadlock {
+                start_ts,
+                lock_ts: wait_info.lock_digest.ts,
+                lock_key: wait_info.key.to_raw().unwrap_or_default(),
+                deadlock_key_hash: wait_info.lock_digest.hash,
+                wait_chain: Vec::new(),
+            });
+            cancel_callback(StorageError::from(TxnError::from(error)));
+        }
+    }
+
+    pub fn simulate_pessimistic_lock_not_found(&self, token: LockWaitToken) {
+        if let Some((start_ts, wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
+            let error = MvccError::from(MvccErrorInner::PessimisticLockNotFound {
+                start_ts,
+                key: wait_info.key.to_raw().unwrap_or_default(),
+            });
+            cancel_callback(StorageError::from(TxnError::from(error)));
+        }
+    }
+
+    /// Wakes one legacy waiter after its conflicting transaction commits.
+    pub fn simulate_pessimistic_retry(&self, token: LockWaitToken, conflict_commit_ts: TimeStamp) {
+        if let Some((start_ts, wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
+            let error = MvccError::from(MvccErrorInner::WriteConflict {
+                start_ts,
+                conflict_start_ts: wait_info.lock_digest.ts,
+                conflict_commit_ts,
+                key: wait_info.key.to_raw().unwrap_or_default(),
+                primary: wait_info.lock_info.get_primary_lock().to_vec(),
+                reason: kvproto::kvrpcpb::WriteConflictReason::PessimisticRetry,
+            });
+            cancel_callback(StorageError::from(TxnError::from(error)));
+        }
     }
 }

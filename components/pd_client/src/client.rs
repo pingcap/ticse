@@ -34,6 +34,8 @@ use kvproto::{
         self, ErrorType, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response,
     },
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
+    table_grouppb::{self, TableGroup, TableGroupErrorCode},
+    table_grouppb_grpc::TableGroupServiceClient,
 };
 use security::{GetSecurityManager, RestfulClient, SecurityManager};
 use tikv_util::{
@@ -46,8 +48,8 @@ use txn_types::TimeStamp;
 use yatp::{ThreadPool, task::future::TaskCell};
 
 use super::{
-    BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, REQUEST_TIMEOUT, RegionInfo,
-    RegionStat, Result, UnixSecs,
+    BucketStat, Config, Error, FeatureGate, IdRange, PdClient, PdFuture, REQUEST_TIMEOUT,
+    RegionInfo, RegionStat, Result, UnixSecs,
     metrics::*,
     util::{
         Client, PdConnector, call_option_inner, check_resp_header, grpc_error_is_unimplemented,
@@ -84,6 +86,92 @@ fn map_load_keyspace_by_id_error(err: grpcio::Error) -> Error {
 
 fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
     matches!(err, Error::Incompatible) || grpc_error_is_unimplemented(err)
+}
+
+fn decode_id_range(requested_count: u32, last_id: u64, response_count: u32) -> Result<IdRange> {
+    if requested_count == 0 {
+        return Err(box_err!("PD ID allocation count must be positive"));
+    }
+
+    // Older PD versions omit the count for their single-ID response.
+    let returned_count = if response_count == 0 {
+        1
+    } else {
+        response_count
+    };
+    if returned_count > requested_count {
+        return Err(box_err!(
+            "PD returned {} IDs for a request of {}",
+            returned_count,
+            requested_count
+        ));
+    }
+
+    let offset = u64::from(returned_count - 1);
+    let Some(first_id) = last_id.checked_sub(offset) else {
+        return Err(box_err!(
+            "PD ID range underflow: last ID {}, count {}",
+            last_id,
+            returned_count
+        ));
+    };
+    let Some(range) = IdRange::new(first_id, last_id) else {
+        return Err(box_err!(
+            "PD returned an invalid ID range ending at {} with count {}",
+            last_id,
+            returned_count
+        ));
+    };
+    Ok(range)
+}
+
+fn decode_table_group_response(
+    expected_cluster_id: u64,
+    header: &table_grouppb::ResponseHeader,
+    group: Option<TableGroup>,
+) -> Result<Option<TableGroup>> {
+    if header.get_cluster_id() != expected_cluster_id {
+        return Err(box_err!(
+            "table group response cluster ID mismatch: expected {}, got {}",
+            expected_cluster_id,
+            header.get_cluster_id()
+        ));
+    }
+    if header.has_error()
+        && header.get_error().get_code() != TableGroupErrorCode::TableGroupErrorCodeOk
+    {
+        if header.get_error().get_code() == TableGroupErrorCode::TableGroupErrorCodeNotFound {
+            return Ok(None);
+        }
+        return Err(Error::TableGroup(
+            crate::errors::TableGroupErrorDetail::new(header.get_error().clone()),
+        ));
+    }
+    group
+        .map(Some)
+        .ok_or_else(|| box_err!("successful table group response is missing the snapshot"))
+}
+
+fn decode_table_group_membership_response(
+    expected_cluster_id: u64,
+    header: &table_grouppb::ResponseHeader,
+    group: Option<TableGroup>,
+) -> Result<TableGroup> {
+    if header.get_cluster_id() != expected_cluster_id {
+        return Err(box_err!(
+            "table group response cluster ID mismatch: expected {}, got {}",
+            expected_cluster_id,
+            header.get_cluster_id()
+        ));
+    }
+    if header.has_error()
+        && header.get_error().get_code() != TableGroupErrorCode::TableGroupErrorCodeOk
+    {
+        return Err(Error::TableGroup(
+            crate::errors::TableGroupErrorDetail::new(header.get_error().clone()),
+        ));
+    }
+    group.ok_or_else(|| box_err!("successful table group response is missing the snapshot"))
 }
 
 // Runtime encryption probes historically treated a missing keyspace as
@@ -332,6 +420,13 @@ impl RpcClient {
     fn header(&self) -> pdpb::RequestHeader {
         let mut header = pdpb::RequestHeader::default();
         header.set_cluster_id(self.cluster_id);
+        header
+    }
+
+    fn table_group_header(&self) -> table_grouppb::RequestHeader {
+        let mut header = table_grouppb::RequestHeader::default();
+        header.set_cluster_id(self.cluster_id);
+        header.set_caller_component("cse".to_owned());
         header
     }
 
@@ -698,20 +793,25 @@ impl PdClient for RpcClient {
         Ok(resp.get_bootstrapped())
     }
 
-    fn alloc_id(&self) -> Result<u64> {
+    fn alloc_id_range(&self, count: u32) -> Result<IdRange> {
+        if count == 0 {
+            return Err(box_err!("PD ID allocation count must be positive"));
+        }
+
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["alloc_id"])
             .start_coarse_timer();
 
         let mut req = pdpb::AllocIdRequest::default();
         req.set_header(self.header());
+        req.set_count(count);
 
         let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
             client.alloc_id_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
 
-        Ok(resp.get_id())
+        decode_id_range(count, resp.get_id(), resp.get_count())
     }
 
     fn put_store(&self, store: metapb::Store) -> Result<Option<ReplicationStatus>> {
@@ -904,6 +1004,244 @@ impl PdClient for RpcClient {
             }) as PdFuture<_>
         };
 
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn create_table_group(
+        &self,
+        mut req: table_grouppb::CreateTableGroupRequest,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        let timer = Instant::now();
+        req.set_header(self.table_group_header());
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::CreateTableGroupRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .create_table_group_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["create_table_group"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_membership_response(
+                    expected_cluster_id,
+                    response.get_header(),
+                    group,
+                )
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn get_table_group(
+        &self,
+        identity: table_grouppb::TableGroupIdentity,
+    ) -> PdFuture<Option<table_grouppb::TableGroup>> {
+        let timer = Instant::now();
+        let mut req = table_grouppb::GetTableGroupRequest::default();
+        req.set_header(self.table_group_header());
+        req.set_identity(identity);
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::GetTableGroupRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .get_table_group_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["get_table_group"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_response(expected_cluster_id, response.get_header(), group)
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn get_table_group_by_region(
+        &self,
+        keyspace_id: u32,
+        region_id: u64,
+    ) -> PdFuture<Option<table_grouppb::TableGroup>> {
+        let timer = Instant::now();
+        let mut req = table_grouppb::GetTableGroupByRegionRequest::default();
+        req.set_header(self.table_group_header());
+        req.set_keyspace_id(keyspace_id);
+        req.set_region_id(region_id);
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::GetTableGroupByRegionRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .get_table_group_by_region_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["get_table_group_by_region"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_response(expected_cluster_id, response.get_header(), group)
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn prepare_table_group_membership(
+        &self,
+        identity: table_grouppb::TableGroupIdentity,
+        expected_metadata_version: u64,
+        proposed_membership: table_grouppb::TableGroupMembership,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        let timer = Instant::now();
+        let mut req = table_grouppb::PrepareMembershipRequest::default();
+        req.set_header(self.table_group_header());
+        req.set_identity(identity);
+        req.set_expected_metadata_version(expected_metadata_version);
+        req.set_proposed_membership(proposed_membership);
+        req.set_operation_token(operation_token);
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::PrepareMembershipRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .prepare_membership_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["prepare_table_group_membership"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_membership_response(
+                    expected_cluster_id,
+                    response.get_header(),
+                    group,
+                )
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn commit_table_group_membership(
+        &self,
+        identity: table_grouppb::TableGroupIdentity,
+        expected_metadata_version: u64,
+        membership_version: u64,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        let timer = Instant::now();
+        let mut req = table_grouppb::CommitMembershipRequest::default();
+        req.set_header(self.table_group_header());
+        req.set_identity(identity);
+        req.set_expected_metadata_version(expected_metadata_version);
+        req.set_membership_version(membership_version);
+        req.set_operation_token(operation_token);
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::CommitMembershipRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .commit_membership_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["commit_table_group_membership"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_membership_response(
+                    expected_cluster_id,
+                    response.get_header(),
+                    group,
+                )
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn abort_table_group_membership(
+        &self,
+        identity: table_grouppb::TableGroupIdentity,
+        expected_metadata_version: u64,
+        membership_version: u64,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        let timer = Instant::now();
+        let mut req = table_grouppb::AbortMembershipRequest::default();
+        req.set_header(self.table_group_header());
+        req.set_identity(identity);
+        req.set_expected_metadata_version(expected_metadata_version);
+        req.set_membership_version(membership_version);
+        req.set_operation_token(operation_token);
+        let expected_cluster_id = self.cluster_id;
+        let executor = move |client: &Client, req: table_grouppb::AbortMembershipRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                let table_group_client =
+                    TableGroupServiceClient::new(inner.client_stub.client.channel().clone());
+                table_group_client
+                    .abort_membership_async_opt(&req, call_option_inner(&inner))
+                    .map_err(Error::Grpc)
+            };
+            Box::pin(async move {
+                let mut response = handler?.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["abort_table_group_membership"])
+                    .observe(duration_to_sec(timer.saturating_elapsed()));
+                let group = response
+                    .has_table_group()
+                    .then(|| response.take_table_group());
+                decode_table_group_membership_response(
+                    expected_cluster_id,
+                    response.get_header(),
+                    group,
+                )
+            }) as PdFuture<_>
+        };
         self.pd_client
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
@@ -1885,6 +2223,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_decode_id_range_normalizes_single_and_batch_responses() {
+        assert_eq!(
+            decode_id_range(1, 7, 0).unwrap(),
+            IdRange::new(7, 7).unwrap()
+        );
+        assert_eq!(
+            decode_id_range(4, 10, 4).unwrap(),
+            IdRange::new(7, 10).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_decode_id_range_preserves_short_response() {
+        assert_eq!(
+            decode_id_range(8, 42, 0).unwrap(),
+            IdRange::new(42, 42).unwrap()
+        );
+        assert_eq!(
+            decode_id_range(8, 44, 3).unwrap(),
+            IdRange::new(42, 44).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_decode_id_range_rejects_invalid_counts_and_endpoints() {
+        let _ = decode_id_range(0, 1, 0).unwrap_err();
+        let _ = decode_id_range(3, 4, 4).unwrap_err();
+        let _ = decode_id_range(3, 1, 3).unwrap_err();
+        let _ = decode_id_range(1, 0, 0).unwrap_err();
+    }
+
+    #[test]
     fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
         let err = GrpcError::RpcFailure(RpcStatus::with_message(
             RpcStatusCode::UNIMPLEMENTED,
@@ -2018,5 +2388,88 @@ mod tests {
             err.to_string()
                 .contains("keyspace not found: requested 10, got 11")
         );
+    }
+
+    #[test]
+    fn test_decode_table_group_response_preserves_domain_results() {
+        let cluster_id = 42;
+        let mut header = table_grouppb::ResponseHeader::default();
+        header.set_cluster_id(cluster_id);
+        let mut group = table_grouppb::TableGroup::default();
+        group.set_metadata_version(7);
+
+        let decoded = decode_table_group_response(cluster_id, &header, Some(group)).unwrap();
+        assert_eq!(decoded.unwrap().get_metadata_version(), 7);
+
+        let mut detail = table_grouppb::TableGroupError::default();
+        detail.set_code(TableGroupErrorCode::TableGroupErrorCodeNotFound);
+        header.set_error(detail);
+        assert!(
+            decode_table_group_response(cluster_id, &header, None)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut detail = table_grouppb::TableGroupError::default();
+        detail.set_code(TableGroupErrorCode::TableGroupErrorCodeKeyspaceMismatch);
+        detail.set_message("wrong keyspace".to_owned());
+        header.set_error(detail);
+        let err = decode_table_group_response(cluster_id, &header, None).unwrap_err();
+        match err {
+            Error::TableGroup(detail) => {
+                assert_eq!(
+                    detail.detail().get_code(),
+                    TableGroupErrorCode::TableGroupErrorCodeKeyspaceMismatch
+                );
+                assert_eq!(detail.detail().get_message(), "wrong keyspace");
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_decode_table_group_response_rejects_invalid_success() {
+        let mut header = table_grouppb::ResponseHeader::default();
+        header.set_cluster_id(42);
+
+        let err = decode_table_group_response(41, &header, None).unwrap_err();
+        assert!(err.to_string().contains("cluster ID mismatch"));
+
+        let err = decode_table_group_response(42, &header, None).unwrap_err();
+        assert!(err.to_string().contains("missing the snapshot"));
+    }
+
+    #[test]
+    fn test_decode_table_group_membership_response_requires_complete_success() {
+        let mut header = table_grouppb::ResponseHeader::default();
+        header.set_cluster_id(42);
+        let mut group = table_grouppb::TableGroup::default();
+        group.set_metadata_version(8);
+
+        let decoded = decode_table_group_membership_response(42, &header, Some(group)).unwrap();
+        assert_eq!(decoded.get_metadata_version(), 8);
+
+        let mut detail = table_grouppb::TableGroupError::default();
+        detail.set_code(TableGroupErrorCode::TableGroupErrorCodeNotFound);
+        detail.set_operation_token(b"membership-token-secret".to_vec());
+        header.set_error(detail);
+        let error = decode_table_group_membership_response(42, &header, None).unwrap_err();
+        assert_eq!(
+            error.table_group_detail().unwrap().get_code(),
+            TableGroupErrorCode::TableGroupErrorCodeNotFound
+        );
+        assert!(!format!("{error:?}").contains("membership-token-secret"));
+
+        header.clear_error();
+        let error = decode_table_group_membership_response(42, &header, None).unwrap_err();
+        assert!(error.to_string().contains("missing the snapshot"));
+
+        let error = decode_table_group_membership_response(
+            41,
+            &header,
+            Some(table_grouppb::TableGroup::default()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cluster ID mismatch"));
     }
 }

@@ -23,6 +23,7 @@ mod restore;
 mod schema_file;
 mod sst;
 mod stats;
+mod table_group;
 mod test;
 mod txn_file;
 mod txn_log;
@@ -37,6 +38,7 @@ use encryption::{EncryptionCommand, execute_encryption_command};
 use native_br::common::step_to_stdout;
 use region::{RegionCommand, execute_region_command};
 use slog::Drain;
+use table_group::{TableGroupCommand, execute_table_group_command};
 
 use crate::{
     Commands::*,
@@ -119,6 +121,9 @@ fn main() {
         }
         Region(region_cmd) => {
             execute_region_command(region_cmd);
+        }
+        TableGroup(table_group_cmd) => {
+            execute_table_group_command(table_group_cmd);
         }
         CheckColumnar(args) => {
             execute_check_columnar(args);
@@ -257,6 +262,8 @@ pub enum Commands {
     Test(TestArgs),
     /// Region related commands.
     Region(RegionCommand),
+    /// Table Group bootstrap and inspection commands.
+    TableGroup(TableGroupCommand),
     /// Materialize a TiKV config with defaults, compatibility adjustments, and
     /// full validation applied.
     MaterializeConfig(MaterializeConfigArgs),
@@ -384,5 +391,22 @@ mod tests {
         assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
         assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
         assert!(matches!(cli.command, Commands::Encryption(_)));
+    }
+
+    #[test]
+    fn test_cli_parses_table_group_inspection() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "table-group",
+            "inspect",
+            "--keyspace-id",
+            "7",
+            "--table-group-id",
+            "9",
+            "--scan-page-keys",
+            "4096",
+        ]);
+
+        assert!(matches!(cli.command, Commands::TableGroup(_)));
     }
 }

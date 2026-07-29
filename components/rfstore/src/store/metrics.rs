@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2024 PingCAP, Inc.
 
+use kvproto::table_grouppb::{CapacityDimension, SplitRejectionReason, SplitSource};
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
@@ -59,6 +60,138 @@ make_static_metric! {
             full,
             disconnected,
         },
+    }
+
+    pub label_enum TableGroupLifecycleOperation {
+        discovery,
+        proposal,
+        apply,
+    }
+
+    pub label_enum TableGroupLifecycleResult {
+        success,
+        not_found,
+        retryable_failure,
+        terminal_failure,
+        validation_failure,
+        dispatch_failure,
+        stale_result,
+    }
+
+    pub struct TableGroupLifecycleCounterVec: IntCounter {
+        "operation" => TableGroupLifecycleOperation,
+        "result" => TableGroupLifecycleResult,
+    }
+
+    pub label_enum TableGroupRegistryOperation {
+        recovery,
+        discovery,
+        apply,
+        remove,
+        shutdown,
+    }
+
+    pub label_enum TableGroupRegistryPhaseMetric {
+        attach_pending,
+        mirror_only,
+        update_pending,
+        ready,
+        quarantined,
+        removed,
+        shutdown,
+    }
+
+    pub struct TableGroupRegistryPublicationCounterVec: IntCounter {
+        "operation" => TableGroupRegistryOperation,
+        "phase" => TableGroupRegistryPhaseMetric,
+    }
+
+    pub label_enum TableGroupQuarantineOrigin {
+        recovery,
+        discovery,
+        apply,
+    }
+
+    pub label_enum TableGroupQuarantineReasonMetric {
+        malformed_mirror,
+        authority_missing,
+        invalid_authority,
+        identity_mismatch,
+        region_mismatch,
+        epoch_mismatch,
+        shard_mismatch,
+        range_mismatch,
+        stale_metadata_version,
+        stale_status_version,
+        conflicting_metadata_version,
+        conflicting_status_version,
+        mirror_removed,
+    }
+
+    pub struct TableGroupQuarantineCounterVec: IntCounter {
+        "origin" => TableGroupQuarantineOrigin,
+        "reason" => TableGroupQuarantineReasonMetric,
+    }
+
+    pub label_enum TableGroupSplitSourceMetric {
+        unspecified,
+        automatic_size,
+        automatic_key_count,
+        automatic_load,
+        manual_request,
+        admin_command,
+        recovery_replay,
+    }
+
+    pub label_enum TableGroupSplitRejectionReasonMetric {
+        unspecified,
+        policy_forbids_split,
+        stale_metadata,
+        region_binding_mismatch,
+        explicit_migration_required,
+    }
+
+    pub struct TableGroupSplitRejectionCounterVec: IntCounter {
+        "source" => TableGroupSplitSourceMetric,
+        "reason" => TableGroupSplitRejectionReasonMetric,
+    }
+
+    pub label_enum TableGroupCapacityDecisionMetric {
+        admit,
+        throttle,
+        reject,
+        unknown,
+    }
+
+    pub label_enum TableGroupCapacityDimensionMetric {
+        none,
+        data_bytes,
+        write_bytes_per_second,
+        requests_per_second,
+        raft_log_bytes,
+        snapshot_bytes,
+        recovery_seconds,
+    }
+
+    pub struct TableGroupCapacityDecisionCounterVec: IntCounter {
+        "decision" => TableGroupCapacityDecisionMetric,
+        "dimension" => TableGroupCapacityDimensionMetric,
+    }
+
+    pub label_enum TableGroupCapacityInvalidationMetric {
+        sampling_disabled,
+        peer_identity,
+        interval,
+        retained_log,
+        usage,
+        sample_age,
+        registry,
+        role_change,
+        peer_destroy,
+    }
+
+    pub struct TableGroupCapacityInvalidationCounterVec: IntCounter {
+        "reason" => TableGroupCapacityInvalidationMetric,
     }
 }
 
@@ -328,6 +461,192 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
+    pub static ref TABLE_GROUP_LIFECYCLE_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_rfstore_table_group_lifecycle_total",
+        "Total Table Group discovery, proposal, and apply outcomes.",
+        &["operation", "result"]
+    )
+    .unwrap();
+    pub static ref TABLE_GROUP_LIFECYCLE_TOTAL: TableGroupLifecycleCounterVec =
+        TableGroupLifecycleCounterVec::from(&TABLE_GROUP_LIFECYCLE_TOTAL_VEC);
+
+    pub static ref TABLE_GROUP_REGISTRY_PUBLICATION_TOTAL_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_table_group_registry_publication_total",
+            "Total Table Group registry publications by bounded operation and phase.",
+            &["operation", "phase"]
+        )
+        .unwrap();
+    pub static ref TABLE_GROUP_REGISTRY_PUBLICATION_TOTAL: TableGroupRegistryPublicationCounterVec =
+        TableGroupRegistryPublicationCounterVec::from(
+            &TABLE_GROUP_REGISTRY_PUBLICATION_TOTAL_VEC,
+        );
+
+    pub static ref TABLE_GROUP_QUARANTINE_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_rfstore_table_group_quarantine_total",
+        "Total Table Group quarantine transitions by bounded origin and reason.",
+        &["origin", "reason"]
+    )
+    .unwrap();
+    pub static ref TABLE_GROUP_QUARANTINE_TOTAL: TableGroupQuarantineCounterVec =
+        TableGroupQuarantineCounterVec::from(&TABLE_GROUP_QUARANTINE_TOTAL_VEC);
+
+    pub static ref TABLE_GROUP_SPLIT_REJECTION_TOTAL_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_table_group_split_rejection_total",
+            "Total Table Group split rejections by bounded source and reason.",
+            &["source", "reason"]
+        )
+    .unwrap();
+    pub static ref TABLE_GROUP_SPLIT_REJECTION_TOTAL: TableGroupSplitRejectionCounterVec =
+        TableGroupSplitRejectionCounterVec::from(&TABLE_GROUP_SPLIT_REJECTION_TOTAL_VEC);
+
+    pub static ref TABLE_GROUP_CAPACITY_DECISION_TOTAL_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_table_group_capacity_decision_total",
+            "Total Table Group capacity decisions by bounded result and limiting dimension.",
+            &["decision", "dimension"]
+        )
+    .unwrap();
+    pub static ref TABLE_GROUP_CAPACITY_DECISION_TOTAL: TableGroupCapacityDecisionCounterVec =
+        TableGroupCapacityDecisionCounterVec::from(&TABLE_GROUP_CAPACITY_DECISION_TOTAL_VEC);
+
+    pub static ref TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_table_group_capacity_invalidation_total",
+            "Total Table Group capacity invalidations by bounded producer reason.",
+            &["reason"]
+        )
+        .unwrap();
+    pub static ref TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL:
+        TableGroupCapacityInvalidationCounterVec = TableGroupCapacityInvalidationCounterVec::from(
+        &TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL_VEC,
+    );
+
+}
+
+#[inline]
+pub(crate) fn record_table_group_lifecycle(
+    operation: TableGroupLifecycleOperation,
+    result: TableGroupLifecycleResult,
+) {
+    TABLE_GROUP_LIFECYCLE_TOTAL.get(operation).get(result).inc();
+}
+
+#[inline]
+pub(crate) fn record_table_group_registry_publication(
+    operation: TableGroupRegistryOperation,
+    phase: TableGroupRegistryPhaseMetric,
+) {
+    TABLE_GROUP_REGISTRY_PUBLICATION_TOTAL
+        .get(operation)
+        .get(phase)
+        .inc();
+}
+
+#[inline]
+pub(crate) fn record_table_group_quarantine(
+    origin: TableGroupQuarantineOrigin,
+    reason: TableGroupQuarantineReasonMetric,
+) {
+    TABLE_GROUP_QUARANTINE_TOTAL.get(origin).get(reason).inc();
+}
+
+#[inline]
+pub(crate) fn record_table_group_split_rejection(
+    source: SplitSource,
+    reason: SplitRejectionReason,
+) {
+    TABLE_GROUP_SPLIT_REJECTION_TOTAL
+        .get(table_group_split_source_metric(source))
+        .get(table_group_split_rejection_reason_metric(reason))
+        .inc();
+}
+
+#[inline]
+pub(crate) fn record_table_group_capacity_decision(
+    decision: TableGroupCapacityDecisionMetric,
+    dimensions: &[CapacityDimension],
+) {
+    if dimensions.is_empty() {
+        TABLE_GROUP_CAPACITY_DECISION_TOTAL.get(decision).none.inc();
+        return;
+    }
+    for dimension in dimensions {
+        TABLE_GROUP_CAPACITY_DECISION_TOTAL
+            .get(decision)
+            .get(table_group_capacity_dimension_metric(*dimension))
+            .inc();
+    }
+}
+
+#[inline]
+pub(crate) fn record_table_group_capacity_invalidation(
+    reason: TableGroupCapacityInvalidationMetric,
+) {
+    TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL.get(reason).inc();
+}
+
+fn table_group_split_source_metric(source: SplitSource) -> TableGroupSplitSourceMetric {
+    match source {
+        SplitSource::SplitSourceUnspecified => TableGroupSplitSourceMetric::unspecified,
+        SplitSource::SplitSourceAutomaticSize => TableGroupSplitSourceMetric::automatic_size,
+        SplitSource::SplitSourceAutomaticKeyCount => {
+            TableGroupSplitSourceMetric::automatic_key_count
+        }
+        SplitSource::SplitSourceAutomaticLoad => TableGroupSplitSourceMetric::automatic_load,
+        SplitSource::SplitSourceManualRequest => TableGroupSplitSourceMetric::manual_request,
+        SplitSource::SplitSourceAdminCommand => TableGroupSplitSourceMetric::admin_command,
+        SplitSource::SplitSourceRecoveryReplay => TableGroupSplitSourceMetric::recovery_replay,
+    }
+}
+
+fn table_group_split_rejection_reason_metric(
+    reason: SplitRejectionReason,
+) -> TableGroupSplitRejectionReasonMetric {
+    match reason {
+        SplitRejectionReason::SplitRejectionReasonUnspecified => {
+            TableGroupSplitRejectionReasonMetric::unspecified
+        }
+        SplitRejectionReason::SplitRejectionReasonPolicyForbidsSplit => {
+            TableGroupSplitRejectionReasonMetric::policy_forbids_split
+        }
+        SplitRejectionReason::SplitRejectionReasonStaleMetadata => {
+            TableGroupSplitRejectionReasonMetric::stale_metadata
+        }
+        SplitRejectionReason::SplitRejectionReasonRegionBindingMismatch => {
+            TableGroupSplitRejectionReasonMetric::region_binding_mismatch
+        }
+        SplitRejectionReason::SplitRejectionReasonExplicitMigrationRequired => {
+            TableGroupSplitRejectionReasonMetric::explicit_migration_required
+        }
+    }
+}
+
+fn table_group_capacity_dimension_metric(
+    dimension: CapacityDimension,
+) -> TableGroupCapacityDimensionMetric {
+    match dimension {
+        CapacityDimension::CapacityDimensionUnspecified => TableGroupCapacityDimensionMetric::none,
+        CapacityDimension::CapacityDimensionDataBytes => {
+            TableGroupCapacityDimensionMetric::data_bytes
+        }
+        CapacityDimension::CapacityDimensionWriteBytesPerSecond => {
+            TableGroupCapacityDimensionMetric::write_bytes_per_second
+        }
+        CapacityDimension::CapacityDimensionRequestsPerSecond => {
+            TableGroupCapacityDimensionMetric::requests_per_second
+        }
+        CapacityDimension::CapacityDimensionRaftLogBytes => {
+            TableGroupCapacityDimensionMetric::raft_log_bytes
+        }
+        CapacityDimension::CapacityDimensionSnapshotBytes => {
+            TableGroupCapacityDimensionMetric::snapshot_bytes
+        }
+        CapacityDimension::CapacityDimensionRecoverySeconds => {
+            TableGroupCapacityDimensionMetric::recovery_seconds
+        }
+    }
 }
 
 #[inline]
@@ -338,4 +657,41 @@ pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usiz
     TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
         .with_label_values(&[phase])
         .inc_by(lock_count as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::core::Collector;
+
+    use super::*;
+
+    #[test]
+    fn test_table_group_metric_descriptors_have_only_bounded_labels() {
+        let descriptors = [
+            (&*TABLE_GROUP_LIFECYCLE_TOTAL_VEC, ["operation", "result"]),
+            (
+                &*TABLE_GROUP_REGISTRY_PUBLICATION_TOTAL_VEC,
+                ["operation", "phase"],
+            ),
+            (&*TABLE_GROUP_QUARANTINE_TOTAL_VEC, ["origin", "reason"]),
+            (
+                &*TABLE_GROUP_SPLIT_REJECTION_TOTAL_VEC,
+                ["source", "reason"],
+            ),
+            (
+                &*TABLE_GROUP_CAPACITY_DECISION_TOTAL_VEC,
+                ["decision", "dimension"],
+            ),
+        ];
+
+        for (metric, expected_labels) in descriptors {
+            let descriptors = metric.desc();
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0].variable_labels, expected_labels);
+        }
+
+        let invalidation_descriptors = TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL_VEC.desc();
+        assert_eq!(invalidation_descriptors.len(), 1);
+        assert_eq!(invalidation_descriptors[0].variable_labels, ["reason"]);
+    }
 }

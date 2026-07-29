@@ -38,10 +38,14 @@ use kvproto::{
         DrAutoSyncState, RegionReplicationStatus, ReplicationMode, ReplicationStatus,
         StoreDrAutoSyncStatus,
     },
+    table_grouppb::{
+        TableGroup, TableGroupError, TableGroupErrorCode, TableGroupIdentity, TableGroupMembership,
+        TableGroupOperation, TableGroupOperationKind, TableGroupState,
+    },
 };
 use pd_client::{
-    BucketMeta, BucketStat, Error, FeatureGate, Key, PdClient, PdFuture, RegionInfo, RegionStat,
-    Result,
+    BucketMeta, BucketStat, Error, FeatureGate, IdRange, Key, PdClient, PdFuture, RegionInfo,
+    RegionStat, Result, TableGroupErrorDetail,
 };
 use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
@@ -398,7 +402,7 @@ struct PdCluster {
     region_cpu_stats: HashMap<u64, pdpb::CpuStats>,
     region_last_report_ts: HashMap<u64, UnixSecs>,
     region_last_report_term: HashMap<u64, u64>,
-    base_id: AtomicUsize,
+    base_id: AtomicU64,
     buckets: HashMap<u64, BucketStat>,
 
     store_stats: HashMap<u64, pdpb::StoreStats>,
@@ -437,7 +441,7 @@ impl PdCluster {
         meta.set_id(cluster_id);
         meta.set_max_peer_count(3);
         // To distinguish different test cases when running in parallel.
-        let base_id = AtomicUsize::new(1000 * cluster_id as usize);
+        let base_id = AtomicU64::new(1000u64.saturating_mul(cluster_id));
 
         let mut cluster = PdCluster {
             meta,
@@ -503,9 +507,40 @@ impl PdCluster {
         self.is_bootstraped = is_bootstraped
     }
 
-    // We don't care cluster id here, so any value like 0 in tests is ok.
+    fn alloc_id_range(&self, count: u32) -> Result<IdRange> {
+        if count == 0 {
+            return Err(tikv_util::box_err!(
+                "PD ID allocation count must be positive"
+            ));
+        }
+
+        let count = u64::from(count);
+        let first = match self
+            .base_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |first| {
+                if first == 0 {
+                    None
+                } else {
+                    first.checked_add(count)
+                }
+            }) {
+            Ok(first) => first,
+            Err(first) => {
+                return Err(tikv_util::box_err!(
+                    "test PD cannot allocate {} IDs starting at {}",
+                    count,
+                    first
+                ));
+            }
+        };
+        let last = first
+            .checked_add(count - 1)
+            .expect("successful reservation guarantees a valid last ID");
+        Ok(IdRange::new(first, last).expect("successful reservation guarantees a valid range"))
+    }
+
     fn alloc_id(&self) -> Result<u64> {
-        Ok(self.base_id.fetch_add(1, Ordering::Relaxed) as u64)
+        Ok(self.alloc_id_range(1)?.first())
     }
 
     fn put_store(&mut self, store: metapb::Store) -> Result<()> {
@@ -1145,6 +1180,86 @@ pub fn bootstrap_with_first_region(pd_client: Arc<TestPdClient>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TestMembershipFinalizationKind {
+    Commit,
+    Abort,
+}
+
+#[derive(Clone)]
+struct TestMembershipFinalization {
+    kind: TestMembershipFinalizationKind,
+    expected_metadata_version: u64,
+    membership_version: u64,
+}
+
+#[derive(Clone)]
+struct TestMembershipOperation {
+    identity: (u32, u64),
+    expected_metadata_version: u64,
+    proposed_membership: TableGroupMembership,
+    finalization: Option<TestMembershipFinalization>,
+}
+
+fn table_group_error(
+    code: TableGroupErrorCode,
+    identity: &TableGroupIdentity,
+    expected_metadata_version: u64,
+    actual_metadata_version: u64,
+    operation_token: &[u8],
+) -> Error {
+    let mut detail = TableGroupError::default();
+    detail.set_code(code);
+    detail.set_identity(identity.clone());
+    detail.set_expected_metadata_version(expected_metadata_version);
+    detail.set_actual_metadata_version(actual_metadata_version);
+    detail.set_operation_token(operation_token.to_vec());
+    Error::TableGroup(TableGroupErrorDetail::new(detail))
+}
+
+fn table_group_identity_key(identity: &TableGroupIdentity) -> (u32, u64) {
+    (identity.get_keyspace_id(), identity.get_table_group_id())
+}
+
+fn validate_membership_fixture_request(
+    identity: &TableGroupIdentity,
+    operation_token: &[u8],
+) -> Result<()> {
+    if identity.get_table_group_id() == 0
+        || operation_token.is_empty()
+        || operation_token.len() > 64
+    {
+        return Err(table_group_error(
+            TableGroupErrorCode::TableGroupErrorCodeInvalidArgument,
+            identity,
+            0,
+            0,
+            operation_token,
+        ));
+    }
+    Ok(())
+}
+
+fn get_table_group_fixture(
+    groups: &StdHashMap<(u32, u64), TableGroup>,
+    identity: &TableGroupIdentity,
+    operation_token: &[u8],
+) -> Result<TableGroup> {
+    let identity_key = table_group_identity_key(identity);
+    if let Some(group) = groups.get(&identity_key) {
+        return Ok(group.clone());
+    }
+    let code = if groups
+        .keys()
+        .any(|(_, table_group_id)| *table_group_id == identity.get_table_group_id())
+    {
+        TableGroupErrorCode::TableGroupErrorCodeKeyspaceMismatch
+    } else {
+        TableGroupErrorCode::TableGroupErrorCodeNotFound
+    };
+    Err(table_group_error(code, identity, 0, 0, operation_token))
+}
+
 pub struct TestPdClient {
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
@@ -1156,6 +1271,14 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    table_groups: RwLock<StdHashMap<(u32, u64), TableGroup>>,
+    table_group_by_region: RwLock<StdHashMap<(u32, u64), (u32, u64)>>,
+    table_group_membership_operations: RwLock<StdHashMap<Vec<u8>, TestMembershipOperation>>,
+    table_group_available: AtomicBool,
+    table_group_lookup_count: AtomicUsize,
+    table_group_prepare_count: AtomicUsize,
+    table_group_commit_count: AtomicUsize,
+    table_group_abort_count: AtomicUsize,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1182,7 +1305,341 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            table_groups: Default::default(),
+            table_group_by_region: Default::default(),
+            table_group_membership_operations: Default::default(),
+            table_group_available: AtomicBool::new(true),
+            table_group_lookup_count: AtomicUsize::new(0),
+            table_group_prepare_count: AtomicUsize::new(0),
+            table_group_commit_count: AtomicUsize::new(0),
+            table_group_abort_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Inserts or replaces one in-memory Table Group authority fixture.
+    pub fn put_table_group(&self, table_group: TableGroup) {
+        let identity = table_group.get_identity();
+        let binding = table_group.get_region_binding();
+        self.put_table_group_for_region(
+            identity.get_keyspace_id(),
+            binding.get_region_id(),
+            table_group,
+        );
+    }
+
+    /// Associates an authority fixture with an explicit Region lookup. The
+    /// explicit lookup key allows integration tests to inject malformed PD
+    /// responses without weakening production validation.
+    pub fn put_table_group_for_region(
+        &self,
+        lookup_keyspace_id: u32,
+        lookup_region_id: u64,
+        table_group: TableGroup,
+    ) {
+        let identity = table_group.get_identity();
+        let identity_key = table_group_identity_key(identity);
+        self.table_group_membership_operations
+            .write()
+            .unwrap()
+            .retain(|_, operation| operation.identity != identity_key);
+        self.table_groups
+            .write()
+            .unwrap()
+            .insert(identity_key, table_group);
+        self.table_group_by_region
+            .write()
+            .unwrap()
+            .insert((lookup_keyspace_id, lookup_region_id), identity_key);
+    }
+
+    /// Removes one authority fixture while retaining its Region lookup mapping.
+    /// Subsequent identity and Region lookups both return `NOT_FOUND`.
+    pub fn remove_table_group(&self, keyspace_id: u32, table_group_id: u64) {
+        let identity_key = (keyspace_id, table_group_id);
+        self.table_group_membership_operations
+            .write()
+            .unwrap()
+            .retain(|_, operation| operation.identity != identity_key);
+        self.table_groups.write().unwrap().remove(&identity_key);
+    }
+
+    /// Enables or disables the complete test Table Group RPC surface.
+    pub fn set_table_group_available(&self, available: bool) {
+        self.table_group_available
+            .store(available, Ordering::SeqCst);
+    }
+
+    /// Returns the number of Table Group identity and Region lookups.
+    pub fn table_group_lookup_count(&self) -> usize {
+        self.table_group_lookup_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns deterministic prepare, commit, and abort invocation counts.
+    pub fn table_group_membership_call_counts(&self) -> (usize, usize, usize) {
+        (
+            self.table_group_prepare_count.load(Ordering::SeqCst),
+            self.table_group_commit_count.load(Ordering::SeqCst),
+            self.table_group_abort_count.load(Ordering::SeqCst),
+        )
+    }
+
+    fn acknowledge_table_group_apply(&self, region: &metapb::Region) {
+        if !region.has_table_group() {
+            return;
+        }
+        let mirror = region.get_table_group();
+        let identity_key = self
+            .table_group_by_region
+            .read()
+            .unwrap()
+            .get(&(mirror.get_keyspace_id(), region.get_id()))
+            .copied();
+        let Some(identity_key) = identity_key else {
+            return;
+        };
+        if identity_key != (mirror.get_keyspace_id(), mirror.get_table_group_id()) {
+            return;
+        }
+
+        let mut groups = self.table_groups.write().unwrap();
+        let Some(group) = groups.get_mut(&identity_key) else {
+            return;
+        };
+        let binding = group.get_region_binding();
+        let applied_metadata_version = mirror.get_applied_metadata_version();
+        if binding.get_region_id() != region.get_id()
+            || binding.get_shard_id() != region.get_id()
+            || binding.get_region_epoch() != region.get_region_epoch()
+            || applied_metadata_version <= binding.get_applied_metadata_version()
+            || applied_metadata_version > group.get_metadata_version()
+        {
+            return;
+        }
+        let Some(status_version) = group.get_status_version().checked_add(1) else {
+            return;
+        };
+        group.set_status_version(status_version);
+        group
+            .mut_region_binding()
+            .set_applied_metadata_version(applied_metadata_version);
+    }
+
+    fn prepare_membership_fixture(
+        &self,
+        identity: TableGroupIdentity,
+        expected_metadata_version: u64,
+        proposed_membership: TableGroupMembership,
+        operation_token: Vec<u8>,
+    ) -> Result<TableGroup> {
+        validate_membership_fixture_request(&identity, &operation_token)?;
+        if !self.table_group_available.load(Ordering::SeqCst) {
+            return Err(Error::ChannelDrop);
+        }
+
+        let identity_key = table_group_identity_key(&identity);
+        let mut operations = self.table_group_membership_operations.write().unwrap();
+        let mut groups = self.table_groups.write().unwrap();
+        if let Some(operation) = operations.get(&operation_token) {
+            if operation.identity == identity_key
+                && operation.expected_metadata_version == expected_metadata_version
+                && operation.proposed_membership == proposed_membership
+            {
+                return get_table_group_fixture(&groups, &identity, &operation_token);
+            }
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeOperationConflict,
+                &identity,
+                expected_metadata_version,
+                0,
+                &operation_token,
+            ));
+        }
+
+        let current = get_table_group_fixture(&groups, &identity, &operation_token)?;
+        if current.get_state() != TableGroupState::TableGroupStateActive {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeInvalidState,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        if current.get_metadata_version() != expected_metadata_version {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeStaleMetadataVersion,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        let Some(target_metadata_version) = expected_metadata_version.checked_add(1) else {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeInvalidArgument,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        };
+        let expected_membership_version =
+            current.get_active_membership().get_version().checked_add(1);
+        if proposed_membership.get_version() == 0
+            || Some(proposed_membership.get_version()) != expected_membership_version
+        {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeMembershipConflict,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+
+        let mut prepared = current;
+        prepared.set_metadata_version(target_metadata_version);
+        prepared.set_state(TableGroupState::TableGroupStateUpdatingMembership);
+        prepared.set_prepared_membership(proposed_membership.clone());
+        let mut pending_operation = TableGroupOperation::default();
+        pending_operation.set_token(operation_token.clone());
+        pending_operation
+            .set_kind(TableGroupOperationKind::TableGroupOperationKindUpdateMembership);
+        pending_operation.set_base_metadata_version(expected_metadata_version);
+        pending_operation.set_target_metadata_version(target_metadata_version);
+        prepared.set_pending_operation(pending_operation);
+
+        groups.insert(identity_key, prepared.clone());
+        operations.insert(
+            operation_token,
+            TestMembershipOperation {
+                identity: identity_key,
+                expected_metadata_version,
+                proposed_membership,
+                finalization: None,
+            },
+        );
+        Ok(prepared)
+    }
+
+    fn finalize_membership_fixture(
+        &self,
+        kind: TestMembershipFinalizationKind,
+        identity: TableGroupIdentity,
+        expected_metadata_version: u64,
+        membership_version: u64,
+        operation_token: Vec<u8>,
+    ) -> Result<TableGroup> {
+        validate_membership_fixture_request(&identity, &operation_token)?;
+        if !self.table_group_available.load(Ordering::SeqCst) {
+            return Err(Error::ChannelDrop);
+        }
+
+        let identity_key = table_group_identity_key(&identity);
+        let mut operations = self.table_group_membership_operations.write().unwrap();
+        let mut groups = self.table_groups.write().unwrap();
+        let Some(operation) = operations.get_mut(&operation_token) else {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeOperationConflict,
+                &identity,
+                expected_metadata_version,
+                0,
+                &operation_token,
+            ));
+        };
+        if operation.identity != identity_key {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeOperationConflict,
+                &identity,
+                expected_metadata_version,
+                0,
+                &operation_token,
+            ));
+        }
+        if let Some(finalization) = operation.finalization.as_ref() {
+            if finalization.kind == kind
+                && finalization.expected_metadata_version == expected_metadata_version
+                && finalization.membership_version == membership_version
+            {
+                return get_table_group_fixture(&groups, &identity, &operation_token);
+            }
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeOperationConflict,
+                &identity,
+                expected_metadata_version,
+                0,
+                &operation_token,
+            ));
+        }
+
+        let current = get_table_group_fixture(&groups, &identity, &operation_token)?;
+        if current.get_state() != TableGroupState::TableGroupStateUpdatingMembership {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeInvalidState,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        if current.get_metadata_version() != expected_metadata_version {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeStaleMetadataVersion,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        if !current.has_prepared_membership()
+            || current.get_prepared_membership().get_version() != membership_version
+        {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeMembershipConflict,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        if !current.has_pending_operation()
+            || current.get_pending_operation().get_token() != operation_token
+            || current.get_pending_operation().get_kind()
+                != TableGroupOperationKind::TableGroupOperationKindUpdateMembership
+        {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeOperationConflict,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        }
+        let Some(target_metadata_version) = expected_metadata_version.checked_add(1) else {
+            return Err(table_group_error(
+                TableGroupErrorCode::TableGroupErrorCodeInvalidArgument,
+                &identity,
+                expected_metadata_version,
+                current.get_metadata_version(),
+                &operation_token,
+            ));
+        };
+
+        let mut finalized = current;
+        finalized.set_metadata_version(target_metadata_version);
+        finalized.set_state(TableGroupState::TableGroupStateActive);
+        if kind == TestMembershipFinalizationKind::Commit {
+            finalized.set_active_membership(finalized.get_prepared_membership().clone());
+        }
+        finalized.clear_prepared_membership();
+        finalized.clear_pending_operation();
+        groups.insert(identity_key, finalized.clone());
+        operation.finalization = Some(TestMembershipFinalization {
+            kind,
+            expected_metadata_version,
+            membership_version,
+        });
+        Ok(finalized)
     }
 
     fn keyspace_meta_from_info(
@@ -1746,8 +2203,8 @@ impl PdClient for TestPdClient {
         Ok(self.cluster.rl().is_bootstraped)
     }
 
-    fn alloc_id(&self) -> Result<u64> {
-        self.cluster.rl().alloc_id()
+    fn alloc_id_range(&self, count: u32) -> Result<IdRange> {
+        self.cluster.rl().alloc_id_range(count)
     }
 
     fn put_store(&self, store: metapb::Store) -> Result<Option<ReplicationStatus>> {
@@ -1886,6 +2343,91 @@ impl PdClient for TestPdClient {
         }
     }
 
+    fn get_table_group(&self, identity: TableGroupIdentity) -> PdFuture<Option<TableGroup>> {
+        self.table_group_lookup_count.fetch_add(1, Ordering::SeqCst);
+        if !self.table_group_available.load(Ordering::SeqCst) {
+            return Box::pin(err(Error::ChannelDrop));
+        }
+        let table_group = self
+            .table_groups
+            .read()
+            .unwrap()
+            .get(&(identity.get_keyspace_id(), identity.get_table_group_id()))
+            .cloned();
+        Box::pin(ok(table_group))
+    }
+
+    fn get_table_group_by_region(
+        &self,
+        keyspace_id: u32,
+        region_id: u64,
+    ) -> PdFuture<Option<TableGroup>> {
+        self.table_group_lookup_count.fetch_add(1, Ordering::SeqCst);
+        if !self.table_group_available.load(Ordering::SeqCst) {
+            return Box::pin(err(Error::ChannelDrop));
+        }
+        let identity = self
+            .table_group_by_region
+            .read()
+            .unwrap()
+            .get(&(keyspace_id, region_id))
+            .copied();
+        let table_group =
+            identity.and_then(|identity| self.table_groups.read().unwrap().get(&identity).cloned());
+        Box::pin(ok(table_group))
+    }
+
+    fn prepare_table_group_membership(
+        &self,
+        identity: TableGroupIdentity,
+        expected_metadata_version: u64,
+        proposed_membership: TableGroupMembership,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<TableGroup> {
+        self.table_group_prepare_count
+            .fetch_add(1, Ordering::SeqCst);
+        Box::pin(ready(self.prepare_membership_fixture(
+            identity,
+            expected_metadata_version,
+            proposed_membership,
+            operation_token,
+        )))
+    }
+
+    fn commit_table_group_membership(
+        &self,
+        identity: TableGroupIdentity,
+        expected_metadata_version: u64,
+        membership_version: u64,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<TableGroup> {
+        self.table_group_commit_count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(ready(self.finalize_membership_fixture(
+            TestMembershipFinalizationKind::Commit,
+            identity,
+            expected_metadata_version,
+            membership_version,
+            operation_token,
+        )))
+    }
+
+    fn abort_table_group_membership(
+        &self,
+        identity: TableGroupIdentity,
+        expected_metadata_version: u64,
+        membership_version: u64,
+        operation_token: Vec<u8>,
+    ) -> PdFuture<TableGroup> {
+        self.table_group_abort_count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(ready(self.finalize_membership_fixture(
+            TestMembershipFinalizationKind::Abort,
+            identity,
+            expected_metadata_version,
+            membership_version,
+            operation_token,
+        )))
+    }
+
     fn get_cluster_config(&self) -> Result<metapb::Cluster> {
         self.check_bootstrap()?;
         Ok(self.cluster.rl().meta.clone())
@@ -1905,7 +2447,7 @@ impl PdClient for TestPdClient {
         }
         let resp = self.cluster.wl().region_heartbeat(
             term,
-            region,
+            region.clone(),
             leader.clone(),
             region_stat,
             replication_status,
@@ -1913,6 +2455,7 @@ impl PdClient for TestPdClient {
         );
         match resp {
             Ok(resp) => {
+                self.acknowledge_table_group_apply(&region);
                 let store_id = leader.get_store_id();
                 if let Some(store) = self.cluster.wl().stores.get(&store_id) {
                     store.sender.unbounded_send(resp).unwrap();
@@ -2622,6 +3165,207 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn active_table_group_fixture() -> TableGroup {
+        let mut identity = TableGroupIdentity::default();
+        identity.set_keyspace_id(7);
+        identity.set_table_group_id(11);
+
+        let mut member = kvproto::table_grouppb::TableGroupMember::default();
+        member.set_table_id(100);
+        let mut membership = TableGroupMembership::default();
+        membership.set_version(1);
+        membership.set_members(vec![member].into());
+
+        let mut binding = kvproto::table_grouppb::TableGroupRegionBinding::default();
+        binding.set_region_id(99);
+        binding.set_shard_id(99);
+        binding.set_applied_metadata_version(2);
+
+        let mut group = TableGroup::default();
+        group.set_identity(identity);
+        group.set_metadata_version(2);
+        group.set_status_version(1);
+        group.set_state(TableGroupState::TableGroupStateActive);
+        group.set_active_membership(membership);
+        group.set_region_binding(binding);
+        group
+    }
+
+    fn next_membership(version: u64, table_id: u64) -> TableGroupMembership {
+        let mut member = kvproto::table_grouppb::TableGroupMember::default();
+        member.set_table_id(table_id);
+        let mut membership = TableGroupMembership::default();
+        membership.set_version(version);
+        membership.set_members(vec![member].into());
+        membership
+    }
+
+    #[test]
+    fn test_table_group_region_heartbeat_acknowledges_applied_metadata() {
+        let client = TestPdClient::new(1, false);
+        let mut active = active_table_group_fixture();
+        active.set_metadata_version(4);
+        let identity = active.get_identity().clone();
+        client.put_table_group(active);
+
+        let mut region = metapb::Region::default();
+        region.set_id(99);
+        let mut mirror = metapb::TableGroupRegionMeta::default();
+        mirror.set_keyspace_id(7);
+        mirror.set_table_group_id(11);
+        mirror.set_applied_metadata_version(4);
+        region.set_table_group(mirror);
+
+        client.acknowledge_table_group_apply(&region);
+        let observed = block_on(client.get_table_group(identity)).unwrap().unwrap();
+        assert_eq!(
+            observed.get_region_binding().get_applied_metadata_version(),
+            4
+        );
+        assert_eq!(observed.get_status_version(), 2);
+    }
+
+    #[test]
+    fn test_table_group_membership_fixture_is_typed_available_and_idempotent() {
+        let client = TestPdClient::new(1, false);
+        let active = active_table_group_fixture();
+        let identity = active.get_identity().clone();
+        client.put_table_group(active);
+
+        let membership_v2 = next_membership(2, 101);
+        let token = b"membership-token".to_vec();
+        let prepared = block_on(client.prepare_table_group_membership(
+            identity.clone(),
+            2,
+            membership_v2.clone(),
+            token.clone(),
+        ))
+        .unwrap();
+        assert_eq!(prepared.get_metadata_version(), 3);
+        assert_eq!(
+            prepared.get_state(),
+            TableGroupState::TableGroupStateUpdatingMembership
+        );
+        assert_eq!(prepared.get_active_membership().get_version(), 1);
+        assert_eq!(prepared.get_prepared_membership().get_version(), 2);
+        assert_eq!(prepared.get_pending_operation().get_token(), token);
+
+        let replayed_prepare = block_on(client.prepare_table_group_membership(
+            identity.clone(),
+            2,
+            membership_v2.clone(),
+            token.clone(),
+        ))
+        .unwrap();
+        assert_eq!(prepared, replayed_prepare);
+
+        let error = block_on(client.prepare_table_group_membership(
+            identity.clone(),
+            2,
+            next_membership(2, 102),
+            token.clone(),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            error.table_group_detail().unwrap().get_code(),
+            TableGroupErrorCode::TableGroupErrorCodeOperationConflict
+        );
+        assert!(!format!("{error:?}").contains("membership-token"));
+
+        client.set_table_group_available(false);
+        assert!(matches!(
+            block_on(client.commit_table_group_membership(identity.clone(), 3, 2, token.clone(),)),
+            Err(Error::ChannelDrop)
+        ));
+        client.set_table_group_available(true);
+
+        let committed =
+            block_on(client.commit_table_group_membership(identity.clone(), 3, 2, token.clone()))
+                .unwrap();
+        assert_eq!(committed.get_metadata_version(), 4);
+        assert_eq!(
+            committed.get_state(),
+            TableGroupState::TableGroupStateActive
+        );
+        assert_eq!(committed.get_active_membership().get_version(), 2);
+        assert!(!committed.has_prepared_membership());
+        assert!(!committed.has_pending_operation());
+
+        let replayed_commit =
+            block_on(client.commit_table_group_membership(identity.clone(), 3, 2, token.clone()))
+                .unwrap();
+        assert_eq!(committed, replayed_commit);
+        let replayed_prepare_after_commit = block_on(client.prepare_table_group_membership(
+            identity.clone(),
+            2,
+            membership_v2,
+            token.clone(),
+        ))
+        .unwrap();
+        assert_eq!(committed, replayed_prepare_after_commit);
+
+        let error = block_on(client.abort_table_group_membership(identity.clone(), 3, 2, token))
+            .unwrap_err();
+        assert_eq!(
+            error.table_group_detail().unwrap().get_code(),
+            TableGroupErrorCode::TableGroupErrorCodeOperationConflict
+        );
+
+        let membership_v3 = next_membership(3, 103);
+        let abort_token = b"abort-token".to_vec();
+        let prepared = block_on(client.prepare_table_group_membership(
+            identity.clone(),
+            4,
+            membership_v3,
+            abort_token.clone(),
+        ))
+        .unwrap();
+        assert_eq!(prepared.get_metadata_version(), 5);
+        let aborted = block_on(client.abort_table_group_membership(
+            identity.clone(),
+            5,
+            3,
+            abort_token.clone(),
+        ))
+        .unwrap();
+        assert_eq!(aborted.get_metadata_version(), 6);
+        assert_eq!(aborted.get_active_membership().get_version(), 2);
+        let replayed_abort =
+            block_on(client.abort_table_group_membership(identity.clone(), 5, 3, abort_token))
+                .unwrap();
+        assert_eq!(aborted, replayed_abort);
+
+        assert_eq!(client.table_group_membership_call_counts(), (5, 3, 3));
+        assert_eq!(
+            block_on(client.get_table_group(identity)).unwrap(),
+            Some(aborted)
+        );
+        assert_eq!(client.table_group_lookup_count(), 1);
+    }
+
+    #[test]
+    fn test_alloc_id_range_is_monotonic_and_preserves_alloc_id() {
+        let pd_client = TestPdClient::new(1, false);
+
+        assert_eq!(pd_client.alloc_id().unwrap(), 1000);
+        assert_eq!(
+            pd_client.alloc_id_range(4).unwrap(),
+            IdRange::new(1001, 1004).unwrap()
+        );
+        assert_eq!(pd_client.alloc_id().unwrap(), 1005);
+        let _ = pd_client.alloc_id_range(0).unwrap_err();
+        assert_eq!(pd_client.alloc_id().unwrap(), 1006);
+    }
+
+    #[test]
+    fn test_alloc_id_range_rejects_overflow_without_advancing() {
+        let cluster = PdCluster::new(1);
+        cluster.base_id.store(u64::MAX - 1, Ordering::Relaxed);
+
+        let _ = cluster.alloc_id_range(2).unwrap_err();
+        assert_eq!(cluster.base_id.load(Ordering::Relaxed), u64::MAX - 1);
+    }
 
     #[test]
     fn test_scan_regions() {

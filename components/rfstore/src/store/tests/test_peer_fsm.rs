@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use kvengine::{
-    ShardMeta,
+    ShardMeta, ShardRange,
     table::{
         InnerKey,
         file::InMemFile,
@@ -24,6 +25,11 @@ use kvproto::{
         PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
     },
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
+    table_grouppb::{
+        CapacityBudget, CapacityLimitAction, CapacityState, CapacityStatus, PlacementIntent,
+        SplitPolicy, SplitPolicyMode, SplitSource as TableGroupSplitSource, TableGroup,
+        TableGroupIdentity, TableGroupMembership, TableGroupRegionBinding, TableGroupState,
+    },
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
@@ -84,6 +90,14 @@ fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
     region.mut_peers().push(new_peer(store_id, peer_id));
 }
 
+fn set_table_group_mirror(region: &mut metapb::Region) {
+    let mut mirror = metapb::TableGroupRegionMeta::default();
+    mirror.set_keyspace_id(1);
+    mirror.set_table_group_id(9001);
+    mirror.set_applied_metadata_version(1);
+    region.set_table_group(mirror);
+}
+
 fn build_restore_shard_entry(
     region: &metapb::Region,
     shard_ver: u64,
@@ -107,6 +121,72 @@ fn build_restore_shard_entry(
     entry.set_index(index);
     entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
     entry.set_data(req.write_to_bytes().unwrap().into());
+    entry
+}
+
+fn table_group_for_region(
+    region: &metapb::Region,
+    keyspace_id: u32,
+    table_group_id: u64,
+    metadata_version: u64,
+) -> TableGroup {
+    let mut identity = TableGroupIdentity::default();
+    identity.set_keyspace_id(keyspace_id);
+    identity.set_table_group_id(table_group_id);
+
+    let mut membership = TableGroupMembership::default();
+    membership.set_version(1);
+
+    let mut binding = TableGroupRegionBinding::default();
+    binding.set_region_id(region.get_id());
+    binding.set_region_epoch(region.get_region_epoch().clone());
+    binding.set_shard_id(region.get_id());
+    binding.set_applied_metadata_version(metadata_version.saturating_sub(1));
+
+    let mut split_policy = SplitPolicy::default();
+    split_policy.set_mode(SplitPolicyMode::SplitPolicyModeForbid);
+
+    let mut budget = CapacityBudget::default();
+    budget.set_max_data_bytes(100);
+    budget.set_max_write_bytes_per_second(100);
+    budget.set_max_requests_per_second(100);
+    budget.set_max_raft_log_bytes(100);
+    budget.set_max_snapshot_bytes(100);
+    budget.set_max_recovery_seconds(100);
+    budget.set_limit_action(CapacityLimitAction::CapacityLimitActionReject);
+
+    let mut capacity_status = CapacityStatus::default();
+    capacity_status.set_state(CapacityState::CapacityStateHealthy);
+
+    let mut placement = PlacementIntent::default();
+    placement.set_replica_count(3);
+
+    let mut table_group = TableGroup::default();
+    table_group.set_identity(identity);
+    table_group.set_metadata_version(metadata_version);
+    table_group.set_status_version(metadata_version);
+    table_group.set_state(TableGroupState::TableGroupStateActive);
+    table_group.set_active_membership(membership);
+    table_group.set_region_binding(binding);
+    table_group.set_split_policy(split_policy);
+    table_group.set_capacity_budget(budget);
+    table_group.set_capacity_status(capacity_status);
+    table_group.set_placement_intent(placement);
+    table_group
+}
+
+fn build_table_group_entry(table_group: &TableGroup, index: u64, term: u64) -> Entry {
+    let mut builder = CustomBuilder::new();
+    builder.set_table_group(table_group).unwrap();
+    let mut request = RaftCmdRequest::default();
+    request.set_custom_request(builder.build());
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(term);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    entry.set_data(request.write_to_bytes().unwrap().into());
     entry
 }
 
@@ -689,16 +769,29 @@ fn test_split_source_schedules_expected_reason() {
     fsm.peer.raft_group.raft.state = Leader;
     let region = fsm.peer.region().clone();
     let cases = [
-        (SplitSource::Load, SplitReason::Load),
-        (SplitSource::Schema, SplitReason::Admin),
-        (SplitSource::Pd("test"), SplitReason::Admin),
+        (
+            SplitSource::Load,
+            SplitReason::Load,
+            TableGroupSplitSource::SplitSourceAutomaticLoad,
+        ),
+        (
+            SplitSource::Schema,
+            SplitReason::Admin,
+            TableGroupSplitSource::SplitSourceAdminCommand,
+        ),
+        (
+            SplitSource::Pd("test"),
+            SplitReason::Admin,
+            TableGroupSplitSource::SplitSourceAdminCommand,
+        ),
         (
             SplitSource::Peer("127.0.0.1:20160".to_owned()),
             SplitReason::Admin,
+            TableGroupSplitSource::SplitSourceManualRequest,
         ),
     ];
 
-    for (source, expected_reason) in cases {
+    for (source, expected_reason, expected_table_group_source) in cases {
         let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
             region_epoch: region.get_region_epoch().clone(),
             split_keys: vec![encode_bytes(b"k1")],
@@ -719,11 +812,13 @@ fn test_split_source_schedules_expected_reason() {
                 region,
                 peer,
                 reason,
+                table_group_source,
                 ..
             } => {
                 assert_eq!(region, *fsm.peer.region());
                 assert_eq!(peer, fsm.peer.peer);
                 assert_eq!(reason, expected_reason);
+                assert_eq!(table_group_source, expected_table_group_source);
             }
             other => panic!("expected AskBatchSplit task, got {}", other),
         }
@@ -859,6 +954,89 @@ fn test_only_load_split_rejects_out_of_region_keys_early() {
         rx.recv_timeout(TASK_RECV_TIMEOUT),
         Ok(PdTask::AskBatchSplit { .. })
     ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_table_group_split_is_rejected_before_pd_task() {
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-table-group-split-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut region = fsm.peer.region().clone();
+    set_table_group_mirror(&mut region);
+    fsm.peer.mut_store().set_region(region.clone());
+
+    let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k1")],
+        callback: Callback::None,
+        source: SplitSource::Peer("127.0.0.1:20160".to_owned()),
+    });
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    let mut msgs = vec![Box::new(msg)];
+    handler.handle_msgs(&mut msgs);
+
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_table_group_admin_split_is_rejected_before_raft_proposal() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let mut region = fsm.peer.region().clone();
+    set_table_group_mirror(&mut region);
+    fsm.peer.mut_store().set_region(region.clone());
+
+    let entry = build_batch_split_entry(
+        &region,
+        encode_bytes(b"k1"),
+        1000,
+        vec![1001, 1002, 1003],
+        fsm.peer.get_store().snapshot_index() + 1,
+        fsm.peer.term(),
+    );
+    let mut request = get_preprocess_cmd(&entry).unwrap();
+    request.mut_header().set_region_id(region.get_id());
+    request.mut_header().set_peer(fsm.peer.peer.clone());
+    request.mut_header().set_term(fsm.peer.term());
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let callback = Callback::write(Box::new(move |response| {
+        tx.send(
+            response
+                .response
+                .get_header()
+                .get_error()
+                .get_message()
+                .to_owned(),
+        )
+        .unwrap();
+    }));
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(request, TraceContext::default(), callback, None);
+
+    let error = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(error.contains("SplitForbidden"));
+    assert!(error.contains("SplitSourceAdminCommand"));
+    assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -1476,7 +1654,11 @@ fn test_validate_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         for (invalid_split_keys, expected_msg) in cases {
             let err_str = handler
-                .validate_split_region(&valid_epoch, &invalid_split_keys)
+                .validate_split_region(
+                    &valid_epoch,
+                    &invalid_split_keys,
+                    TableGroupSplitSource::SplitSourceManualRequest,
+                )
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -1493,7 +1675,11 @@ fn test_validate_split_region() {
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
+        let res = handler.validate_split_region(
+            &valid_epoch,
+            &valid_split_keys,
+            TableGroupSplitSource::SplitSourceManualRequest,
+        );
         assert!(
             matches!(res, Err(Error::NotLeader(..))),
             "unexpected result: {:?}",
@@ -1509,7 +1695,11 @@ fn test_validate_split_region() {
         let mut invalid_epoch = valid_epoch.clone();
         invalid_epoch.set_version(fsm.peer.region().get_region_epoch().get_version() + 1);
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&invalid_epoch, &valid_split_keys);
+        let res = handler.validate_split_region(
+            &invalid_epoch,
+            &valid_split_keys,
+            TableGroupSplitSource::SplitSourceManualRequest,
+        );
         assert!(
             matches!(res, Err(Error::EpochNotMatch(..))),
             "unexpected result: {:?}",
@@ -1525,7 +1715,11 @@ fn test_validate_split_region() {
         set_txn_file_lock(&mut fsm, &base_meta, start_ts, make_txn_file_lock(start_ts));
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
+        let res = handler.validate_split_region(
+            &valid_epoch,
+            &valid_split_keys,
+            TableGroupSplitSource::SplitSourceManualRequest,
+        );
         assert!(
             matches!(res, Err(Error::KeyErrors(_))),
             "unexpected result: {:?}",
@@ -2096,6 +2290,160 @@ fn test_preprocess_restore_shard_respects_scene() {
 }
 
 #[test]
+fn test_preprocess_table_group_persists_before_apply_and_replays_idempotently() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let keyspace_id = 7;
+    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&end));
+    let shard_version = region.get_region_epoch().get_version();
+    {
+        let store = fsm.peer.mut_store();
+        store.set_region(region.clone());
+        let shard_meta = store.shard_meta.as_mut().unwrap();
+        shard_meta.id = region.get_id();
+        shard_meta.ver = shard_version;
+        shard_meta.range = ShardRange::new(&start, &end);
+    }
+
+    let peer_id = fsm.peer.peer_id();
+    let first_index = fsm.peer.get_store().snapshot_index() + 1;
+    let table_group = table_group_for_region(&region, keyspace_id, 9001, 2);
+    let attach_entry = build_table_group_entry(&table_group, first_index, 7);
+    let replay_entry = build_table_group_entry(&table_group, first_index + 1, 7);
+    let stale_group = table_group_for_region(&region, keyspace_id, 9001, 1);
+    let stale_entry = build_table_group_entry(&stale_group, first_index + 2, 7);
+
+    let raft = raft_ctx.global.engines.raft.clone();
+    let mut raft_wb = rfengine::WriteBatch::new();
+    let mut remove_dependents = Vec::new();
+    let mut apply_msgs = ApplyMsgs::default();
+    let cfg = Config::default();
+    let mut destroying = HashSet::default();
+    let mut ctx = PreprocessContext {
+        store_id: fsm.peer.peer.get_store_id(),
+        raft: &raft,
+        raft_wb: &mut raft_wb,
+        remove_dependents: &mut remove_dependents,
+        apply_msgs: &mut apply_msgs,
+        cfg: &cfg,
+        destroying: &mut destroying,
+        scene: PreprocessScene::Restore,
+    };
+    let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+
+    assert!(matches!(
+        preprocess_ref.preprocess_committed_entry(&mut ctx, &attach_entry),
+        PreprocessResult::Ok
+    ));
+    let mirrored_region = preprocess_ref.preprocessed_region.as_ref().unwrap();
+    assert_eq!(
+        mirrored_region
+            .get_table_group()
+            .get_applied_metadata_version(),
+        2
+    );
+    let persisted = ctx.raft_wb.get_latest_peer_state(peer_id).unwrap();
+    assert_eq!(persisted.get_region(), mirrored_region);
+
+    ctx.raft_wb.reset();
+    assert!(matches!(
+        preprocess_ref.preprocess_committed_entry(&mut ctx, &replay_entry),
+        PreprocessResult::Ok
+    ));
+    assert!(ctx.raft_wb.is_empty());
+
+    assert!(matches!(
+        preprocess_ref.preprocess_committed_entry(&mut ctx, &stale_entry),
+        PreprocessResult::Rejected {
+            reason: RejectedReason::PreprocessError,
+            report_err: Some(Error::Other(_)),
+        }
+    ));
+    assert!(ctx.raft_wb.is_empty());
+    assert_eq!(
+        preprocess_ref
+            .preprocessed_region
+            .as_ref()
+            .unwrap()
+            .get_table_group()
+            .get_applied_metadata_version(),
+        2
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_online_table_group_preprocess_requires_matching_live_shard() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let keyspace_id = 7;
+    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&end));
+    let shard_version = region.get_region_epoch().get_version();
+    {
+        let store = fsm.peer.mut_store();
+        store.set_region(region.clone());
+        let shard_meta = store.shard_meta.as_mut().unwrap();
+        shard_meta.id = region.get_id();
+        shard_meta.ver = shard_version;
+        shard_meta.range = ShardRange::new(&start, &end);
+    }
+    assert!(raft_ctx.global.engines.kv.remove_shard(region.get_id()));
+
+    let entry = build_table_group_entry(
+        &table_group_for_region(&region, keyspace_id, 9001, 2),
+        fsm.peer.get_store().snapshot_index() + 1,
+        7,
+    );
+    let raft = raft_ctx.global.engines.raft.clone();
+    let kv = raft_ctx.global.engines.kv.clone();
+    let router = raft_ctx.global.router.clone();
+    let mut raft_wb = rfengine::WriteBatch::new();
+    let mut remove_dependents = Vec::new();
+    let mut apply_msgs = ApplyMsgs::default();
+    let cfg = Config::default();
+    let mut destroying = HashSet::default();
+    let mut ctx = PreprocessContext {
+        store_id: fsm.peer.peer.get_store_id(),
+        raft: &raft,
+        raft_wb: &mut raft_wb,
+        remove_dependents: &mut remove_dependents,
+        apply_msgs: &mut apply_msgs,
+        cfg: &cfg,
+        destroying: &mut destroying,
+        scene: PreprocessScene::Online {
+            kv: &kv,
+            router: &router,
+        },
+    };
+    let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+
+    assert!(matches!(
+        preprocess_ref.preprocess_committed_entry(&mut ctx, &entry),
+        PreprocessResult::Rejected {
+            reason: RejectedReason::PreprocessError,
+            report_err: Some(Error::Other(_)),
+        }
+    ));
+    assert!(preprocess_ref.preprocessed_region.is_none());
+    assert!(ctx.raft_wb.is_empty());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
@@ -2213,6 +2561,76 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
     }
 
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_table_group_committed_split_is_rejected_before_preprocess_side_effects() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let mut region = fsm.peer.region().clone();
+    set_table_group_mirror(&mut region);
+    fsm.peer.mut_store().set_region(region.clone());
+    let region_before = fsm.peer.get_preprocessed_region().clone();
+    let shard_meta_before = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let entry = build_batch_split_entry(
+        &region,
+        encode_bytes(b"k1"),
+        1000,
+        vec![1001, 1002, 1003],
+        shard_meta_before.seq + 1,
+        7,
+    );
+    let request = get_preprocess_cmd(&entry).unwrap();
+
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    let result = {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        preprocess_ref.preprocess_pending_splits(&mut preprocess_ctx, &entry, &request)
+    };
+
+    assert!(matches!(
+        result,
+        Err(Error::Other(ref error))
+            if matches!(
+                error.downcast_ref::<table_group::RegistryError>(),
+                Some(table_group::RegistryError::SplitForbidden {
+                    split_source: TableGroupSplitSource::SplitSourceRecoveryReplay,
+                    ..
+                })
+            )
+    ));
+    assert_eq!(fsm.peer.get_preprocessed_region(), &region_before);
+    let shard_meta_after = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    assert_eq!(shard_meta_after.engine_id, shard_meta_before.engine_id);
+    assert_eq!(shard_meta_after.id, shard_meta_before.id);
+    assert_eq!(shard_meta_after.ver, shard_meta_before.ver);
+    assert_eq!(
+        shard_meta_after.range.outer_start,
+        shard_meta_before.range.outer_start
+    );
+    assert_eq!(
+        shard_meta_after.range.outer_end,
+        shard_meta_before.range.outer_end
+    );
+    assert_eq!(
+        shard_meta_after.range.keyspace_id,
+        shard_meta_before.range.keyspace_id
+    );
+    assert_eq!(
+        shard_meta_after.inner_key_off,
+        shard_meta_before.inner_key_off
+    );
+    assert_eq!(shard_meta_after.seq, shard_meta_before.seq);
+    assert_eq!(
+        shard_meta_after.data_sequence,
+        shard_meta_before.data_sequence
+    );
+    assert!(preprocess_ctx.raft_wb.is_empty());
+    assert!(preprocess_ctx.apply_msgs.msgs.is_empty());
+
     mark_shutdown();
 }
 

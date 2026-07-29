@@ -82,9 +82,14 @@ use rfstore::{
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
+#[cfg(feature = "testexport")]
+use tikv::embedded_sql::{
+    EvidenceSnapshot as EmbeddedSqlEvidence, TpccEvidenceSnapshot as EmbeddedSqlTpccEvidence,
+};
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
+    embedded_sql::{EmbeddedSqlServer, MembershipApiHandle},
     read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
@@ -94,6 +99,7 @@ use tikv::{
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
         config_manager::StorageConfigManager,
+        local_txn::{LocalTransactionHandle, LocalTransactionRuntime},
         txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
@@ -178,6 +184,9 @@ pub struct TikvServer {
     store_path: PathBuf,
     raw_engines: Engines,
     raft_kv: Option<RaftKv>,
+    local_transaction: Option<LocalTransactionHandle>,
+    embedded_sql: Option<EmbeddedSqlServer>,
+    embedded_sql_membership: Option<MembershipApiHandle>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
     coprocessor_host: Option<CoprocessorHost>,
@@ -484,6 +493,9 @@ impl TikvServer {
             store_path,
             raw_engines,
             raft_kv: None,
+            local_transaction: None,
+            embedded_sql: None,
+            embedded_sql_membership: None,
             servers: None,
             region_info_accessor,
             coprocessor_host,
@@ -524,6 +536,7 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
         self.run_server(server_config);
+        self.run_embedded_sql();
         self.run_status_server();
         spawn_auto_dump_observer(
             AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER,
@@ -736,6 +749,21 @@ impl TikvServer {
     ) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
+        let table_group_registry = self.config.storage.local_transaction.enabled.then(|| {
+            self.system
+                .as_ref()
+                .expect("raft batch system exists before server initialization")
+                .table_group_registry()
+        });
+        let local_transaction_pd_client = self.pd_client.clone();
+        let local_transaction_region_info = self.region_info_accessor.clone();
+        let local_transaction_config = self.config.storage.local_transaction.clone();
+        let local_transaction_recovery_throughput = self
+            .config
+            .raft_store
+            .table_group
+            .minimum_recovery_throughput
+            .0;
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
@@ -991,6 +1019,22 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
+        let local_transaction = table_group_registry.map(|registry| {
+            let runtime = LocalTransactionRuntime::new(
+                storage.clone(),
+                local_transaction_pd_client,
+                registry,
+                local_transaction_region_info,
+                node.id(),
+                local_transaction_recovery_throughput,
+                local_transaction_config,
+            )
+            .unwrap_or_else(|error| {
+                fatal!("failed to create local transaction runtime: {}", error)
+            });
+            Arc::new(runtime) as LocalTransactionHandle
+        });
+
         let check_leader_scheduler = if self.config.cdc.enable {
             let check_leader_runner =
                 CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
@@ -1166,6 +1210,7 @@ impl TikvServer {
 
         initial_metric(&self.config.metric);
 
+        self.local_transaction = local_transaction;
         self.servers = Some(Servers {
             cdc_scheduler,
             lock_mgr,
@@ -1341,6 +1386,36 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to start server: {}", e));
     }
 
+    fn run_embedded_sql(&mut self) {
+        if !self.config.embedded_sql.enabled {
+            return;
+        }
+        let membership = if self.config.embedded_sql.tpcc.enabled {
+            let membership = Arc::new(crate::embedded_sql_membership::PdMembershipApi::new(
+                self.pd_client.clone(),
+            )) as MembershipApiHandle;
+            self.embedded_sql_membership = Some(Arc::clone(&membership));
+            Some(membership)
+        } else {
+            None
+        };
+        let local_transaction = self
+            .local_transaction
+            .clone()
+            .unwrap_or_else(|| fatal!("embedded SQL requires the local transaction runtime"));
+        let server = EmbeddedSqlServer::start_with_membership(
+            local_transaction,
+            membership,
+            &self.config.embedded_sql,
+        )
+        .unwrap_or_else(|error| fatal!("failed to start embedded SQL server: {}", error));
+        info!(
+            "embedded SQL server started";
+            "address" => %server.bound_address(),
+        );
+        self.embedded_sql = Some(server);
+    }
+
     fn run_status_server(&mut self) {
         // Create a status server.
         let status_enabled = !self.config.server.status_addr.is_empty();
@@ -1375,7 +1450,29 @@ impl TikvServer {
         self.force_stop(false);
     }
 
-    pub fn force_stop(self, force: bool) {
+    pub fn force_stop(mut self, force: bool) {
+        if let Some(embedded_sql) = self.embedded_sql.take() {
+            let report = embedded_sql
+                .shutdown()
+                .unwrap_or_else(|error| fatal!("failed to stop embedded SQL server: {}", error));
+            info!(
+                "embedded SQL server stopped";
+                "drained_connections" => report.drained_connections,
+                "cancelled_connections" => report.cancelled_connections,
+                "active_connections" => report.active_connections,
+            );
+        }
+        self.embedded_sql_membership.take();
+        if let Some(local_transaction) = self.local_transaction.take() {
+            let report = block_on(local_transaction.shutdown()).unwrap_or_else(|error| {
+                fatal!("failed to stop local transaction runtime: {}", error)
+            });
+            info!(
+                "local transaction runtime stopped";
+                "drained_callbacks" => report.drained_callbacks,
+                "undetermined_callbacks" => report.undetermined_callbacks,
+            );
+        }
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();
         servers
@@ -1418,6 +1515,35 @@ impl TikvServer {
 
     pub fn get_region_info_accessor(&self) -> RegionInfoAccessor {
         self.region_info_accessor.clone()
+    }
+
+    /// Returns the process-scoped local transaction interface when enabled.
+    #[cfg(feature = "testexport")]
+    pub fn get_local_transaction(&self) -> Option<LocalTransactionHandle> {
+        self.local_transaction.clone()
+    }
+
+    /// Returns the ready embedded-SQL listener address when enabled.
+    #[cfg(feature = "testexport")]
+    pub fn get_embedded_sql_address(&self) -> Option<SocketAddr> {
+        self.embedded_sql
+            .as_ref()
+            .filter(|server| server.is_ready())
+            .map(EmbeddedSqlServer::bound_address)
+    }
+
+    /// Returns bounded embedded-SQL evidence when the listener is enabled.
+    #[cfg(feature = "testexport")]
+    pub fn get_embedded_sql_evidence(&self) -> Option<EmbeddedSqlEvidence> {
+        self.embedded_sql.as_ref().map(EmbeddedSqlServer::evidence)
+    }
+
+    /// Returns bounded TPCC catalog and DDL evidence when enabled.
+    #[cfg(feature = "testexport")]
+    pub fn get_embedded_sql_tpcc_evidence(&self) -> Option<EmbeddedSqlTpccEvidence> {
+        self.embedded_sql
+            .as_ref()
+            .and_then(EmbeddedSqlServer::tpcc_evidence)
     }
 
     pub fn get_store_id(&self) -> u64 {

@@ -25,6 +25,7 @@ pub mod rlog;
 pub mod snapshot;
 pub mod state;
 pub mod store_fsm;
+pub mod table_group;
 pub mod ticker;
 pub mod transport;
 pub mod util;

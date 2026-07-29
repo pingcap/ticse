@@ -7,7 +7,10 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use kvengine::{IdVer, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
-use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
+use kvproto::{
+    raft_cmdpb::{CustomRequest, RaftCmdRequest},
+    table_grouppb::TableGroup,
+};
 use protobuf::Message;
 use tikv_util::{codec::number::U64_SIZE, warn};
 
@@ -41,6 +44,8 @@ pub enum CustomRaftLogType {
     SharedLockLockPut = 14,
     SharedLockLockDelete = 15,
     SharedLockModifies = 16,
+    /// A complete Table Group authority snapshot for committed mirror updates.
+    TableGroup = 17,
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
@@ -62,12 +67,15 @@ impl From<u8> for CustomRaftLogType {
             14 => CustomRaftLogType::SharedLockLockPut,
             15 => CustomRaftLogType::SharedLockLockDelete,
             16 => CustomRaftLogType::SharedLockModifies,
+            17 => CustomRaftLogType::TableGroup,
             _ => panic!("unexpected custom raft log type: {:?}", v),
         }
     }
 }
 
 const HEADER_SIZE: usize = 2;
+/// Maximum serialized authority snapshot accepted in one Table Group log.
+pub const MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -406,6 +414,33 @@ impl<'a> CustomRaftLog<'a> {
         Ok(txn_file_ref)
     }
 
+    /// Decodes one bounded complete Table Group authority snapshot.
+    pub fn get_table_group(&self) -> anyhow::Result<TableGroup> {
+        if self.data.len() < HEADER_SIZE {
+            return Err(anyhow::anyhow!(
+                "table group custom log header is truncated"
+            ));
+        }
+        if self.data[0] != CustomRaftLogType::TableGroup as u8 {
+            return Err(anyhow::anyhow!("custom log is not a table group update"));
+        }
+        let payload = &self.data[HEADER_SIZE..];
+        if payload.is_empty() {
+            return Err(anyhow::anyhow!("table group custom log payload is empty"));
+        }
+        if payload.len() > MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES {
+            return Err(anyhow::anyhow!(
+                "table group custom log payload exceeds {} bytes",
+                MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES
+            ));
+        }
+        let mut table_group = TableGroup::new();
+        table_group
+            .merge_from_bytes(payload)
+            .map_err(|error| anyhow::anyhow!("decode table group custom log: {}", error))?;
+        Ok(table_group)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn fmt_inner(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self.get_type() {
@@ -625,6 +660,17 @@ impl<'a> CustomRaftLog<'a> {
             CustomRaftLogType::SwitchMemTable => f.write_str("SwitchMemTable"),
             CustomRaftLogType::TriggerTrimOverBound => f.write_str("TriggerTrimOverBound"),
             CustomRaftLogType::TxnFileRef => f.write_str("TxnFileRef"),
+            CustomRaftLogType::TableGroup => match self.get_table_group() {
+                Ok(group) => write!(
+                    f,
+                    "TableGroup {{ keyspace_id: {}, table_group_id: {}, metadata_version: {}, status_version: {} }}",
+                    group.get_identity().get_keyspace_id(),
+                    group.get_identity().get_table_group_id(),
+                    group.get_metadata_version(),
+                    group.get_status_version()
+                ),
+                Err(_) => f.write_str("TableGroup { malformed }"),
+            },
         }
     }
 
@@ -699,9 +745,9 @@ impl<'a> CustomRaftLog<'a> {
                     AffectMemtable::None
                 }
             }
-            CustomRaftLogType::SwitchMemTable | CustomRaftLogType::TriggerTrimOverBound => {
-                AffectMemtable::None
-            }
+            CustomRaftLogType::SwitchMemTable
+            | CustomRaftLogType::TriggerTrimOverBound
+            | CustomRaftLogType::TableGroup => AffectMemtable::None,
             _ => AffectMemtable::Write,
         }
     }
@@ -826,6 +872,27 @@ impl CustomBuilder {
         self.set_type(CustomRaftLogType::TxnFileRef);
     }
 
+    /// Encodes one complete Table Group snapshot after enforcing the custom-log
+    /// payload bound. Semantic authority validation happens before proposal.
+    pub fn set_table_group(&mut self, table_group: &TableGroup) -> anyhow::Result<()> {
+        assert_eq!(self.buf.len(), HEADER_SIZE);
+        let payload = table_group
+            .write_to_bytes()
+            .map_err(|error| anyhow::anyhow!("encode table group custom log: {}", error))?;
+        if payload.is_empty() {
+            return Err(anyhow::anyhow!("table group custom log payload is empty"));
+        }
+        if payload.len() > MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES {
+            return Err(anyhow::anyhow!(
+                "table group custom log payload exceeds {} bytes",
+                MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES
+            ));
+        }
+        self.buf.extend_from_slice(&payload);
+        self.set_type(CustomRaftLogType::TableGroup);
+        Ok(())
+    }
+
     pub fn set_type(&mut self, tp: CustomRaftLogType) {
         self.buf[0] = tp as u8;
     }
@@ -876,15 +943,28 @@ impl CustomBuilder {
 }
 
 pub fn is_engine_meta_log(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::EngineMeta as u8
+    data.first() == Some(&(CustomRaftLogType::EngineMeta as u8))
 }
 
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::TriggerTrimOverBound as u8
+    data.first() == Some(&(CustomRaftLogType::TriggerTrimOverBound as u8))
 }
 
 pub fn is_txn_file_ref(data: &[u8]) -> bool {
-    data[0] == CustomRaftLogType::TxnFileRef as u8
+    data.first() == Some(&(CustomRaftLogType::TxnFileRef as u8))
+}
+
+/// Returns whether custom-log bytes carry a Table Group authority snapshot.
+pub fn is_table_group(data: &[u8]) -> bool {
+    data.first() == Some(&(CustomRaftLogType::TableGroup as u8))
+}
+
+/// Returns whether the custom log must be handled in committed preprocess.
+pub fn requires_preprocess(data: &[u8]) -> bool {
+    is_engine_meta_log(data)
+        || is_trigger_trim_over_bound(data)
+        || is_txn_file_ref(data)
+        || is_table_group(data)
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -1035,6 +1115,7 @@ mod tests {
             (14, CustomRaftLogType::SharedLockLockPut),
             (15, CustomRaftLogType::SharedLockLockDelete),
             (16, CustomRaftLogType::SharedLockModifies),
+            (17, CustomRaftLogType::TableGroup),
         ];
         for (i, expected) in valid_types {
             let tp: CustomRaftLogType = i.into();
@@ -1043,12 +1124,72 @@ mod tests {
         }
 
         // Test invalid and reserved types will panic.
-        for i in [0, 11, 17, 18, 19, 20] {
+        for i in [0, 11, 18, 19, 20] {
             let result = std::panic::catch_unwind(|| {
                 let _: CustomRaftLogType = i.into();
             });
-            assert!(result.is_err());
+            result.unwrap_err();
         }
+    }
+
+    #[test]
+    fn test_table_group_log_is_bounded_and_redacted() {
+        let mut identity = kvproto::table_grouppb::TableGroupIdentity::default();
+        identity.set_keyspace_id(7);
+        identity.set_table_group_id(42);
+        let mut table_group = TableGroup::default();
+        table_group.set_identity(identity);
+        table_group.set_metadata_version(3);
+        table_group.set_status_version(5);
+
+        let mut builder = CustomBuilder::new();
+        builder.set_table_group(&table_group).unwrap();
+        assert_eq!(builder.get_type(), CustomRaftLogType::TableGroup);
+        let request = builder.build();
+        assert!(requires_preprocess(request.get_data()));
+        assert!(!requires_preprocess(&[]));
+        let log = CustomRaftLog::new_from_data(request.get_data());
+        let decoded = log.get_table_group().unwrap();
+        assert_eq!(decoded.get_identity().get_keyspace_id(), 7);
+        assert_eq!(decoded.get_identity().get_table_group_id(), 42);
+        assert_eq!(decoded.get_metadata_version(), 3);
+        assert_eq!(decoded.get_status_version(), 5);
+        assert_eq!(
+            format!("{}", log),
+            "TableGroup { keyspace_id: 7, table_group_id: 42, metadata_version: 3, status_version: 5 }"
+        );
+        assert!(matches!(
+            log.is_affect_memtable(PeerTag::default(), None, None),
+            AffectMemtable::None
+        ));
+
+        for malformed in [
+            Vec::new(),
+            vec![CustomRaftLogType::TableGroup as u8],
+            vec![CustomRaftLogType::TableGroup as u8, 0],
+            vec![CustomRaftLogType::TableGroup as u8, 0, 0xff],
+            vec![CustomRaftLogType::SharedLockModifies as u8, 0, 1],
+        ] {
+            CustomRaftLog::new_from_data(&malformed)
+                .get_table_group()
+                .unwrap_err();
+        }
+
+        let oversized = vec![0; HEADER_SIZE + MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES + 1];
+        let mut oversized = oversized;
+        oversized[0] = CustomRaftLogType::TableGroup as u8;
+        CustomRaftLog::new_from_data(&oversized)
+            .get_table_group()
+            .unwrap_err();
+
+        let mut builder = CustomBuilder::new();
+        builder.set_table_group(&TableGroup::default()).unwrap_err();
+        let mut oversized_group = TableGroup::default();
+        oversized_group
+            .mut_placement_intent()
+            .mut_location_labels()
+            .push("x".repeat(MAX_TABLE_GROUP_LOG_PAYLOAD_BYTES + 1));
+        builder.set_table_group(&oversized_group).unwrap_err();
     }
 
     #[test]

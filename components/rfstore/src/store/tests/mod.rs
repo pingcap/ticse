@@ -221,6 +221,7 @@ fn new_test_raft_ctx(
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
         })),
+        table_group_registry: crate::store::table_group::TableGroupRegistry::new(),
     };
     RaftContext::new(global_ctx, WorkerType::Main)
 }

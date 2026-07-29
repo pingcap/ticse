@@ -790,6 +790,7 @@ mod tests {
                 check_existence: false,
                 is_first_lock: false,
                 lock_only_if_exists: false,
+                wait_for_apply: false,
                 allow_lock_with_conflict: false,
             };
 

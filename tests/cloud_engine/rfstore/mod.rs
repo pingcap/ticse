@@ -9,4 +9,5 @@ mod test_merge;
 mod test_prevote;
 mod test_region_heartbeat;
 mod test_split_region;
+mod test_table_group;
 mod test_transfer_leader;

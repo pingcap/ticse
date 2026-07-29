@@ -41,7 +41,7 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::*;
+use super::{table_group::TableGroupRegistry, *};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -820,8 +820,11 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
         return;
     }
+    debug_assert!(ctx.global.destroying.is_empty() || !ctx.raft_wb.is_empty());
     let raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
+    let mut destroyed_regions = ctx.global.destroying.iter().copied().collect::<Vec<_>>();
+    destroyed_regions.sort_unstable();
     ctx.global.engines.raft.apply(&raft_wb);
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
@@ -829,6 +832,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         raft_wb,
         readies,
         remove_dependents,
+        destroyed_regions,
         raft_wb_entry_trackers,
         send_time: Instant::now(),
     };
@@ -917,8 +921,32 @@ pub(crate) struct IoWorker {
     // min write duration is used to avoid too frequent write to raft db to avoid write
     // amplification.
     min_write_duration: Duration,
+    table_group_registry: TableGroupRegistry,
 
     metrics: StoreWriteMetrics,
+}
+
+pub(crate) struct IoWorkerConfig {
+    max_batch_size: usize,
+    min_write_duration: Duration,
+    notify_capacity: usize,
+    waterfall_metrics: bool,
+}
+
+impl IoWorkerConfig {
+    pub(crate) fn new(
+        max_batch_size: usize,
+        min_write_duration: Duration,
+        notify_capacity: usize,
+        waterfall_metrics: bool,
+    ) -> Self {
+        Self {
+            max_batch_size,
+            min_write_duration,
+            notify_capacity,
+            waterfall_metrics,
+        }
+    }
 }
 
 impl IoWorker {
@@ -926,16 +954,14 @@ impl IoWorker {
         engine: rfengine::RfEngine,
         router: RaftRouter,
         trans: Box<dyn Transport>,
-        max_batch_size: usize,
-        min_write_duration: Duration,
-        io_notify_capacity: usize,
-        waterfall_metrics: bool,
+        config: IoWorkerConfig,
+        table_group_registry: TableGroupRegistry,
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
-        let (sender, receiver) = if io_notify_capacity == 0 {
+        let (sender, receiver) = if config.notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
             tikv_util::mpsc::unbounded()
         } else {
-            tikv_util::mpsc::bounded(io_notify_capacity)
+            tikv_util::mpsc::bounded(config.notify_capacity)
         };
         (
             Self {
@@ -944,9 +970,10 @@ impl IoWorker {
                 router,
                 trans,
                 wb: Default::default(),
-                max_batch_size,
-                min_write_duration,
-                metrics: StoreWriteMetrics::new(waterfall_metrics),
+                max_batch_size: config.max_batch_size,
+                min_write_duration: config.min_write_duration,
+                table_group_registry,
+                metrics: StoreWriteMetrics::new(config.waterfall_metrics),
             },
             sender,
         )
@@ -1031,7 +1058,8 @@ impl IoWorker {
 
         let timer = StdInstant::now();
         let mut after_write = timer;
-        if !self.wb.is_empty() {
+        let persisted_write_batch = !self.wb.is_empty();
+        if persisted_write_batch {
             let wb = mem::take(&mut self.wb);
             fail_point!(
                 "rfstore_before_save_on_store_1",
@@ -1055,6 +1083,11 @@ impl IoWorker {
         let now = StdInstant::now();
         for mut task in tasks {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
+
+            debug_assert!(task.destroyed_regions.is_empty() || persisted_write_batch);
+            for region_id in task.destroyed_regions {
+                self.table_group_registry.remove_region(region_id);
+            }
 
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
@@ -1354,6 +1387,59 @@ mod tests {
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
         assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
+    }
+
+    #[test]
+    fn test_io_worker_removes_registry_entry_after_tombstone_batch_persists() {
+        let (engine, _tmp_dir) = new_test_rf_engine();
+        let (peer_sender, _) = crate::raft_router_peer_channel(0);
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let registry = TableGroupRegistry::new();
+        let (mut worker, _) = IoWorker::new(
+            engine.clone(),
+            router,
+            Box::new(crate::store::tests::MockTransport::new()),
+            IoWorkerConfig::new(1024, Duration::ZERO, 0, false),
+            registry.clone(),
+        );
+
+        let mut region = kvproto::metapb::Region::default();
+        region.set_id(1);
+        let mut mirror = kvproto::metapb::TableGroupRegionMeta::default();
+        mirror.set_keyspace_id(1);
+        mirror.set_table_group_id(1);
+        mirror.set_applied_metadata_version(1);
+        region.set_table_group(mirror);
+        registry.quarantine_applied_region(
+            &region,
+            crate::store::table_group::QuarantineReason::RegionMismatch,
+        );
+        assert!(registry.status(1).is_some());
+
+        let mut raft_wb = WriteBatch::new();
+        raft_wb.append_raft_log(
+            1,
+            1,
+            1,
+            &raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                ..Default::default()
+            },
+        );
+        engine.apply(&raft_wb);
+        worker.handle_tasks(vec![IoTask {
+            readies: Vec::new(),
+            raft_wb,
+            remove_dependents: Vec::new(),
+            destroyed_regions: vec![1],
+            raft_wb_entry_trackers: Vec::new(),
+            send_time: Instant::now(),
+        }]);
+
+        assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
+        assert!(registry.status(1).is_none());
     }
 
     #[test]

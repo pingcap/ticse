@@ -307,6 +307,7 @@ pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) destroyed_regions: Vec<u64>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,
 }
@@ -651,6 +652,20 @@ impl fmt::Display for SplitSource {
             SplitSource::Schema => f.write_str("schema"),
             SplitSource::Pd(label) => write!(f, "pd.{}", label),
             SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
+        }
+    }
+}
+
+impl SplitSource {
+    pub(crate) fn table_group_source(&self) -> kvproto::table_grouppb::SplitSource {
+        use kvproto::table_grouppb::SplitSource as TableGroupSplitSource;
+
+        match self {
+            SplitSource::Load => TableGroupSplitSource::SplitSourceAutomaticLoad,
+            SplitSource::Schema | SplitSource::Pd(_) => {
+                TableGroupSplitSource::SplitSourceAdminCommand
+            }
+            SplitSource::Peer(_) => TableGroupSplitSource::SplitSourceManualRequest,
         }
     }
 }

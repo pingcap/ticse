@@ -142,6 +142,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                         check_existence: self.check_existence,
                         is_first_lock: self.is_first_lock,
                         lock_only_if_exists: self.lock_only_if_exists,
+                        wait_for_apply: false,
                         allow_lock_with_conflict: self.allow_lock_with_conflict,
                     };
                     let lock_info = WriteResultLockInfo::new(

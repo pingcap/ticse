@@ -1,0 +1,181 @@
+{
+  "gate_u7": {
+    "benchmark": {
+      "baseline_p99_ms": {
+        "delivery": 100.7,
+        "new-order": 37.7,
+        "order-status": 25.2,
+        "payment": 28.3,
+        "stock-level": 32.5
+      },
+      "minimum_tpmc": 74847.3,
+      "minimum_successes_per_transaction": 100,
+      "transaction_mix": {
+        "delivery": 4,
+        "new-order": 45,
+        "order-status": 4,
+        "payment": 43,
+        "stock-level": 4
+      }
+    },
+    "cse_environment": {
+      "TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP": "1"
+    },
+    "check_deadline_seconds": 120,
+    "cse_resource_limits": {
+      "block_cache_bytes": 6442450944,
+      "memory_usage_limit_bytes": 10737418240
+    },
+    "evidence_root": "/mnt/nvme/table-group-m1/evidence/gate-u7",
+    "expected": {
+      "catalog_records": 12,
+      "databases": 1,
+      "row_keys": {
+        "maximum": 65001100,
+        "minimum": 35001100
+      },
+      "rows_by_table": {
+        "customer": 3000000,
+        "district": 1000,
+        "history": 3000000,
+        "item": 100000,
+        "new_order": 900000,
+        "order_line": {
+          "maximum": 45000000,
+          "minimum": 15000000
+        },
+        "orders": 3000000,
+        "stock": 10000000,
+        "warehouse": 100
+      },
+      "secondary_index_keys": 12000000,
+      "secondary_indexes": 4,
+      "tables": 9,
+      "total_keys": {
+        "maximum": 77001112,
+        "minimum": 47001112
+      }
+    },
+    "process_rss_increment_limit_bytes": 12884901888,
+    "prepare_deadline_seconds": 900,
+    "profile": {
+      "threads": 16,
+      "warehouses": 100
+    },
+    "profiles": {
+      "formal": {
+        "gate_eligible": true,
+        "measured_seconds": 300,
+        "warmup_seconds": 60
+      },
+      "mechanics": {
+        "gate_eligible": false,
+        "measured_seconds": 5,
+        "warmup_seconds": 5
+      }
+    },
+    "run_deadline_grace_seconds": 30,
+    "runtime": {
+      "cpu_quota_percent": 1200,
+      "cse_binary": "/mnt/nvme/table-group-m1/src/cloud-storage-engine/target/release/tikv-server",
+      "cse_grpc_address": "127.0.0.1:22160",
+      "cse_status_address": "127.0.0.1:22180",
+      "cse_ctl_binary": "/mnt/nvme/table-group-m1/src/cloud-storage-engine/target/release/cse-ctl",
+      "go_tpc_binary": "/mnt/nvme/table-group-m1/tools/tiup/home/components/bench/v1.12.0/go-tpc",
+      "inspection_deadline_seconds": 900,
+      "keyspace_id": 1002,
+      "keyspace_name": "table-group-m1-u7",
+      "pd_binary": "/mnt/nvme/table-group-m1/src/pd/bin/pd-server",
+      "pd_client_url": "http://127.0.0.1:12379",
+      "pd_peer_url": "http://127.0.0.1:12380",
+      "restart_deadline_seconds": 60,
+      "root": "/mnt/nvme/table-group-m1/runtime/gate-u7",
+      "scan_page_keys": 4096,
+      "sql_address": "127.0.0.1:24000",
+      "startup_deadline_seconds": 60,
+      "tiup_binary": "/mnt/nvme/table-group-m1/tools/tiup/bin/tiup",
+      "tiup_home": "/mnt/nvme/table-group-m1/tools/tiup/home"
+    },
+    "source_pins": {
+      "cse": "eb07653d3fe5097898304faf78ef7ac518932d96",
+      "kvproto": "683dad8fa3689deb243f2ff8ab5847c97af53e38",
+      "pd": "39b6220491f0615fb72fa994132caffea4ae26aa"
+    },
+    "source_roots": [
+      "Cargo.toml",
+      "Cargo.lock",
+      "cmd/cse-ctl",
+      "components/cloud_server/src",
+      "components/opensrv_mysql",
+      "components/pd_client/src",
+      "components/rfengine/src",
+      "components/rfstore/src",
+      "components/test_cloud_server/src",
+      "components/test_pd_client/src",
+      "components/test_rfstore/src",
+      "components/tikv_util/src/mpsc",
+      "etc/config-template.toml",
+      "scripts/table-group-m1",
+      "src/config.rs",
+      "src/embedded_sql",
+      "src/storage/local_txn",
+      "src/storage/table_group_codec",
+      "tests/cloud_engine",
+      "tests/cloud_engine_failpoints"
+    ],
+    "sql_retained_memory_budget_bytes": 805306368,
+    "stress": {
+      "batch_rows": 1024,
+      "threads": 16
+    },
+    "timestamp_lease": {
+      "timestamp_lease_count": 262142,
+      "timestamp_lease_windows": 64
+    },
+    "topology": {
+      "cse_count": 1,
+      "pd_count": 1,
+      "replicas": 1,
+      "tidb_count": 0,
+      "tiproxy_count": 0
+    }
+  },
+  "host": {
+    "expected_hostname": "ip-172-31-29-109",
+    "ssh_alias": "web3-i4i"
+  },
+  "paths": {
+    "remote_root": "/mnt/nvme/table-group-m1",
+    "repositories": {
+      "cse": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-cloud-storage-engine",
+        "remote": "src/cloud-storage-engine"
+      },
+      "kvproto": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-kvproto",
+        "remote": "src/kvproto"
+      },
+      "pd": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-pd",
+        "remote": "src/pd"
+      }
+    }
+  },
+  "resource_policy": {
+    "memory_max_bytes": 51539607552,
+    "systemd_slice": "table-group-m1.slice"
+  },
+  "schema_version": "1.0",
+  "tools": {
+    "benchmark": {
+      "component": "bench:v1.12.0",
+      "go_tpc": {
+        "binary_sha256": "864cf82c57ffdfb74a8d75644dcf3b4943ca264e16f684618f340bb0e9ce719d",
+        "source_sha": "688d62f3be7ea6b68c2bb5fbbeb925bde681fb05",
+        "version": "1.0.12"
+      }
+    },
+    "rust_toolchain": "nightly-2026-01-30",
+    "tiup_version": "1.16.5"
+  }
+}

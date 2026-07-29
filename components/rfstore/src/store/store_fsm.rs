@@ -71,7 +71,11 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 
-use super::{Config, *};
+use super::{
+    Config,
+    table_group::{QuarantineReason, TableGroupRegistry},
+    *,
+};
 use crate::{
     RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
@@ -110,6 +114,7 @@ pub struct RaftBatchSystem {
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
+    table_group_registry: TableGroupRegistry,
 }
 
 impl RaftBatchSystem {
@@ -128,11 +133,18 @@ impl RaftBatchSystem {
             join_handles: vec![],
             io_sender: None,
             apply_pool: None,
+            table_group_registry: TableGroupRegistry::new(),
         }
     }
 
     pub fn router(&self) -> RaftRouter {
         self.router.clone()
+    }
+
+    /// Returns the shared Table Group readiness and policy registry for later
+    /// in-process consumers.
+    pub fn table_group_registry(&self) -> TableGroupRegistry {
+        self.table_group_registry.clone()
     }
 
     // TODO: reduce arguments
@@ -280,6 +292,7 @@ impl RaftBatchSystem {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
             })),
+            table_group_registry: self.table_group_registry.clone(),
         };
         let mut region_peers = {
             let mut store_meta_guard = store_meta.lock().unwrap();
@@ -329,11 +342,13 @@ impl RaftBatchSystem {
             workers.pd_worker.remote(),
             background_worker.remote(),
             ctx.engines.kv.clone(),
+            ctx.engines.raft.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
+            ctx.table_group_registry.clone(),
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -396,10 +411,13 @@ impl RaftBatchSystem {
             ctx.engines.raft.clone(),
             self.router.clone(),
             ctx.trans.clone(),
-            ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
-            ctx.cfg.value().io_worker_min_write_duration.0,
-            ctx.cfg.value().store_io_notify_capacity,
-            ctx.cfg.value().waterfall_metrics,
+            IoWorkerConfig::new(
+                ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
+                ctx.cfg.value().io_worker_min_write_duration.0,
+                ctx.cfg.value().store_io_notify_capacity,
+                ctx.cfg.value().waterfall_metrics,
+            ),
+            ctx.table_group_registry.clone(),
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -460,6 +478,7 @@ impl RaftBatchSystem {
         if self.workers.is_none() {
             return;
         }
+        self.table_group_registry.shutdown();
         self.router.send_store(StoreMsg::Stop);
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
@@ -521,6 +540,9 @@ impl RaftBatchSystem {
         for local_state in &local_states {
             let region = local_state.get_region();
             tikv_util::set_current_region_thread_local(region.get_id());
+            ctx.table_group_registry
+                .publish_recovered_from_engine(region, &ctx.engines.kv)
+                .map_err(|error| crate::Error::Other(Box::new(error)))?;
             let mut peer = PeerFsm::create(
                 store_id,
                 &ctx.cfg.value(),
@@ -1052,6 +1074,7 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+    pub(crate) table_group_registry: TableGroupRegistry,
 }
 
 pub(crate) struct BusyApplyStatus {
@@ -3222,6 +3245,12 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::SyncEncryptionMeta { region_id } => {
                         self.on_sync_encryption_meta_result(region_id);
                     }
+                    ExecResult::TableGroupUpdated {
+                        region,
+                        table_group,
+                    } => {
+                        self.on_table_group_updated(region, table_group);
+                    }
                 }
             }
             {
@@ -3493,6 +3522,69 @@ impl<'a> StoreMsgHandler<'a> {
                 tag,
                 peer_fsm.peer_id(),
             );
+        }
+    }
+
+    fn on_table_group_updated(
+        &mut self,
+        region: Region,
+        table_group: kvproto::table_grouppb::TableGroup,
+    ) {
+        fail_point!("table_group_before_apply_publication", |_| ());
+        let region_id = region.get_id();
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => {
+                self.ctx
+                    .global
+                    .table_group_registry
+                    .quarantine_applied_region(&region, QuarantineReason::RegionMismatch);
+                warn!(
+                    "Table Group apply publication found no live peer";
+                    "region_id" => region_id,
+                );
+                return;
+            }
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+        let is_leader = peer_fsm.peer.is_leader();
+        self.ctx.store_meta.lock().unwrap().set_region(
+            region.clone(),
+            &mut peer_fsm.peer,
+            RegionChangeReason::Other,
+        );
+
+        match self.ctx.global.engines.kv.get_shard(region_id) {
+            Some(shard) => {
+                if let Err(error) = self.ctx.global.table_group_registry.publish_applied(
+                    &region,
+                    shard.as_ref(),
+                    table_group,
+                ) {
+                    warn!(
+                        "Table Group apply publication was quarantined";
+                        "region_id" => region_id,
+                        "error" => ?error,
+                    );
+                }
+            }
+            None => {
+                self.ctx
+                    .global
+                    .table_group_registry
+                    .quarantine_applied_region(&region, QuarantineReason::ShardMismatch);
+                warn!(
+                    "Table Group apply publication found no live Shard";
+                    "region_id" => region_id,
+                );
+            }
+        }
+        fail_point!(
+            "table_group_after_apply_publication_before_heartbeat",
+            |_| ()
+        );
+        if is_leader {
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
         }
     }
 

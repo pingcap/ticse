@@ -94,6 +94,39 @@ push-metrics-interval = "10s"
 [server.labels]
 a = "b"
 
+[embedded-sql]
+enabled = false
+listen-address = "127.0.0.1:4400"
+region-id = 77
+username = "benchmark"
+password-file = "/run/secrets/tikv-sql-password"
+allow-empty-password = false
+max-connections = 8
+runtime-worker-threads = 3
+max-prepared-statements = 64
+max-sql-bytes = "8KB"
+max-parameters = 32
+max-parameter-bytes = "512KB"
+max-key-bytes = "2KB"
+max-value-bytes = "512KB"
+shutdown-timeout = "3s"
+
+[embedded-sql.tpcc]
+enabled = false
+max-insert-rows = 512
+max-catalog-records = 64
+max-catalog-bytes = "512KB"
+ddl-worker-count = 1
+ddl-queue-capacity = 8
+max-staged-operations = 1
+scan-page-keys = 2048
+scan-page-bytes = "8MB"
+check-workspace-bytes = "2MB"
+aggregate-check-workspace-bytes = "16MB"
+retained-memory-budget = "384MB"
+ddl-phase-timeout = "15s"
+recovery-timeout = "30s"
+
 [storage]
 data-dir = "/var"
 gc-ratio-threshold = 1.2
@@ -104,6 +137,7 @@ scheduler-pending-write-threshold = "123KB"
 use-separated-scheduler-pool = true
 scheduler-use-tokio = false
 enable-get-in-read-pool = true
+extra-cf-scan-mode = "legacy"
 enable-async-apply-prewrite = true
 scheduler-async-resolve-lock-batch-interval = "1s"
 max-txn-file-locks-per-region = 0

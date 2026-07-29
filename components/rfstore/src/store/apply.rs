@@ -41,6 +41,7 @@ use kvproto::{
         ChangePeerRequest, CmdType, DeleteRequest, PutRequest, RaftCmdRequest, RaftCmdResponse,
         RaftRequestHeader, RaftResponseHeader, Request,
     },
+    table_grouppb::{SplitSource as TableGroupSplitSource, TableGroup},
 };
 use log_wrappers::Value;
 use pd_client::{BucketStat, new_bucket_write_stats};
@@ -89,7 +90,8 @@ use crate::{
         metrics::{
             APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
             LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
-            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER, TableGroupLifecycleOperation,
+            TableGroupLifecycleResult, record_table_group_lifecycle,
         },
         worker::SchemaTask,
     },
@@ -223,6 +225,12 @@ pub enum ExecResult {
     },
     SyncEncryptionMeta {
         region_id: u64,
+    },
+    /// Publishes a durably preprocessed Table Group Region and full authority
+    /// snapshot to Store FSM state.
+    TableGroupUpdated {
+        region: Region,
+        table_group: TableGroup,
     },
 }
 
@@ -1181,6 +1189,7 @@ impl Applier {
         );
         let timer = Instant::now();
         let mut sync_encryption_meta = false;
+        let mut table_group_update = None;
         let mut encryption_pause = None;
         match log_type {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
@@ -1309,6 +1318,39 @@ impl Applier {
                     .apply_shared_lock_modify(engine, wb, cl.get_shared_lock_modify(), log_index)
                     .err();
             }
+            CustomRaftLogType::TableGroup => {
+                let table_group = match cl.get_table_group() {
+                    Ok(table_group) => table_group,
+                    Err(error) => {
+                        record_table_group_lifecycle(
+                            TableGroupLifecycleOperation::apply,
+                            TableGroupLifecycleResult::validation_failure,
+                        );
+                        return Err(ApplyLogError::Error(Error::Other(box_err!(
+                            "decode Table Group custom log during apply: {}",
+                            error
+                        ))));
+                    }
+                };
+                let update = match table_group::prepare_table_group_update_for_apply(
+                    &self.region,
+                    table_group.clone(),
+                ) {
+                    Ok(update) => update,
+                    Err(error) => {
+                        record_table_group_lifecycle(
+                            TableGroupLifecycleOperation::apply,
+                            TableGroupLifecycleResult::validation_failure,
+                        );
+                        return Err(ApplyLogError::Error(Error::Other(Box::new(error))));
+                    }
+                };
+                record_table_group_lifecycle(
+                    TableGroupLifecycleOperation::apply,
+                    TableGroupLifecycleResult::success,
+                );
+                table_group_update = Some((update.next_region().clone(), table_group));
+            }
         }
         if let Some(pause) = encryption_pause {
             drop(wb_ref);
@@ -1373,7 +1415,12 @@ impl Applier {
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
-        let apply_result = if sync_encryption_meta {
+        let apply_result = if let Some((region, table_group)) = table_group_update {
+            ApplyResult::Res(ExecResult::TableGroupUpdated {
+                region,
+                table_group,
+            })
+        } else if sync_encryption_meta {
             ApplyResult::Res(ExecResult::SyncEncryptionMeta {
                 region_id: self.region_id(),
             })
@@ -1480,6 +1527,9 @@ impl Applier {
                     // It's handled by store_fsm to send ack message.
                 }
                 ExecResult::SyncEncryptionMeta { .. } => {}
+                ExecResult::TableGroupUpdated { region, .. } => {
+                    self.region = region.clone();
+                }
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -1746,6 +1796,11 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        table_group::ensure_mirrored_region_split_allowed(
+            &self.region,
+            TableGroupSplitSource::SplitSourceRecoveryReplay,
+        )
+        .map_err(|error| Error::Other(Box::new(error)))?;
         fail_point!(
             "apply_before_split_1_3",
             self.id() == 3 && self.region_id() == 1,
@@ -3773,6 +3828,7 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
         CustomRaftLogType::TxnFileRef => {
             PEER_WRITE_CMD_COUNTER.txn_file_ref.inc();
         }
+        CustomRaftLogType::TableGroup => {}
     }
 }
 
@@ -4086,6 +4142,7 @@ pub mod test_util {
 mod tests {
     use std::collections::HashSet;
 
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use kvengine::{
         GLOBAL_SHARD_END_KEY,
         dfs::FileType,
@@ -4095,10 +4152,209 @@ mod tests {
         },
     };
     use kvenginepb::TxnFileRef;
+    use kvproto::table_grouppb::{
+        CapacityBudget, CapacityLimitAction, CapacityState, CapacityStatus, PlacementIntent,
+        SplitPolicy, SplitPolicyMode, TableGroupIdentity, TableGroupMembership,
+        TableGroupRegionBinding, TableGroupState,
+    };
     use raft_proto::eraftpb::Entry;
+    use tikv_util::codec::bytes::encode_bytes;
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    fn configure_table_group_region(engine: &Engine, applier: &mut Applier, keyspace_id: u32) {
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        applier.region.set_start_key(encode_bytes(&start));
+        applier.region.set_end_key(encode_bytes(&end));
+        applier.region.mut_region_epoch().set_version(1);
+        applier.region.mut_region_epoch().set_conf_ver(1);
+
+        assert!(engine.remove_shard(applier.region_id()));
+        let mut change_set = kvengine::new_change_set(applier.region_id(), 1);
+        change_set.set_sequence(6);
+        let snapshot = change_set.mut_snapshot();
+        snapshot.set_outer_start(start);
+        snapshot.set_outer_end(end);
+        snapshot.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        snapshot.mut_properties().set_shard_id(applier.region_id());
+        engine
+            .ingest(kvengine::ChangeSet::new(change_set), true)
+            .unwrap();
+    }
+
+    fn active_table_group(region: &Region, keyspace_id: u32, metadata_version: u64) -> TableGroup {
+        let mut identity = TableGroupIdentity::default();
+        identity.set_keyspace_id(keyspace_id);
+        identity.set_table_group_id(9001);
+
+        let mut membership = TableGroupMembership::default();
+        membership.set_version(1);
+
+        let mut binding = TableGroupRegionBinding::default();
+        binding.set_region_id(region.get_id());
+        binding.set_region_epoch(region.get_region_epoch().clone());
+        binding.set_shard_id(region.get_id());
+        binding.set_applied_metadata_version(metadata_version.saturating_sub(1));
+
+        let mut split_policy = SplitPolicy::default();
+        split_policy.set_mode(SplitPolicyMode::SplitPolicyModeForbid);
+
+        let mut budget = CapacityBudget::default();
+        budget.set_max_data_bytes(100);
+        budget.set_max_write_bytes_per_second(100);
+        budget.set_max_requests_per_second(100);
+        budget.set_max_raft_log_bytes(100);
+        budget.set_max_snapshot_bytes(100);
+        budget.set_max_recovery_seconds(100);
+        budget.set_limit_action(CapacityLimitAction::CapacityLimitActionReject);
+
+        let mut capacity_status = CapacityStatus::default();
+        capacity_status.set_state(CapacityState::CapacityStateHealthy);
+
+        let mut placement = PlacementIntent::default();
+        placement.set_replica_count(1);
+
+        let mut table_group = TableGroup::default();
+        table_group.set_identity(identity);
+        table_group.set_metadata_version(metadata_version);
+        table_group.set_status_version(metadata_version);
+        table_group.set_state(TableGroupState::TableGroupStateActive);
+        table_group.set_active_membership(membership);
+        table_group.set_region_binding(binding);
+        table_group.set_split_policy(split_policy);
+        table_group.set_capacity_budget(budget);
+        table_group.set_capacity_status(capacity_status);
+        table_group.set_placement_intent(placement);
+        table_group
+    }
+
+    #[test]
+    fn test_table_group_apply_updates_region_and_replays_after_persisted_mirror() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let mut applier = Applier::new_for_test();
+        configure_table_group_region(&engine, &mut applier, 7);
+        let table_group = active_table_group(&applier.region, 7, 2);
+
+        let mut builder = CustomBuilder::new();
+        builder.set_table_group(&table_group).unwrap();
+        let request = builder.build();
+        let log = CustomRaftLog::new_from_data(request.get_data());
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
+        ctx.exec_log_index = 6;
+        ctx.exec_log_term = 1;
+        let (_, result, ..) = applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &log, None)
+            .unwrap();
+        let ApplyResult::Res(ExecResult::TableGroupUpdated { region, .. }) = &result else {
+            panic!("unexpected Table Group apply result");
+        };
+        assert_eq!(region.get_table_group().get_applied_metadata_version(), 2);
+
+        let cmd = Cmd::new(
+            ctx.exec_log_index,
+            ctx.exec_log_term,
+            RaftCmdRequest::default(),
+            RaftCmdResponse::default(),
+        );
+        applier.handle_apply_result(&mut ctx, cmd, &result, false);
+        assert_eq!(
+            applier
+                .region
+                .get_table_group()
+                .get_applied_metadata_version(),
+            2
+        );
+
+        let mut mismatched_change_set = kvengine::new_change_set(applier.region_id(), 1);
+        mismatched_change_set.set_sequence(100);
+        let mismatched_snapshot = mismatched_change_set.mut_snapshot();
+        mismatched_snapshot.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+        mismatched_snapshot
+            .mut_properties()
+            .set_shard_id(applier.region_id());
+        engine
+            .ingest(kvengine::ChangeSet::new(mismatched_change_set), true)
+            .unwrap();
+        let mismatched_shard = engine.get_shard(applier.region_id()).unwrap();
+        assert!(mismatched_shard.range.outer_start.is_empty());
+        assert_eq!(
+            mismatched_shard.range.outer_end.as_ref(),
+            GLOBAL_SHARD_END_KEY
+        );
+        let registry = table_group::TableGroupRegistry::new();
+        registry
+            .publish_recovered_from_engine(&applier.region, &engine)
+            .unwrap_err();
+        assert!(matches!(
+            registry.status(applier.region_id()),
+            Some(table_group::TableGroupStatus {
+                phase: table_group::TableGroupPhase::Quarantined,
+                quarantine_reason: Some(table_group::QuarantineReason::ShardMismatch),
+                ..
+            })
+        ));
+        ctx.exec_log_index = 7;
+        let (_, replay, ..) = applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &log, None)
+            .unwrap();
+        assert!(matches!(
+            replay,
+            ApplyResult::Res(ExecResult::TableGroupUpdated { .. })
+        ));
+
+        let stale_table_group = active_table_group(&applier.region, 7, 1);
+        let mut stale_builder = CustomBuilder::new();
+        stale_builder.set_table_group(&stale_table_group).unwrap();
+        let stale_request = stale_builder.build();
+        let stale_log = CustomRaftLog::new_from_data(stale_request.get_data());
+        ctx.exec_log_index = 8;
+        let Err(_) = applier.exec_custom_log(&mut ctx, TraceContext::default(), &stale_log, None)
+        else {
+            panic!("stale Table Group custom log unexpectedly applied");
+        };
+        assert_eq!(
+            applier
+                .region
+                .get_table_group()
+                .get_applied_metadata_version(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_table_group_apply_rejects_split_before_pending_state_is_consumed() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut applier = Applier::new_for_test();
+        let mut mirror = metapb::TableGroupRegionMeta::default();
+        mirror.set_keyspace_id(1);
+        mirror.set_table_group_id(9001);
+        mirror.set_applied_metadata_version(1);
+        applier.region.set_table_group(mirror);
+
+        let mut ctx = ApplyContext::new(engines.kv, None, None, None);
+        ctx.exec_log_index = 6;
+        let request = AdminRequest::default();
+        let error = match applier.exec_split(&mut ctx, &request) {
+            Err(error) => error,
+            Ok(_) => panic!("Table Group split unexpectedly reached apply"),
+        };
+
+        assert!(matches!(
+            error,
+            Error::Other(ref error)
+                if matches!(
+                    error.downcast_ref::<table_group::RegistryError>(),
+                    Some(table_group::RegistryError::SplitForbidden {
+                        split_source: TableGroupSplitSource::SplitSourceRecoveryReplay,
+                        ..
+                    })
+                )
+        ));
+        assert!(applier.pending_split.is_empty());
+        assert!(applier.region.has_table_group());
+    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

@@ -124,6 +124,13 @@ const PER_KEYSPACE_PENDING_WRITE_RATIO_DENOMINATOR: usize = 10;
 // `max_exectuion_duration` will not be aborted unexpectedly.
 pub const DEFAULT_EXECUTION_DURATION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
+fn effective_response_policy(
+    command_policy: ResponsePolicy,
+    response_policy_override: Option<ResponsePolicy>,
+) -> ResponsePolicy {
+    response_policy_override.unwrap_or(command_policy)
+}
+
 fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     if global_threshold == 0 {
         return 0;
@@ -181,15 +188,16 @@ pub(super) struct Task {
     pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
+    response_policy_override: Option<ResponsePolicy>,
 }
 
 impl Task {
-    /// Creates a task for a running command.
-    pub(super) fn new(
+    fn new_with_response_policy(
         cid: u64,
         tracker: TrackerToken,
         trace_ctx: TraceContext,
         cmd: Command,
+        response_policy_override: Option<ResponsePolicy>,
     ) -> Task {
         Task {
             cid,
@@ -197,6 +205,7 @@ impl Task {
             trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
+            response_policy_override,
         }
     }
 }
@@ -772,6 +781,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        self.run_cmd_with_response_policy(cmd, callback, None);
+    }
+
+    /// Runs a command whose successful callback must wait for apply completion.
+    pub(in crate::storage) fn run_cmd_on_applied(&self, cmd: Command, callback: StorageCallback) {
+        self.run_cmd_with_response_policy(cmd, callback, Some(ResponsePolicy::OnApplied));
+    }
+
+    fn run_cmd_with_response_policy(
+        &self,
+        cmd: Command,
+        callback: StorageCallback,
+        response_policy_override: Option<ResponsePolicy>,
+    ) {
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "Scheduler::run_cmd";
@@ -815,11 +838,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
-        self.schedule_command(
+        self.schedule_command_with_response_policy(
             None,
             cmd,
             SchedulerTaskCallback::NormalRequestCallback(callback),
             None,
+            response_policy_override,
         );
     }
 
@@ -893,6 +917,23 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
     ) {
+        self.schedule_command_with_response_policy(
+            specified_cid,
+            cmd,
+            callback,
+            prepared_latches,
+            None,
+        );
+    }
+
+    fn schedule_command_with_response_policy(
+        &self,
+        specified_cid: Option<u64>,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+        response_policy_override: Option<ResponsePolicy>,
+    ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
         txn_debug!(
@@ -922,7 +963,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let trace_id = get_tls_trace_ctx();
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner.new_task_context(
-                Task::new(cid, tracker, trace_id, cmd),
+                Task::new_with_response_policy(
+                    cid,
+                    tracker,
+                    trace_id,
+                    cmd,
+                    response_policy_override,
+                ),
                 callback,
                 prepared_latches,
             )
@@ -1473,6 +1520,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_req_ctx.get_callback_for_cancellation(),
             diag_ctx,
         );
+        fail_point!("local_txn_pessimistic_lock_wait_registered");
     }
 
     fn on_release_locks(&self, released_locks: ReleasedLocks) -> SVec<Box<LockWaitEntry>> {
@@ -1720,8 +1768,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tag = task.cmd.tag();
         let cid = task.cid;
         let tracker = task.tracker;
+        let response_policy_override = task.response_policy_override;
         let scheduler = self.clone();
-        let pessimistic_lock_mode = self.pessimistic_lock_mode();
+        let requires_applied_response = response_policy_override == Some(ResponsePolicy::OnApplied)
+            || task.cmd.requires_applied_response();
+        let pessimistic_lock_mode = effective_pessimistic_lock_mode(
+            self.pessimistic_lock_mode(),
+            requires_applied_response,
+        );
         let pipelined =
             task.cmd.can_be_pipelined() && pessimistic_lock_mode == PessimisticLockMode::Pipelined;
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
@@ -1753,7 +1807,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             mut to_be_write,
             rows,
             pr,
-            lock_info,
+            mut lock_info,
             released_locks,
             new_acquired_locks,
             lock_guards,
@@ -1776,6 +1830,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // `WriteFinished` message when it finishes.
             Ok(res) => res,
         };
+        let response_policy = effective_response_policy(response_policy, response_policy_override);
+        if requires_applied_response {
+            for lock_info in &mut lock_info {
+                lock_info.parameters.wait_for_apply = true;
+            }
+        }
         let region_id = ctx.get_region_id();
         SCHED_STAGE_COUNTER_VEC.get(tag).write.inc();
 
@@ -2557,7 +2617,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PessimisticLockMode {
     // Return success only if the pessimistic lock is persisted.
     Sync,
@@ -2565,6 +2625,17 @@ enum PessimisticLockMode {
     Pipelined,
     // Try to store pessimistic locks only in the memory.
     InMemory,
+}
+
+fn effective_pessimistic_lock_mode(
+    configured: PessimisticLockMode,
+    requires_applied_response: bool,
+) -> PessimisticLockMode {
+    if requires_applied_response {
+        PessimisticLockMode::Sync
+    } else {
+        configured
+    }
 }
 
 #[cfg(test)]
@@ -2591,6 +2662,26 @@ mod tests {
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
         },
     };
+
+    #[test]
+    fn applied_response_override_disables_proposed_response_policy() {
+        assert_eq!(
+            effective_response_policy(ResponsePolicy::OnProposed, Some(ResponsePolicy::OnApplied),),
+            ResponsePolicy::OnApplied
+        );
+        assert_eq!(
+            effective_response_policy(ResponsePolicy::OnProposed, None),
+            ResponsePolicy::OnProposed
+        );
+        assert_eq!(
+            effective_pessimistic_lock_mode(PessimisticLockMode::InMemory, true),
+            PessimisticLockMode::Sync
+        );
+        assert_eq!(
+            effective_pessimistic_lock_mode(PessimisticLockMode::Pipelined, true),
+            PessimisticLockMode::Sync
+        );
+    }
 
     #[derive(Clone)]
     struct DummyReporter;

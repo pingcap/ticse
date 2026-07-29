@@ -26,6 +26,7 @@ use tikv_util::{
     config::{self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     sys::SysQuota,
 };
+use txn_types::TSO_PHYSICAL_SHIFT_BITS;
 
 use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
 
@@ -234,6 +235,22 @@ impl TryFrom<String> for ExtraCfScanMode {
     }
 }
 
+pub const MAX_LOCAL_TRANSACTION_CONCURRENCY: usize = 16;
+const MAX_LOCAL_TRANSACTION_LEASE_WINDOWS: usize = 64;
+const MAX_TIMESTAMP_LEASE_COUNT: u32 = ((1u64 << TSO_PHYSICAL_SHIFT_BITS) - 2) as u32;
+const MAX_ID_LEASE_COUNT: u32 = 1024 * 1024;
+const MAX_PREFETCHED_TIMESTAMP_COUNT: u64 = 16 * 1024 * 1024;
+const MAX_PREFETCHED_ID_COUNT: u64 = 4 * 1024 * 1024;
+const MAX_LOCAL_TRANSACTION_MUTATIONS: usize = 4096;
+const MAX_LOCAL_TRANSACTION_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LOCAL_TRANSACTION_KEY_BYTES: u64 = 64 * 1024;
+const MAX_LOCAL_TRANSACTION_VALUE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOCAL_TRANSACTION_SCAN_KEYS: usize = 16 * 1024;
+const MAX_LOCAL_TRANSACTION_SAVEPOINTS: usize = 1024;
+const MAX_LOCAL_TRANSACTION_PENDING_CALLBACKS: usize = 4096;
+const MAX_LOCAL_TRANSACTION_EVIDENCE_SAMPLES: usize = 64 * 1024;
+const MAX_CAPACITY_BYTES_PER_MUTATION: u64 = 64 * 1024;
+
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
     // For example, a 16-core TiDB X machine reserves one core for sidecars,
     // leaving a 15-core quota for TiKV.
@@ -324,6 +341,9 @@ pub struct Config {
     pub io_rate_limit: IoRateLimitConfig,
     #[online_config(submodule)]
     pub max_ts: MaxTsConfig,
+    /// Restart-only controls for the in-process single-Region transaction path.
+    #[online_config(skip)]
+    pub local_transaction: LocalTransactionConfig,
 }
 
 impl Default for Config {
@@ -362,6 +382,7 @@ impl Default for Config {
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
             max_ts: MaxTsConfig::default(),
+            local_transaction: LocalTransactionConfig::default(),
         }
     }
 }
@@ -442,6 +463,19 @@ impl Config {
             );
         }
         self.max_ts.validate()?;
+        self.local_transaction.validate()?;
+        if self.local_transaction.enabled {
+            if self.api_version != 2 {
+                return Err("storage.local-transaction requires storage.api-version = 2".into());
+            }
+            let max_key_size = u64::try_from(self.max_key_size).unwrap_or(u64::MAX);
+            if self.local_transaction.max_key_size.0 > max_key_size {
+                return Err(
+                    "storage.local-transaction.max-key-size must not exceed storage.max-key-size"
+                        .into(),
+                );
+            }
+        }
 
         Ok(())
     }
@@ -477,6 +511,253 @@ impl Config {
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
             .expect("storage.extra_cf_scan_mode should be validated before use")
     }
+}
+
+/// Bounded restart-only configuration for local Table Group transactions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalTransactionConfig {
+    /// Enables construction of the local transaction runtime.
+    pub enabled: bool,
+    /// Enables the bounded Gate F1 measurement reservoir.
+    pub measurement_enabled: bool,
+    /// Maximum concurrent callers admitted by the runtime.
+    pub max_concurrent_transactions: usize,
+    /// Number of complete timestamp windows prefetched before use.
+    pub timestamp_lease_windows: usize,
+    /// Timestamp values requested from PD per window.
+    pub timestamp_lease_count: u32,
+    /// Number of complete object-ID windows prefetched before use.
+    pub id_lease_windows: usize,
+    /// Object IDs requested from PD per window.
+    pub id_lease_count: u32,
+    /// Maximum final mutation keys retained by one transaction.
+    pub max_mutations: usize,
+    /// Maximum encoded key/value bytes retained by one transaction.
+    pub max_mutation_bytes: ReadableSize,
+    /// Maximum encoded transactional key size.
+    pub max_key_size: ReadableSize,
+    /// Maximum encoded transactional value size.
+    pub max_value_size: ReadableSize,
+    /// Maximum keys returned by one local scan.
+    pub max_scan_keys: usize,
+    /// Maximum encoded key/value bytes returned by one local scan.
+    pub max_scan_bytes: ReadableSize,
+    /// Maximum savepoints retained by one transaction.
+    pub max_savepoints: usize,
+    /// Maximum submitted callbacks waiting for a final result.
+    pub max_pending_callbacks: usize,
+    /// Interval used to project mutation growth into capacity rates.
+    pub capacity_projection_interval: ReadableDuration,
+    /// Conservative Raft/MVCC overhead charged to each final mutation.
+    pub capacity_bytes_per_mutation: ReadableSize,
+    /// Maximum time shutdown waits for active work and submitted callbacks.
+    pub drain_timeout: ReadableDuration,
+    /// Maximum raw timing samples retained for measurement evidence.
+    pub max_evidence_samples: usize,
+}
+
+impl Default for LocalTransactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            measurement_enabled: false,
+            max_concurrent_transactions: MAX_LOCAL_TRANSACTION_CONCURRENCY,
+            timestamp_lease_windows: 32,
+            timestamp_lease_count: MAX_TIMESTAMP_LEASE_COUNT,
+            id_lease_windows: 4,
+            id_lease_count: 256 * 1024,
+            max_mutations: 1024,
+            max_mutation_bytes: ReadableSize::mb(16),
+            max_key_size: ReadableSize::kb(8),
+            max_value_size: ReadableSize::mb(4),
+            max_scan_keys: 4096,
+            max_scan_bytes: ReadableSize::mb(16),
+            max_savepoints: 64,
+            max_pending_callbacks: 1024,
+            capacity_projection_interval: ReadableDuration::secs(1),
+            capacity_bytes_per_mutation: ReadableSize(256),
+            drain_timeout: ReadableDuration::secs(30),
+            max_evidence_samples: 8192,
+        }
+    }
+}
+
+impl LocalTransactionConfig {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.measurement_enabled && !self.enabled {
+            return Err(
+                "storage.local-transaction.measurement-enabled requires enabled = true".into(),
+            );
+        }
+        validate_bounded_local_transaction_value(
+            "max-concurrent-transactions",
+            self.max_concurrent_transactions as u64,
+            MAX_LOCAL_TRANSACTION_CONCURRENCY as u64,
+        )?;
+
+        let timestamp_windows = u64::try_from(self.timestamp_lease_windows)
+            .map_err(|_| "storage.local-transaction.timestamp-lease-windows overflows u64")?;
+        let prefetched_timestamps = timestamp_windows
+            .checked_mul(u64::from(self.timestamp_lease_count))
+            .ok_or("storage.local-transaction timestamp lease count overflows u64")?;
+        validate_bounded_local_transaction_value(
+            "timestamp-lease-windows",
+            timestamp_windows,
+            MAX_LOCAL_TRANSACTION_LEASE_WINDOWS as u64,
+        )?;
+        validate_bounded_local_transaction_value(
+            "timestamp-lease-count",
+            u64::from(self.timestamp_lease_count),
+            u64::from(MAX_TIMESTAMP_LEASE_COUNT),
+        )?;
+        if !self.timestamp_lease_count.is_multiple_of(2) {
+            return Err("storage.local-transaction.timestamp-lease-count must be even".into());
+        }
+        if prefetched_timestamps > MAX_PREFETCHED_TIMESTAMP_COUNT {
+            return Err(format!(
+                "storage.local-transaction prefetches {} timestamps, maximum is {}",
+                prefetched_timestamps, MAX_PREFETCHED_TIMESTAMP_COUNT
+            )
+            .into());
+        }
+
+        let id_windows = u64::try_from(self.id_lease_windows)
+            .map_err(|_| "storage.local-transaction.id-lease-windows overflows u64")?;
+        let prefetched_ids = id_windows
+            .checked_mul(u64::from(self.id_lease_count))
+            .ok_or("storage.local-transaction ID lease count overflows u64")?;
+        validate_bounded_local_transaction_value(
+            "id-lease-windows",
+            id_windows,
+            MAX_LOCAL_TRANSACTION_LEASE_WINDOWS as u64,
+        )?;
+        validate_bounded_local_transaction_value(
+            "id-lease-count",
+            u64::from(self.id_lease_count),
+            u64::from(MAX_ID_LEASE_COUNT),
+        )?;
+        if prefetched_ids > MAX_PREFETCHED_ID_COUNT {
+            return Err(format!(
+                "storage.local-transaction prefetches {} IDs, maximum is {}",
+                prefetched_ids, MAX_PREFETCHED_ID_COUNT
+            )
+            .into());
+        }
+
+        validate_bounded_local_transaction_value(
+            "max-mutations",
+            self.max_mutations as u64,
+            MAX_LOCAL_TRANSACTION_MUTATIONS as u64,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-mutation-bytes",
+            self.max_mutation_bytes.0,
+            MAX_LOCAL_TRANSACTION_BYTES,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-key-size",
+            self.max_key_size.0,
+            MAX_LOCAL_TRANSACTION_KEY_BYTES,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-value-size",
+            self.max_value_size.0,
+            MAX_LOCAL_TRANSACTION_VALUE_BYTES,
+        )?;
+        let minimum_mutation_bytes = self
+            .max_key_size
+            .0
+            .checked_add(self.max_value_size.0)
+            .and_then(|bytes| bytes.checked_add(self.capacity_bytes_per_mutation.0))
+            .ok_or("storage.local-transaction mutation size projection overflows u64")?;
+        if minimum_mutation_bytes > self.max_mutation_bytes.0 {
+            return Err(
+                "storage.local-transaction max-mutation-bytes cannot hold one maximum mutation"
+                    .into(),
+            );
+        }
+        validate_bounded_local_transaction_value(
+            "max-scan-keys",
+            self.max_scan_keys as u64,
+            MAX_LOCAL_TRANSACTION_SCAN_KEYS as u64,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-scan-bytes",
+            self.max_scan_bytes.0,
+            MAX_LOCAL_TRANSACTION_BYTES,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-savepoints",
+            self.max_savepoints as u64,
+            MAX_LOCAL_TRANSACTION_SAVEPOINTS as u64,
+        )?;
+        validate_bounded_local_transaction_value(
+            "max-pending-callbacks",
+            self.max_pending_callbacks as u64,
+            MAX_LOCAL_TRANSACTION_PENDING_CALLBACKS as u64,
+        )?;
+        if self.max_pending_callbacks < self.max_concurrent_transactions {
+            return Err(
+                "storage.local-transaction.max-pending-callbacks must cover max-concurrent-transactions"
+                    .into(),
+            );
+        }
+
+        if self.capacity_projection_interval < ReadableDuration::millis(1)
+            || self.capacity_projection_interval > ReadableDuration::secs(60)
+        {
+            return Err(
+                "storage.local-transaction.capacity-projection-interval must be between 1ms and 60s"
+                    .into(),
+            );
+        }
+        validate_bounded_local_transaction_value(
+            "capacity-bytes-per-mutation",
+            self.capacity_bytes_per_mutation.0,
+            MAX_CAPACITY_BYTES_PER_MUTATION,
+        )?;
+        let projected_overhead = u64::try_from(self.max_mutations)
+            .ok()
+            .and_then(|mutations| mutations.checked_mul(self.capacity_bytes_per_mutation.0))
+            .ok_or("storage.local-transaction capacity projection overflows u64")?;
+        if projected_overhead > self.max_mutation_bytes.0 {
+            return Err(
+                "storage.local-transaction projected mutation overhead exceeds max-mutation-bytes"
+                    .into(),
+            );
+        }
+        if self.drain_timeout < ReadableDuration::millis(1)
+            || self.drain_timeout > ReadableDuration::secs(300)
+        {
+            return Err(
+                "storage.local-transaction.drain-timeout must be between 1ms and 300s".into(),
+            );
+        }
+        validate_bounded_local_transaction_value(
+            "max-evidence-samples",
+            self.max_evidence_samples as u64,
+            MAX_LOCAL_TRANSACTION_EVIDENCE_SAMPLES as u64,
+        )?;
+
+        Ok(())
+    }
+}
+
+fn validate_bounded_local_transaction_value(
+    name: &str,
+    value: u64,
+    maximum: u64,
+) -> Result<(), Box<dyn Error>> {
+    if value == 0 || value > maximum {
+        return Err(format!(
+            "storage.local-transaction.{} must be between 1 and {}, got {}",
+            name, maximum, value
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -816,6 +1097,164 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enabled_local_transaction_config() -> Config {
+        let mut config = Config::default();
+        config.set_api_version(ApiVersion::V2);
+        config.local_transaction.enabled = true;
+        config
+    }
+
+    #[test]
+    fn test_local_transaction_config_is_default_disabled_and_requires_api_v2() {
+        let mut config = Config::default();
+        assert!(!config.local_transaction.enabled);
+        config.validate().unwrap();
+
+        config.max_key_size = 4096;
+        config.validate().unwrap();
+
+        config.local_transaction.enabled = true;
+        config.validate().unwrap_err();
+
+        let mut config = enabled_local_transaction_config();
+        config.validate().unwrap();
+
+        config.local_transaction.enabled = false;
+        config.local_transaction.measurement_enabled = true;
+        config.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_local_transaction_config_toml_round_trip() {
+        let mut config = enabled_local_transaction_config();
+        config.local_transaction.measurement_enabled = true;
+
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+
+        assert_eq!(decoded.local_transaction, config.local_transaction);
+        decoded.local_transaction.validate().unwrap();
+    }
+
+    #[test]
+    fn test_local_transaction_config_validates_lease_counts() {
+        let valid = enabled_local_transaction_config();
+        let mut maximum_timestamp_budget = valid.clone();
+        maximum_timestamp_budget
+            .local_transaction
+            .timestamp_lease_windows = 64;
+        maximum_timestamp_budget
+            .local_transaction
+            .timestamp_lease_count = MAX_TIMESTAMP_LEASE_COUNT;
+        maximum_timestamp_budget.validate().unwrap();
+        let mut invalid = Vec::new();
+
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_windows = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_count = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_count = 3;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_count = 1 << TSO_PHYSICAL_SHIFT_BITS;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_windows = 65;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.timestamp_lease_windows = usize::MAX;
+        config.local_transaction.timestamp_lease_count = u32::MAX;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.id_lease_windows = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.id_lease_count = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.id_lease_count = MAX_ID_LEASE_COUNT + 1;
+        invalid.push(config);
+        let mut config = valid;
+        config.local_transaction.id_lease_windows = usize::MAX;
+        config.local_transaction.id_lease_count = u32::MAX;
+        invalid.push(config);
+
+        for mut config in invalid {
+            config.validate().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_local_transaction_config_rejects_zero_and_unsafe_resource_bounds() {
+        let valid = enabled_local_transaction_config();
+        let mut invalid = Vec::new();
+
+        let mut config = valid.clone();
+        config.local_transaction.max_concurrent_transactions = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_concurrent_transactions =
+            MAX_LOCAL_TRANSACTION_CONCURRENCY + 1;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_mutations = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_mutation_bytes = ReadableSize(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_key_size = ReadableSize(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_value_size = ReadableSize(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_scan_keys = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_scan_bytes = ReadableSize(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_savepoints = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_pending_callbacks = 0;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.max_pending_callbacks =
+            config.local_transaction.max_concurrent_transactions - 1;
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.capacity_projection_interval = ReadableDuration::secs(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.capacity_projection_interval = ReadableDuration::secs(61);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.capacity_bytes_per_mutation = ReadableSize(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.capacity_bytes_per_mutation =
+            ReadableSize(MAX_CAPACITY_BYTES_PER_MUTATION);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.drain_timeout = ReadableDuration::secs(0);
+        invalid.push(config);
+        let mut config = valid.clone();
+        config.local_transaction.drain_timeout = ReadableDuration::secs(301);
+        invalid.push(config);
+        let mut config = valid;
+        config.local_transaction.max_evidence_samples = 0;
+        invalid.push(config);
+
+        for mut config in invalid {
+            config.validate().unwrap_err();
+        }
+    }
 
     #[test]
     fn test_validate_storage_config() {

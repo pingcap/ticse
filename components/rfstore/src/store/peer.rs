@@ -37,6 +37,7 @@ use kvproto::{
         RaftCmdResponse, TransferLeaderRequest, TransferLeaderResponse,
     },
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
+    table_grouppb::SplitSource as TableGroupSplitSource,
     *,
 };
 use parking_lot::RwLockUpgradableReadGuard;
@@ -93,6 +94,7 @@ pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
+type TableGroupPreprocessError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) const SLOW_LOG_DURATION: Duration = Duration::from_millis(30);
 pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
@@ -1940,6 +1942,7 @@ impl Peer {
             })
             .unwrap_or(self.peer_stat.approximate_keys);
         let task = PdTask::Heartbeat(HeartbeatTask {
+            observed_at: StdInstant::now(),
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
@@ -2438,6 +2441,13 @@ impl PreprocessRef<'_> {
                             report_err: Some(err),
                         };
                     }
+                } else if rlog::is_table_group(custom_req.get_data()) {
+                    if let Err(err) = self.preprocess_table_group(ctx, entry, custom_req) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(Error::Other(err)),
+                        };
+                    }
                 }
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
@@ -2791,6 +2801,11 @@ impl PreprocessRef<'_> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
         }
+        table_group::ensure_mirrored_region_split_allowed(
+            self.get_preprocessed_region(),
+            TableGroupSplitSource::SplitSourceRecoveryReplay,
+        )
+        .map_err(|error| Error::Other(Box::new(error)))?;
         let shard_meta = self.shard_meta();
         if shard_meta.seq >= entry.index {
             // Duplicated split should happen only in restore snapshot. In this scene, the
@@ -3179,6 +3194,63 @@ impl PreprocessRef<'_> {
             }
             *self.preprocessed_region = Some(region);
         }
+    }
+
+    /// Validates and persists the next Region mirror before apply publication.
+    fn preprocess_table_group(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+        custom_req: &CustomRequest,
+    ) -> std::result::Result<(), TableGroupPreprocessError> {
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        let table_group =
+            custom_log
+                .get_table_group()
+                .map_err(|error| -> TableGroupPreprocessError {
+                    box_err!("decode Table Group custom log: {}", error)
+                })?;
+        let region_id = self.region_id();
+        let live_shard = if let Some(kv) = ctx.kv() {
+            Some(
+                kv.get_shard(region_id)
+                    .ok_or_else(|| -> TableGroupPreprocessError {
+                        box_err!(
+                            "preprocess Table Group: live Shard {} is missing at log {}",
+                            region_id,
+                            entry.index
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let update = table_group::prepare_table_group_update(
+            self.get_preprocessed_region(),
+            self.shard_meta(),
+            live_shard.as_deref(),
+            table_group,
+        )
+        .map_err(|error| Box::new(error) as TableGroupPreprocessError)?;
+        if !update.requires_persist() {
+            return Ok(());
+        }
+
+        let peer_state = if self.pending_merge_state.is_some() {
+            PeerState::Merging
+        } else {
+            PeerState::Normal
+        };
+        let next_region = update.next_region().clone();
+        write_peer_state(
+            ctx.raft_wb,
+            self.peer_id(),
+            &next_region,
+            peer_state,
+            self.pending_merge_state.clone(),
+        );
+        *self.preprocessed_region = Some(next_region);
+        Ok(())
     }
 
     // External used by merged engine.
@@ -4372,10 +4444,7 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if rlog::is_engine_meta_log(data)
-                || rlog::is_trigger_trim_over_bound(data)
-                || rlog::is_txn_file_ref(data)
-            {
+            if rlog::requires_preprocess(data) {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.has_encryption_key() {
                 // only encrypt entry with user data.
@@ -4384,6 +4453,14 @@ impl Peer {
         } else if req.has_admin_request() {
             match req.get_admin_request().get_cmd_type() {
                 AdminCmdType::Split | AdminCmdType::BatchSplit => {
+                    raft_ctx
+                        .global
+                        .table_group_registry
+                        .ensure_split_allowed(
+                            self.region(),
+                            TableGroupSplitSource::SplitSourceAdminCommand,
+                        )
+                        .map_err(|error| Error::Other(Box::new(error)))?;
                     if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
                         let pending_conf_index = self.raft_group.raft.pending_conf_index;
                         let applied_index = self.get_store().applied_index();

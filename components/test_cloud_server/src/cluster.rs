@@ -51,7 +51,14 @@ use rfstore::{
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
-use tikv::{config::TikvConfig, import::SstImporter};
+use tikv::{
+    config::TikvConfig,
+    embedded_sql::{
+        EvidenceSnapshot as EmbeddedSqlEvidence, TpccEvidenceSnapshot as EmbeddedSqlTpccEvidence,
+    },
+    import::SstImporter,
+    storage::local_txn::LocalTransactionHandle,
+};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
@@ -409,6 +416,35 @@ impl ServerCluster {
     pub fn get_region_info_accessor(&self, node_id: u16) -> RegionInfoAccessor {
         let server = self.servers.get(&node_id).unwrap();
         server.get_region_info_accessor()
+    }
+
+    /// Returns the node's process-scoped local transaction interface when
+    /// enabled.
+    pub fn get_local_transaction(&self, node_id: u16) -> Option<LocalTransactionHandle> {
+        self.servers
+            .get(&node_id)
+            .and_then(TikvServer::get_local_transaction)
+    }
+
+    /// Returns the node's ready embedded-SQL listener address when enabled.
+    pub fn get_embedded_sql_address(&self, node_id: u16) -> Option<std::net::SocketAddr> {
+        self.servers
+            .get(&node_id)
+            .and_then(TikvServer::get_embedded_sql_address)
+    }
+
+    /// Returns the node's bounded embedded-SQL evidence when enabled.
+    pub fn get_embedded_sql_evidence(&self, node_id: u16) -> Option<EmbeddedSqlEvidence> {
+        self.servers
+            .get(&node_id)
+            .and_then(TikvServer::get_embedded_sql_evidence)
+    }
+
+    /// Returns the node's bounded TPCC catalog and DDL evidence when enabled.
+    pub fn get_embedded_sql_tpcc_evidence(&self, node_id: u16) -> Option<EmbeddedSqlTpccEvidence> {
+        self.servers
+            .get(&node_id)
+            .and_then(TikvServer::get_embedded_sql_tpcc_evidence)
     }
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
@@ -2379,6 +2415,46 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+
+    #[test]
+    fn local_transaction_handle_is_wired_when_enabled() {
+        let mut cluster = ServerCluster::new(vec![1], |_, config| {
+            config.storage.local_transaction.enabled = true;
+        });
+
+        assert!(cluster.get_local_transaction(1).is_some());
+        assert!(cluster.get_embedded_sql_address(1).is_none());
+        assert!(cluster.get_embedded_sql_evidence(1).is_none());
+        cluster.stop();
+    }
+
+    #[test]
+    fn embedded_sql_listener_starts_ready_and_releases_its_address() {
+        let mut cluster = ServerCluster::new(vec![91], |_, config| {
+            config.storage.local_transaction.enabled = true;
+            config.embedded_sql.enabled = true;
+            config.embedded_sql.listen_address = "127.0.0.1:0".to_owned();
+            config.embedded_sql.region_id = 1;
+            config.embedded_sql.allow_empty_password = true;
+        });
+
+        let address = cluster
+            .get_embedded_sql_address(91)
+            .expect("enabled listener is ready after server startup");
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+        assert_eq!(
+            cluster.get_embedded_sql_evidence(91),
+            Some(EmbeddedSqlEvidence::default())
+        );
+
+        let connection = std::net::TcpStream::connect(address).unwrap();
+        drop(connection);
+        cluster.stop();
+
+        let released = std::net::TcpListener::bind(address).unwrap();
+        drop(released);
     }
 
     #[test]

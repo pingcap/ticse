@@ -34,6 +34,7 @@ use kvproto::{
         Request, StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
+    table_grouppb::SplitSource as TableGroupSplitSource,
 };
 use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
@@ -1692,6 +1693,10 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        let table_group_source = source.table_group_source();
+        if !self.table_group_split_allowed(table_group_source, "half_split") {
+            return;
+        }
         let split_key = self
             .fsm
             .peer
@@ -1714,7 +1719,12 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
+            self.schedule_ask_split(
+                vec![split_key],
+                "half_split",
+                SplitReason::Admin,
+                table_group_source,
+            );
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1806,6 +1816,16 @@ impl<'a> PeerMsgHandler<'a> {
                 || estimated_entries >= region_max_entries
                 || table_count > max_tables_threshold
             {
+                let table_group_source = if estimated_size >= region_max_size {
+                    TableGroupSplitSource::SplitSourceAutomaticSize
+                } else if estimated_entries >= region_max_entries {
+                    TableGroupSplitSource::SplitSourceAutomaticKeyCount
+                } else {
+                    TableGroupSplitSource::SplitSourceAutomaticSize
+                };
+                if !self.table_group_split_allowed(table_group_source, "auto_split") {
+                    return false;
+                }
                 if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
                     info!(
                         "region {} split, estimated size {}, estimated entries {}, table count {}, max_size {}",
@@ -1819,6 +1839,7 @@ impl<'a> PeerMsgHandler<'a> {
                         vec![Key::from_raw(k.chunk()).into_encoded()],
                         "auto_split",
                         SplitReason::Size,
+                        table_group_source,
                     );
                     return true;
                 }
@@ -1848,7 +1869,11 @@ impl<'a> PeerMsgHandler<'a> {
         split_keys: Vec<Vec<u8>>,
         split_source: &'static str,
         reason: SplitReason,
+        table_group_source: TableGroupSplitSource,
     ) {
+        if !self.table_group_split_allowed(table_group_source, split_source) {
+            return;
+        }
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(
@@ -1869,6 +1894,7 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: Callback::None,
             reason,
+            table_group_source,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1879,8 +1905,36 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    fn table_group_split_allowed(
+        &self,
+        source: TableGroupSplitSource,
+        source_name: &'static str,
+    ) -> bool {
+        match self
+            .ctx
+            .global
+            .table_group_registry
+            .ensure_split_allowed(self.region(), source)
+        {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("{} skip split for Table Group", self.peer.tag();
+                    "source" => source_name,
+                    "error" => ?error,
+                );
+                false
+            }
+        }
+    }
+
     // TODO: support async (or split by block keys ?)
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
+        if !self.table_group_split_allowed(
+            TableGroupSplitSource::SplitSourceAutomaticKeyCount,
+            "auto_split",
+        ) {
+            return;
+        }
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
         let snap = match shard.try_new_snap_access() {
@@ -1909,7 +1963,12 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys, "auto_split", SplitReason::Size);
+        self.schedule_ask_split(
+            keys,
+            "auto_split",
+            SplitReason::Size,
+            TableGroupSplitSource::SplitSourceAutomaticKeyCount,
+        );
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1938,7 +1997,9 @@ impl<'a> PeerMsgHandler<'a> {
         source: SplitSource,
     ) {
         let is_load_split = source == SplitSource::Load;
-        let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
+        let table_group_source = source.table_group_source();
+        let mut validation_result =
+            self.validate_split_region(&region_epoch, &split_keys, table_group_source);
         if validation_result.is_ok() && is_load_split {
             validation_result = split_keys.iter().try_for_each(|key| {
                 _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
@@ -1981,6 +2042,7 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: cb,
             reason,
+            table_group_source,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -2005,8 +2067,14 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
+        table_group_source: TableGroupSplitSource,
     ) -> Result<()> {
         let tag = self.peer.tag();
+        self.ctx
+            .global
+            .table_group_registry
+            .ensure_split_allowed(self.region(), table_group_source)
+            .map_err(|error| Error::Other(Box::new(error)))?;
         if split_keys.is_empty() {
             error!(
                 "no split key is specified.";
@@ -2631,6 +2699,20 @@ impl<'a> PeerMsgHandler<'a> {
         );
 
         if self.peer.mut_store().is_applying_snapshot() {
+            let region = self.peer.region().clone();
+            if let Err(error) = self
+                .ctx
+                .global
+                .table_group_registry
+                .publish_recovered_from_engine(&region, &self.ctx.global.engines.kv)
+            {
+                warn!(
+                    "{} Table Group snapshot publication was quarantined",
+                    tag;
+                    "error" => ?error,
+                );
+            }
+            fail_point!("table_group_during_snapshot_recovery", |_| ());
             self.peer.mut_store().snap_state = SnapState::Relax;
             // After applying a snapshot, merge is rollbacked implicitly.
             self.peer.clear_merge_in_mem_data();

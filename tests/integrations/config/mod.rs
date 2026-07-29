@@ -14,7 +14,7 @@ use engine_rocks::{
     },
 };
 use file_system::{IoPriority, IoRateLimitMode};
-use kvproto::encryptionpb::EncryptionMethod;
+use kvproto::{encryptionpb::EncryptionMethod, kvrpcpb::ApiVersion};
 use pd_client::Config as PdConfig;
 use raftstore::coprocessor::{Config as CopConfig, ConsistencyCheckMethod};
 use rfstore::store::config::Config as RaftstoreConfig;
@@ -22,6 +22,7 @@ use security::SecurityConfig;
 use slog::Level;
 use tikv::{
     config::*,
+    embedded_sql::Config as EmbeddedSqlConfig,
     import::Config as ImportConfig,
     server::{
         Config as ServerConfig, config::GrpcCompressionType, gc_worker::GcConfig,
@@ -43,6 +44,8 @@ fn test_toml_serde() {
     let dump = toml::to_string_pretty(&value).unwrap();
     let load = toml::from_str(&dump).unwrap();
     assert_eq!(value, load);
+    assert_eq!(value.embedded_sql.max_parameters, 64);
+    assert!(!value.embedded_sql.tpcc.enabled);
 }
 
 // Read a file in project directory. It is similar to `include_str!`,
@@ -680,6 +683,7 @@ fn test_serde_custom_tikv_config() {
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: false,
         enable_get_in_read_pool: true,
+        local_transaction: StorageConfig::default().local_transaction,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
@@ -738,6 +742,39 @@ fn test_serde_custom_tikv_config() {
             action_on_invalid_update: "error".to_owned(),
         },
         scheduler_background_worker_pool_size: 1,
+    };
+    value.embedded_sql = EmbeddedSqlConfig {
+        enabled: false,
+        listen_address: "127.0.0.1:4400".to_owned(),
+        region_id: 77,
+        username: "benchmark".to_owned(),
+        password_file: "/run/secrets/tikv-sql-password".to_owned(),
+        allow_empty_password: false,
+        max_connections: 8,
+        runtime_worker_threads: 3,
+        max_prepared_statements: 64,
+        max_sql_bytes: ReadableSize::kb(8),
+        max_parameters: 32,
+        max_parameter_bytes: ReadableSize::kb(512),
+        max_key_bytes: ReadableSize::kb(2),
+        max_value_bytes: ReadableSize::kb(512),
+        shutdown_timeout: ReadableDuration::secs(3),
+        tpcc: tikv::embedded_sql::TpccConfig {
+            enabled: false,
+            max_insert_rows: 512,
+            max_catalog_records: 64,
+            max_catalog_bytes: ReadableSize::kb(512),
+            ddl_worker_count: 1,
+            ddl_queue_capacity: 8,
+            max_staged_operations: 1,
+            scan_page_keys: 2048,
+            scan_page_bytes: ReadableSize::mb(8),
+            check_workspace_bytes: ReadableSize::mb(2),
+            aggregate_check_workspace_bytes: ReadableSize::mb(16),
+            retained_memory_budget: ReadableSize::mb(384),
+            ddl_phase_timeout: ReadableDuration::secs(15),
+            recovery_timeout: ReadableDuration::secs(30),
+        },
     };
     value.coprocessor = CopConfig {
         split_region_on_table: false,
@@ -848,6 +885,8 @@ fn test_serde_custom_tikv_config() {
     if load != load_from_dump {
         diff_config(&load, &load_from_dump);
     }
+    assert_eq!(load.embedded_sql.max_parameters, 32);
+    assert!(!load.embedded_sql.tpcc.enabled);
 }
 
 fn diff_config(lhs: &TikvConfig, rhs: &TikvConfig) {
@@ -888,6 +927,32 @@ fn test_serde_default_config() {
     let content = read_file_in_project_dir("integrations/config/test-default.toml");
     let cfg: TikvConfig = toml::from_str(&content).unwrap();
     assert_eq!(cfg, TikvConfig::default());
+}
+
+#[test]
+fn test_serde_tpcc_embedded_sql_parameter_profile() {
+    let mut expected = TikvConfig::default();
+    expected.storage.set_api_version(ApiVersion::V2);
+    expected.storage.local_transaction.enabled = true;
+    expected.storage.local_transaction.max_mutations = 4096;
+    expected.embedded_sql.enabled = true;
+    expected.embedded_sql.region_id = 1;
+    expected.embedded_sql.allow_empty_password = true;
+    expected.embedded_sql.max_connections = 33;
+    expected.embedded_sql.max_prepared_statements = 128;
+    expected.embedded_sql.max_sql_bytes = ReadableSize::mb(2);
+    expected.embedded_sql.max_parameters = 135;
+    expected.embedded_sql.max_parameter_bytes = ReadableSize::mb(1);
+    expected.embedded_sql.tpcc.enabled = true;
+
+    let dump = toml::to_string_pretty(&expected).unwrap();
+    let mut loaded: TikvConfig = toml::from_str(&dump).unwrap();
+    assert_eq!(loaded, expected);
+    loaded.validate().unwrap();
+
+    loaded.embedded_sql.max_parameters = 136;
+    let error = loaded.validate().unwrap_err().to_string();
+    assert!(error.contains("max-parameters"));
 }
 
 #[test]

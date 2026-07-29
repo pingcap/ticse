@@ -14,7 +14,10 @@ mod test_busy_apply_peers;
 mod test_cdc;
 mod test_compaction;
 mod test_disk_usage;
+mod test_embedded_sql_catalog;
+mod test_embedded_sql_tpcc;
 mod test_load_data;
+mod test_local_txn;
 mod test_merge;
 mod test_native_br;
 mod test_raft_router_liveness;
@@ -23,6 +26,7 @@ mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_split_region;
+mod test_table_group;
 mod test_transaction;
 mod test_trim_over_bound;
 

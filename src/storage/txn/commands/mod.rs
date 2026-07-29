@@ -601,6 +601,12 @@ pub trait CommandExt: Display {
         false
     }
 
+    /// Whether this command must bypass proposal-only and in-memory response
+    /// optimizations and complete through the applied write path.
+    fn requires_applied_response(&self) -> bool {
+        false
+    }
+
     fn write_bytes(&self) -> usize;
 
     fn gen_lock(&self) -> latch::Lock;
@@ -796,6 +802,10 @@ impl Command {
 
     pub fn can_be_pipelined(&self) -> bool {
         self.command_ext().can_be_pipelined()
+    }
+
+    pub fn requires_applied_response(&self) -> bool {
+        self.command_ext().requires_applied_response()
     }
 
     pub fn ctx(&self) -> &Context {

@@ -20,7 +20,8 @@ use rfstore::{
     store::{
         Callback, Engines, LocalReader, RaftBatchSystem, StoreMeta, StoreMsg, Transport,
         TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
-        config_manager::RfstoreConfigManager, worker::AutoSplitController,
+        config_manager::RfstoreConfigManager, table_group::TableGroupRegistry,
+        worker::AutoSplitController,
     },
 };
 use sst_importer::SstImporter;
@@ -101,6 +102,15 @@ impl NodeCluster {
 
     pub fn get_concurrency_manager(&self, node_id: u64) -> ConcurrencyManager {
         self.concurrency_managers.get(&node_id).unwrap().clone()
+    }
+
+    /// Returns the node's shared read-only Table Group registry handle.
+    pub fn table_group_registry(&mut self, node_id: u64) -> TableGroupRegistry {
+        self.nodes
+            .get_mut(&node_id)
+            .unwrap()
+            .mut_raft_batch_system()
+            .table_group_registry()
     }
 }
 

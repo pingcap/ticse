@@ -138,6 +138,55 @@ impl Default for TxnFileLockActiveResolveConfig {
     }
 }
 
+/// Controls Table Group authority discovery from Region leader heartbeats.
+///
+/// Proactive discovery is disabled by default. A Region with a durable Table
+/// Group mirror is still refreshed and protected regardless of `enabled`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TableGroupConfig {
+    /// Enables proactive discovery for an exact transactional keyspace Region.
+    ///
+    /// This is a cluster-wide rollout gate. It must remain disabled until every
+    /// apply peer understands the Table Group custom Raft log type.
+    pub enabled: bool,
+    /// Interval between successful authority refreshes.
+    pub refresh_interval: ReadableDuration,
+    /// Duration to suppress another Region lookup after `NOT_FOUND`.
+    pub negative_cache_ttl: ReadableDuration,
+    /// Initial delay after a retryable discovery or proposal failure.
+    pub retry_initial_backoff: ReadableDuration,
+    /// Maximum delay after repeated discovery or proposal failures.
+    pub retry_max_backoff: ReadableDuration,
+    /// Enables complete six-dimension capacity observations on Region
+    /// heartbeats. Transaction admission remains unavailable without them.
+    pub capacity_sampling_enabled: bool,
+    /// Maximum age of one complete capacity observation.
+    ///
+    /// Validation caps this at two Region heartbeat intervals so consumers
+    /// fail closed promptly when production sampling stops.
+    pub capacity_sample_max_age: ReadableDuration,
+    /// Conservative minimum bytes per second used to estimate Region recovery
+    /// time from its current snapshot-size estimate.
+    pub minimum_recovery_throughput: ReadableSize,
+}
+
+impl Default for TableGroupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_interval: ReadableDuration::minutes(5),
+            negative_cache_ttl: ReadableDuration::secs(30),
+            retry_initial_backoff: ReadableDuration::secs(1),
+            retry_max_backoff: ReadableDuration::secs(30),
+            capacity_sampling_enabled: false,
+            capacity_sample_max_age: ReadableDuration::minutes(2),
+            minimum_recovery_throughput: ReadableSize::mb(16),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -633,6 +682,10 @@ pub struct Config {
 
     #[online_config(submodule)]
     pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,
+
+    #[online_config(skip)]
+    /// Table Group discovery, refresh, and retry policy.
+    pub table_group: TableGroupConfig,
 }
 
 impl Default for Config {
@@ -730,6 +783,7 @@ impl Default for Config {
             max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
+            table_group: TableGroupConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),
@@ -946,6 +1000,50 @@ impl Config {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
+        }
+
+        if self.table_group.refresh_interval.0.is_zero() {
+            return Err(box_err!(
+                "raftstore.table-group.refresh-interval should be greater than 0"
+            ));
+        }
+        if self.table_group.negative_cache_ttl.0.is_zero() {
+            return Err(box_err!(
+                "raftstore.table-group.negative-cache-ttl should be greater than 0"
+            ));
+        }
+        if self.table_group.retry_initial_backoff.0.is_zero() {
+            return Err(box_err!(
+                "raftstore.table-group.retry-initial-backoff should be greater than 0"
+            ));
+        }
+        if self.table_group.retry_max_backoff.0.is_zero() {
+            return Err(box_err!(
+                "raftstore.table-group.retry-max-backoff should be greater than 0"
+            ));
+        }
+        if self.table_group.retry_initial_backoff > self.table_group.retry_max_backoff {
+            return Err(box_err!(
+                "raftstore.table-group.retry-initial-backoff should not exceed retry-max-backoff"
+            ));
+        }
+        if self.table_group.capacity_sampling_enabled {
+            if self.table_group.capacity_sample_max_age.0.is_zero() {
+                return Err(box_err!(
+                    "raftstore.table-group.capacity-sample-max-age should be greater than 0"
+                ));
+            }
+            let maximum_capacity_sample_age = self.pd_heartbeat_tick_interval.0.saturating_mul(2);
+            if self.table_group.capacity_sample_max_age.0 > maximum_capacity_sample_age {
+                return Err(box_err!(
+                    "raftstore.table-group.capacity-sample-max-age should not exceed two pd-heartbeat-tick-interval values"
+                ));
+            }
+            if self.table_group.minimum_recovery_throughput.0 == 0 {
+                return Err(box_err!(
+                    "raftstore.table-group.minimum-recovery-throughput should be greater than 0"
+                ));
+            }
         }
 
         let election_timeout =
@@ -1499,6 +1597,81 @@ mod tests {
             err.to_string()
                 .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
         );
+    }
+
+    #[test]
+    fn test_table_group_config_defaults_are_safe() {
+        let cfg = TableGroupConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.refresh_interval, ReadableDuration::minutes(5));
+        assert_eq!(cfg.negative_cache_ttl, ReadableDuration::secs(30));
+        assert_eq!(cfg.retry_initial_backoff, ReadableDuration::secs(1));
+        assert_eq!(cfg.retry_max_backoff, ReadableDuration::secs(30));
+        assert!(!cfg.capacity_sampling_enabled);
+        assert_eq!(cfg.capacity_sample_max_age, ReadableDuration::minutes(2));
+        assert_eq!(cfg.minimum_recovery_throughput, ReadableSize::mb(16));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_table_group_intervals() {
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        let mut cfg = Config::new();
+        cfg.table_group.refresh_interval = ReadableDuration::ZERO;
+        assert!(validate(&mut cfg).contains("table-group.refresh-interval"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.negative_cache_ttl = ReadableDuration::ZERO;
+        assert!(validate(&mut cfg).contains("table-group.negative-cache-ttl"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.retry_initial_backoff = ReadableDuration::ZERO;
+        assert!(validate(&mut cfg).contains("table-group.retry-initial-backoff"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.retry_max_backoff = ReadableDuration::ZERO;
+        assert!(validate(&mut cfg).contains("table-group.retry-max-backoff"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.retry_initial_backoff = ReadableDuration::secs(31);
+        assert!(validate(&mut cfg).contains("should not exceed retry-max-backoff"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.capacity_sampling_enabled = true;
+        cfg.table_group.capacity_sample_max_age = ReadableDuration::ZERO;
+        assert!(validate(&mut cfg).contains("table-group.capacity-sample-max-age"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.capacity_sampling_enabled = true;
+        cfg.table_group.capacity_sample_max_age = ReadableDuration::minutes(3);
+        assert!(validate(&mut cfg).contains("should not exceed two"));
+
+        let mut cfg = Config::new();
+        cfg.table_group.capacity_sampling_enabled = true;
+        cfg.table_group.minimum_recovery_throughput = ReadableSize::kb(0);
+        assert!(validate(&mut cfg).contains("table-group.minimum-recovery-throughput"));
+    }
+
+    #[test]
+    fn test_disabled_capacity_sampling_preserves_short_heartbeat_compatibility() {
+        let mut cfg = Config::new();
+        cfg.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
     }
 
     #[test]

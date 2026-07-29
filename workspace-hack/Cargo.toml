@@ -59,6 +59,7 @@ memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -82,7 +83,7 @@ serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "prese
 sha2 = { version = "0.10" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
-smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
+smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
 sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
 sqlx-mysql = { version = "0.9", default-features = false, features = ["any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
 stable_deref_trait = { version = "1" }
@@ -101,6 +102,8 @@ tracing-core = { version = "0.1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+zstd = { version = "0.13", features = ["experimental"] }
+zstd-safe = { version = "7", default-features = false, features = ["arrays", "experimental", "legacy", "std", "zdict_builder"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 [build-dependencies]
@@ -150,6 +153,7 @@ memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -175,7 +179,7 @@ serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "prese
 sha2 = { version = "0.10" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
-smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
+smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
 sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
 sqlx-mysql = { version = "0.9", default-features = false, features = ["any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
 stable_deref_trait = { version = "1" }
@@ -196,6 +200,8 @@ tracing-core = { version = "0.1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+zstd = { version = "0.13", features = ["experimental"] }
+zstd-safe = { version = "7", default-features = false, features = ["arrays", "experimental", "legacy", "std", "zdict_builder"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 ### END HAKARI SECTION

@@ -6,15 +6,18 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
+use api_version::ApiV2;
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
 use health_controller::HealthController;
-use kvproto::pdpb::RegionHeartbeatResponse;
+use kvengine::{ShardMeta, ShardRange};
+use kvproto::{metapb, pdpb::RegionHeartbeatResponse, table_grouppb::CapacityUsage};
 use pd_client::{Error, PdClient, PdFuture};
+use raft::StateRole;
 use raftstore::store::SplitConfigManager;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::CollectorRegHandle;
@@ -28,7 +31,9 @@ use yatp::task::future;
 use crate::{
     RaftRouter,
     store::{
-        Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask,
+        table_group::{CapacityObservationState, CapacitySample, TableGroupRegistry},
+        tests::new_test_engines,
         worker::AutoSplitController,
     },
 };
@@ -37,12 +42,20 @@ struct TestPdRunnerSuite {
     pd_worker: tikv_util::worker::LazyWorker<PdTask>,
     background_worker: tikv_util::worker::Worker,
     engines: Engines,
+    table_group_registry: TableGroupRegistry,
     _pool: yatp::ThreadPool<future::TaskCell>,
     _temp_dir: TempDir,
 }
 
 impl TestPdRunnerSuite {
     fn with_pd_client(pd_client: Arc<dyn PdClient>) -> TestPdRunnerSuite {
+        Self::with_pd_client_and_registry(pd_client, TableGroupRegistry::new())
+    }
+
+    fn with_pd_client_and_registry(
+        pd_client: Arc<dyn PdClient>,
+        table_group_registry: TableGroupRegistry,
+    ) -> TestPdRunnerSuite {
         let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -72,11 +85,13 @@ impl TestPdRunnerSuite {
             yatp_pool.remote().clone(),
             background_worker.remote(),
             engine.kv.clone(),
+            engine.raft.clone(),
             CpuUtilCollector::new("test-pd-".into()),
             TransferLeaderLimiter::new(resource_control::Config::default()),
             rf_store_cfg.skip_storage_size_metrics_threshold.0,
             false,
             HealthController::new(),
+            table_group_registry.clone(),
         );
 
         pd_worker.start(pd_runner);
@@ -84,6 +99,7 @@ impl TestPdRunnerSuite {
         Self {
             _temp_dir: temp_dir,
             engines: engine,
+            table_group_registry,
             _pool: yatp_pool,
             background_worker,
             pd_worker,
@@ -96,6 +112,111 @@ impl Drop for TestPdRunnerSuite {
         self.pd_worker.stop();
         self.background_worker.stop();
     }
+}
+
+#[test]
+fn test_table_group_capacity_is_invalidated_on_role_change_and_destroy() {
+    struct IdlePdClient;
+
+    impl GetSecurityManager for IdlePdClient {}
+    impl PdClient for IdlePdClient {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(1)
+        }
+
+        fn handle_region_heartbeat_response(
+            &self,
+            _store_id: u64,
+            _f: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
+        ) -> PdFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    const KEYSPACE_ID: u32 = 7;
+    const REGION_ID: u64 = 42;
+    let registry = TableGroupRegistry::new();
+    let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+    let mut epoch = metapb::RegionEpoch::default();
+    epoch.set_version(9);
+    epoch.set_conf_ver(3);
+    let mut region = metapb::Region::default();
+    region.set_id(REGION_ID);
+    region.set_start_key(tikv_util::codec::bytes::encode_bytes(&start));
+    region.set_end_key(tikv_util::codec::bytes::encode_bytes(&end));
+    region.set_region_epoch(epoch);
+    let mut mirror = metapb::TableGroupRegionMeta::default();
+    mirror.set_keyspace_id(KEYSPACE_ID);
+    mirror.set_table_group_id(9_001);
+    mirror.set_applied_metadata_version(1);
+    region.set_table_group(mirror);
+    let mut shard = ShardMeta::default();
+    shard.id = REGION_ID;
+    shard.ver = 9;
+    shard.range = ShardRange::new(&start, &end);
+    registry
+        .publish_recovered_from_meta(&region, &shard)
+        .unwrap();
+
+    let suite =
+        TestPdRunnerSuite::with_pd_client_and_registry(Arc::new(IdlePdClient), registry.clone());
+    let install_sample = || {
+        assert!(
+            registry
+                .observe_capacity(
+                    REGION_ID,
+                    CapacitySample::new(
+                        CapacityUsage::default(),
+                        StdInstant::now(),
+                        Duration::from_secs(10),
+                    ),
+                )
+                .unwrap()
+        );
+    };
+    let wait_for_missing = || {
+        for _ in 0..100 {
+            if registry
+                .capacity_diagnostics(REGION_ID)
+                .is_some_and(|diagnostics| diagnostics.state == CapacityObservationState::Missing)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("capacity sample was not invalidated by the PD worker");
+    };
+
+    install_sample();
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::RoleChanged {
+            region_id: REGION_ID,
+            keyspace_id: Some(KEYSPACE_ID),
+            role: StateRole::Follower,
+        })
+        .unwrap();
+    wait_for_missing();
+
+    install_sample();
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id: REGION_ID,
+            keyspace_id: Some(KEYSPACE_ID),
+        })
+        .unwrap();
+    wait_for_missing();
+    assert!(
+        suite
+            .table_group_registry
+            .status(REGION_ID)
+            .unwrap()
+            .mirror
+            .is_some()
+    );
 }
 
 #[test]

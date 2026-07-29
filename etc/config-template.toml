@@ -255,6 +255,71 @@
 ## The default value is 1s.
 # end-point-slow-log-threshold = "1s"
 
+[embedded-sql]
+## Enables the restart-only in-process MySQL listener. This PoC endpoint must remain loopback-only.
+## Enabling it also requires storage API V2 and storage.local-transaction.enabled = true.
+## The no-TLS endpoint supports only the bounded u5_kv fixture unless the exact TPCC profile below is enabled.
+## It is not a general MySQL endpoint.
+# enabled = false
+
+## Loopback listen address. Use port 0 only in tests that consume the actual bound address.
+# listen-address = "127.0.0.1:4000"
+
+## Non-zero whole-keyspace Table Group Region served by this listener.
+# region-id = 0
+
+## The single accepted MySQL username. Password contents must be stored only in password-file.
+# username = "root"
+# password-file = ""
+
+## Explicitly permits an empty password. This and password-file are mutually exclusive.
+# allow-empty-password = false
+
+## All listener and session resources are restart-only and hard bounded.
+# max-connections = 16
+## Runtime workers are bounded from 1 through 8; the default is 2.
+# runtime-worker-threads = 2
+# max-prepared-statements = 128
+# max-sql-bytes = "16KB"
+# max-parameters = 64
+# max-parameter-bytes = "1MB"
+# max-key-bytes = "4KB"
+# max-value-bytes = "1MB"
+# shutdown-timeout = "5s"
+
+[embedded-sql.tpcc]
+## Enables the U6 TPCC catalog path for the configured new Table Group. It requires the exact
+## 33-session, 16-worker, 128-prepared-statement, 135-parameter, 1-MiB aggregate
+## parameter, 2-MiB SQL, and U4 local-transaction profile documented below.
+## Before enabling this fixed profile, set embedded-sql.max-connections = 33,
+## embedded-sql.max-prepared-statements = 128, embedded-sql.max-parameters = 135,
+## embedded-sql.max-parameter-bytes = "1MB", embedded-sql.max-sql-bytes = "2MB",
+## storage.local-transaction.max-mutations = 4096,
+## and raftstore.table-group.capacity-sampling-enabled = true. Initial Table Group discovery
+## also requires raftstore.table-group.enabled = true.
+# enabled = false
+
+## Frozen TPCC statement and durable catalog bounds.
+# max-insert-rows = 1024
+# max-catalog-records = 128
+# max-catalog-bytes = "1MB"
+
+## U6 owns exactly one DDL worker, at most 16 queued requests, and one STAGED operation.
+# ddl-worker-count = 1
+# ddl-queue-capacity = 16
+# max-staged-operations = 1
+
+## Bounded local scan and check-evaluator memory.
+# scan-page-keys = 4096
+# scan-page-bytes = "16MB"
+# check-workspace-bytes = "4MB"
+# aggregate-check-workspace-bytes = "132MB"
+# retained-memory-budget = "768MB"
+
+## Restart-only transition and startup recovery deadlines.
+# ddl-phase-timeout = "30s"
+# recovery-timeout = "60s"
+
 [storage]
 ## The path to RocksDB directory.
 # data-dir = "./"
@@ -334,6 +399,37 @@
 ##
 ## Set to 0 to disable this feature if you want to panic immediately when encountering such an error.
 # background-error-recovery-window = "1h"
+
+[storage.local-transaction]
+## Enables the restart-only, single-Region transaction runtime used by embedded SQL.
+## This requires storage.api-version = 2. Keep it disabled until Table Group rollout is complete.
+# enabled = false
+
+## Enables bounded latency evidence sampling for development gates.
+# measurement-enabled = false
+
+## Hard runtime admission and lease-prefetch bounds.
+# max-concurrent-transactions = 16
+# timestamp-lease-windows = 32
+# timestamp-lease-count = 262142
+# id-lease-windows = 4
+# id-lease-count = 262144
+
+## Per-transaction mutation, scan, savepoint, and callback bounds.
+# max-mutations = 1024
+# max-mutation-bytes = "16MB"
+# max-key-size = "8KB"
+# max-value-size = "4MB"
+# max-scan-keys = 4096
+# max-scan-bytes = "16MB"
+# max-savepoints = 64
+# max-pending-callbacks = 1024
+
+## Capacity projection, shutdown, and retained evidence bounds.
+# capacity-projection-interval = "1s"
+# capacity-bytes-per-mutation = "256B"
+# drain-timeout = "30s"
+# max-evidence-samples = 8192
 
 [storage.block-cache]
 ## Whether to create a shared block cache for all RocksDB column families.
@@ -533,6 +629,26 @@
 
 ## threads to generate raft snapshots
 # snap-generator-pool-size = 2
+
+[raftstore.table-group]
+## Enables proactive Table Group discovery for exact transactional-keyspace Regions.
+## This cluster-wide rollout gate must remain disabled until every apply peer understands
+## the Table Group custom Raft log type. Durable mirrors remain protected when disabled.
+# enabled = false
+
+## Authority refresh, negative-cache, and bounded retry intervals.
+# refresh-interval = "5m"
+# negative-cache-ttl = "30s"
+# retry-initial-backoff = "1s"
+# retry-max-backoff = "30s"
+
+## Enables complete capacity observations required by local transaction admission.
+## capacity-sample-max-age must not exceed two pd-heartbeat-tick-interval values.
+# capacity-sampling-enabled = false
+# capacity-sample-max-age = "2m"
+
+## Conservative throughput used to project Region snapshot recovery time.
+# minimum-recovery-throughput = "16MB"
 
 [raftstore.txn-file-lock-active-resolve]
 ## Minimum lock age required to trigger best-effort active resolve for txn-file
@@ -1388,9 +1504,9 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# A shorter interval reduces token-wait latency while burst-window keeps the
-# maximum accumulated tokens independent of the refill cadence.
-# Restart required.
+## A shorter interval reduces token-wait latency while burst-window keeps the
+## maximum accumulated tokens independent of the refill cadence.
+## Restart required.
 # refill-interval = "10ms"
 
 ## Maximum duration of CPU tokens retained by a bucket.

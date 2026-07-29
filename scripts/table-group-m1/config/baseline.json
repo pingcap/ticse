@@ -1,0 +1,137 @@
+{
+  "dataset": {
+    "database": "tpcc",
+    "warehouses": 100,
+    "workload": "tpcc"
+  },
+  "host": {
+    "data_mount": "/mnt/nvme",
+    "expected_hostname": "ip-172-31-29-109",
+    "minimum_available_memory_bytes": 51539607552,
+    "minimum_free_disk_bytes": 536870912000,
+    "minimum_logical_cpus": 16,
+    "require_zero_swap": true,
+    "ssh_alias": "web3-i4i"
+  },
+  "paths": {
+    "remote_root": "/mnt/nvme/table-group-m1",
+    "repositories": {
+      "cse": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-cloud-storage-engine",
+        "remote": "src/cloud-storage-engine"
+      },
+      "kvproto": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-kvproto",
+        "remote": "src/kvproto"
+      },
+      "pd": {
+        "local": "/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-pd",
+        "remote": "src/pd"
+      }
+    }
+  },
+  "repositories": [
+    {
+      "base_ref": "origin/cloud-engine",
+      "base_sha": "e891edde595aa27b82d6ddc26751a584f21e3f14",
+      "branch": "codex/table-group-m1",
+      "name": "cse",
+      "remote_url": "git@github.com:tidbcloud/cloud-storage-engine.git"
+    },
+    {
+      "base_ref": "origin/master",
+      "base_sha": "39b6220491f0615fb72fa994132caffea4ae26aa",
+      "branch": "codex/table-group-m1",
+      "name": "pd",
+      "remote_url": "git@github.com:tikv/pd.git"
+    },
+    {
+      "base_ref": "origin/master",
+      "base_sha": "22607720b19a880842c004c56c248fc76635d2d8",
+      "branch": "codex/table-group-m1",
+      "name": "kvproto",
+      "remote_url": "git@github.com:pingcap/kvproto.git"
+    }
+  ],
+  "resource_policy": {
+    "cpu_quota_percent": 1200,
+    "memory_max_bytes": 51539607552,
+    "numa_node": 0,
+    "systemd_slice": "table-group-m1.slice"
+  },
+  "run": {
+    "allowed_supplemental_threads": [
+      4,
+      8,
+      16
+    ],
+    "measurement_seconds": 1800,
+    "required_final_runs_per_side": 3,
+    "sample_interval_seconds": 3,
+    "threads": 16,
+    "warm_up_seconds": 600
+  },
+  "schema_version": "1.0",
+  "tools": {
+    "benchmark": {
+      "component": "bench:v1.12.0",
+      "go_tpc": {
+        "archive_sha256": "481f53dfc25bd97c4983f2ec7277fc907803739e3804cced22991c01d546fe6a",
+        "archive_url": "https://github.com/pingcap/go-tpc/releases/download/v1.0.12/go-tpc_1.0.12_linux_amd64.tar.gz",
+        "binary_sha256": "864cf82c57ffdfb74a8d75644dcf3b4943ca264e16f684618f340bb0e9ce719d",
+        "source_sha": "688d62f3be7ea6b68c2bb5fbbeb925bde681fb05",
+        "version": "1.0.12"
+      }
+    },
+    "rust_toolchain": "nightly-2026-01-30",
+    "tiup": {
+      "archive_sha256": "22703d0fb23fa5036294e65b3588ca58a84705ad5a257a8f59db10eef3fbb539",
+      "archive_url": "https://github.com/pingcap/tiup/releases/download/v1.16.5/tiup-v1.16.5-linux-amd64.tar.gz",
+      "components": [
+        "bench:v1.12.0",
+        "ctl:nightly",
+        "pd:nightly",
+        "playground:v1.16.5",
+        "tidb:nightly",
+        "tikv:nightly"
+      ],
+      "version": "1.16.5"
+    }
+  },
+  "topology": {
+    "component_version": "nightly",
+    "durability": {
+      "raft_sync_log": true,
+      "wal_enabled": true
+    },
+    "tikv_block_cache_bytes": 25769803776,
+    "tikv_memory_usage_limit_bytes": 42949672960,
+    "host": "127.0.0.1",
+    "pd_count": 1,
+    "playground_component": "playground:v1.16.5",
+    "ports": {
+      "pd_client": 2379,
+      "pd_peer": 2380,
+      "tidb_sql": 4000,
+      "tidb_status": 10080,
+      "tikv_grpc": 20160,
+      "tikv_status": 20180
+    },
+    "replicas": 1,
+    "reserved_ports": [
+      3307,
+      7070,
+      8000,
+      8080,
+      8900,
+      9091,
+      9191,
+      28101,
+      28103
+    ],
+    "tidb_count": 1,
+    "tiflash_count": 0,
+    "tikv_count": 1,
+    "with_monitoring": false
+  }
+}

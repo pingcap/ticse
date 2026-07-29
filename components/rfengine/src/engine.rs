@@ -86,6 +86,28 @@ impl RfEngine {
     pub fn wal_dir(&self) -> Option<&Path> {
         Some(self.core.wal_dir())
     }
+
+    /// Estimates retained Raft-log bytes for one exact local peer without IO
+    /// or log iteration.
+    ///
+    /// In-memory logs use their current payload size plus fixed encoding
+    /// overhead. Offloaded logs conservatively use the configured maximum rlog
+    /// data size for every retained MANIFEST file. A missing, tombstoned, or
+    /// identity-mismatched peer returns `None` so capacity admission can fail
+    /// closed.
+    pub fn estimate_retained_log_bytes(
+        &self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+    ) -> Option<u64> {
+        self.core.peers.estimate_retained_log_bytes(
+            peer_id,
+            region_id,
+            keyspace_id,
+            self.core.rlog_file_size,
+        )
+    }
 }
 
 impl RfEngine {
@@ -152,6 +174,10 @@ pub struct RfEngineCore {
     /// The number of WAL files whose raft entries can be kept in memory.
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
+
+    /// Maximum rlog data bytes per file, retained for O(1) per-peer capacity
+    /// estimation without filesystem metadata reads.
+    pub(crate) rlog_file_size: u64,
 
     /// DFS statistics collected by DFS worker.
     pub(crate) dfs_statistics: Arc<DfsMeter>,
@@ -279,6 +305,7 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
+            rlog_file_size: cfg.rlog_file_size.0,
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
@@ -1345,6 +1372,7 @@ mod tests {
     use super::*;
     use crate::{
         log_batch::{RAFT_LOG_BLOCK_CAP, RaftLogOp},
+        peers::RETAINED_LOG_ENTRY_OVERHEAD_BYTES,
         test_util::{
             init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry, try_wait,
         },
@@ -1461,6 +1489,36 @@ mod tests {
             }
             engine.stop_worker(true);
         }
+    }
+
+    #[test]
+    fn test_estimate_retained_log_bytes_validates_peer_identity() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.disable_compaction = true;
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+
+        assert_eq!(engine.estimate_retained_log_bytes(1, 2, 3), None);
+
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(1, 2, 3, &make_log_data(6, 128));
+        engine.write(wb).unwrap();
+
+        let peers = engine.peers.peers.pin();
+        let peer = peers.get(&1).unwrap().read().unwrap();
+        let expected = (peer.raft_logs.size() as u64).saturating_add(
+            (peer.raft_logs.len() as u64).saturating_mul(RETAINED_LOG_ENTRY_OVERHEAD_BYTES),
+        );
+        drop(peer);
+        drop(peers);
+        assert_eq!(engine.estimate_retained_log_bytes(1, 2, 3), Some(expected));
+        assert_eq!(engine.estimate_retained_log_bytes(1, 9, 3), None);
+        assert_eq!(engine.estimate_retained_log_bytes(1, 2, 9), None);
+
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, 2, 3, TRUNCATE_ALL_INDEX);
+        engine.write(wb).unwrap();
+        assert_eq!(engine.estimate_retained_log_bytes(1, 2, 3), None);
     }
 
     #[test]
@@ -2331,6 +2389,11 @@ mod tests {
         }
         assert_eq!(engine.get_last_index(1), Some(2000));
         assert_eq!(engine.get_last_index(2), Some(2000));
+        assert!(
+            engine
+                .estimate_retained_log_bytes(1, 1001, keyspace_id)
+                .is_some_and(|bytes| bytes > 0)
+        );
 
         // Overwrite one entry at index 500 on peer 2.
         let mut wb = WriteBatch::new();
@@ -2357,6 +2420,17 @@ mod tests {
 
         // Check rfengine again after the restart.
         check_engine_data(&engine, &data_map);
+        let offloaded_file_count = engine
+            .peers
+            .peer_rlog_files
+            .load()
+            .get(&1)
+            .map_or(0, |files| files.len()) as u64;
+        assert!(offloaded_file_count > 0);
+        assert_eq!(
+            engine.estimate_retained_log_bytes(1, 1001, keyspace_id),
+            Some(offloaded_file_count.saturating_mul(cfg.rlog_file_size.0))
+        );
         assert_eq!(
             peer_meta_1,
             extract_peer_meta(&engine, 1, |raft_logs| {

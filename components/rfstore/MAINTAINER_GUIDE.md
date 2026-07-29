@@ -117,12 +117,33 @@ Metadata invariants.
 - `preprocessed_region` is always at least as new as `region`.
 - `ShardMeta::seq` strictly increases with change sets.
 - Change sets for a shard must be applied in sequence order.
+- `Region.table_group` inside the persisted `RegionLocalState` is the only
+  durable CSE Table Group mirror. The complete Table Group authority remains
+  in PD and must not be duplicated in rfengine or kvengine.
+- A Table Group mirror must exactly match the live Region ID/epoch/range,
+  keyspace, and one-to-one kvengine Shard ID/version/range before publication.
+- Table Group readiness requires a complete Active PD snapshot whose metadata
+  version exactly matches the applied mirror. A mirror without that snapshot is
+  protected but remains `MirrorOnly` and unavailable to local consumers.
+- A validated `UPDATING_MEMBERSHIP` authority remains `UpdatePending` at the
+  durable base mirror. Discovery never proposes its target metadata version;
+  only a later Active target snapshot may advance the Region mirror.
+- A leader heartbeat publishes one complete capacity sample atomically. The
+  sample covers data bytes, retained Raft-log bytes, request rate, write rate,
+  snapshot bytes, and recovery seconds. Saturating arithmetic, a bounded age,
+  and a positive recovery throughput are required before `Fresh` admission.
 
 Safety invariants.
 - A snapshot cannot be applied while dependents exist.
 - A peer cannot be destroyed while dependents exist.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
+- Any durable Table Group mirror forbids split independently of Registry
+  hydration or feature enablement. Proposal, PD allocation, preprocess,
+  apply/replay, and recovery all enforce this invariant.
+- Table Group mirror persistence precedes apply publication and Registry
+  readiness. Failure or restart may leave `MirrorOnly`, but must never publish
+  Ready ahead of the persisted mirror.
 
 Progress invariants.
 - Persisted ready numbers must be applied before apply resumes.
@@ -318,6 +339,9 @@ Store initialization.
 - `RaftBatchSystem::spawn` wires workers, PD scheduler, and transports.
 - It loads existing peers by scanning rfengine region states.
 - Tombstone peers are cleared on restart to avoid resurrecting stale peers.
+- One shared `TableGroupRegistry` is created before peer loading. Recovered
+  mirrors are validated against live Shards and published as `MirrorOnly`;
+  structural conflicts fail startup rather than selecting a second authority.
 
 `StoreMeta` is the shared metadata cache.
 - `RegionMap` indexes regions by id and by end key.
@@ -345,6 +369,10 @@ Design rationale.
 - Store FSM owns region maps to avoid per peer scans.
 - Apply results are handled at store scope because they update global maps.
 - Blacklist is enforced early to avoid creating peers that should stay isolated.
+- Table Group Registry entries are immutable read snapshots with bounded
+  identities and fixed phases. Peer destruction removes volatile state only
+  after tombstone persistence, while shutdown revokes readiness without
+  dropping mirror-backed split protection.
 
 ## Peer lifecycle and state
 Peers can be created locally or by incoming raft messages.
@@ -605,6 +633,10 @@ reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 - SwitchMemTable forces memtable switching by size.
 - TriggerTrimOverBound triggers range trimming based on shard bounds.
 - TxnFileRef applies transaction file references.
+- TableGroup (type 17) carries one bounded complete PD authority snapshot for
+  replicated attach or monotonic update. It is metadata-only, uses
+  `PRE_PROCESS`, and persists the next complete Region mirror through the same
+  rfengine batch before apply. Type 11 remains permanently reserved.
 
 Why custom logs exist.
 - MVCC operations are hot and need minimal overhead in apply.
@@ -806,6 +838,10 @@ Split flow (high level).
   kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
+- A mirrored Table Group Region is rejected before every automatic size, key
+  count, or load split; schema, PD, and manual request; direct admin proposal;
+  PD ID allocation; and committed recovery replay. Ordinary Regions do not pay
+  a hydrated Registry requirement and retain the existing split flow.
 
 Why split checks are strict.
 - Split changes region ranges and must be serialized with metadata updates.
@@ -853,6 +889,10 @@ After persistence.
 - `Peer::on_persist_ready` detects restored snapshots.
 - It schedules `ApplyMsg::Registration` and `ApplyMsg::PrepareChangeSet`.
 - Apply then ingests the snapshot change set into kvengine.
+- A restored Table Group mirror is revalidated against the ingested live Shard
+  and republished as `MirrorOnly`. The leader later rehydrates the exact PD
+  authority snapshot. A stripped mirror or identity/epoch/Shard conflict
+  quarantines only the affected Region and retains any known durable mirror.
 
 Why snapshots are separated.
 - Raft snapshot application must be durable before kvengine ingest.
@@ -1034,6 +1074,66 @@ PD tasks issued by rfstore.
 - Read and write flow statistics.
 - Role change notifications.
 - Safe ts updates and sync region queries.
+- Table Group pre-attachment discovery by `(keyspace_id, region_id)` and
+  post-attachment refresh by `(keyspace_id, table_group_id)`. Discovery is
+  leader-only, single-flight, negative-cached, and retried with bounded
+  deterministic backoff; PD is always the authority.
+- The capacity producer samples all six dimensions from one leader heartbeat
+  interval and publishes them through the Registry in one replacement. The
+  interval comes from monotonic heartbeat observation timestamps and preserves
+  subsecond rate windows; the first observation and any zero-length or
+  nonmonotonic interval fail closed. A missing peer, invalid rate, producer
+  error, role change, or peer destruction also invalidates the sample; delayed
+  callbacks cannot republish after invalidation. No PD request is made on the
+  local transaction hot path.
+- `raftstore.table-group.enabled` is the cluster-wide custom-log rollout gate.
+  It is disabled by default and must remain off until every possible apply peer
+  understands type 17; there is no per-entry wire negotiation.
+- A transport failure retains existing readiness and retries. `NOT_FOUND` for a
+  protected Region revokes readiness with recoverable `AuthorityMissing`
+  quarantine. Structural quarantine retains the last trusted snapshot and is
+  sticky until explicit operator intervention such as a restart.
+- An in-flight discovery response may still carry the heartbeat's pre-apply
+  Region mirror. It may use a newer observed mirror, but it must retain the
+  Registry's newer durable mirror and never revoke `Ready` for the same Active
+  authority after apply has already published that mirror.
+
+Table Group consumer contract.
+- Later SQL/transaction/DDL consumers clone the shared Registry and require
+  `Ready` at the exact applied metadata version before using local execution.
+- Catalog staging is the only exception and uses a read-only
+  `CatalogTransitionProof`. The proof requires the exact base mirror, prepared
+  target/token, consecutive metadata and membership versions, validated
+  Region/Shard facts, current authority generation, and a fresh capacity
+  admission. It grants no Registry mutation or general stale-version access.
+- Capacity observation and admission are independent of split policy and report
+  every configured dimension with saturating arithmetic and freshness checks.
+- Lifecycle, Registry, quarantine, split, and capacity metrics use only fixed
+  enum-derived labels. Never add Region, group, keyspace, token, key, SQL, or
+  other unbounded identities as metric labels or unsanitized retry logs.
+- U7 TPCC run plans are consumers, not a new rfstore authority. They must enter
+  through the immutable local pin and object-safe U4 transaction boundary,
+  call the storage-owned codec for every key, and preserve one Region and one
+  participant. They must not mutate the Registry, query PD on the statement hot
+  path, add an independent Region cache, or bypass mirrored split protection.
+
+Local transaction consumer contract.
+- Begin admission requires a running process runtime, one locally leased start
+  timestamp, an immutable current Leader pin, and a fresh complete capacity
+  sample. Unknown, stale, partial, throttle, and reject states fail closed
+  before a scheduler command is submitted.
+- The consumer owns no second MVCC or lock manager. Reads use the existing
+  Storage scheduler with the pinned ApiV2 context; mutations freeze into the
+  existing optimistic or pessimistic command shapes and must remain within one
+  Region.
+- A successful write is apply-complete strict one-participant 1PC with a
+  non-zero commit timestamp inside the leased window. A determined zero-1PC
+  result performs same-Region rollback cleanup before returning fallback;
+  callback loss or apply-side Undetermined is terminal and forbids cleanup.
+- The consumer handle is object-erased only at the cloud_server boundary.
+  Runtime shutdown rejects new work, gives active handles a bounded interval
+  to drop and schedule pessimistic-lock cleanup, and drains submitted apply
+  callbacks before rfstore, rfengine, or kvengine teardown.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
@@ -1331,9 +1431,47 @@ Tests and references to keep handy.
 - `tests/rfstore/mod.rs` for rfstore specific tests.
 - `tests/cloud_engine` suites for integration flows.
 - `cmd/cse-ctl` tools often exercise rfstore APIs for maintenance.
+- `tests/cloud_engine/rfstore/test_table_group.rs` covers the durable mirror,
+  discovery, capacity, split denial, restart, and ordinary-Region behavior.
+- `tests/cloud_engine_failpoints/cases/test_table_group.rs` and
+  `test_embedded_sql_catalog.rs` cover Table Group and catalog interruption
+  boundaries serially. Failpoints are global and must not share a test process
+  with ordinary integration cases.
+- The standalone Gate U6 inspection decodes every catalog, row, and index key,
+  then proves the same one-Region ownership and mirror/PD membership before and
+  after CSE restart. Any decode rejection, outside-Region key, mirror mismatch,
+  split, or incomplete inspection invalidates the Gate.
 
 References in code.
 - `components/rfstore/src/store/peer.rs` for the primary control flow.
 - `components/rfstore/src/store/apply.rs` for apply state machine.
 - `components/rfstore/src/store/peer_storage.rs` for snapshot restore details.
 - `components/rfstore/src/store/read.rs` and `components/rfstore/src/store/read_queue.rs` for read index logic.
+
+## Table Group And U7 Execution Invariants
+
+The durable `Region.table_group` mirror remains the only local Table Group
+mirror. PD owns complete authority; readiness requires a matching active
+snapshot, Region/Shard identity, key range, epoch, and metadata version. A
+mirror forbids split before Registry hydration, and mirror persistence must
+precede apply publication and consumer readiness. Recovery may expose only a
+`MirrorOnly` state until the complete snapshot is installed.
+
+U7 TPCC plans and operators are consumers of this policy, not a new rfstore
+authority. They execute through the erased U4 local-transaction handle and
+must fail closed when locality, capacity freshness, region ownership, or
+resource bounds are invalid. Successful writes are one-participant,
+apply-complete strict 1PC; zero-participant read-only commits are allowed;
+2PC, internal execution RPC, lease refill, split, or ownership drift is a
+Gate U7 failure.
+
+The direct Gate U7 harness owns one PD and one CSE, excludes TiDB and TiProxy,
+and records complete inspection before and after restart. Every TPCC workload
+and check command contains literal `--threads 16`. The mechanics profile is
+valid only for lifecycle/validator mechanics and is never an exit claim; the
+formal profile adds the 60-second warm-up, 300-second measurement, five-type
+sample/P99 limits, 1,200/1,200 prepare automatic and pre-run `--check-all`
+results, 1,100/1,100 pinned default post-run and post-restart results,
+resource/OOM limits, and seal-last independent validation. Condition 11 is
+load-only because Delivery removes `NEW_ORDER` rows. Owned process cleanup and
+candidate-port release are part of the gate, not best-effort diagnostics.

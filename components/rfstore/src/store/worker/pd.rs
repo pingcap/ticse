@@ -3,6 +3,7 @@
 
 use std::{
     cmp::{self, Ordering as CmpOrdering},
+    convert::TryFrom,
     fmt::{self, Display, Formatter},
     mem,
     sync::{
@@ -51,6 +52,10 @@ use kvproto::{
     },
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
+    table_grouppb::{
+        CapacityUsage, SplitSource as TableGroupSplitSource, TableGroup, TableGroupIdentity,
+        TableGroupState,
+    },
 };
 use pd_client::{
     BucketStat, PdClient, RegionStat,
@@ -101,8 +106,18 @@ use crate::{
     store::{
         AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
         PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        config::TableGroupConfig,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
+        metrics::{
+            TableGroupCapacityInvalidationMetric, TableGroupLifecycleOperation,
+            TableGroupLifecycleResult, record_table_group_capacity_invalidation,
+            record_table_group_lifecycle,
+        },
+        raw_end_key, raw_start_key,
+        rlog::CustomBuilder,
+        table_group::{
+            CapacitySample, QuarantineReason, TableGroupPhase, TableGroupRegistry, TableGroupStatus,
+        },
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -135,6 +150,7 @@ impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
 }
 
 pub struct HeartbeatTask {
+    pub observed_at: Instant,
     pub term: u64,
     pub region: metapb::Region,
     pub peer: metapb::Peer,
@@ -162,6 +178,7 @@ pub enum PdTask {
         right_derive: bool,
         callback: Callback,
         reason: SplitReason,
+        table_group_source: TableGroupSplitSource,
     },
     AutoSplit {
         split_infos: Vec<SplitInfo>,
@@ -188,6 +205,16 @@ pub enum PdTask {
     DestroyPeer {
         region_id: u64,
         keyspace_id: Option<u32>,
+    },
+    TableGroupLookupResult {
+        region_id: u64,
+        request_id: u64,
+        result: pd_client::Result<Option<TableGroup>>,
+    },
+    TableGroupProposalResult {
+        region_id: u64,
+        request_id: u64,
+        success: bool,
     },
     UpdateMaxTimestamp {
         region_id: u64,
@@ -529,6 +556,7 @@ pub struct PeerStat {
     pub last_region_report_written_bytes: u64,
     pub last_region_report_written_keys: u64,
     pub last_region_report_ts: UnixSecs,
+    pub last_region_report_observed_at: Option<Instant>,
     // last_store_report_attributes records the state of the last store heartbeat
     pub last_store_report_read_bytes: u64,
     pub last_store_report_read_keys: u64,
@@ -643,6 +671,28 @@ impl Display for PdTask {
                     region_id, keyspace_id
                 )
             }
+            PdTask::TableGroupLookupResult {
+                region_id,
+                request_id,
+                result,
+            } => write!(
+                f,
+                "Table Group lookup result for region {} request {}: {}",
+                region_id,
+                request_id,
+                if result.is_ok() { "received" } else { "failed" }
+            ),
+            PdTask::TableGroupProposalResult {
+                region_id,
+                request_id,
+                success,
+            } => write!(
+                f,
+                "Table Group proposal result for region {} request {}: {}",
+                region_id,
+                request_id,
+                if *success { "applied" } else { "failed" }
+            ),
             PdTask::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
                 "update the max timestamp for region {} in the concurrency manager",
@@ -1134,6 +1184,7 @@ pub struct PdRunner {
     remote: Remote<yatp::task::future::TaskCell>,
     background_worker_remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
+    raft: rfengine::RfEngine,
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
@@ -1153,6 +1204,8 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
+
+    table_group_discovery: TableGroupDiscoveryController,
 
     ia_kv_size_discount: f64,
 }
@@ -1387,6 +1440,441 @@ fn collect_report_peers_for_store_heartbeat(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum TableGroupLookup {
+    Identity(TableGroupIdentity),
+    Region { keyspace_id: u32, region_id: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TableGroupLookupRequest {
+    region_id: u64,
+    request_id: u64,
+    lookup: TableGroupLookup,
+}
+
+#[derive(Clone)]
+struct TableGroupProposal {
+    region_id: u64,
+    request_id: u64,
+    region: Region,
+    peer: metapb::Peer,
+    table_group: TableGroup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableGroupDiscoveryStage {
+    Lookup,
+    Proposal { wait_for_activation: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TableGroupInFlight {
+    request_id: u64,
+    stage: TableGroupDiscoveryStage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableGroupDiscoveryProgress {
+    Idle,
+    InFlight(TableGroupInFlight),
+    RetryAt(Instant),
+    NegativeCacheUntil(Instant),
+    RefreshAt(Instant),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableGroupLookupFailure {
+    Retryable,
+    Terminal,
+}
+
+fn classify_table_group_lookup_failure(error: &pd_client::Error) -> TableGroupLookupFailure {
+    if error.retryable() {
+        TableGroupLookupFailure::Retryable
+    } else {
+        TableGroupLookupFailure::Terminal
+    }
+}
+
+const TABLE_GROUP_RETRY_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(30);
+
+struct TableGroupDiscoveryState {
+    region: Region,
+    peer: metapb::Peer,
+    progress: TableGroupDiscoveryProgress,
+    failure_count: u32,
+    last_retry_diagnostic_at: Option<Instant>,
+}
+
+impl TableGroupDiscoveryState {
+    fn new(region: Region, peer: metapb::Peer) -> Self {
+        Self {
+            region,
+            peer,
+            progress: TableGroupDiscoveryProgress::Idle,
+            failure_count: 0,
+            last_retry_diagnostic_at: None,
+        }
+    }
+
+    fn has_same_context(&self, region: &Region, peer: &metapb::Peer) -> bool {
+        self.region == *region && self.peer == *peer
+    }
+
+    fn is_suppressed_at(&self, now: Instant) -> bool {
+        match self.progress {
+            TableGroupDiscoveryProgress::Idle => false,
+            TableGroupDiscoveryProgress::InFlight(_) => true,
+            TableGroupDiscoveryProgress::RetryAt(deadline)
+            | TableGroupDiscoveryProgress::NegativeCacheUntil(deadline)
+            | TableGroupDiscoveryProgress::RefreshAt(deadline) => now < deadline,
+        }
+    }
+}
+
+struct TableGroupDiscoveryController {
+    config: TableGroupConfig,
+    registry: TableGroupRegistry,
+    states: HashMap<u64, TableGroupDiscoveryState>,
+    next_request_id: u64,
+}
+
+impl TableGroupDiscoveryController {
+    fn new(config: TableGroupConfig, registry: TableGroupRegistry) -> Self {
+        Self {
+            config,
+            registry,
+            states: HashMap::default(),
+            next_request_id: 1,
+        }
+    }
+
+    fn on_heartbeat(
+        &mut self,
+        region: &Region,
+        peer: &metapb::Peer,
+        now: Instant,
+    ) -> Option<TableGroupLookupRequest> {
+        let lookup = self.lookup_for_region(region)?;
+        let region_id = region.get_id();
+        let replace_context = self
+            .states
+            .get(&region_id)
+            .is_none_or(|state| !state.has_same_context(region, peer));
+        if replace_context {
+            self.states.insert(
+                region_id,
+                TableGroupDiscoveryState::new(region.clone(), peer.clone()),
+            );
+        }
+        if self
+            .states
+            .get(&region_id)
+            .is_some_and(|state| state.is_suppressed_at(now))
+        {
+            return None;
+        }
+
+        let request_id = self.allocate_request_id();
+        let state = self.states.get_mut(&region_id).unwrap();
+        state.progress = TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+            request_id,
+            stage: TableGroupDiscoveryStage::Lookup,
+        });
+        Some(TableGroupLookupRequest {
+            region_id,
+            request_id,
+            lookup,
+        })
+    }
+
+    fn lookup_context(&self, region_id: u64, request_id: u64) -> Option<(Region, metapb::Peer)> {
+        let state = self.states.get(&region_id)?;
+        if state.progress
+            != TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+                request_id,
+                stage: TableGroupDiscoveryStage::Lookup,
+            })
+        {
+            return None;
+        }
+        Some((state.region.clone(), state.peer.clone()))
+    }
+
+    fn on_lookup_not_found(&mut self, region_id: u64, request_id: u64, now: Instant) {
+        let negative_cache_ttl = self.config.negative_cache_ttl.0;
+        let Some(state) = self.lookup_state_mut(region_id, request_id) else {
+            return;
+        };
+        state.failure_count = 0;
+        state.progress = TableGroupDiscoveryProgress::NegativeCacheUntil(now + negative_cache_ttl);
+    }
+
+    fn on_lookup_failure(&mut self, region_id: u64, request_id: u64, now: Instant) {
+        if self.lookup_state_mut(region_id, request_id).is_none() {
+            return;
+        }
+        self.schedule_failure(region_id, request_id, now);
+    }
+
+    fn on_authority_observed(
+        &mut self,
+        region_id: u64,
+        request_id: u64,
+        table_group: TableGroup,
+        status: TableGroupStatus,
+        now: Instant,
+    ) -> Option<TableGroupProposal> {
+        if status.phase == TableGroupPhase::Quarantined {
+            if self.lookup_state_mut(region_id, request_id).is_some() {
+                self.schedule_failure(region_id, request_id, now);
+            }
+            return None;
+        }
+        let refresh_interval = self.config.refresh_interval.0;
+        let retry_initial_backoff = self.config.retry_initial_backoff.0;
+        let state = self.lookup_state_mut(region_id, request_id)?;
+        match status.phase {
+            TableGroupPhase::AttachPending => {
+                let wait_for_activation =
+                    table_group.get_state() != TableGroupState::TableGroupStateActive;
+                state.progress = TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+                    request_id,
+                    stage: TableGroupDiscoveryStage::Proposal {
+                        wait_for_activation,
+                    },
+                });
+                Some(TableGroupProposal {
+                    region_id,
+                    request_id,
+                    region: state.region.clone(),
+                    peer: state.peer.clone(),
+                    table_group,
+                })
+            }
+            TableGroupPhase::UpdatePending
+                if table_group.get_state()
+                    == TableGroupState::TableGroupStateUpdatingMembership =>
+            {
+                Self::schedule_retry(state, now, retry_initial_backoff);
+                None
+            }
+            TableGroupPhase::UpdatePending => {
+                state.progress = TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+                    request_id,
+                    stage: TableGroupDiscoveryStage::Proposal {
+                        wait_for_activation: false,
+                    },
+                });
+                Some(TableGroupProposal {
+                    region_id,
+                    request_id,
+                    region: state.region.clone(),
+                    peer: state.peer.clone(),
+                    table_group,
+                })
+            }
+            TableGroupPhase::Ready => {
+                Self::schedule_refresh(state, now, refresh_interval);
+                None
+            }
+            TableGroupPhase::MirrorOnly => {
+                Self::schedule_retry(state, now, retry_initial_backoff);
+                None
+            }
+            TableGroupPhase::Quarantined => unreachable!(),
+        }
+    }
+
+    fn on_authority_rejected(&mut self, region_id: u64, request_id: u64, now: Instant) {
+        if self.lookup_state_mut(region_id, request_id).is_none() {
+            return;
+        }
+        self.schedule_failure(region_id, request_id, now);
+    }
+
+    fn on_proposal_result(&mut self, region_id: u64, request_id: u64, success: bool, now: Instant) {
+        let Some(state) = self.states.get(&region_id) else {
+            record_table_group_lifecycle(
+                TableGroupLifecycleOperation::proposal,
+                TableGroupLifecycleResult::stale_result,
+            );
+            return;
+        };
+        let TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+            request_id: current_request_id,
+            stage:
+                TableGroupDiscoveryStage::Proposal {
+                    wait_for_activation,
+                },
+        }) = state.progress
+        else {
+            record_table_group_lifecycle(
+                TableGroupLifecycleOperation::proposal,
+                TableGroupLifecycleResult::stale_result,
+            );
+            return;
+        };
+        if current_request_id != request_id {
+            record_table_group_lifecycle(
+                TableGroupLifecycleOperation::proposal,
+                TableGroupLifecycleResult::stale_result,
+            );
+            return;
+        }
+        record_table_group_lifecycle(
+            TableGroupLifecycleOperation::proposal,
+            if success {
+                TableGroupLifecycleResult::success
+            } else {
+                TableGroupLifecycleResult::dispatch_failure
+            },
+        );
+        if !success {
+            self.schedule_failure(region_id, request_id, now);
+            return;
+        }
+        let retry_initial_backoff = self.config.retry_initial_backoff.0;
+        let refresh_interval = self.config.refresh_interval.0;
+        let state = self.states.get_mut(&region_id).unwrap();
+        if wait_for_activation {
+            Self::schedule_retry(state, now, retry_initial_backoff);
+        } else {
+            Self::schedule_refresh(state, now, refresh_interval);
+        }
+    }
+
+    fn remove_region(&mut self, region_id: u64) {
+        self.states.remove(&region_id);
+    }
+
+    fn lookup_for_region(&mut self, region: &Region) -> Option<TableGroupLookup> {
+        if region.has_table_group() {
+            let mirror = region.get_table_group();
+            let mut identity = TableGroupIdentity::default();
+            identity.set_keyspace_id(mirror.get_keyspace_id());
+            identity.set_table_group_id(mirror.get_table_group_id());
+            return Some(TableGroupLookup::Identity(identity));
+        }
+        if !self.config.enabled {
+            return None;
+        }
+        let raw_start = raw_start_key(region);
+        let raw_end = raw_end_key(region);
+        if !is_whole_keyspace_range(&raw_start, &raw_end) {
+            self.states.remove(&region.get_id());
+            return None;
+        }
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start)?;
+        Some(TableGroupLookup::Region {
+            keyspace_id,
+            region_id: region.get_id(),
+        })
+    }
+
+    fn lookup_state_mut(
+        &mut self,
+        region_id: u64,
+        request_id: u64,
+    ) -> Option<&mut TableGroupDiscoveryState> {
+        let state = self.states.get_mut(&region_id)?;
+        if state.progress
+            != TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+                request_id,
+                stage: TableGroupDiscoveryStage::Lookup,
+            })
+        {
+            return None;
+        }
+        Some(state)
+    }
+
+    fn should_emit_retry_diagnostic(
+        &mut self,
+        region_id: u64,
+        request_id: u64,
+        now: Instant,
+    ) -> bool {
+        let Some(state) = self.states.get_mut(&region_id) else {
+            return false;
+        };
+        let TableGroupDiscoveryProgress::InFlight(in_flight) = state.progress else {
+            return false;
+        };
+        if in_flight.request_id != request_id {
+            return false;
+        }
+        if state.last_retry_diagnostic_at.is_some_and(|last| {
+            now.saturating_duration_since(last) < TABLE_GROUP_RETRY_DIAGNOSTIC_INTERVAL
+        }) {
+            return false;
+        }
+        state.last_retry_diagnostic_at = Some(now);
+        true
+    }
+
+    fn schedule_failure(&mut self, region_id: u64, request_id: u64, now: Instant) {
+        let Some(state) = self.states.get_mut(&region_id) else {
+            return;
+        };
+        state.failure_count = state.failure_count.saturating_add(1);
+        let delay =
+            table_group_retry_delay(&self.config, region_id, request_id, state.failure_count);
+        state.progress = TableGroupDiscoveryProgress::RetryAt(now + delay);
+    }
+
+    fn schedule_retry(state: &mut TableGroupDiscoveryState, now: Instant, delay: Duration) {
+        state.failure_count = 0;
+        state.progress = TableGroupDiscoveryProgress::RetryAt(now + delay);
+    }
+
+    fn schedule_refresh(state: &mut TableGroupDiscoveryState, now: Instant, delay: Duration) {
+        state.failure_count = 0;
+        state.progress = TableGroupDiscoveryProgress::RefreshAt(now + delay);
+    }
+
+    fn allocate_request_id(&mut self) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        request_id
+    }
+}
+
+fn table_group_retry_delay(
+    config: &TableGroupConfig,
+    region_id: u64,
+    request_id: u64,
+    failure_count: u32,
+) -> Duration {
+    let multiplier = 1_u32
+        .checked_shl(failure_count.saturating_sub(1).min(31))
+        .unwrap_or(u32::MAX);
+    let base = config
+        .retry_initial_backoff
+        .0
+        .checked_mul(multiplier)
+        .unwrap_or(config.retry_max_backoff.0)
+        .min(config.retry_max_backoff.0);
+    let jitter_limit_nanos = (base.as_nanos() / 4).min(u64::MAX as u128) as u64;
+    let mut hash = region_id ^ request_id.rotate_left(17);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    let jitter_nanos = if jitter_limit_nanos == u64::MAX {
+        hash
+    } else {
+        hash % (jitter_limit_nanos + 1)
+    };
+    let jitter = Duration::from_nanos(jitter_nanos);
+    if base == config.retry_max_backoff.0 && base > config.retry_initial_backoff.0 {
+        base.saturating_sub(jitter)
+            .max(config.retry_initial_backoff.0)
+    } else {
+        base.saturating_add(jitter).min(config.retry_max_backoff.0)
+    }
+}
+
 impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
@@ -1403,11 +1891,13 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         background_worker_remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
+        raft: rfengine::RfEngine,
         raft_cpu_collector: CpuUtilCollector,
         transfer_leader_limiter: TransferLeaderLimiter,
         skip_storage_size_metrics_threshold: u64,
         enable_safe_point_v2: bool,
         health_controller: HealthController,
+        table_group_registry: TableGroupRegistry,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
         // usage, which is used to lower down the bias when updating `SlowScore`.
@@ -1460,6 +1950,7 @@ impl PdRunner {
             remote,
             background_worker_remote,
             kv,
+            raft,
             raft_cpu_collector,
             transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
@@ -1475,6 +1966,11 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator,
+
+            table_group_discovery: TableGroupDiscoveryController::new(
+                cfg.table_group.clone(),
+                table_group_registry,
+            ),
 
             ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
@@ -1500,10 +1996,21 @@ impl PdRunner {
         callback: Callback,
         task: String,
         reason: SplitReason,
+        table_group_source: TableGroupSplitSource,
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
+        table_group_registry: TableGroupRegistry,
     ) {
         let is_load_split = reason == SplitReason::Load;
+        let Some(callback) = Self::guard_table_group_split(
+            &table_group_registry,
+            &region,
+            table_group_source,
+            callback,
+        ) else {
+            Self::record_load_split_failed(is_load_split);
+            return;
+        };
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
@@ -1685,6 +2192,25 @@ impl PdRunner {
         remote.spawn(f);
     }
 
+    fn guard_table_group_split(
+        registry: &TableGroupRegistry,
+        region: &Region,
+        source: TableGroupSplitSource,
+        callback: Callback,
+    ) -> Option<Callback> {
+        match registry.ensure_split_allowed(region, source) {
+            Ok(()) => Some(callback),
+            Err(error) => {
+                warn!("reject Table Group split before PD allocation";
+                    "region_id" => region.get_id(),
+                    "error" => ?error,
+                );
+                callback.invoke_with_response(crate::store::cmd_resp::message_error(error));
+                None
+            }
+        }
+    }
+
     fn record_load_split_failed(is_load_split: bool) {
         if is_load_split {
             LOAD_BASE_SPLIT_EVENT.split_failed.inc();
@@ -1700,6 +2226,283 @@ impl PdRunner {
             }
             callback.invoke_with_response_ext(resp.response, resp.key_errors);
         }))
+    }
+
+    fn handle_table_group_heartbeat(&mut self, region: &Region, peer: &metapb::Peer) {
+        let Some(request) = self
+            .table_group_discovery
+            .on_heartbeat(region, peer, Instant::now())
+        else {
+            return;
+        };
+        let TableGroupLookupRequest {
+            region_id,
+            request_id,
+            lookup,
+        } = request;
+        let future = match lookup {
+            TableGroupLookup::Identity(identity) => self.pd_client.get_table_group(identity),
+            TableGroupLookup::Region {
+                keyspace_id,
+                region_id,
+            } => self
+                .pd_client
+                .get_table_group_by_region(keyspace_id, region_id),
+        };
+        let scheduler = self.scheduler.clone();
+        self.remote.spawn(async move {
+            let result = future.await;
+            let task = PdTask::TableGroupLookupResult {
+                region_id,
+                request_id,
+                result,
+            };
+            if let Err(error) = scheduler.schedule(task) {
+                debug!(
+                    "failed to schedule Table Group lookup result";
+                    "region_id" => region_id,
+                    "request_id" => request_id,
+                    "error" => ?error,
+                );
+            }
+        });
+    }
+
+    fn update_table_group_capacity(
+        &self,
+        heartbeat: &HeartbeatTask,
+        written_bytes_delta: u64,
+        query_stats: &pdpb::QueryStats,
+        interval: Option<Duration>,
+    ) {
+        publish_table_group_capacity(
+            &self.table_group_discovery.registry,
+            &self.table_group_discovery.config,
+            &self.raft,
+            self.store_id,
+            heartbeat,
+            written_bytes_delta,
+            query_stats,
+            interval,
+        );
+    }
+
+    fn handle_table_group_lookup_result(
+        &mut self,
+        region_id: u64,
+        request_id: u64,
+        result: pd_client::Result<Option<TableGroup>>,
+    ) {
+        let now = Instant::now();
+        let Some((region, _peer)) = self
+            .table_group_discovery
+            .lookup_context(region_id, request_id)
+        else {
+            record_table_group_lifecycle(
+                TableGroupLifecycleOperation::discovery,
+                TableGroupLifecycleResult::stale_result,
+            );
+            return;
+        };
+        let table_group = match result {
+            Ok(Some(table_group)) => table_group,
+            Ok(None) => {
+                record_table_group_lifecycle(
+                    TableGroupLifecycleOperation::discovery,
+                    TableGroupLifecycleResult::not_found,
+                );
+                if region.has_table_group()
+                    || self
+                        .table_group_discovery
+                        .registry
+                        .status(region_id)
+                        .is_some()
+                {
+                    self.table_group_discovery
+                        .registry
+                        .quarantine_discovered_region(&region, QuarantineReason::AuthorityMissing);
+                    if self
+                        .table_group_discovery
+                        .should_emit_retry_diagnostic(region_id, request_id, now)
+                    {
+                        warn!(
+                            "Table Group authority is missing; Region is quarantined";
+                            "region_id" => region_id,
+                            "request_id" => request_id,
+                        );
+                    }
+                    self.table_group_discovery
+                        .on_authority_rejected(region_id, request_id, now);
+                } else {
+                    self.table_group_discovery
+                        .on_lookup_not_found(region_id, request_id, now);
+                }
+                return;
+            }
+            Err(error) => {
+                let failure = classify_table_group_lookup_failure(&error);
+                record_table_group_lifecycle(
+                    TableGroupLifecycleOperation::discovery,
+                    match failure {
+                        TableGroupLookupFailure::Retryable => {
+                            TableGroupLifecycleResult::retryable_failure
+                        }
+                        TableGroupLookupFailure::Terminal => {
+                            TableGroupLifecycleResult::terminal_failure
+                        }
+                    },
+                );
+                if self
+                    .table_group_discovery
+                    .should_emit_retry_diagnostic(region_id, request_id, now)
+                {
+                    match failure {
+                        TableGroupLookupFailure::Retryable => debug!(
+                            "Table Group authority lookup failed; retry is rate limited";
+                            "region_id" => region_id,
+                            "request_id" => request_id,
+                            "error" => ?error,
+                        ),
+                        TableGroupLookupFailure::Terminal => warn!(
+                            "Table Group authority lookup returned a terminal error; Region is quarantined";
+                            "region_id" => region_id,
+                            "request_id" => request_id,
+                            "error" => ?error,
+                        ),
+                    }
+                }
+                if failure == TableGroupLookupFailure::Terminal {
+                    self.table_group_discovery
+                        .registry
+                        .quarantine_discovered_region(&region, QuarantineReason::InvalidAuthority);
+                }
+                self.table_group_discovery
+                    .on_authority_rejected(region_id, request_id, now);
+                return;
+            }
+        };
+        let Some(shard) = self.kv.get_shard(region_id) else {
+            record_table_group_lifecycle(
+                TableGroupLifecycleOperation::discovery,
+                TableGroupLifecycleResult::validation_failure,
+            );
+            if self
+                .table_group_discovery
+                .should_emit_retry_diagnostic(region_id, request_id, now)
+            {
+                warn!(
+                    "Table Group discovery found no live Shard; retry is rate limited";
+                    "region_id" => region_id,
+                    "request_id" => request_id,
+                );
+            }
+            self.table_group_discovery
+                .on_lookup_failure(region_id, request_id, now);
+            return;
+        };
+        let status = self.table_group_discovery.registry.observe_authority(
+            &region,
+            shard.as_ref(),
+            table_group.clone(),
+        );
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                record_table_group_lifecycle(
+                    TableGroupLifecycleOperation::discovery,
+                    TableGroupLifecycleResult::validation_failure,
+                );
+                if self
+                    .table_group_discovery
+                    .should_emit_retry_diagnostic(region_id, request_id, now)
+                {
+                    warn!(
+                        "Table Group authority observation was quarantined; retry is rate limited";
+                        "region_id" => region_id,
+                        "request_id" => request_id,
+                        "error" => ?error,
+                    );
+                }
+                self.table_group_discovery
+                    .on_authority_rejected(region_id, request_id, now);
+                return;
+            }
+        };
+        record_table_group_lifecycle(
+            TableGroupLifecycleOperation::discovery,
+            TableGroupLifecycleResult::success,
+        );
+        if let Some(proposal) = self.table_group_discovery.on_authority_observed(
+            region_id,
+            request_id,
+            table_group,
+            status,
+            now,
+        ) {
+            self.dispatch_table_group_proposal(proposal);
+        }
+    }
+
+    fn dispatch_table_group_proposal(&mut self, proposal: TableGroupProposal) {
+        fail_point!("table_group_before_rfengine_persistence", |_| ());
+        let request = match new_table_group_proposal_request(&proposal) {
+            Ok(request) => request,
+            Err(error) => {
+                let now = Instant::now();
+                if self.table_group_discovery.should_emit_retry_diagnostic(
+                    proposal.region_id,
+                    proposal.request_id,
+                    now,
+                ) {
+                    warn!(
+                        "failed to build Table Group proposal; retry is rate limited";
+                        "region_id" => proposal.region_id,
+                        "request_id" => proposal.request_id,
+                        "error" => ?error,
+                    );
+                }
+                self.table_group_discovery.on_proposal_result(
+                    proposal.region_id,
+                    proposal.request_id,
+                    false,
+                    now,
+                );
+                return;
+            }
+        };
+        let region_id = proposal.region_id;
+        let request_id = proposal.request_id;
+        let scheduler = self.scheduler.clone();
+        let callback = Callback::write(Box::new(move |response| {
+            let success = !response.response.get_header().has_error();
+            if let Err(error) = scheduler.schedule(PdTask::TableGroupProposalResult {
+                region_id,
+                request_id,
+                success,
+            }) {
+                record_table_group_lifecycle(
+                    TableGroupLifecycleOperation::proposal,
+                    TableGroupLifecycleResult::dispatch_failure,
+                );
+                debug!(
+                    "failed to schedule Table Group proposal result";
+                    "region_id" => region_id,
+                    "request_id" => request_id,
+                    "error" => ?error,
+                );
+            }
+        }));
+        if !self
+            .router
+            .send_command_checked(request, TraceContext::default(), callback)
+        {
+            self.table_group_discovery.on_proposal_result(
+                region_id,
+                request_id,
+                false,
+                Instant::now(),
+            );
+        }
     }
 
     fn handle_heartbeat(
@@ -2500,6 +3303,12 @@ impl PdRunner {
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
+        invalidate_table_group_capacity(
+            &self.table_group_discovery.registry,
+            region_id,
+            TableGroupCapacityInvalidationMetric::peer_destroy,
+        );
+        self.table_group_discovery.remove_region(region_id);
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         let removed = remove_peer_stat_from_maps(
@@ -2796,6 +3605,11 @@ impl PdRunner {
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
+            invalidate_table_group_capacity(
+                &self.table_group_discovery.registry,
+                region_id,
+                TableGroupCapacityInvalidationMetric::role_change,
+            );
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
             self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
@@ -2927,6 +3741,7 @@ impl Runnable for PdRunner {
                 right_derive,
                 callback,
                 reason,
+                table_group_source,
             } => {
                 let task = if reason == SplitReason::Load {
                     "auto_split"
@@ -2946,8 +3761,10 @@ impl Runnable for PdRunner {
                     callback,
                     task.to_owned(),
                     reason,
+                    table_group_source,
                     self.remote.clone(),
                     self.kv.clone(),
+                    self.table_group_discovery.registry.clone(),
                 )
             }
 
@@ -2997,12 +3814,14 @@ impl Runnable for PdRunner {
 
             PdTask::Heartbeat(hb_task) => {
                 tikv_util::set_current_region(hb_task.region.id);
+                self.handle_table_group_heartbeat(&hb_task.region, &hb_task.peer);
                 let (
                     read_bytes_delta,
                     read_keys_delta,
                     written_bytes_delta,
                     written_keys_delta,
                     last_report_ts,
+                    capacity_interval,
                     query_stats,
                     cpu_usage,
                     cpu_stats,
@@ -3049,14 +3868,18 @@ impl Runnable for PdRunner {
                     if last_report_ts.is_zero() {
                         last_report_ts = self.start_ts;
                     }
+                    let interval_seconds = unix_secs_now
+                        .into_inner()
+                        .saturating_sub(last_report_ts.into_inner());
+                    let capacity_interval = observe_capacity_interval(
+                        &mut peer_stat.last_region_report_observed_at,
+                        hb_task.observed_at,
+                    );
                     let (cpu_usage, cpu_stats) = {
                         let cpu_record = self
                             .region_cpu_records_since_region_heartbeat
                             .remove(&region_id)
                             .unwrap_or_default();
-                        let interval_seconds = unix_secs_now
-                            .into_inner()
-                            .saturating_sub(last_report_ts.into_inner());
                         if interval_seconds > 0 {
                             let total = cpu_usage_from_millis(
                                 cpu_record.cpu_time_ms as u64,
@@ -3078,11 +3901,18 @@ impl Runnable for PdRunner {
                         written_bytes_delta,
                         written_keys_delta,
                         last_report_ts,
+                        capacity_interval,
                         query_stats.0,
                         cpu_usage,
                         cpu_stats,
                     )
                 };
+                self.update_table_group_capacity(
+                    &hb_task,
+                    written_bytes_delta,
+                    &query_stats,
+                    capacity_interval,
+                );
                 let skip_storage_size_metric =
                     if hb_task.approximate_kv_size < self.skip_storage_size_metrics_threshold {
                         let raw_start = decode_bytes(&mut hb_task.region.get_start_key(), false)
@@ -3140,6 +3970,21 @@ impl Runnable for PdRunner {
                 region_id,
                 keyspace_id,
             } => self.handle_destroy_peer(region_id, keyspace_id),
+            PdTask::TableGroupLookupResult {
+                region_id,
+                request_id,
+                result,
+            } => self.handle_table_group_lookup_result(region_id, request_id, result),
+            PdTask::TableGroupProposalResult {
+                region_id,
+                request_id,
+                success,
+            } => self.table_group_discovery.on_proposal_result(
+                region_id,
+                request_id,
+                success,
+                Instant::now(),
+            ),
             PdTask::UpdateMaxTimestamp {
                 region_id,
                 initial_status,
@@ -3339,6 +4184,24 @@ fn new_merge_request(merge: pdpb::Merge) -> AdminRequest {
     req
 }
 
+fn new_table_group_proposal_request(
+    proposal: &TableGroupProposal,
+) -> anyhow::Result<RaftCmdRequest> {
+    let mut builder = CustomBuilder::new();
+    builder
+        .set_table_group(&proposal.table_group)
+        .context("encode Table Group proposal")?;
+
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(proposal.region_id);
+    request
+        .mut_header()
+        .set_region_epoch(proposal.region.get_region_epoch().clone());
+    request.mut_header().set_peer(proposal.peer.clone());
+    request.set_custom_request(builder.build());
+    Ok(request)
+}
+
 fn new_admin_command(
     region_id: u64,
     epoch: metapb::RegionEpoch,
@@ -3450,6 +4313,176 @@ fn collect_report_read_peer_stats(
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
+}
+
+fn table_group_query_count(stat: &pdpb::QueryStats) -> u64 {
+    [
+        stat.get_gc(),
+        stat.get_get(),
+        stat.get_scan(),
+        stat.get_coprocessor(),
+        stat.get_delete(),
+        stat.get_delete_range(),
+        stat.get_put(),
+        stat.get_prewrite(),
+        stat.get_commit(),
+        stat.get_rollback(),
+        stat.get_acquire_pessimistic_lock(),
+    ]
+    .iter()
+    .copied()
+    .fold(0, u64::saturating_add)
+}
+
+fn publish_table_group_capacity(
+    registry: &TableGroupRegistry,
+    config: &TableGroupConfig,
+    raft: &rfengine::RfEngine,
+    store_id: u64,
+    heartbeat: &HeartbeatTask,
+    written_bytes_delta: u64,
+    query_stats: &pdpb::QueryStats,
+    interval: Option<Duration>,
+) {
+    let region = &heartbeat.region;
+    if !region.has_table_group() {
+        return;
+    }
+    if !config.capacity_sampling_enabled
+        || heartbeat.peer.get_id() == 0
+        || heartbeat.peer.get_store_id() != store_id
+    {
+        let reason = if !config.capacity_sampling_enabled {
+            TableGroupCapacityInvalidationMetric::sampling_disabled
+        } else {
+            TableGroupCapacityInvalidationMetric::peer_identity
+        };
+        invalidate_table_group_capacity(registry, region.get_id(), reason);
+        return;
+    }
+
+    let mirror = region.get_table_group();
+    let Some(interval) = interval else {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::interval,
+        );
+        return;
+    };
+    if interval.is_zero() {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::interval,
+        );
+        return;
+    }
+    let Some(raft_log_bytes) = raft.estimate_retained_log_bytes(
+        heartbeat.peer.get_id(),
+        region.get_id(),
+        mirror.get_keyspace_id(),
+    ) else {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::retained_log,
+        );
+        return;
+    };
+    let Some(usage) = derive_table_group_capacity_usage(
+        heartbeat.approximate_size,
+        written_bytes_delta,
+        table_group_query_count(query_stats),
+        interval,
+        raft_log_bytes,
+        config.minimum_recovery_throughput.0,
+    ) else {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::usage,
+        );
+        return;
+    };
+    if config.capacity_sample_max_age.0.is_zero() {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::sample_age,
+        );
+        return;
+    }
+    let sample = CapacitySample::new(
+        usage,
+        heartbeat.observed_at,
+        config.capacity_sample_max_age.0,
+    );
+    if registry.observe_capacity(region.get_id(), sample).is_err() {
+        invalidate_table_group_capacity(
+            registry,
+            region.get_id(),
+            TableGroupCapacityInvalidationMetric::registry,
+        );
+    }
+}
+
+fn invalidate_table_group_capacity(
+    registry: &TableGroupRegistry,
+    region_id: u64,
+    reason: TableGroupCapacityInvalidationMetric,
+) {
+    if registry.invalidate_capacity(region_id) {
+        record_table_group_capacity_invalidation(reason);
+    }
+}
+
+fn derive_table_group_capacity_usage(
+    data_bytes: u64,
+    written_bytes: u64,
+    request_count: u64,
+    interval: Duration,
+    raft_log_bytes: u64,
+    minimum_recovery_throughput: u64,
+) -> Option<CapacityUsage> {
+    if minimum_recovery_throughput == 0 {
+        return None;
+    }
+    let write_bytes_per_second = capacity_rate_per_second(written_bytes, interval)?;
+    let requests_per_second = capacity_rate_per_second(request_count, interval)?;
+    let mut usage = CapacityUsage::default();
+    usage.set_data_bytes(data_bytes);
+    usage.set_write_bytes_per_second(write_bytes_per_second);
+    usage.set_requests_per_second(requests_per_second);
+    usage.set_raft_log_bytes(raft_log_bytes);
+    usage.set_snapshot_bytes(data_bytes);
+    usage.set_recovery_seconds(data_bytes.div_ceil(minimum_recovery_throughput));
+    Some(usage)
+}
+
+fn capacity_rate_per_second(value: u64, interval: Duration) -> Option<u64> {
+    let interval_nanos = interval.as_nanos();
+    if interval_nanos == 0 {
+        return None;
+    }
+    let rate = (u128::from(value) * 1_000_000_000_u128).div_ceil(interval_nanos);
+    Some(u64::try_from(rate).unwrap_or(u64::MAX))
+}
+
+fn observe_capacity_interval(
+    last_observed_at: &mut Option<Instant>,
+    observed_at: Instant,
+) -> Option<Duration> {
+    let Some(previous) = *last_observed_at else {
+        *last_observed_at = Some(observed_at);
+        return None;
+    };
+    let interval = observed_at.checked_duration_since(previous)?;
+    if interval.is_zero() {
+        return None;
+    }
+    *last_observed_at = Some(observed_at);
+    Some(interval)
 }
 
 fn remove_peer_stat_from_maps(
@@ -3591,7 +4624,7 @@ mod tests {
 
     use cloud_encryption::{KmsVendor, master_key_encryption_context};
     use futures::executor::block_on;
-    use kvengine::dfs::Dfs;
+    use kvengine::{ShardMeta, ShardRange, dfs::Dfs};
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
@@ -3601,6 +4634,7 @@ mod tests {
     use tikv_util::config::VersionTrack;
 
     use super::*;
+    use crate::store::{table_group::CapacityObservationState, tests::new_test_engines};
 
     #[derive(Clone, Default)]
     struct TestStatsReporter {
@@ -3755,6 +4789,803 @@ mod tests {
             key_ranges: vec![],
             extra_attachment: Arc::default(),
         })
+    }
+
+    fn table_group_region(keyspace_id: u32, region_id: u64) -> (Region, metapb::Peer) {
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_conf_ver(3);
+        epoch.set_version(9);
+
+        let mut region = Region::default();
+        region.set_id(region_id);
+        region.set_start_key(tikv_util::codec::bytes::encode_bytes(&start));
+        region.set_end_key(tikv_util::codec::bytes::encode_bytes(&end));
+        region.set_region_epoch(epoch);
+
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id + 10);
+        peer.set_store_id(1);
+        (region, peer)
+    }
+
+    fn set_table_group_mirror(
+        region: &mut Region,
+        keyspace_id: u32,
+        table_group_id: u64,
+        metadata_version: u64,
+    ) {
+        let mut mirror = kvproto::metapb::TableGroupRegionMeta::default();
+        mirror.set_keyspace_id(keyspace_id);
+        mirror.set_table_group_id(table_group_id);
+        mirror.set_applied_metadata_version(metadata_version);
+        region.set_table_group(mirror);
+    }
+
+    fn capacity_heartbeat(
+        region: Region,
+        peer: metapb::Peer,
+        approximate_size: u64,
+        observed_at: Instant,
+    ) -> HeartbeatTask {
+        HeartbeatTask {
+            observed_at,
+            term: 1,
+            region,
+            peer,
+            down_peers: Vec::new(),
+            pending_peers: Vec::new(),
+            written_bytes: 0,
+            written_keys: 0,
+            approximate_size,
+            approximate_keys: 0,
+            approximate_kv_size: approximate_size,
+            approximate_ia_kv_size: 0,
+            approximate_columnar_size: 0,
+            approximate_columnar_kv_size: 0,
+            replication_status: None,
+            bucket_stat: None,
+        }
+    }
+
+    #[test]
+    fn test_table_group_capacity_derivation_is_complete_and_saturating() {
+        let empty =
+            derive_table_group_capacity_usage(0, 0, 0, Duration::from_secs(60), 0, 16).unwrap();
+        assert_eq!(empty.get_data_bytes(), 0);
+        assert_eq!(empty.get_write_bytes_per_second(), 0);
+        assert_eq!(empty.get_requests_per_second(), 0);
+        assert_eq!(empty.get_raft_log_bytes(), 0);
+        assert_eq!(empty.get_snapshot_bytes(), 0);
+        assert_eq!(empty.get_recovery_seconds(), 0);
+
+        let usage =
+            derive_table_group_capacity_usage(1_001, 121, 61, Duration::from_secs(60), 17, 100)
+                .unwrap();
+        assert_eq!(usage.get_data_bytes(), 1_001);
+        assert_eq!(usage.get_write_bytes_per_second(), 3);
+        assert_eq!(usage.get_requests_per_second(), 2);
+        assert_eq!(usage.get_raft_log_bytes(), 17);
+        assert_eq!(usage.get_snapshot_bytes(), 1_001);
+        assert_eq!(usage.get_recovery_seconds(), 11);
+
+        let overflow = derive_table_group_capacity_usage(
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            Duration::from_secs(1),
+            u64::MAX,
+            1,
+        )
+        .unwrap();
+        assert_eq!(overflow.get_write_bytes_per_second(), u64::MAX);
+        assert_eq!(overflow.get_requests_per_second(), u64::MAX);
+        assert_eq!(overflow.get_recovery_seconds(), u64::MAX);
+        assert!(derive_table_group_capacity_usage(1, 1, 1, Duration::ZERO, 1, 1).is_none());
+        assert!(derive_table_group_capacity_usage(1, 1, 1, Duration::from_secs(1), 1, 0).is_none());
+
+        let mut queries = pdpb::QueryStats::default();
+        queries.set_get(u64::MAX);
+        queries.set_put(1);
+        assert_eq!(table_group_query_count(&queries), u64::MAX);
+    }
+
+    #[test]
+    fn test_table_group_capacity_derivation_preserves_subsecond_intervals() {
+        let usage =
+            derive_table_group_capacity_usage(1_001, 121, 61, Duration::from_millis(500), 17, 100)
+                .unwrap();
+        assert_eq!(usage.get_write_bytes_per_second(), 242);
+        assert_eq!(usage.get_requests_per_second(), 122);
+    }
+
+    #[test]
+    fn test_table_group_capacity_interval_uses_monotonic_observations() {
+        let started_at = Instant::now();
+        let mut last_observed_at = None;
+        assert_eq!(
+            observe_capacity_interval(&mut last_observed_at, started_at),
+            None
+        );
+
+        let next = started_at + Duration::from_millis(500);
+        assert_eq!(
+            observe_capacity_interval(&mut last_observed_at, next),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(observe_capacity_interval(&mut last_observed_at, next), None);
+        assert_eq!(
+            observe_capacity_interval(
+                &mut last_observed_at,
+                started_at + Duration::from_millis(250),
+            ),
+            None
+        );
+        assert_eq!(
+            observe_capacity_interval(&mut last_observed_at, started_at + Duration::from_secs(1),),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn test_table_group_capacity_producer_publishes_or_invalidates_atomically() {
+        const KEYSPACE_ID: u32 = 7;
+        const REGION_ID: u64 = 42;
+
+        let (engines, _temp_dir) = new_test_engines();
+        let registry = TableGroupRegistry::new();
+        let (mut region, peer) = table_group_region(KEYSPACE_ID, REGION_ID);
+        set_table_group_mirror(&mut region, KEYSPACE_ID, 9_001, 1);
+        let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let mut shard = ShardMeta::default();
+        shard.id = REGION_ID;
+        shard.ver = region.get_region_epoch().get_version();
+        shard.range = ShardRange::new(&start, &end);
+        registry
+            .publish_recovered_from_meta(&region, &shard)
+            .unwrap();
+
+        let mut write_batch = rfengine::WriteBatch::new();
+        write_batch.set_state(
+            peer.get_id(),
+            REGION_ID,
+            KEYSPACE_ID,
+            b"capacity-test",
+            b"ready",
+        );
+        engines.raft.write(write_batch).unwrap();
+
+        let mut config = TableGroupConfig::default();
+        config.capacity_sampling_enabled = true;
+        config.capacity_sample_max_age = tikv_util::config::ReadableDuration::secs(10);
+        config.minimum_recovery_throughput = tikv_util::config::ReadableSize::mb(1);
+        let queries = pdpb::QueryStats::default();
+        let observed_at = Instant::now();
+
+        let heartbeat = capacity_heartbeat(region.clone(), peer.clone(), 0, observed_at);
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Fresh
+        );
+        let interval_invalidations = crate::store::metrics::TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL
+            .interval
+            .get();
+
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(1),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::ZERO),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+        assert!(
+            crate::store::metrics::TABLE_GROUP_CAPACITY_INVALIDATION_TOTAL
+                .interval
+                .get()
+                > interval_invalidations
+        );
+
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(2),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Fresh
+        );
+
+        let mut missing_peer = peer.clone();
+        missing_peer.set_id(peer.get_id() + 1);
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            missing_peer,
+            0,
+            observed_at + Duration::from_secs(3),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(4),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        let mut ordinary_region = region.clone();
+        ordinary_region.clear_table_group();
+        let heartbeat = capacity_heartbeat(
+            ordinary_region,
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(5),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::ZERO),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Fresh
+        );
+
+        config.capacity_sampling_enabled = false;
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(6),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+
+        config.capacity_sampling_enabled = true;
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(7),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        let mut follower_peer = peer.clone();
+        follower_peer.set_store_id(2);
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            follower_peer,
+            0,
+            observed_at + Duration::from_secs(8),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(9),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        config.minimum_recovery_throughput = tikv_util::config::ReadableSize(0);
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(10),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+
+        config.minimum_recovery_throughput = tikv_util::config::ReadableSize::mb(1);
+        let heartbeat = capacity_heartbeat(
+            region.clone(),
+            peer.clone(),
+            0,
+            observed_at + Duration::from_secs(11),
+        );
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        config.capacity_sample_max_age = tikv_util::config::ReadableDuration::ZERO;
+        let heartbeat = capacity_heartbeat(region, peer, 0, observed_at + Duration::from_secs(12));
+        publish_table_group_capacity(
+            &registry,
+            &config,
+            &engines.raft,
+            1,
+            &heartbeat,
+            0,
+            &queries,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            registry.capacity_diagnostics(REGION_ID).unwrap().state,
+            CapacityObservationState::Missing
+        );
+    }
+
+    #[test]
+    fn test_table_group_split_guard_runs_before_pd_allocation() {
+        let registry = TableGroupRegistry::new();
+        let (mut protected, _) = table_group_region(7, 42);
+        set_table_group_mirror(&mut protected, 7, 9001, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let callback = Callback::write(Box::new(move |response| {
+            tx.send(
+                response
+                    .response
+                    .get_header()
+                    .get_error()
+                    .get_message()
+                    .to_owned(),
+            )
+            .unwrap();
+        }));
+
+        assert!(
+            PdRunner::guard_table_group_split(
+                &registry,
+                &protected,
+                TableGroupSplitSource::SplitSourceAdminCommand,
+                callback,
+            )
+            .is_none()
+        );
+        let error = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(error.contains("SplitForbidden"));
+        assert!(error.contains("SplitSourceAdminCommand"));
+
+        let (ordinary, _) = table_group_region(8, 43);
+        assert!(matches!(
+            PdRunner::guard_table_group_split(
+                &registry,
+                &ordinary,
+                TableGroupSplitSource::SplitSourceAutomaticSize,
+                Callback::None,
+            ),
+            Some(Callback::None)
+        ));
+    }
+
+    fn discovered_table_group(
+        keyspace_id: u32,
+        table_group_id: u64,
+        state: TableGroupState,
+    ) -> TableGroup {
+        let mut identity = TableGroupIdentity::default();
+        identity.set_keyspace_id(keyspace_id);
+        identity.set_table_group_id(table_group_id);
+        let mut table_group = TableGroup::default();
+        table_group.set_identity(identity);
+        table_group.set_metadata_version(2);
+        table_group.set_status_version(3);
+        table_group.set_state(state);
+        table_group
+    }
+
+    #[test]
+    fn test_table_group_discovery_classifies_and_single_flights_heartbeats() {
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let mut disabled = TableGroupDiscoveryController::new(
+            TableGroupConfig::default(),
+            TableGroupRegistry::new(),
+        );
+        assert!(disabled.on_heartbeat(&region, &peer, now).is_none());
+        assert!(disabled.states.is_empty());
+
+        let mut enabled_config = TableGroupConfig::default();
+        enabled_config.enabled = true;
+        let mut enabled =
+            TableGroupDiscoveryController::new(enabled_config, TableGroupRegistry::new());
+        let request = enabled.on_heartbeat(&region, &peer, now).unwrap();
+        assert_eq!(
+            request.lookup,
+            TableGroupLookup::Region {
+                keyspace_id: 7,
+                region_id: 42,
+            }
+        );
+        assert!(enabled.on_heartbeat(&region, &peer, now).is_none());
+
+        let mut partial = region.clone();
+        partial.set_end_key(tikv_util::codec::bytes::encode_bytes(b"x"));
+        let mut partial_controller =
+            TableGroupDiscoveryController::new(enabled.config.clone(), TableGroupRegistry::new());
+        assert!(
+            partial_controller
+                .on_heartbeat(&partial, &peer, now)
+                .is_none()
+        );
+
+        let (mut mirrored_region, mirrored_peer) = table_group_region(9, 84);
+        set_table_group_mirror(&mut mirrored_region, 9, 9001, 2);
+        let request = disabled
+            .on_heartbeat(&mirrored_region, &mirrored_peer, now)
+            .unwrap();
+        let TableGroupLookup::Identity(identity) = request.lookup else {
+            panic!("mirrored Region must use identity lookup");
+        };
+        assert_eq!(identity.get_keyspace_id(), 9);
+        assert_eq!(identity.get_table_group_id(), 9001);
+    }
+
+    #[test]
+    fn test_table_group_discovery_negative_cache_and_stale_generation() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let first = controller.on_heartbeat(&region, &peer, now).unwrap();
+        controller.on_lookup_not_found(first.region_id, first.request_id, now);
+        let TableGroupDiscoveryProgress::NegativeCacheUntil(negative_deadline) =
+            controller.states[&42].progress
+        else {
+            panic!("expected a negative-cache deadline");
+        };
+        assert!(
+            controller
+                .on_heartbeat(&region, &peer, negative_deadline - Duration::from_nanos(1))
+                .is_none()
+        );
+        let second = controller
+            .on_heartbeat(&region, &peer, negative_deadline)
+            .unwrap();
+
+        let mut newer_region = region.clone();
+        newer_region.mut_region_epoch().set_version(10);
+        let third = controller
+            .on_heartbeat(&newer_region, &peer, negative_deadline)
+            .unwrap();
+        assert_ne!(second.request_id, third.request_id);
+        assert!(
+            controller
+                .lookup_context(second.region_id, second.request_id)
+                .is_none()
+        );
+        assert_eq!(
+            controller
+                .lookup_context(third.region_id, third.request_id)
+                .unwrap()
+                .0
+                .get_region_epoch()
+                .get_version(),
+            10
+        );
+    }
+
+    #[test]
+    fn test_table_group_discovery_uses_bounded_deterministic_backoff() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        config.retry_initial_backoff = tikv_util::config::ReadableDuration::millis(10);
+        config.retry_max_backoff = tikv_util::config::ReadableDuration::millis(25);
+        for failure_count in 1..=20 {
+            let first = table_group_retry_delay(&config, 42, 7, failure_count);
+            let second = table_group_retry_delay(&config, 42, 7, failure_count);
+            assert_eq!(first, second);
+            assert!(first >= config.retry_initial_backoff.0);
+            assert!(first <= config.retry_max_backoff.0);
+        }
+        let capped_delays: HashSet<_> = (1..=8)
+            .map(|request_id| table_group_retry_delay(&config, 42, request_id, 20))
+            .collect();
+        assert!(capped_delays.len() > 1);
+
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let request = controller.on_heartbeat(&region, &peer, now).unwrap();
+        controller.on_lookup_failure(request.region_id, request.request_id, now);
+        let TableGroupDiscoveryProgress::RetryAt(retry_at) = controller.states[&42].progress else {
+            panic!("expected a retry deadline");
+        };
+        assert!(
+            controller
+                .on_heartbeat(&region, &peer, retry_at - Duration::from_nanos(1))
+                .is_none()
+        );
+        assert!(controller.on_heartbeat(&region, &peer, retry_at).is_some());
+    }
+
+    #[test]
+    fn test_table_group_retry_diagnostics_are_rate_limited_per_region() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let first = controller.on_heartbeat(&region, &peer, now).unwrap();
+
+        assert!(controller.should_emit_retry_diagnostic(42, first.request_id, now));
+        assert!(!controller.should_emit_retry_diagnostic(42, first.request_id, now));
+        controller.on_lookup_failure(42, first.request_id, now);
+
+        let TableGroupDiscoveryProgress::RetryAt(retry_at) = controller.states[&42].progress else {
+            panic!("expected a retry deadline");
+        };
+        let second = controller.on_heartbeat(&region, &peer, retry_at).unwrap();
+        assert!(!controller.should_emit_retry_diagnostic(42, second.request_id, retry_at));
+        assert!(controller.should_emit_retry_diagnostic(
+            42,
+            second.request_id,
+            now + TABLE_GROUP_RETRY_DIAGNOSTIC_INTERVAL,
+        ));
+    }
+
+    #[test]
+    fn test_table_group_discovery_builds_exact_proposal_and_advances_callback() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        let refresh_interval = config.refresh_interval.0;
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let lookup = controller.on_heartbeat(&region, &peer, now).unwrap();
+        let table_group = discovered_table_group(7, 9001, TableGroupState::TableGroupStateActive);
+        let proposal = controller
+            .on_authority_observed(
+                42,
+                lookup.request_id,
+                table_group.clone(),
+                TableGroupStatus {
+                    phase: TableGroupPhase::AttachPending,
+                    mirror: None,
+                    quarantine_reason: None,
+                },
+                now,
+            )
+            .unwrap();
+        let request = new_table_group_proposal_request(&proposal).unwrap();
+        assert_eq!(request.get_header().get_region_id(), region.get_id());
+        assert_eq!(
+            request.get_header().get_region_epoch(),
+            region.get_region_epoch()
+        );
+        assert_eq!(request.get_header().get_peer(), &peer);
+        let custom_log = crate::store::rlog::CustomRaftLog::new_from_data(
+            request.get_custom_request().get_data(),
+        );
+        assert_eq!(
+            custom_log.get_table_group().unwrap().get_identity(),
+            table_group.get_identity()
+        );
+
+        controller.on_proposal_result(42, lookup.request_id, true, now);
+        let state = &controller.states[&42];
+        assert_eq!(
+            state.progress,
+            TableGroupDiscoveryProgress::RefreshAt(now + refresh_interval)
+        );
+
+        controller.remove_region(42);
+        assert!(!controller.states.contains_key(&42));
+    }
+
+    #[test]
+    fn test_table_group_discovery_retries_creating_authority_after_apply() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        let retry = config.retry_initial_backoff.0;
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let lookup = controller.on_heartbeat(&region, &peer, now).unwrap();
+        controller
+            .on_authority_observed(
+                42,
+                lookup.request_id,
+                discovered_table_group(7, 9001, TableGroupState::TableGroupStateCreating),
+                TableGroupStatus {
+                    phase: TableGroupPhase::AttachPending,
+                    mirror: None,
+                    quarantine_reason: None,
+                },
+                now,
+            )
+            .unwrap();
+        controller.on_proposal_result(42, lookup.request_id, true, now);
+        assert_eq!(
+            controller.states[&42].progress,
+            TableGroupDiscoveryProgress::RetryAt(now + retry)
+        );
+    }
+
+    #[test]
+    fn test_table_group_discovery_holds_prepared_authority_at_base_mirror() {
+        let mut config = TableGroupConfig::default();
+        config.enabled = true;
+        let retry = config.retry_initial_backoff.0;
+        let mut controller = TableGroupDiscoveryController::new(config, TableGroupRegistry::new());
+        let (region, peer) = table_group_region(7, 42);
+        let now = Instant::now();
+        let prepared_lookup = controller.on_heartbeat(&region, &peer, now).unwrap();
+
+        assert!(
+            controller
+                .on_authority_observed(
+                    42,
+                    prepared_lookup.request_id,
+                    discovered_table_group(
+                        7,
+                        9001,
+                        TableGroupState::TableGroupStateUpdatingMembership,
+                    ),
+                    TableGroupStatus {
+                        phase: TableGroupPhase::UpdatePending,
+                        mirror: None,
+                        quarantine_reason: None,
+                    },
+                    now,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            controller.states[&42].progress,
+            TableGroupDiscoveryProgress::RetryAt(now + retry)
+        );
+
+        let active_lookup = controller
+            .on_heartbeat(&region, &peer, now + retry)
+            .unwrap();
+        let proposal = controller
+            .on_authority_observed(
+                42,
+                active_lookup.request_id,
+                discovered_table_group(7, 9001, TableGroupState::TableGroupStateActive),
+                TableGroupStatus {
+                    phase: TableGroupPhase::UpdatePending,
+                    mirror: None,
+                    quarantine_reason: None,
+                },
+                now + retry,
+            )
+            .unwrap();
+        assert_eq!(proposal.request_id, active_lookup.request_id);
+        assert_eq!(
+            controller.states[&42].progress,
+            TableGroupDiscoveryProgress::InFlight(TableGroupInFlight {
+                request_id: active_lookup.request_id,
+                stage: TableGroupDiscoveryStage::Proposal {
+                    wait_for_activation: false,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn test_table_group_lookup_failure_uses_pd_retry_classification() {
+        assert_eq!(
+            classify_table_group_lookup_failure(&pd_client::Error::Incompatible),
+            TableGroupLookupFailure::Terminal
+        );
+        assert_eq!(
+            classify_table_group_lookup_failure(&pd_client::Error::ChannelDrop),
+            TableGroupLookupFailure::Retryable
+        );
     }
 
     #[test]

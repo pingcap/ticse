@@ -31,6 +31,7 @@ use grpcio::ClientSStreamReceiver;
 use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
+    table_grouppb,
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
@@ -44,7 +45,7 @@ pub use self::{
     client::RpcClient,
     client_v2::{PdClient as PdClientV2, RpcClient as RpcClientV2},
     config::Config,
-    errors::{Error, Result},
+    errors::{Error, Result, TableGroupErrorDetail},
     feature_gate::{Feature, FeatureGate},
     util::{
         PdConnector, REQUEST_RECONNECT_INTERVAL, merge_bucket_stats, new_bucket_stats,
@@ -54,6 +55,35 @@ pub use self::{
 
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
+
+/// A non-empty inclusive range of positive IDs allocated by PD.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdRange {
+    first: u64,
+    last: u64,
+}
+
+impl IdRange {
+    /// Creates an inclusive range when both endpoints are positive and ordered.
+    pub fn new(first: u64, last: u64) -> Option<Self> {
+        (first != 0 && first <= last).then_some(Self { first, last })
+    }
+
+    /// Returns the first allocated ID.
+    pub fn first(self) -> u64 {
+        self.first
+    }
+
+    /// Returns the last allocated ID.
+    pub fn last(self) -> u64 {
+        self.last
+    }
+
+    /// Returns the number of IDs in the range.
+    pub fn count(self) -> u64 {
+        self.last - self.first + 1
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -392,8 +422,18 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    /// Allocates a unique positive id.
+    /// Allocates a unique positive ID.
+    ///
+    /// This compatibility method delegates to a one-ID range allocation.
     fn alloc_id(&self) -> Result<u64> {
+        Ok(self.alloc_id_range(1)?.first())
+    }
+
+    /// Allocates up to `count` consecutive positive IDs.
+    ///
+    /// PD can return a shorter range during a rolling upgrade. The returned
+    /// value always describes the complete range that PD actually granted.
+    fn alloc_id_range(&self, _count: u32) -> Result<IdRange> {
         unimplemented!();
     }
 
@@ -495,6 +535,66 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         _region_id: u64,
     ) -> PdFuture<Option<(metapb::Region, metapb::Peer)>> {
+        unimplemented!();
+    }
+
+    /// Creates or idempotently replays one complete Table Group authority
+    /// record.
+    fn create_table_group(
+        &self,
+        _request: table_grouppb::CreateTableGroupRequest,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        unimplemented!();
+    }
+
+    /// Gets the current Table Group authority snapshot by complete identity.
+    fn get_table_group(
+        &self,
+        _identity: table_grouppb::TableGroupIdentity,
+    ) -> PdFuture<Option<table_grouppb::TableGroup>> {
+        unimplemented!();
+    }
+
+    /// Resolves a Table Group before its allocated ID is attached to Region
+    /// metadata.
+    fn get_table_group_by_region(
+        &self,
+        _keyspace_id: u32,
+        _region_id: u64,
+    ) -> PdFuture<Option<table_grouppb::TableGroup>> {
+        unimplemented!();
+    }
+
+    /// Stores one complete next Table Group membership without publishing it.
+    fn prepare_table_group_membership(
+        &self,
+        _identity: table_grouppb::TableGroupIdentity,
+        _expected_metadata_version: u64,
+        _proposed_membership: table_grouppb::TableGroupMembership,
+        _operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        unimplemented!();
+    }
+
+    /// Publishes the exact prepared Table Group membership.
+    fn commit_table_group_membership(
+        &self,
+        _identity: table_grouppb::TableGroupIdentity,
+        _expected_metadata_version: u64,
+        _membership_version: u64,
+        _operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
+        unimplemented!();
+    }
+
+    /// Discards the exact prepared Table Group membership.
+    fn abort_table_group_membership(
+        &self,
+        _identity: table_grouppb::TableGroupIdentity,
+        _expected_metadata_version: u64,
+        _membership_version: u64,
+        _operation_token: Vec<u8>,
+    ) -> PdFuture<table_grouppb::TableGroup> {
         unimplemented!();
     }
 

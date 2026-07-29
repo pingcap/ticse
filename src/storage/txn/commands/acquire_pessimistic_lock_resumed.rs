@@ -40,6 +40,14 @@ pub struct ResumedPessimisticLockItem {
     pub req_states: Arc<LockWaitContextSharedState>,
 }
 
+fn response_policy(items: &[ResumedPessimisticLockItem]) -> ResponsePolicy {
+    if items.iter().any(|item| item.params.wait_for_apply) {
+        ResponsePolicy::OnApplied
+    } else {
+        ResponsePolicy::OnProposed
+    }
+}
+
 impl Debug for ResumedPessimisticLockItem {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResumedPessimisticLockItem")
@@ -72,6 +80,10 @@ impl CommandExt for AcquirePessimisticLockResumed {
 
     property!(can_be_pipelined);
 
+    fn requires_applied_response(&self) -> bool {
+        response_policy(&self.items) == ResponsePolicy::OnApplied
+    }
+
     fn write_bytes(&self) -> usize {
         self.items
             .iter()
@@ -95,6 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             ))));
         }
 
+        let response_policy = response_policy(&self.items);
         let mut modifies = vec![];
         let mut txn = None;
         let mut reader: Option<SnapshotReader<S>> = None;
@@ -218,7 +231,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
             lock_guards: vec![],
-            response_policy: ResponsePolicy::OnProposed,
+            response_policy,
             known_txn_status: vec![],
         })
     }
@@ -357,6 +370,7 @@ mod tests {
             check_existence,
             is_first_lock: false,
             lock_only_if_exists: false,
+            wait_for_apply: false,
             allow_lock_with_conflict: true,
         };
 
@@ -418,6 +432,24 @@ mod tests {
             err => panic!("unexpected error: {:?}", err),
         }
         must_unlocked(&mut engine, b"k1");
+    }
+
+    #[test]
+    fn test_apply_response_requirement_survives_lock_wait_resume() {
+        let mut entry = make_lock_waiting(b"k1", 10, 15, false, false);
+        entry.parameters.wait_for_apply = true;
+        let command = AcquirePessimisticLockResumed::from_lock_wait_entries(vec![entry]);
+        let Command::AcquirePessimisticLockResumed(command) = command.cmd else {
+            unreachable!()
+        };
+        assert_eq!(response_policy(&command.items), ResponsePolicy::OnApplied);
+
+        let entry = make_lock_waiting(b"k2", 20, 25, false, false);
+        let command = AcquirePessimisticLockResumed::from_lock_wait_entries(vec![entry]);
+        let Command::AcquirePessimisticLockResumed(command) = command.cmd else {
+            unreachable!()
+        };
+        assert_eq!(response_policy(&command.items), ResponsePolicy::OnProposed);
     }
 
     #[test]

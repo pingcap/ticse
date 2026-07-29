@@ -16,6 +16,7 @@ The goal is to make it safe to change, debug, and extend this component.
 - Project map and reading order
 - Threading model and workers
 - Startup lifecycle (prepare -> setup -> run)
+- Local transaction and embedded SQL runtime ownership
 - Identity, StoreIdent, and bootstrap
 - Engine initialization and DFS integration
 - Flow control and resource control
@@ -272,6 +273,8 @@ Key steps in run order.
 - Register gRPC services (`register_services`).
 - Start metrics flushing background task.
 - Bind and start the gRPC server.
+- Start the optional embedded SQL listener only after Storage, Node, gRPC, and
+  the local transaction runtime are ready.
 - Start status server if enabled.
 - Start memory profile auto-dump observer.
 - Start safe point watchers and metrics push (if configured).
@@ -287,6 +290,13 @@ Design rationale.
 They ensure that services stop before engines are closed.
 
 Key shutdown steps.
+- Stop embedded SQL admission and drain or cancel its sessions within the
+  configured deadline.
+- If `storage.local-transaction.enabled` created the process-scoped runtime, reject
+  new local transaction, timestamp, and object-ID work; give active handles a
+  bounded interval to drop and schedule pessimistic-lock cleanup; drain
+  callbacks already submitted to the apply path; and classify callback loss as
+  Undetermined before releasing the erased handle.
 - Stop gRPC server and health service.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
@@ -296,6 +306,121 @@ Key shutdown steps.
 
 Important invariant.
 - Never close engines before stopping components that may access them.
+- The local transaction runtime is stopped before gRPC, Node, Region accessors,
+  lock manager, rfstore, rfengine, or kvengine teardown. It never closes
+  Storage itself and never attempts cleanup for an Undetermined transaction.
+- Embedded SQL is stopped before the local transaction runtime, so a session
+  cannot enter U4 after U4 shutdown begins.
+
+### Local transaction runtime wiring
+
+The local transaction API is an optional in-process consumer of the existing
+Storage scheduler. `TikvServer` keeps one erased handle only when the restart-
+only local-transaction configuration is enabled. Construction happens after
+bootstrap supplies the local store ID and after the shared Table Group Registry,
+Region provider, PD lease client, and cloned Storage are available.
+
+- The runtime is disabled by default, so the ordinary gRPC transaction path has
+  no new admission or routing dependency.
+- The Registry is shared with rfstore; local code never constructs a second
+  mirror, remote Region cache, lock manager, or gRPC loopback client.
+- Begin and every persistent read/write continuation revalidate the immutable
+  Leader Region pin, fresh six-dimension capacity, keyspace, epoch, range,
+  peer, and local store. A pin is never refreshed in place.
+- Strict one-Region success means a non-zero one-participant 1PC result whose
+  apply callback completed. A determined zero-1PC result performs apply-backed
+  same-Region cleanup before returning fallback; timeout, callback loss, or
+  source Undetermined is terminal and forbids retry or cleanup.
+- Read-only commit performs no Raft write but still revalidates the immutable
+  pin before reporting Current.
+- The erased handle exposes one read-only durable mirror identity lookup for
+  catalog restart recovery. It accepts mirror-backed Ready, MirrorOnly, and
+  UpdatePending phases but returns only keyspace, Table Group, and Region
+  identity values; SQL receives no Registry or Region provider handle.
+- The object-erased server seam is intentionally narrow so U5 SQL consumers
+  can depend on begin/read/mutate/commit/rollback without taking ownership of
+  Storage, scheduler, MVCC, or Raft internals.
+
+### Embedded SQL runtime wiring
+
+`TikvServer` owns `EmbeddedSqlServer` only when the restart-only
+`embedded-sql.enabled` setting is true. The listener starts after the gRPC
+server and consumes the already-ready `LocalTransactionHandle`; it never owns
+Storage, a Raft router, engines, PD, a Region cache, or a TiKV client.
+
+When `embedded-sql.tpcc.enabled` is also true, `TikvServer` constructs one
+process-owned membership adapter around its existing `Arc<dyn PdClient>`. The
+adapter is dropped after embedded SQL stops and before U4 shutdown. It is the
+only cloud_server boundary that converts generated Table Group protobufs into
+the protocol-neutral embedded SQL membership types. It validates the complete
+identity, lifecycle, active/prepared membership, operation token and versions,
+Region/epoch/Shard binding, split policy, capacity, and placement response
+before returning it. Read transport failures and mutating ambiguity have
+different typed outcomes; semantic conflicts are never retried by diagnostic
+text. Fixed operation/outcome metrics and bounded call counts contain no IDs,
+tokens, labels, or arbitrary names. The SQL/catalog modules never receive the
+underlying PD client.
+
+Runtime and protocol invariants.
+- Configuration validation requires API V2, local transactions, a non-zero
+  Region ID, one authentication mode, loopback binding, and hard resource
+  bounds. The listener is no-TLS and must remain loopback-only.
+- U4 lease prefetch and socket bind finish before readiness is published. With
+  TPCC enabled, deterministic catalog recovery and immutable publication also
+  finish, and the sole bounded DDL worker starts, before the accept loop can
+  publish readiness.
+- Incoming logical MySQL packets are rejected before buffering beyond the
+  derived SQL/parameter ceiling. Continuation frames require a wrapping-aware
+  next sequence byte, and framing/authentication errors discard raw input.
+- A permit is acquired before backend or task creation. Ordinary U5 has at
+  most 16 connection permits and rejects the 17th socket. The pinned U6 TPCC
+  profile requires exactly 33 permits and rejects the 34th socket, allowing
+  16 long-lived workload connections and up to 16 go-tpc SQLSink connections
+  to coexist with the database/sql pool opener while workload and U4
+  transaction concurrency remain 16.
+- Ordinary and TPCC-disabled profiles accept at most 64 parameters. The exact
+  TPCC profile admits 128 prepared statements, 135 parameters, and 1 MiB of
+  aggregate parameter data per execution. Other TPCC values fail startup;
+  136 parameters are rejected before session retention.
+- Every accepted socket enables `TCP_NODELAY`; failure rejects the socket
+  before admission. `TikvServer` exposes the bound address only while the
+  accept loop remains ready.
+- A dedicated one-to-eight-thread Tokio runtime owns the accept loop and every
+  connection. The pinned U6/U7 TPCC profile uses eight runtime workers for 16
+  workload clients; ordinary default-disabled configuration keeps two.
+  Connection IDs are checked, non-zero, monotonic, and never reused within the
+  process.
+- Each Session owns at most one transaction and a bounded prepared registry.
+  Parameter decoding and aggregate byte validation happen before values enter
+  Session ownership.
+- The U5 parser accepts only point get/put on the private `u5_kv` fixture,
+  BEGIN/COMMIT/ROLLBACK, local EXPLAIN, and required client initialization.
+  Unsupported syntax fails before transaction or storage work.
+- Executor calls only the erased U4 transaction API plus one object-safe catalog
+  submission capability. Successful data writes require apply completion, one
+  participant, and non-zero 1PC; DDL success requires the serialized worker's
+  complete durable transition. Undetermined is terminal.
+- Errors use fixed public text. Logs, plans, metrics, and evidence do not retain
+  SQL, credentials, keys, values, or statement/connection identities.
+- The active-connection guard is created before task spawn. Malformed framing
+  and a connection panic affect only that connection; panics are caught and
+  explicitly close the Session. A listener-level accept failure revokes
+  readiness and begins shutdown.
+- Shutdown first revokes listener readiness and signals sessions, then closes
+  DDL admission. Jobs not yet dequeued are rejected; the one worker-owned DDL
+  transition and active sessions drain while Membership and U4 remain alive.
+  The catalog runtime is dropped before cloud_server drops Membership and stops
+  U4. Deadline cancellation relies on the tested Session/U4 transaction Drop
+  cleanup. Drained counts cover only connections completed after shutdown began,
+  and `ShutdownReport.active_connections` must be zero after termination.
+- Test accessors expose listener evidence and bounded TPCC catalog evidence
+  separately. Neither retains SQL, credentials, names, IDs, keys, values, or
+  operation tokens.
+
+The private fixture prefix remains temporary U5 state. U6 catalog recovery and
+serialized DDL use only Membership and U4 without widening cloud_server
+ownership or bypassing locality checks. U7 owns generalization to the fixed
+TPCC statement set.
 
 ## Config controller and online config
 cloud_server uses ConfigController to manage runtime configuration changes.
@@ -1139,6 +1264,12 @@ Key metric groups.
 - Status server request histograms.
 - Memory usage and load statistics.
 - Shared memory profile auto-dump counter with `component` + `action` labels.
+- Embedded SQL fixed-cardinality operation counters, phase histograms, and
+  process evidence without SQL text or identities. The maintained metric set
+  is `tikv_embedded_sql_operations_total`,
+  `tikv_embedded_sql_duration_seconds`,
+  `tikv_embedded_sql_active_connections`, and
+  `tikv_embedded_sql_transaction_transitions_total`.
 
 Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
@@ -1164,6 +1295,8 @@ Understanding them is key to safe changes.
 - build_and_bind must run before Server::start.
 - Services must be registered before the gRPC server is built.
 - Store id must be set before rfstore is started.
+- Embedded SQL must not publish readiness until U4 lease prefetch and loopback
+  bind succeed; failure is fatal when the feature is enabled.
 
 ### Async write failure modes
 - Dropped on_applied callback yields undetermined error.
@@ -1198,10 +1331,35 @@ Integration suites.
 - tests/cloud_engine exercises the storage engine.
 - tests/cloud_engine_failpoints cover failpoint scenarios.
 - tests/random uses test_cloud_server for randomized testing.
+- `tests/cloud_engine/embedded_sql.rs` is Gate F2: a direct SQLx client plus
+  exact U5/U4 locality, correctness, resource, raw-malformed framing, and
+  no-TiDB evidence. Its latency phase uses exactly 16 clients, 128 point-read
+  samples, a point-read P99 ceiling of 30ms, and a commit P99 ceiling of 37.7ms.
+- `src/embedded_sql/server.rs` covers the ordinary 16-permit and TPCC
+  33-permit boundaries, malformed/panicking connection isolation, bind failure,
+  and bounded shutdown.
+- `scripts/table-group-m1/tg_m1.py gate-u6-run` is the standalone U6 gate. It
+  owns one PD and one CSE, prohibits TiDB and TiProxy, renders every TPCC
+  prepare/check command with the literal `--threads 16`, admits exactly 33 SQL
+  sessions while U4 remains capped at 16 transactions, restarts CSE in the
+  supported order, and seals complete catalog/key/process/resource evidence.
+- Gate U6 treats the 768-MiB SQL retained-state budget separately from process
+  memory. The formal profile fixes the shared block cache at 6 GiB, CSE's
+  memory-usage limit at 10 GiB, process RSS growth at no more than 12 GiB, and
+  the enclosing cgroup at 48 GiB with zero OOM delta. Raw RSS sampling must
+  cover prepare, standalone check, both full inspections, and restart check.
+- The TPCC retained-state minimum is 760 MiB: each of 33 sessions is charged
+  for 2 MiB SQL, 1 MiB parameters, 16 MiB mutations, and 4 MiB check
+  workspace, with another 1 MiB for the catalog. The 768-MiB ceiling remains
+  unchanged.
 
 Why these matter.
 - Many bugs only appear under multi node or failpoint scenarios.
 - The harness simulates PD, store bootstrap, and raft traffic.
+- U7 planner/executor work must continue to consume only the erased U4 handle
+  and immutable catalog capability. It may not widen `TikvServer` ownership,
+  add a second membership adapter, route through gRPC or a TiKV client, or add
+  a remote/cross-group fallback.
 
 ## Debugging playbook
 This is a lightweight guide to common issues.
@@ -1260,3 +1418,35 @@ For restore.
 - `components/cloud_server/src/status_server/mod.rs` for HTTP admin logic.
 - `components/rfstore/README.md` for Raft store internals.
 - `doc/features/txn_file.md` for txn file feature flow.
+
+## U7 Gate And Lifecycle Handoff
+
+The embedded SQL listener is only the protocol boundary. U7 execution must
+consume the process-scoped erased U4 handle and immutable U6 catalog capability
+already owned by `TikvServer`; it must not widen server ownership or create a
+second membership adapter, transaction runtime, TiKV client, or remote
+execution path. Admission, locality, resource, and lifecycle checks happen
+before work is retained or submitted.
+
+Snapshot scans that encounter a retryable foreign prewrite lock wait inside
+U4's bounded policy (`min(drain_timeout, 3s)`, 1 ms interval, lifecycle check).
+The original scan inputs and start timestamp are preserved. Pure pessimistic
+locks retain snapshot semantics. Shutdown rejects new operations and drains
+submitted callbacks before the storage engines close; callback-loss outcomes
+remain Undetermined and are not guessed or rolled back by the listener.
+
+Gate U7 owns one PD and one CSE and rejects any TiDB, TiProxy, extra load
+generator, split, ownership, resource, OOM, or residue evidence. Its mechanics
+profile is a harness check only. The formal profile requires literal
+`--threads 16`, five TPCC types, zero workload errors, all P99/sample/check
+limits, more than 74,847.3 tpmC, complete one-Region/one-Shard inspection,
+restart equality, and seal-last independent validation. Keep raw evidence
+append-only and outside the application data directory.
+Every owned Gate U7 CSE unit explicitly receives
+`TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1`; process evidence records only this
+filtered variable and validation rejects missing or changed values. This pins
+the prototype performance path without treating it as production-safe for
+uncoordinated external writers.
+Gate U7 also materializes 64 timestamp lease windows of 262,142 values each.
+The complete 8,388,544-grant budget is installed before workload admission;
+measurement-time refill remains invalid.

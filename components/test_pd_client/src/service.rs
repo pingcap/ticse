@@ -88,12 +88,20 @@ impl PdMocker for Service {
         Some(Ok(resp))
     }
 
-    fn alloc_id(&self, _: &AllocIdRequest) -> Option<Result<AllocIdResponse>> {
+    fn alloc_id(&self, req: &AllocIdRequest) -> Option<Result<AllocIdResponse>> {
         let mut resp = AllocIdResponse::default();
         resp.set_header(self.header());
-        match self.inner.alloc_id() {
-            Ok(id) => {
-                resp.set_id(id);
+        let count = if req.get_count() == 0 {
+            1
+        } else {
+            req.get_count()
+        };
+        match self.inner.alloc_id_range(count) {
+            Ok(range) => {
+                resp.set_id(range.last());
+                if range.count() > 1 {
+                    resp.set_count(range.count() as u32);
+                }
             }
             Err(e) => {
                 set_error_header(resp.mut_header(), &e, ErrorType::Unknown);

@@ -151,6 +151,9 @@ pub struct PessimisticLockParameters {
     pub check_existence: bool,
     pub is_first_lock: bool,
     pub lock_only_if_exists: bool,
+    /// Whether the originating caller requires the final callback after apply.
+    /// This is retained across lock wait and resumed scheduling.
+    pub wait_for_apply: bool,
 
     /// Whether it's allowed for an pessimistic lock request to acquire the lock
     /// even there is write conflict (i.e. the latest version's `commit_ts` is

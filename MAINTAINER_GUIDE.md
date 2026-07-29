@@ -116,6 +116,20 @@ Key interactions:
 - Starts rfstore with configured engines and transport.
 - Hosts gRPC Tikv services, batch services, and SST import endpoints.
 - Runs a status server for health and diagnostics.
+- When `storage.local-transaction.enabled` is set, owns one optional erased local
+  transaction runtime built from the shared Registry, Region provider, local
+  store identity, PD lease client, and cloned Storage. The runtime is absent
+  when disabled and is drained before gRPC, rfstore, or either engine closes.
+- When `embedded-sql.enabled` is also set, owns one optional loopback MySQL
+  listener that consumes only the erased local transaction handle. The U5
+  listener has a bounded fixture-only SQL surface and no TiDB, remote client,
+  Storage, Raft, engine, or PD ownership.
+- When the nested TPCC catalog path is enabled, also owns one protocol adapter
+  around the existing process `PdClient`. The adapter projects complete Table
+  Group get/prepare/commit/abort results into the object-safe embedded SQL
+  Membership API, validates every typed response, classifies read retry versus
+  mutating ambiguity, and records only fixed-dimension call metrics. Protobuf,
+  grpcio, and the raw PD client remain inside cloud_server.
 
 ### rfstore
 
@@ -123,6 +137,8 @@ Role:
 - Raft layer for the cloud engine stack.
 - Owns Raft groups, proposal lifecycle, and application to kvengine.
 - Maps each Raft region to exactly one kvengine shard.
+- Owns the applied Table Group mirror and in-process readiness/policy Registry;
+  PD remains the sole authority for the complete Table Group record.
 
 Why this separation exists:
 - Raft correctness is complex and needs dedicated, testable logic.
@@ -133,6 +149,12 @@ Key interactions:
 - Persists Raft log and state to rfengine.
 - Applies committed entries to kvengine in deterministic order.
 - Interacts with PD for heartbeats, splits, and statistics.
+- Validates Table Group Region/Shard identity, persists the mirror before
+  publication, and blocks every split source while a mirror is present.
+- The leader heartbeat producer publishes one atomic, freshness-bounded
+  six-dimension capacity observation to the shared Registry. Role changes,
+  peer destruction, producer errors, and stale samples invalidate admission;
+  consumers must fail closed on Unknown, Throttle, or Reject.
 
 ### rfengine
 
@@ -306,8 +328,10 @@ High-level sequence (simplified):
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
 5) Start background workers and stats loops.
-6) Start gRPC server and status server.
-7) Enter main run loop and wait for shutdown.
+6) Start the gRPC server.
+7) Start the optional embedded SQL listener after the local transaction runtime
+   and gRPC data plane are ready, then start the status server.
+8) Enter the main run loop and wait for shutdown.
 
 Why the ordering matters:
 - gRPC services must be registered before server start to avoid missing RPCs.
@@ -318,6 +342,524 @@ Shutdown principles:
 - Stop background workers before closing engines.
 - Stop transport and gRPC servers before tearing down rfstore.
 - Keep ordering explicit to avoid use-after-close on engine handles.
+- Stop the embedded SQL listener first so no session can enter U4 while the
+  local transaction runtime is draining.
+- If the local transaction runtime exists, reject new work, stop lease and
+  object-ID admission, give active handles a bounded interval to drop and
+  schedule pessimistic-lock cleanup, then drain callbacks already submitted to
+  persistence. Classify callback loss as Undetermined before releasing the
+  runtime and stopping gRPC, rfstore, rfengine, or kvengine.
+
+### 5.1.1 Local transaction consumer seam
+
+The local transaction runtime is an in-process consumer of the existing
+Storage scheduler and apply path. It does not introduce a second MVCC engine,
+lock manager, Raft router, gRPC client, or Region cache.
+
+- Begin requires Running lifecycle state, a locally leased start timestamp,
+  an immutable current Leader Region pin, and a fresh complete capacity sample.
+- Ordinary begin remains Ready-only. A separate catalog-transition begin is
+  available only while the Registry can issue an exact PREPARED proof matching
+  the opaque operation token, base/target metadata versions, active/prepared
+  membership versions, durable base mirror, Region/Shard facts, authority
+  generation, current local Leader, and fresh capacity evidence. The immutable
+  pin retains only a token digest and sanitized Table Group facts; it grants no
+  Registry mutation, PD client, Storage, engine, or remote routing capability.
+- Catalog startup may query one immutable `(keyspace, Table Group, Region)`
+  identity from the durable Registry mirror through the erased U4 handle. The
+  lookup accepts mirror-backed Ready, MirrorOnly, and UpdatePending states so
+  restart recovery can identify PREPARED work, but exposes no Registry handle,
+  authority payload, Region cache, or mutation method.
+- Every get, scan endpoint, mutation, and pessimistic-lock key on a transition
+  pin is decoded by the storage-owned `TableGroupKeyCodec`. It must belong to
+  the pinned keyspace/group and catalog family; row and secondary-index keys
+  fail before Storage access or mutation-journal retention. The codec-owned
+  catalog range is the only permitted scan range.
+- Timestamp and object-ID ranges are prefetched sequentially from PD and become
+  visible only as one complete immutable lease set. Timestamp starts use one
+  causal global cursor; all grants in the installed batch share its final
+  reserved timestamp as the strict-1PC ceiling. Object IDs use 16 lossless
+  stripes. Lease exhaustion fails locally, and any refill during measurement
+  invalidates the evidence epoch.
+- Point/range reads use the exact pinned ApiV2 context and start timestamp,
+  then call the existing `Storage::get` and `Storage::scan` paths.
+- Read-only commit revalidates the immutable pin before reporting Current; it
+  performs no Raft write and fails if leadership or metadata already changed.
+- Mutations are bounded and frozen into existing optimistic or pessimistic
+  command shapes. A successful write is one Region, one participant, a
+  non-zero strict one-participant 1PC result, and an apply-complete callback.
+- A legacy pessimistic-lock wake-up may return `PessimisticRetry` instead of
+  the latest value. U4 may resubmit only that lock acquisition, with the same
+  primary and intents, within the original absolute wait/callback deadline.
+  The effective `for_update_ts` advances monotonically to the conflict commit
+  timestamp and is returned with the successful lock batch. Consumers must
+  carry that effective timestamp into every later lock request in the same
+  transaction; a conflict at or above the transaction's strict-1PC ceiling
+  fails closed. This is not permission to replay a statement or transaction.
+- `TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP` enables a default-off, throwaway
+  performance experiment. It replaces persisted pessimistic locks only for
+  local transactions with a separate process-local `LockTable`; it does not
+  reuse Storage's `ConcurrencyManager` table because holding those guards
+  across scheduler submission would self-block prewrite. New keys are sorted
+  and acquired one at a time within one absolute deadline, partial acquisition
+  is cancellation-safe, and `lock_only_if_exists` drops absent-key guards. A
+  timestamp allocated after ownership becomes the effective `for_update_ts`,
+  required values are read at that timestamp, and guards remain held until the
+  strict-1PC apply callback is determined. Pessimistic prewrite uses
+  `SkipPessimisticCheck` only to bypass the missing persisted lock; normal
+  constraint and write-conflict checks remain active. An external writer may
+  proceed through Storage, but a commit after the effective `for_update_ts`
+  rejects the local prewrite as `PessimisticLockNotFound`. An Undetermined
+  apply outcome moves the entire local runtime to ShuttingDown until restart.
+- Pessimistic writes retain one exact obligation per acquired key. A
+  not-exists intent permits only a final Insert, a current-value intent permits
+  only a final Put or Delete, and a lock-only intent permits no successful
+  write mutation. Savepoint rollback may discard mutations but never acquired
+  obligations, so commit fails closed when the final sets differ.
+- Transition commits revalidate the exact proof and current Leader before
+  submission. After apply, authority movement is reported only through the
+  bounded `PostApplyPinStatus`; it cannot turn an applied mutation into a
+  determined failure or trigger same-process compensation.
+- A determined zero-1PC result waits for same-Region rollback cleanup before
+  returning `StrictOnePcFallback`. Callback loss, apply timeout, or an
+  apply-side Undetermined source forbids retry and cleanup.
+- A consuming rollback retains exact cleanup ownership until its apply-backed
+  response is classified. A determined cleanup failure leaves the transaction
+  Active with its pessimistic obligations, or retains pending prewrite keys,
+  so the transaction's Drop path submits one bounded cleanup retry. An
+  Undetermined cleanup response makes the transaction terminal and Drop must
+  not retry, even when a later observer finds that cleanup durably applied.
+- The public handle is object-erased only at the server boundary; concrete
+  runtime code retains Storage and scheduler ownership internally.
+
+### 5.1.2 Embedded SQL consumer seam
+
+The U5 embedded SQL module is a bounded same-process consumer of the local
+transaction seam. It proves the MySQL protocol, session, parser, local plan,
+point-read, and strict one-participant write path without introducing a TiDB
+process or a TiKV client loopback.
+
+- The listener is restart-only, default-disabled, loopback-only, and no-TLS.
+  It must not be exposed as a production network endpoint.
+- Startup requires API V2, an enabled U4 runtime, one non-zero Ready Table
+  Group Region, and successful U4 lease prefetch. Bind or prefetch failure is a
+  startup failure, never partial readiness.
+- Admission acquires a permit before spawning a connection task. Ordinary U5
+  uses at most 16 permits; the pinned U6 TPCC profile requires exactly 33 so
+  16 long-lived workload connections and up to 16 go-tpc SQLSink connections
+  can coexist with the database/sql pool opener. The TPCC workload and U4
+  transaction concurrency remain 16; the 17th ordinary or 34th TPCC socket is
+  rejected before task creation. SQL
+  bytes, prepared statements, parameters, keys, values, task count, shutdown
+  waiting, and retained evidence are independently bounded.
+- Ordinary and TPCC-disabled profiles accept at most 64 parameters. Enabling
+  TPCC requires the exact 128-prepared-statement, 135-parameter, and 1-MiB
+  aggregate parameter profile; 136 parameters fail configuration validation
+  before a session can retain data.
+- Incoming logical MySQL packets are size-checked before buffer growth or
+  continuation-fragment concatenation. Continuation sequences accept only the
+  wrapping next byte; malformed framing and authentication errors retain no
+  packet or credential bytes.
+- Accepted sockets enable `TCP_NODELAY` before admission. The process-level
+  address accessor returns an address only while the accept loop is ready.
+- The parser accepts only the private `u5_kv(k, v)` point get/put fixture,
+  transaction control, bounded EXPLAIN, and required SQLx initialization. All
+  other SQL is rejected before persistent side effects.
+- The U6 TPCC DDL path canonicalizes the structured `sqlparser` AST for only
+  `CREATE DATABASE tpcc` and the pinned nine `CREATE TABLE IF NOT EXISTS`
+  definitions. Exact columns, types, nullability, primary handles, inline
+  indexes, table options, and clustered-index comments are validated before
+  queue admission or object-ID allocation. Success retains only a static
+  `ValidatedDdl`; raw SQL and client-owned identifiers do not cross the parser
+  boundary.
+- With the TPCC path enabled, startup binds but does not serve the loopback
+  socket, derives the mirror identity through U4, runs deterministic catalog
+  recovery through only Membership and U4, publishes the validated immutable
+  snapshot, and starts the sole bounded DDL worker before the accept loop may
+  publish readiness. Any recovery conflict or ambiguity leaves the listener
+  unavailable.
+- Session submits canonical DDL only while it is transaction-idle. Executor
+  holds one object-safe catalog capability, never Storage or PD, and returns
+  success only after the worker completes the exact durable transition.
+- Session current-database state is finite: none, the isolated U5 fixture, or
+  TPCC. Handshake database selection, `COM_INIT_DB`, and `USE tpcc` consult the
+  same catalog capability; absent TPCC returns MySQL unknown-database without
+  retaining the client name. Table DDL without a selected database fails before
+  queue admission, while `CREATE DATABASE tpcc` remains valid with no selection.
+- Every TPCC statement loads one immutable catalog Arc before binding and
+  retains it through execution. A prepared statement keeps that exact Arc
+  across execute calls; text statements load the current Arc once per statement.
+  While the sole DDL worker owns a transition, ordinary statements and database
+  selection continue to load the last complete published Arc; only new DDL is
+  blocked. Publication atomically replaces that Arc after the durable transition,
+  while a terminal catalog failure clears it and fails later reads closed.
+  The U5 fixture remains catalog-independent until its replacement gates pass.
+- TPCC load INSERT is admitted only while the Session is idle with autocommit
+  enabled. One statement begins one optimistic U4 transaction, verifies the
+  pinned snapshot against the transaction's exact Table Group facts, derives
+  hidden history handles from the real start timestamp plus row ordinal, and
+  materializes the complete row-and-inline-index key/value set before retaining
+  the first mutation. Every final key is owner-decoded, sorted, duplicate
+  checked, and included in the exact 4096-mutation/16-MiB budget; the observed
+  1024-row maximum is 3072 mutations.
+- The executor retains every TPCC row and index as `Insert`, never read-then-Put
+  or overwrite Put, and accepts success only from an apply-complete,
+  one-participant 1PC commit. Determined pre-commit failure rolls back the one
+  statement and leaves the connection reusable. A determined duplicate commit
+  maps to fixed MySQL 1062 without overwriting the prior value. Undetermined
+  commit is Session-terminal and is never retried or rolled back in-process.
+- TPCC check admission recognizes only the twelve frozen go-tpc v1.0.12 query
+  ASTs after ASCII identifier case and optional-backtick normalization. Each
+  accepted statement becomes one of `TpccCheck01` through `TpccCheck12`, binds
+  every exact PUBLIC table dependency from one immutable catalog snapshot, and
+  retains no client SQL or identifier. A semantic near miss fails before a
+  catalog load or U4 begin; there is no general optimizer or remote fallback.
+- Checks 01 through 12 execute only from an idle autocommit Session and use one
+  optimistic read-only U4 transaction. Forward-only cursors scan only
+  codec-owned warehouse/table row ranges in pages bounded by 4,096 keys and 16
+  MiB, validate ordering and strict continuation progress, and owner-decode each
+  returned key before full handle/value decode. Check 10 scans the exact
+  `idx_h_c_w_id` value prefix, validates every index entry, point-reads its row
+  in the same snapshot, and verifies the indexed column before aggregation.
+  Evaluators retain only checked scalar, fixed ten-district, ordered-merge, or
+  fixed 30,000-customer state. Check 04 merges district aggregates in order;
+  Checks 05 through 07 merge one order or grouped order-line prefix at a time;
+  Checks 08 and 09 retain warehouse/district history Decimal aggregates;
+  Checks 10 and 12 accumulate delivered-order-line and customer Decimal state;
+  and Check 11 retains three fixed district counts. No evaluator materializes a
+  warehouse table. The customer state remains within 4 MiB per query and a
+  conservative 132 MiB across the 33-session TPCC admission bound; the frozen
+  benchmark still runs exactly 16 check workers.
+- Check success requires read-only commit evidence after final pin
+  revalidation. The protocol returns checked Decimal, finite Double, signed
+  integer, or NULL values with the exact one-row or at-most-ten-row shape.
+  Every plan performs checked integer/Decimal arithmetic and exact SQL NULL
+  comparison semantics before returning its frozen one-row or per-district
+  result shape.
+- Prepared parameters are decoded and size-checked before Session ownership.
+  Authentication, errors, plans, metrics, and evidence retain no SQL, key,
+  value, password, username, Region ID, or statement ID.
+- One dedicated Tokio runtime owns recovery, the DDL worker, listener, and
+  connection tasks. The active
+  connection guard exists before task spawn, panics are caught and close the
+  Session, and deadline cancellation falls back to Session and U4 transaction
+  Drop cleanup. Shutdown reports only connections completed after shutdown
+  began as drained, plus deadline-cancelled and final active counts.
+- Embedded SQL shutdown first revokes listener readiness and signals sessions,
+  then closes DDL admission, rejects jobs not yet dequeued, and drains the one
+  worker-owned transition while sessions close. It drops the catalog runtime
+  before cloud_server drops the Membership adapter and stops U4. The remaining
+  order is gRPC, Node and Region accessors, lock manager, rfstore, rfengine,
+  then kvengine.
+- The server exposes connection evidence separately from bounded TPCC catalog
+  evidence. Catalog evidence contains only lifecycle, recovery/publication,
+  queue/worker, successful INSERT statement/row/mutation and one-participant
+  1PC counts, successful fixed-plan check counts, terminal outcome, and
+  shutdown counts. INSERT and check evidence advance only after validated
+  commit success and contains no SQL, names, IDs, keys, values, or operation
+  tokens.
+- Gate F2 uses a direct SQLx client and correlates U5 counters with one U4
+  measurement epoch. It requires one participant, apply-complete 1PC, zero
+  successful 2PC, zero non-Raft internal RPC, zero lease refill, and no TiDB or
+  TiProxy process. Its latency phase always uses exactly 16 clients and requires
+  point-read P99 below 30ms and commit P99 below 37.7ms.
+
+This is not a general SQL compatibility promise. U6 owns the durable catalog,
+canonical TPCC DDL, and its serialized execution/recovery path; U7 owns the
+complete TPCC run-statement inventory. Cross-Region or cross-group execution
+remains unsupported.
+
+The standalone U6 exit gate is the maintained end-to-end proof for this
+surface. `scripts/table-group-m1/tg_m1.py gate-u6-run` must run one PD and one
+CSE with zero TiDB and zero TiProxy, prepare 100 warehouses with the literal
+`--threads 16`, run all twelve checks, restart CSE, and repeat check plus
+complete ownership inspection. The validator rejects any key outside the one
+Table Group Region, decode failure, catalog/PD mismatch, 2PC commit, non-Raft
+internal execution RPC, post-publication PD refill, OOM event, or owned-process
+residue.
+
+The Gate keeps separate resource contracts: SQL retained state is configured
+at 768 MiB, the shared block cache is fixed at 6 GiB, CSE's memory-usage limit
+is 10 GiB, and process RSS may grow by at most 12 GiB inside the 48-GiB
+experiment cgroup. RSS telemetry must cover prepare, standalone check, both
+complete key inspections, and post-restart check; the sealed peak must exactly
+equal the maximum raw sample.
+
+The TPCC retained-state minimum charges each of 33 admitted connections for
+2 MiB SQL, 1 MiB parameters, 16 MiB mutations, and 4 MiB check workspace, then
+adds the 1-MiB catalog. The resulting 760 MiB minimum leaves 8 MiB inside the
+unchanged 768-MiB ceiling.
+
+U7 may add only the frozen TPCC run-statement plans and operators above these
+boundaries. It must use the storage-owned codec, immutable catalog snapshot,
+object-safe U4 transaction handle, and existing local-only physical-plan
+classes. It must not parse key ownership independently, mutate the rfstore
+Registry, acquire Storage/engine/PD/TiKV-client ownership, introduce a remote
+fallback, or weaken the one-Region/apply-complete-1PC contract.
+
+The U7 run-plan compiler resolves every required table, column, primary
+handle, and secondary index from one immutable U6 catalog `Arc`. A plan keeps
+one redacted identity covering schema, membership, metadata, public manifest,
+keyspace, Table Group, Region epoch, and Shard facts, plus only closed local
+operator and resource metadata. Catalog binding owns no transaction, encoded
+key, Storage handle, PD client, exchange, repartition, remote, or 2PC path.
+
+Prepared TPCC run parameters are converted once from MySQL wire values into
+the U6 `Datum` types before execution ownership. Signed integers use the exact
+descriptor range; Decimal uses TiDB's checked precision, scale, and rounding;
+DATETIME is canonical second precision; text is bounded ASCII; and NULL is
+accepted only when the descriptor permits it. The exact parameter count and
+retained-byte budget are checked before values can enter execution.
+
+Run operators decode rows only with the complete catalog-bound U6 column
+descriptor list and exact schema version. Decoding consumes the whole value,
+validates NULL and type constraints, and requires the decoded clustered or
+hidden-history handle to agree with the row's primary columns. Re-encoding
+uses the same descriptors; U7 does not define a second durable row format.
+
+Before any run result reaches the protocol writer, its builder validates the
+plan's exact metadata, column count, value type, NULLability, row limit, and
+retained-byte limit. Diagnostics expose counts and sizes only, never parameter
+or row values. These foundations own no transaction, Storage, PD, routing, or
+remote-execution capability.
+
+When TPCC run support is enabled and the Session has selected `tpcc`, explicit
+`START TRANSACTION` or `BEGIN` starts one Pessimistic SI U4 transaction. The
+TPCC-disabled and U5 fixture profiles remain Optimistic SI. The first
+successfully validated run plan installs one immutable catalog identity in the
+Session transaction context; every later plan must retain the same identity,
+revalidate all catalog dependencies, match the immutable U4 Table Group pin,
+and call U4 live locality validation before any Storage access. U4 checks the
+current Region, Leader, local store, Shard, and Table Group authority without
+refreshing the pin. A determined catalog or locality failure marks the SQL
+transaction Failed so only rollback is accepted. An Undetermined locality
+result makes the Session terminal and is never replayed or rolled back. Session
+close enters an explicit Closing state and makes at most one determined
+rollback attempt; an ambiguous cleanup is never retried.
+
+Primary point and bounded batch reads share one statement-owned workspace
+bound to the exact run-plan identity, immutable catalog identity, resource
+ceiling, and non-zero transaction start timestamp. NO-01's two point inputs
+consume the same budget; scalar IN, tuple IN, and StockLevel batches execute
+once, encode through `TableGroupKeyCodec`, owner-decode before Storage, sort
+and deduplicate encoded keys, then issue each unique `get` through the same U4
+transaction snapshot. Request counts and bytes advance only when a Storage
+request is actually issued, while returned and decoded bytes remain bounded by
+the plan workspace. Rows are decoded only through the complete catalog-bound
+`DecodedRow` path, and input-to-unique-row mappings preserve duplicate SQL
+inputs without duplicate IO. Any operator error permanently closes that
+workspace so a caller cannot partially replay a failed statement. Diagnostics
+contain only bounded counts and byte totals.
+
+Pessimistic TPCC updates encode, sort, and deduplicate every lock key through
+the same catalog codec, then consume U4's ordered lock-current-value results;
+they never issue a snapshot `get` after locking. One transaction-owned
+workspace fixes the catalog identity, start timestamp, and first primary key
+across statements, and retains at most 180 current rows within the 4-MiB run
+budget, including the fixed primary key. Only the nine inventory-approved
+UPDATE families may apply checked integer or Decimal assignments. They decode
+and re-encode complete rows and reject any primary or secondary-indexed column
+change before retaining a Put. The complete mutation count and byte bounds are
+validated before the first Put. Successful Put retention is counted
+immediately, but replacement current rows become visible only after the whole
+batch succeeds. Any lock, decode, assignment, or partial Put failure closes the
+workspace and requires transaction rollback; it cannot be replayed.
+
+The U4 boundary structurally classifies only pessimistic lock results; it never
+parses source text. A still-present lock after the fixed wait deadline maps to
+the redacted MySQL 1205 boundary, and a lock-manager deadlock victim maps to
+the redacted MySQL 1213 boundary. Duplicate Insert remains fixed MySQL 1062,
+known-invalid parameter/resource/session/catalog failures retain their fixed
+classes, and Undetermined remains MySQL 1180 plus a terminal Session. No error
+packet includes SQL, parameters, keys, values, Region identity, or wait-chain
+data, and none authorizes statement or transaction replay.
+
+TPCC run Inserts complete the frozen orders, new-order, order-line, and history
+rows from typed parameters, including the required NULL defaults, then reuse
+U6's row, secondary-index, and hidden-history-handle materialization. The U6
+entry point independently proves that every supplied handle matches the same
+complete row and catalog schema. U7 validates the complete sorted unique
+row/index key set, mutation bytes, container workspace, and transaction totals
+before acquiring one `should_not_exist` lock batch or retaining the first
+Insert. The first acquired key remains the fixed primary across statements.
+Only a complete ordered no-value lock result permits Insert retention, and
+every successful Insert is counted immediately. A duplicate race, malformed
+lock result, or partial Insert closes the workspace and requires rollback, so
+no statement replay or partial row/index commit is possible.
+
+Primary range scans exist only for the frozen order-status, delivery, and
+StockLevel plans. The storage codec constructs every clustered-handle prefix
+or exact 20-order window; callers cannot supply an arbitrary raw range. A
+cursor is bound to one unique statement workspace, plan/catalog identity, and
+non-zero transaction start timestamp. It enforces the plan's exact prefix,
+direction, SQL LIMIT, total-row, page-key, page-byte, and workspace ceilings,
+and accepts only strictly ordered in-range pages. Forward continuation is the
+shortest raw key strictly after the last row; reverse continuation uses the
+last row as the exclusive end. Each returned page exclusively borrows the
+workspace and releases its retained decoded-row charge on drop, so another
+page cannot overlap it. Any invalid page, stalled continuation, ownership or
+snapshot drift, cross-workspace use, decode failure, or resource violation
+permanently closes both cursor and workspace and prohibits partial replay.
+
+Ordered secondary-index scans exist only for PA-05, OS-01, OS-02, and OS-04.
+PA-05 and OS-01 scan `idx_customer` in ascending order without row lookup;
+OS-02 uses the same order with same-snapshot row lookup; OS-04 scans
+`idx_order` in reverse with an exact LIMIT 1 and row lookup. The codec owns each
+value-prefix range, and ordering is determined by complete encoded index values
+and the complete clustered handle, including `c_first` before the handle for
+customer-name ties. Every entry must have the expected owner, valid index
+value, and handle overlap; every looked-up row must exist, match the handle,
+and reproduce all indexed columns. Customer scans admit at most 3,000 entries
+and row lookups, while latest-order admits exactly one. Page, byte, request,
+decoded, and retained-workspace accounting is checked before overflow, pages
+release their retained workspace on drop, and any mismatch or resource error
+permanently closes both cursor and workspace.
+
+TPCC run joins and aggregates remain a closed set of four local operators.
+NO-01 joins exactly one customer point read with one warehouse point read from
+the same primary-read workspace, catalog identity, and non-zero start
+timestamp. The second read must carry the exact cumulative two-request
+evidence, so neither input can reset resource accounting or come from another
+snapshot. Missing input rows preserve inner-join empty-result semantics.
+
+OS-01 counts at most 3,000 entries from its exact index-only customer cursor.
+DE-06 retains ten fixed district slots, accepts at most 15 order lines per
+district, and performs checked Decimal SUM while preserving SQL NULL for a
+group containing only NULL amounts. Both consumers bind every non-empty page
+to one catalog, workspace, and start timestamp. The cursor's cumulative
+accessed-row count must advance by exactly the consumed page length, which
+rejects repeated or skipped non-empty pages before their values can be counted
+again.
+
+SL-02 scans only the exact 20-order window and retains at most 300 item IDs.
+It sorts and deduplicates those IDs, derives same-warehouse stock handles, and
+accepts a stock batch only when every input maps back to the exact encoded
+handle in sorted item order on the same catalog and snapshot. Missing stock
+rows and NULL predicates follow SQL inner-join comparison semantics; present
+rows must reproduce the warehouse/item handle before the threshold COUNT.
+Order-line plus stock accesses may not exceed the plan's fixed 600-row bound.
+
+Aggregate state is charged together with the currently retained scan page or
+stock batch against the plan's 4-MiB workspace ceiling. Handle construction,
+Decimal or integer overflow, cross-workspace/catalog/snapshot input, row or
+handle mismatch, page replay, and any partial resource failure poison the
+operator. There is no generic join, hash table, spill, remote lookup, or
+fallback path.
+
+NewOrder is coordinated as one closed cross-statement state machine over
+NO-01 through NO-09. It accepts only the pinned sequence and one line count
+from 5 through 15, carries the warehouse, district, customer, current order
+ID, item order, and per-line facts across statements, and rejects reordered,
+replayed, skipped, or identity-mismatched statements before commit. District
+and stock arithmetic consumes the rows already returned by pessimistic lock
+acquisition; it never recomputes from a stale snapshot. Complete order,
+`idx_order`, new-order, and order-line mutation sets reuse the same fixed
+transaction primary and catalog-bound row/index materialization.
+
+The pinned go-tpc client reads and updates stock under the order warehouse
+even when an order-line supply warehouse is remote. U7 validates that exact
+wire behavior, records the remote flag from the stock update, and separately
+requires the final order-line supply warehouse and order `all_local` flag to
+agree. All referenced warehouses remain in the same sealed Table Group, so
+this compatibility rule does not introduce a remote execution path.
+
+A missing intentional final item returns the exact partial item result and
+makes the flow rollback-only, allowing the client's deferred rollback to
+release every earlier lock and mutation. Any other incomplete required row,
+duplicate order/index key, lock conflict, or partial mutation likewise cannot
+reach commit. A successful line-count-N flow requires exactly `8 + N`
+statements and exactly `4 + 2N` unique lock obligations and mutations; Session
+accepts only one-participant apply-complete strict-1PC evidence.
+
+Payment is the second closed cross-statement coordinator flow and accepts only
+PA-01 through PA-10 in the pinned go-tpc order. It carries the payment
+warehouse/district/amount, selected customer identity, credit class, current
+customer data, and the two history names across statements. The ID branch
+selects the supplied customer directly. The last-name branch consumes the
+complete ascending `idx_customer` result, uses the ordered lower-middle entry
+`(count + 1) / 2 - 1`, and requires the following customer lock statement to
+name that exact customer. Local and same-Table-Group remote customers share
+the same local execution path.
+
+District, warehouse, and customer Decimal arithmetic uses current rows returned
+by pessimistic lock acquisition. The bad-credit branch additionally requires
+PA-07's declared point read to match the `c_data` captured from the current
+locked PA-06 row before accepting the client's replacement, which prevents a
+stale post-wait snapshot value from overwriting newer data. Replacement
+`c_data` is bounded to 500 bytes; the good-credit branch preserves existing
+data. History data is exactly the two names right-aligned to ten bytes with
+four spaces between them, and the hidden history row plus both indexes reuse
+U6 materialization. A successful branch has exactly seven to nine statements
+and six unique lock obligations/mutations: district, warehouse, customer,
+history row, and two history indexes. Session accepts only one-participant
+apply-complete strict-1PC evidence; every missing row, parameter drift,
+conflict, reordered branch, stale customer data, or partial mutation requires
+rollback and cannot reach commit.
+
+OrderStatus is the first read-only closed coordinator flow. The ID branch is
+exactly OS-03 through OS-05; the last-name branch is exactly OS-01, OS-02,
+OS-04, and OS-05. OS-01 streams a bounded index-only customer count, and OS-02
+must return the same count from the same immutable transaction start timestamp
+while looking up each complete customer row. Selection uses the full ascending
+`idx_customer` order, including `c_first` and complete handle tie-breaking, and
+the lower-middle formula `(count + 1) / 2 - 1`. OS-04 must name that exact
+customer or the ID-branch customer.
+
+OS-04 reverse-scans `idx_order` with exact LIMIT 1, validates the indexed row,
+and preserves nullable carrier and entry fields. OS-05 then forward-scans the
+exact clustered order-line prefix and returns zero through 15 rows in primary
+handle order, preserving nullable result columns; a 16th row is a resource
+violation. The coordinator fixes the non-zero U4 start timestamp on its first
+statement and rejects cross-statement snapshot drift before another IO. A
+successful branch uses exactly three or four statements, leaves the current-
+value workspace empty, acquires no lock, retains no mutation, and accepts only
+read-only zero-participant commit evidence. Missing customer or latest order,
+count/scan disagreement, parameter drift, reordered statements, corrupt
+row/index data, or resource overflow cannot reach commit.
+
+Delivery is one closed DE-01 through DE-07 coordinator flow. It probes
+districts 1 through 10 in ascending order and retains an exact ten-slot order
+array; an empty district keeps order ID zero only as the pinned client's later
+tuple placeholder. A found DE-01 row is locked with its complete current value
+before it is returned. DE-02 may Delete only those already locked, still-
+present `new_order` rows. No generic Delete surface or unlocked mutation is
+exposed.
+
+DE-03 locks and updates only the found order rows. DE-04 reads exactly the ten
+client tuples on the immutable transaction snapshot, rejects a missing found
+order or a row for a zero placeholder, and binds each customer to its district.
+DE-05 scans at most 15 order lines for each found order, then locks and updates
+the complete current rows. DE-06 independently scans the same snapshot ranges
+and retains at most ten checked Decimal sums; a found order without lines keeps
+the client's zero amount. DE-07 must visit found districts in ascending order
+with the exact customer and amount, and computes balance/delivery-count changes
+from the lock-returned current customer row.
+
+A successful Delivery uses exactly `15 + found_orders` statements and
+`3 * found_orders + order_lines` unique lock obligations and mutations. The
+maximum is 25 statements and 180 keys. An all-empty Delivery is read only and
+accepts only zero-participant evidence; every non-empty Delivery accepts only
+one-participant apply-complete strict-1PC evidence. Tuple drift, reordered
+districts or customers, missing current rows, range overflow, lock conflict,
+partial mutation, or start-timestamp drift cannot reach commit and requires
+rollback.
+
+StockLevel is the second read-only closed coordinator flow and accepts exactly
+SL-01 followed by SL-02. SL-01 point-reads the district and fixes its positive
+`d_next_o_id`, warehouse, district, catalog identity, and non-zero U4 start
+timestamp. SL-02 must repeat that order ID in both upper-bound parameters and
+the same warehouse in the stock predicate before it may issue a scan.
+
+SL-02 scans only the codec-owned half-open window `[d_next_o_id - 20,
+d_next_o_id)`, admits at most 15 order lines per order and 300 total, sorts and
+deduplicates item IDs, then batch-reads only same-warehouse stock handles on the
+same transaction snapshot. Missing stock rows preserve inner-join semantics;
+only non-NULL quantities strictly below the client threshold contribute to the
+checked COUNT. Empty windows return zero. Success requires exactly two
+statements, no current-value workspace, locks, or mutations, and read-only
+zero-participant commit evidence. A missing district, wrong exact hint or plan,
+parameter repetition drift, invalid threshold, malformed row, resource
+overflow, or snapshot drift cannot reach commit.
 
 ### 5.2 cloud_worker lifecycle
 
@@ -931,6 +1473,27 @@ Raft and apply invariants:
 - RegionEpoch must never move backward.
 - Read index responses must preserve proposal order.
 
+Table Group local transaction invariants:
+- PD is the authority, the persisted `RegionLocalState` mirror is durable
+  protection, and the Registry is only the bounded applied consumer snapshot.
+- Capacity admission is independent from split protection. One leader
+  heartbeat produces data, retained-log, request-rate, write-rate, snapshot,
+  and recovery-time dimensions together. Rate normalization uses the monotonic
+  interval between heartbeat observations, including subsecond intervals;
+  first, zero-length, nonmonotonic, partial, stale, or invalid samples never
+  admit a transaction.
+- Every local transaction uses one immutable Region/Shard/pin snapshot and
+  revalidates authority, metadata version, epoch, range, Leader peer, and
+  local store before each persistent submission. Pins are never refreshed in
+  place and never route through a remote Region lookup.
+- A PREPARED catalog-transition pin is a separate capability from the ordinary
+  Ready pin. It must continue to match the exact operation digest, metadata and
+  membership versions, durable base mirror, authority generation, capacity,
+  Region/Shard, and Leader facts. It never admits row or index families.
+- Strict 1PC success is accepted only after persistence and apply complete.
+  Undetermined results are terminal and must not be retried or cleaned up by
+  a caller that cannot know whether the entry applied.
+
 rfengine invariants:
 - WAL epochs only overwrite after compaction has advanced.
 - TRUNCATE_ALL_INDEX marks tombstone peers and must not be reused.
@@ -1012,6 +1575,37 @@ Key replication_worker signals:
 - WAL sync lag and store progress mismatch counts.
 - resolved-ts advancement rate and blocked registrations.
 
+Key embedded SQL signals:
+- `tikv_embedded_sql_operations_total` uses only fixed phase/outcome labels.
+- `tikv_embedded_sql_duration_seconds` records fixed parse, bind, catalog-bound
+  local-plan, lock, read, execute, and commit phase latency. The `plan` sample
+  covers `LocalTpccPlan` compilation rather than only the generic optimizer.
+- `tikv_embedded_sql_active_connections` reports current admitted sockets.
+- `tikv_embedded_sql_transaction_transitions_total` records only fixed
+  destination states.
+- `tikv_embedded_sql_tpcc_run_transactions_total` and
+  `tikv_embedded_sql_tpcc_run_statements_total` use only the five transaction
+  classes, exact 63 statement IDs, and fixed outcomes.
+- `tikv_embedded_sql_tpcc_run_plans_total`,
+  `tikv_embedded_sql_tpcc_run_accesses_total`,
+  `tikv_embedded_sql_tpcc_run_locks_total`,
+  `tikv_embedded_sql_tpcc_run_mutations_total`, and
+  `tikv_embedded_sql_tpcc_run_proofs_total` classify only closed local-plan,
+  access, lock, mutation, catalog/group/locality/apply/cleanup dimensions.
+- `tikv_embedded_sql_tpcc_run_commits_total` correlates zero-participant
+  read-only and one-participant apply-complete strict-1PC success. Successful
+  2PC remains absent by construction and must also remain zero in U4 evidence.
+- The process-scoped evidence snapshot contains only bounded counters for
+  connection, prepare, execution, point-read, write, commit, rollback, error,
+  active-connection, TPCC statement/transaction, participant, 1PC/2PC, apply,
+  cleanup, timeout, deadlock, disconnect, and Undetermined state. Saturation or
+  inconsistent active counts set `invalid`; snapshots are monotonic for one
+  server lifetime and are never reset in place.
+- U7 evidence is correlated with the independent U4 measurement snapshot for
+  participant, 1PC/2PC, non-Raft internal RPC, lease-refill, commit, rollback,
+  and bounded latency counts. Missing, reset, overflowed, or inconsistent
+  observations invalidate a measurement rather than being inferred.
+
 Status server usage:
 - Use status endpoints for runtime profiling, metrics, and diagnostics.
 - Keep status access gated by security configuration.
@@ -1031,6 +1625,12 @@ Specific cautions:
 - merged_engine commit heuristics are CDC correctness boundaries.
 - native_br backup metadata format changes must preserve backward compatibility.
 - cloud_worker runtime changes can alter load-shedding behavior.
+- Embedded SQL changes must preserve loopback validation, admission-before-
+  spawn, validate-before-retain parameters, fixed error text, redaction, the
+  U4-only execution dependency, and SQL-before-U4 shutdown ordering. Every
+  benchmark and workload-concurrency gate remains fixed at exactly 16 workers;
+  the pinned TPCC listener profile admits exactly 33 sessions and rejects the
+  34th session.
 - txn-file admission is split between a scheduler fast path and an authoritative
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts`
   merge/update semantics, keep txn-file prewrite flow-controlled, and keep
@@ -1105,3 +1705,58 @@ Feature docs that explain relevant cross-cutting behavior:
 - rlog: rfengine immutable log segment produced by WAL compaction.
 - Shard: kvengine storage unit mapped 1:1 with a region.
 - WAL: Write-ahead log used by rfengine for Raft state durability.
+
+## U7 Local TPCC And Gate U7 Contract
+
+The embedded SQL TPCC path is a closed, direct-CSE consumer of the U4 erased
+local-transaction handle and the immutable U6 catalog. It must keep execution
+local to the admitted Table Group Region: no TiDB compute process, TiProxy,
+gRPC loopback, TiKV client, remote operator, or cross-group fallback may be
+introduced. Plans and operators are catalog-bound and must fail closed on a
+descriptor, locality, ownership, or resource mismatch.
+
+`scan_values` retries only retryable snapshot MVCC locks. It reuses the same
+context, bounds, direction, limit, and timestamp until the absolute deadline
+`min(drain_timeout, 3s)`, sleeps for at most 1 ms between attempts, and checks
+runtime lifecycle state before another attempt. A pure pessimistic lock is
+intentionally ignored by snapshot reads and must not be converted into a
+retryable error.
+
+The U7 resource contract is fixed: exactly 16 workload clients, eight dedicated
+embedded SQL runtime workers, bounded SQL session/parameter/mutation/check
+state, one Table Group Region and one kvengine Shard, and no split while the
+durable Table Group mirror is present.
+Gate U7 also pins `TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1` on every owned CSE
+unit. The harness verifies the filtered process environment and seals it with
+each CSE process record, so results cannot silently mix the default persisted
+lock path with the prototype ownership path. This remains an experimental
+performance condition, not a production-safety claim for uncoordinated
+external writers.
+The formal profile also pins 64 timestamp lease windows of 262,142 values each,
+or 8,388,544 causal start/commit grants. They are prefetched before workload
+admission; refilling during measurement remains forbidden. The default local
+transaction profile stays at 32 windows, while the configuration ceiling
+allows the larger U7 budget without changing its lease-allocation semantics.
+Successful mutations require one participant and apply-complete strict 1PC;
+read-only transactions may commit with zero participants; 2PC, internal
+execution RPC, lease refill, OOM, and ownership drift invalidate evidence.
+Undetermined callback loss is terminal and is recovered only through restart;
+determined failures own their cleanup before the error is returned.
+
+Gate U7 is run by the standard-library harness under
+`scripts/table-group-m1/`. The mechanics profile proves lifecycle, parsing,
+restart, inspection, and cleanup mechanics but is never exit eligible. The
+formal profile requires a 60-second warm-up, 300-second measurement, literal
+`--threads 16` in every workload/check argv, five transaction types with at
+least 100 successes and zero errors, all P99 ceilings, 1,200/1,200 prepare
+automatic and pre-run `--check-all` results, 1,100/1,100 pinned default post-run
+and post-restart results, complete ownership, and independent seal-last
+validation. Condition 11 is load-only because Delivery removes `NEW_ORDER`
+rows. Evidence is append-only under
+`/mnt/nvme/table-group-m1/evidence/gate-u7/`; a changed source, tool, topology,
+resource, or profile requires a new run identity.
+
+U8 may consume U7 only after a fresh independently valid formal bundle, final
+quality gates, and review. Until then, publication is intentionally blocked:
+do not commit, push, or open a pull request. Every TPCC workload and check
+command remains pinned to the literal `--threads 16`.
