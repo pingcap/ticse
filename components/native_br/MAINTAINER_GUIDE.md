@@ -331,6 +331,17 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
+For metadata-based CMEK, restore outside the same-cluster in-place path
+republishes the source encryption meta under a new file ID allocated by the
+target PD before sending snapshots.
+The keyspace lineage and key material are unchanged; only the current meta file
+ID advances. This keeps the restored file ID newer than metadata previously
+allocated by the target PD, which preserves TiFlash's monotonic file-ID
+expectation when an empty target was initialized with CMEK before restore.
+Target lifecycle and encryption-mode compatibility remain control-plane
+responsibilities. After snapshots are retained, the existing restore flow
+synchronizes the target CMEK config from the republished metadata.
+
 ### BackupCluster: shared state and invariants
 
 `BackupCluster` is the workhorse that owns:
