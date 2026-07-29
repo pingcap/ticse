@@ -1257,6 +1257,7 @@ mod tests {
                 &kb.i_to_outer_key(first_key_index + LOCK_COUNT),
             )),
             false,
+            false,
         ))
         .unwrap();
         scanner.fair_cpu_checkpoint_entries = CHECKPOINT_ENTRIES;
