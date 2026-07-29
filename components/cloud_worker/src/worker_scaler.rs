@@ -18,7 +18,8 @@ use k8s_openapi::{
     api::{
         apps::v1::{StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy},
         core::v1::{
-            EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
+            EnvVar, PersistentVolumeClaim, Pod, PodCondition, Service, ServicePort, ServiceSpec,
+            VolumeMount,
         },
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
@@ -307,20 +308,18 @@ impl WorkerPod {
     }
 
     fn init(&mut self, task_id: &str, pod: &Pod) {
+        let Some(ready_condition) = worker_pod_ready_condition(pod) else {
+            return;
+        };
         self.name = pod.name_any();
-        if let Some(status) = &pod.status {
-            if let Some(conditions) = &status.conditions {
-                if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
-                    if ready_condition.status == "True" {
-                        if let Some(t) = &ready_condition.last_transition_time {
-                            self.started_at = t.0.timestamp();
-                            self.updated_at = t.0.timestamp();
-                            self.svc_name = new_worker_svc_name(task_id);
-                        }
-                    }
-                }
-            }
-        }
+        let ready_at = ready_condition
+            .last_transition_time
+            .as_ref()
+            .map(|time| time.0.timestamp())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.started_at = ready_at;
+        self.updated_at = ready_at;
+        self.svc_name = new_worker_svc_name(task_id);
     }
 
     fn update_task_states(
@@ -1187,13 +1186,11 @@ impl WorkerScaler {
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
 
-            let pod = self.pod_api.get(&pod_name).await?;
-            if pod.status.is_none() {
-                continue;
-            }
-            let status = pod.status.as_ref().unwrap();
-            if status.phase == Some("Running".into()) {
-                return Ok(pod);
+            match self.pod_api.get(&pod_name).await {
+                Ok(pod) if worker_pod_ready_condition(&pod).is_some() => return Ok(pod),
+                Ok(_) => {}
+                Err(kube::Error::Api(err)) if err.code == 404 => {}
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1369,14 +1366,15 @@ impl WorkerScaler {
     async fn maybe_clean_up(&self, task_id: &str) {
         info!("try to clean up {}", task_id);
         let pod_name = new_worker_pod_name(task_id);
-        let pod = self.pod_api.get(&pod_name).await;
-        if let Err(err) = pod {
-            warn!("{} get pod {} err {:?}", task_id, pod_name, err);
-            return;
-        }
-        let pod = pod.unwrap();
-        if pod.status.is_none() || pod.status.clone().unwrap().phase.unwrap() != "Running" {
-            warn!("{} is not running", pod_name);
+        let pod = match self.pod_api.get(&pod_name).await {
+            Ok(pod) => pod,
+            Err(err) => {
+                warn!("{} get pod {} err {:?}", task_id, pod_name, err);
+                return;
+            }
+        };
+        if worker_pod_ready_condition(&pod).is_none() {
+            warn!("{} is not ready", pod_name);
             return;
         }
 
@@ -1952,6 +1950,18 @@ fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     "".to_string()
 }
 
+fn worker_pod_ready_condition(pod: &Pod) -> Option<&PodCondition> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    pod.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|condition| condition.type_ == "Ready" && condition.status == "True")
+}
+
 fn new_worker_sts_name(task_id: &str) -> String {
     format!("ldw-{}", task_id)
 }
@@ -2096,7 +2106,20 @@ mod tests {
         WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
         gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
         parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
+        worker_pod_ready_condition,
     };
+
+    fn ready_pod(pod_name: &str) -> Pod {
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(pod_name.to_string());
+        pod.status = Some(Default::default());
+        pod.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
+            status: "True".to_string(),
+            type_: "Ready".to_string(),
+            ..Default::default()
+        }]);
+        pod
+    }
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
@@ -2219,6 +2242,47 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.cleanup);
+    }
+
+    #[test]
+    fn test_worker_pod_init_uses_local_ready_observation_time() {
+        let task_id = "1-task-ready-local-time-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let mut pod = ready_pod(&pod_name);
+        pod.status.as_mut().unwrap().start_time =
+            Some(Time(chrono::Utc::now() - chrono::Duration::hours(1)));
+        pod.metadata.creation_timestamp =
+            Some(Time(chrono::Utc::now() - chrono::Duration::hours(2)));
+        let before_init = chrono::Utc::now().timestamp();
+        let mut worker_pod = WorkerPod::new(pod_name);
+
+        worker_pod.init(task_id, &pod);
+
+        let after_init = chrono::Utc::now().timestamp();
+        assert!(worker_pod.started_at >= before_init);
+        assert!(worker_pod.started_at <= after_init);
+        assert_eq!(worker_pod.updated_at, worker_pod.started_at);
+        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
+    }
+
+    #[test]
+    fn test_worker_pod_ready_condition_rejects_non_ready_pod() {
+        let pod_name = new_worker_pod_name("1-task-not-ready-0");
+        let mut pod = ready_pod(&pod_name);
+        pod.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = "False".to_string();
+
+        assert!(worker_pod_ready_condition(&pod).is_none());
+    }
+
+    #[test]
+    fn test_worker_pod_ready_condition_rejects_terminating_pod() {
+        let pod_name = new_worker_pod_name("1-task-terminating-0");
+        let mut pod = ready_pod(&pod_name);
+        assert!(worker_pod_ready_condition(&pod).is_some());
+
+        pod.metadata.deletion_timestamp = Some(Time(chrono::Utc::now()));
+
+        assert!(worker_pod_ready_condition(&pod).is_none());
     }
 
     #[test]

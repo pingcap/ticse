@@ -622,7 +622,9 @@ The scaler adds extra PVC templates:
 ### Tracking and cleanup logic
 
 The scaler tracks each task in memory using `WorkerPod`:
-- `started_at` is set when the pod becomes Ready.
+- `started_at` is set from the Ready transition time. If Kubernetes omits that
+  timestamp, initialization uses the local time when Ready is observed so the
+  cleanup warm-up window is not shortened.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
 - `cleanup` flag determines whether resources are deleted.
@@ -655,6 +657,9 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
+- Worker creation completes only when the dedicated Pod's Ready condition is
+  true and the Pod is not terminating. Pod phase alone does not guarantee that
+  the worker can serve requests.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
