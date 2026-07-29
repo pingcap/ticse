@@ -67,6 +67,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
+        reschedule_check_keys: usize,
     ) -> Result<Self> {
         check_commit_ts_not_requested(&columns_info)?;
 
@@ -174,6 +175,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_key_only: false,
                 accept_prefix_next_point: unique,
                 load_commit_ts: false,
+                reschedule_check_keys,
             },
             None,
         )?;
@@ -1139,6 +1141,7 @@ mod tests {
             false,
             false,
             false,
+            0,
         );
         let err = match result {
             Err(err) => err,
@@ -1241,6 +1244,7 @@ mod tests {
                 true,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1298,6 +1302,7 @@ mod tests {
                 true,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1358,6 +1363,7 @@ mod tests {
                 true,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1403,6 +1409,7 @@ mod tests {
                 true,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1455,6 +1462,7 @@ mod tests {
                 false,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1532,6 +1540,7 @@ mod tests {
                 false,
                 false,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1589,6 +1598,7 @@ mod tests {
                 false,
                 true,
                 false,
+                0,
             )
             .unwrap();
 
@@ -1699,6 +1709,7 @@ mod tests {
             false,
             true,
             true,
+            0,
         )
         .unwrap();
 
@@ -1744,6 +1755,7 @@ mod tests {
             false,
             true,
             false,
+            0,
         )
         .unwrap();
 
@@ -1840,6 +1852,7 @@ mod tests {
             false,
             false,
             true,
+            0,
         )
         .unwrap();
 
@@ -1942,6 +1955,7 @@ mod tests {
             false,
             true,
             false,
+            0,
         )
         .unwrap();
 
@@ -2036,6 +2050,7 @@ mod tests {
             false,
             true,
             false,
+            0,
         )
         .unwrap();
 
@@ -2129,6 +2144,7 @@ mod tests {
             false,
             true,
             true,
+            0,
         )
         .unwrap();
 
@@ -2262,6 +2278,7 @@ mod tests {
             false,
             true,
             true,
+            0,
         )
         .unwrap();
 
@@ -4067,6 +4084,7 @@ mod tests {
                                     false,
                                     false,
                                     false,
+                                    0,
                                 )
                                 .unwrap();
 
@@ -4263,6 +4281,7 @@ mod tests {
                 false,
                 false,
                 false,
+                0,
             )
             .unwrap();
 

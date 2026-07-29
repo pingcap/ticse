@@ -9,49 +9,38 @@ use crate::storage::{
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
 
-/// Appends the canonical per-key BatchGet results and one statistics entry per
-/// key while preserving request order.
-#[maybe_async::both]
-pub(crate) async fn append_batch_get_results<S: Store + Sync>(
-    store: &S,
-    keys: &[Key],
-    statistics: &mut Vec<Statistics>,
-    results: &mut Vec<Result<Option<Value>>>,
-) {
-    for key in keys {
-        let mut key_statistics = Statistics::default();
-        results.push(store.get(key, &mut key_statistics).await);
-        statistics.push(key_statistics);
-    }
-}
-
-/// Runs the canonical BatchGet loop and yields between configured chunks when
-/// the current task has active fair-CPU dispatch accounting.
-pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
+/// Runs the canonical per-key BatchGet loop with caller-owned cooperative
+/// reschedule checkpoints while preserving request order and one statistics
+/// entry per key.
+pub(crate) async fn batch_get_with_reschedule<S: Store + Sync>(
     store: &S,
     keys: &[Key],
     statistics: &mut Vec<Statistics>,
     checkpoint_keys: usize,
 ) -> Result<Vec<Result<Option<Value>>>> {
-    let fair_cpu_dispatch_active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
-    let checkpoint_keys = if !fair_cpu_dispatch_active || checkpoint_keys == 0 {
-        keys.len().max(1)
-    } else {
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !store.is_snapshot_sync();
+    let checkpoint_keys = if cooperative_safe_points_active {
         checkpoint_keys
+    } else {
+        0
     };
     let mut results = Vec::with_capacity(keys.len());
-    let is_sync = store.is_sync();
-    for key_chunk in keys.chunks(checkpoint_keys) {
-        if is_sync {
-            append_batch_get_results(store, key_chunk, statistics, &mut results);
+    for (index, key) in keys.iter().enumerate() {
+        let mut key_statistics = Statistics::default();
+        let result = if use_async_path {
+            store.get_async(key, &mut key_statistics).await
         } else {
-            append_batch_get_results_async(store, key_chunk, statistics, &mut results).await;
-        }
-
-        // The dispatch guard charges the final chunk when the task finishes,
-        // so only yield at checkpoints where more keys remain.
-        if fair_cpu_dispatch_active && results.len() < keys.len() {
-            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+            store.get(key, &mut key_statistics)
+        };
+        results.push(result);
+        statistics.push(key_statistics);
+        let processed_keys = index + 1;
+        if checkpoint_keys != 0
+            && processed_keys < keys.len()
+            && processed_keys.is_multiple_of(checkpoint_keys)
+        {
+            tikv_util::cooperative_checkpoint().await;
         }
     }
     Ok(results)
@@ -65,8 +54,6 @@ pub(crate) async fn batch_get_with_fair_cpu_checkpoints_async<S: Store + Sync>(
 pub(crate) fn nextgen_scanned_bytes(stats: &Statistics) -> usize {
     stats.total_size.max(stats.processed_size)
 }
-
-const SCAN_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
 
 #[maybe_async::async_trait]
 pub trait Store: Send {
@@ -109,7 +96,6 @@ pub trait Store: Send {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
-        checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Value>>>>;
 
     /// Retrieve a scanner over the bounds.
@@ -128,7 +114,12 @@ pub trait Store: Send {
         None
     }
 
-    fn is_sync(&self) -> bool {
+    /// Returns whether the underlying snapshot can be read synchronously.
+    ///
+    /// An async method is also required for a local snapshot when that method
+    /// contains cooperative safe points that its synchronous counterpart
+    /// cannot reach.
+    fn is_snapshot_sync(&self) -> bool {
         true
     }
 
@@ -151,58 +142,14 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>>;
 
-    /// Whether the async Scan driver can call the synchronous `next` method.
-    fn is_sync(&self) -> bool;
-
-    /// Returns the cumulative number of MVCC entries visited by this scanner.
-    ///
-    /// The default disables entry-based checkpoints for scanners that do not
-    /// expose this accounting.
-    fn scanned_mvcc_entries(&self) -> usize {
-        0
-    }
+    /// Returns whether the underlying snapshot can be read synchronously.
+    fn is_snapshot_sync(&self) -> bool;
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
-        debug!("scan limit {}", limit);
-        let is_sync = self.is_sync();
-        let fair_cpu_dispatch_active = tikv_util::yatp_pool::is_fair_cpu_dispatch_active();
-        let mut row_count = 0;
-        let mut entries_at_last_checkpoint = if fair_cpu_dispatch_active {
-            self.scanned_mvcc_entries()
-        } else {
-            0
-        };
-        let mut results = Vec::with_capacity(limit);
-        while results.len() < limit {
-            let next = if is_sync {
-                self.next()
-            } else {
-                self.next_async().await
-            };
-            if collect_scan_next(next, sample_step, &mut row_count, &mut results)?
-                == ScanNext::Finished
-            {
-                break;
-            }
-
-            // The dispatch guard charges the final chunk when the task
-            // finishes, so only yield while more output is needed. This check
-            // happens after `next` returns; interrupting a single heavy
-            // iterator traversal requires lower-level cooperative checkpoints.
-            if fair_cpu_dispatch_active && results.len() < limit {
-                let scanned_entries = self.scanned_mvcc_entries();
-                if scanned_entries.saturating_sub(entries_at_last_checkpoint)
-                    >= SCAN_FAIR_CPU_CHECKPOINT_ENTRIES
-                {
-                    entries_at_last_checkpoint = scanned_entries;
-                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
-                }
-            }
-        }
-        Ok(results)
+        scan_with_reschedule(self, limit, sample_step, 0).await
     }
 
     /// Whether there was data > ts during previous scans.
@@ -224,6 +171,50 @@ pub trait Scanner: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// Runs the generic Scan loop with a caller-owned cooperative checkpoint
+/// cadence.
+///
+/// The scanner owns safe points for expensive work inside one `next`; this
+/// driver owns repeated calls to `next`.
+pub(crate) async fn scan_with_reschedule<S: Scanner + ?Sized>(
+    scanner: &mut S,
+    limit: usize,
+    sample_step: usize,
+    checkpoint_keys: usize,
+) -> Result<Vec<Result<KvPair>>> {
+    debug!("scan limit {}", limit);
+    let cooperative_safe_points_active = tikv_util::cooperative_safe_points_active();
+    let use_async_path = !scanner.is_snapshot_sync() || cooperative_safe_points_active;
+    let checkpoint_keys = if cooperative_safe_points_active {
+        checkpoint_keys
+    } else {
+        0
+    };
+    let mut keys_since_checkpoint = 0;
+    let mut row_count = 0;
+    let mut results = Vec::with_capacity(limit);
+    while results.len() < limit {
+        let next = if use_async_path {
+            scanner.next_async().await
+        } else {
+            scanner.next()
+        };
+        if collect_scan_next(next, sample_step, &mut row_count, &mut results)? == ScanNext::Finished
+        {
+            break;
+        }
+
+        if checkpoint_keys != 0 && results.len() < limit {
+            keys_since_checkpoint += 1;
+            if keys_since_checkpoint >= checkpoint_keys {
+                keys_since_checkpoint %= checkpoint_keys;
+                tikv_util::cooperative_checkpoint().await;
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[derive(PartialEq, Eq)]
@@ -514,8 +505,8 @@ impl FixtureStore {
 impl Store for FixtureStore {
     type Scanner = FixtureStoreScanner;
 
-    #[inline]
-    fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn get(&self, key: &Key, _statistics: &mut Statistics) -> Result<Option<Vec<u8>>> {
         let r = self.data.get(key);
         match r {
             None => Ok(None),
@@ -524,10 +515,10 @@ impl Store for FixtureStore {
         }
     }
 
-    #[inline]
-    fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
+    #[maybe_async]
+    async fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
         let mut s = Statistics::default();
-        self.get(key, &mut s)
+        self.get(key, &mut s).await
     }
 
     #[inline]
@@ -563,19 +554,12 @@ impl Store for FixtureStore {
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
-        _checkpoint_keys: Option<usize>,
     ) -> Result<Vec<Result<Option<Vec<u8>>>>> {
-        Ok(keys
-            .iter()
-            .map(|key| {
-                statistics.push(Statistics::default());
-                self.get(key, statistics.last_mut().unwrap())
-            })
-            .collect())
+        batch_get_with_reschedule(self, keys, statistics, 0).await
     }
 
-    #[inline]
-    fn scanner(
+    #[maybe_async]
+    async fn scanner(
         &mut self,
         desc: bool,
         key_only: bool,
@@ -628,8 +612,6 @@ impl Store for FixtureStore {
         Ok(FixtureStoreScanner {
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
-            scanned_mvcc_entries: 0,
-            scanned_mvcc_entries_per_next: 1,
         })
     }
 }
@@ -637,28 +619,17 @@ impl Store for FixtureStore {
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
-    scanned_mvcc_entries: usize,
-    scanned_mvcc_entries_per_next: usize,
 }
 
+#[maybe_async::async_trait]
 impl Scanner for FixtureStoreScanner {
-    #[inline]
-    fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
+    #[maybe_async]
+    async fn next(&mut self) -> Result<Option<(Key, Vec<u8>)>> {
         let value = self.data.next();
         match value {
             None => Ok(None),
-            Some((k, Ok(v))) => {
-                self.scanned_mvcc_entries = self
-                    .scanned_mvcc_entries
-                    .saturating_add(self.scanned_mvcc_entries_per_next);
-                Ok(Some((k, v)))
-            }
-            Some((_k, Err(e))) => {
-                self.scanned_mvcc_entries = self
-                    .scanned_mvcc_entries
-                    .saturating_add(self.scanned_mvcc_entries_per_next);
-                Err(e)
-            }
+            Some((k, Ok(v))) => Ok(Some((k, v))),
+            Some((_k, Err(e))) => Err(e),
         }
     }
 
@@ -670,13 +641,8 @@ impl Scanner for FixtureStoreScanner {
     }
 
     #[inline]
-    fn is_sync(&self) -> bool {
+    fn is_snapshot_sync(&self) -> bool {
         true
-    }
-
-    #[inline]
-    fn scanned_mvcc_entries(&self) -> usize {
-        self.scanned_mvcc_entries
     }
 
     #[inline]
@@ -692,13 +658,6 @@ impl Scanner for FixtureStoreScanner {
     #[inline]
     fn statistics(&self) -> Statistics {
         Statistics::default()
-    }
-}
-
-#[cfg(test)]
-impl FixtureStoreScanner {
-    pub(crate) fn set_scanned_mvcc_entries_per_next(&mut self, entries: usize) {
-        self.scanned_mvcc_entries_per_next = entries;
     }
 }
 
@@ -1116,11 +1075,9 @@ mod benches {
         b.iter(|| {
             let store = test::black_box(&store);
             let mut statistics = Vec::default();
-            let value = futures::executor::block_on(store.batch_get(
-                test::black_box(&batch_get_keys),
-                &mut statistics,
-                None,
-            ));
+            let value = futures::executor::block_on(
+                store.batch_get(test::black_box(&batch_get_keys), &mut statistics),
+            );
             test::black_box(value.unwrap());
         })
     }
