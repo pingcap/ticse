@@ -20,8 +20,7 @@ use super::{
     skl::{MAX_HEIGHT, Node, deref},
 };
 use crate::metrics::{
-    ENGINE_ARENA_CAPACITY_BYTES, ENGINE_ARENA_COUNT, ENGINE_ARENA_GROW_DURATION_HISTOGRAM,
-    elapsed_secs,
+    ENGINE_ARENA_BYTES, ENGINE_ARENA_COUNT, ENGINE_ARENA_GROW_DURATION_HISTOGRAM, elapsed_secs,
 };
 
 pub const NULL_ARENA_ADDR: u64 = 0;
@@ -210,8 +209,8 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        ENGINE_ARENA_CAPACITY_BYTES
-            .with_label_values(&["all"])
+        ENGINE_ARENA_BYTES
+            .with_label_values(&["all", "capacity"])
             .sub(self.capacity() as i64);
         ENGINE_ARENA_COUNT.with_label_values(&["all"]).dec();
     }
@@ -268,8 +267,8 @@ impl ArenaSegment {
         self.blocks[new_block_idx].store(new_block, Ordering::Release);
         self.block_idx
             .store(new_block_idx as u32, Ordering::Release);
-        ENGINE_ARENA_CAPACITY_BYTES
-            .with_label_values(&["all"])
+        ENGINE_ARENA_BYTES
+            .with_label_values(&["all", "capacity"])
             .add(new_block_size as i64);
         ENGINE_ARENA_GROW_DURATION_HISTOGRAM.observe(elapsed_secs(timer))
     }

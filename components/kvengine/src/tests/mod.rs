@@ -384,11 +384,14 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     assert!(flushed, "retired memtable was not removed after flush");
 
     let active_size = engine.collect_store_usage_stats().mem_tables_size;
-    let global_arena_capacity = crate::metrics::ENGINE_ARENA_CAPACITY_BYTES
-        .with_label_values(&["all"])
+    let global_arena_capacity = crate::metrics::ENGINE_ARENA_BYTES
+        .with_label_values(&["all", "capacity"])
         .get();
-    let active_arena_capacity = crate::metrics::ENGINE_ARENA_CAPACITY_BYTES
-        .with_label_values(&["current"])
+    let active_arena_capacity = crate::metrics::ENGINE_ARENA_BYTES
+        .with_label_values(&["current", "capacity"])
+        .get();
+    let active_arena_used = crate::metrics::ENGINE_ARENA_BYTES
+        .with_label_values(&["current", "used"])
         .get();
     let hidden_arena_capacity = global_arena_capacity - active_arena_capacity;
     let retired_refs = retired_core.strong_count();
@@ -400,13 +403,14 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
         10,
     );
     println!(
-        "PROBE5501 active_bytes={} retired_bytes={} retired_refs={} pending_metric_bytes={} pending_metric_tables={} global_arena_capacity={} active_arena_capacity={} hidden_arena_capacity={}",
+        "PROBE5501 active_bytes={} retired_bytes={} retired_refs={} pending_metric_bytes={} pending_metric_tables={} global_arena_capacity={} active_arena_used={} active_arena_capacity={} hidden_arena_capacity={}",
         active_size,
         retired_size,
         retired_refs,
         crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get(),
         crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get(),
         global_arena_capacity,
+        active_arena_used,
         active_arena_capacity,
         hidden_arena_capacity,
     );
@@ -421,6 +425,10 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
     assert!(
         hidden_arena_capacity >= retired_capacity as i64,
         "the retired arena should be absent from current-shard capacity"
+    );
+    assert!(
+        active_arena_used <= active_arena_capacity,
+        "current arena used bytes should not exceed allocated capacity"
     );
 
     drop(held_snapshot);
