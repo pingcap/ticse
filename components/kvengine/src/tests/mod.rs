@@ -35,7 +35,7 @@ use crate::{
     table::{
         BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
-        memtable::CfTable,
+        memtable::{CfTable, WriteBatch as MemTableWriteBatch},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
@@ -444,6 +444,84 @@ fn probe_flow_control_excludes_flushed_memtable_held_by_snapshot() {
         released,
         "retired memtable should be released after the snapshot is dropped"
     );
+}
+
+#[test]
+fn probe_split_parent_snapshot_keeps_arena_outside_pending_metrics() {
+    ::test_util::init_log_for_test();
+    let baseline_capacity = crate::metrics::ENGINE_ARENA_BYTES
+        .with_label_values(&["all", "capacity"])
+        .get();
+    let baseline_pending_bytes = crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get();
+    let baseline_pending_tables = crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get();
+    let (free_tx, free_rx) = mpsc::unbounded();
+    let free_handle = thread::spawn(move || crate::engine::free_mem(free_rx));
+
+    let parent = CfTable::new();
+    for i in 0..4096 {
+        let key = format!("split-parent-{i:08}");
+        let mut wb = MemTableWriteBatch::new();
+        wb.put(
+            InnerKey::from_inner_buf(key.as_bytes()),
+            0,
+            &[],
+            1,
+            &[b'x'; 256],
+        );
+        parent.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+    }
+    let parent_capacity = parent.arena_capacity();
+    let parent_logical = parent.skip_list_size();
+
+    // A pre-split snapshot retains the parent core. The split-derived child has
+    // a distinct core but shares the parent's arena.
+    let held_parent_snapshot = parent.clone();
+    let split_child = parent.new_split();
+    let split_child_core = Arc::downgrade(&split_child.core);
+    drop(parent);
+    free_tx
+        .send(crate::engine::FreeMemMsg::FreeMem(split_child))
+        .unwrap();
+
+    let child_released = try_wait(|| split_child_core.upgrade().is_none(), 10);
+    assert!(child_released, "split child core should be released");
+
+    let live_capacity = crate::metrics::ENGINE_ARENA_BYTES
+        .with_label_values(&["all", "capacity"])
+        .get();
+    let pending_bytes = crate::metrics::ENGINE_PENDING_FREE_MEM_BYTES.get();
+    let pending_tables = crate::metrics::ENGINE_PENDING_FREE_MEM_TABLES.get();
+    println!(
+        "PROBE5501_SPLIT parent_logical={} parent_capacity={} live_capacity_delta={} pending_bytes_delta={} pending_tables_delta={}",
+        parent_logical,
+        parent_capacity,
+        live_capacity - baseline_capacity,
+        pending_bytes - baseline_pending_bytes,
+        pending_tables - baseline_pending_tables,
+    );
+    assert!(
+        live_capacity - baseline_capacity >= parent_capacity as i64,
+        "the pre-split snapshot should keep the shared arena alive"
+    );
+    assert_eq!(pending_bytes, baseline_pending_bytes);
+    assert_eq!(pending_tables, baseline_pending_tables);
+
+    drop(held_parent_snapshot);
+    let arena_released = try_wait(
+        || {
+            crate::metrics::ENGINE_ARENA_BYTES
+                .with_label_values(&["all", "capacity"])
+                .get()
+                == baseline_capacity
+        },
+        10,
+    );
+    assert!(
+        arena_released,
+        "the arena should be released with the parent snapshot"
+    );
+    free_tx.send(crate::engine::FreeMemMsg::Stop).unwrap();
+    free_handle.join().unwrap();
 }
 
 #[test]
