@@ -286,6 +286,22 @@ impl SnapAccess {
         Ok((snap, mem_limiter_guard))
     }
 
+    /// Returns the unique allocated capacity of memtable arenas referenced by
+    /// this snapshot. This is a physical-capacity diagnostic, not logical
+    /// memtable payload: split-derived tables can share the same arena.
+    pub fn memtable_arena_capacity(&self) -> usize {
+        let mut arenas = HashSet::new();
+        self.data
+            .mem_tbls
+            .iter()
+            .filter_map(|table| {
+                arenas
+                    .insert(table.arena_identity())
+                    .then(|| table.arena_capacity())
+            })
+            .sum()
+    }
+
     pub async fn construct_memtables(
         shard_id: u64,
         shard_ver: u64,

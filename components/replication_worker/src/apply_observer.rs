@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, time::Instant};
 
 use api_version::ApiV2;
 use bytes::Buf;
@@ -24,7 +24,14 @@ use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
 use txn_types::{LockType, TimeStamp, parse_lock};
 
-use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
+use crate::{
+    CdcMsg,
+    metrics::{
+        REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS, REP_APPLY_OBSERVER_PENDING_SNAPSHOTS,
+        REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY, REP_APPLY_OBSERVER_SNAPSHOT_HOLD_DURATION,
+        REP_TXN_FILE_COUNTER_VEC,
+    },
+};
 
 pub struct CdcApplyObserver {
     store_id: u64,
@@ -109,7 +116,9 @@ impl CdcApplyObserver {
             }
 
             events.events.push(event_builder.build_event());
-            events.tracked_locks.extend(event_builder.tracked_locks);
+            events
+                .tracked_locks
+                .extend(std::mem::take(&mut event_builder.tracked_locks));
         }
         // Note: `sender` should be unbounded.
         Self::send_applied_msg(&sender, region_id, events);
@@ -163,6 +172,7 @@ impl ApplyObserver for CdcApplyObserver {
         });
         let handle = self.runtime.spawn(async move {
             event_builder.fetch_old_values().await;
+            event_builder.mark_completed();
             event_builder
         });
         self.join_handles.entry(region_id).or_default().push(handle);
@@ -210,15 +220,31 @@ struct EventBuilder {
     index: u64,
     rows: cdcpb::EventEntries,
     tracked_locks: Vec<(Vec<u8>, u64)>,
+    snapshot_arena_capacity: i64,
+    snapshot_created_at: Instant,
+    completed: bool,
 }
 
 impl EventBuilder {
     fn new(snap_access: SnapAccess, index: u64) -> Self {
+        let snapshot_arena_capacity = snap_access.memtable_arena_capacity() as i64;
+        REP_APPLY_OBSERVER_PENDING_SNAPSHOTS.inc();
+        REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY.add(snapshot_arena_capacity);
         Self {
             snap_access,
             index,
             rows: cdcpb::EventEntries::default(),
             tracked_locks: Vec::new(),
+            snapshot_arena_capacity,
+            snapshot_created_at: Instant::now(),
+            completed: false,
+        }
+    }
+
+    fn mark_completed(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS.inc();
         }
     }
 
@@ -386,6 +412,18 @@ impl EventBuilder {
     }
 }
 
+impl Drop for EventBuilder {
+    fn drop(&mut self) {
+        REP_APPLY_OBSERVER_PENDING_SNAPSHOTS.dec();
+        REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY.sub(self.snapshot_arena_capacity);
+        if self.completed {
+            REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS.dec();
+        }
+        REP_APPLY_OBSERVER_SNAPSHOT_HOLD_DURATION
+            .observe(self.snapshot_created_at.elapsed().as_secs_f64());
+    }
+}
+
 impl CdcApplyObserver {
     // Panic on error. Otherwise, events may be lost.
     // TODO: Blacklist the keyspace.
@@ -493,6 +531,7 @@ impl CdcApplyObserver {
                 unreachable!()
             }
 
+            event_builder.mark_completed();
             event_builder
         };
 
@@ -621,12 +660,15 @@ mod tests {
         }
 
         println!(
-            "PROBE5501_OWNER holder=cdc_apply_observer rounds={} completed_handles={} active_bytes={} pending_bytes={} pending_tables={} retired_refs={:?}",
+            "PROBE5501_OWNER holder=cdc_apply_observer rounds={} completed_handles={} active_bytes={} pending_bytes={} pending_tables={} observer_pending_snapshots={} observer_completed_snapshots={} observer_arena_capacity_exposure={} retired_refs={:?}",
             ROUNDS,
             observer.join_handles.values().map(Vec::len).sum::<usize>(),
             engine.collect_store_usage_stats().mem_tables_size,
             ENGINE_PENDING_FREE_MEM_BYTES.get(),
             ENGINE_PENDING_FREE_MEM_TABLES.get(),
+            REP_APPLY_OBSERVER_PENDING_SNAPSHOTS.get(),
+            REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS.get(),
+            REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY.get(),
             retired_cores
                 .iter()
                 .map(std::sync::Weak::strong_count)

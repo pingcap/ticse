@@ -212,4 +212,27 @@ lazy_static! {
     )
     .unwrap();
 
+    // Apply-observer snapshot retention diagnostics.
+    pub static ref REP_APPLY_OBSERVER_PENDING_SNAPSHOTS: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_apply_observer_pending_snapshots",
+        "Number of apply-observer tasks retaining a snapshot until observer flush"
+    )
+    .unwrap();
+    pub static ref REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_apply_observer_completed_snapshots",
+        "Number of completed apply-observer tasks still retaining a snapshot"
+    )
+    .unwrap();
+    pub static ref REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_apply_observer_snapshot_arena_capacity_exposure_bytes",
+        "Sum of memtable arena capacity visible to snapshots retained by apply-observer tasks; shared arenas may be counted more than once"
+    )
+    .unwrap();
+    pub static ref REP_APPLY_OBSERVER_SNAPSHOT_HOLD_DURATION: Histogram = register_histogram!(
+        "tikv_cdc_rep_apply_observer_snapshot_hold_duration_seconds",
+        "Lifetime of snapshots retained by apply-observer tasks",
+        exponential_buckets(0.001, 2.0, 24).unwrap()
+    )
+    .unwrap();
+
 }
