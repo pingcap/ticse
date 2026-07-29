@@ -10,6 +10,9 @@ use prometheus_static_metric::*;
 use crate::*;
 
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
+    ENGINE_BLOCK_CACHE_SIZE.set(kv_engine.get_cache_size() as i64);
+    ENGINE_BLOCK_CACHE_CAPACITY.set(kv_engine.block_cache_capacity().unwrap_or(0) as i64);
+
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
         &kv_all_shard_stats,
@@ -725,6 +728,34 @@ pub(crate) fn elapsed_secs(t: Instant) -> f64 {
     let d = Instant::now().saturating_duration_since(t);
     let nanos = f64::from(d.subsec_nanos());
     d.as_secs() as f64 + (nanos / 1_000_000_000.0)
+}
+
+lazy_static! {
+    pub static ref ENGINE_BLOCK_CACHE_SIZE: IntGauge = register_int_gauge!(
+        "kv_engine_block_cache_size_bytes",
+        "Current weighted size of the KV Engine block cache in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_BLOCK_CACHE_CAPACITY: IntGauge = register_int_gauge!(
+        "kv_engine_block_cache_capacity_bytes",
+        "Configured capacity of the KV Engine block cache in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_ITERATOR_RETAINED_BLOCK_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_sst_iterator_retained_block_bytes",
+        "Logical lower bound of SST data-block bytes retained by block iterators; shared allocations are counted once per iterator reference",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES: IntGauge = register_int_gauge!(
+        "kv_engine_sst_iterator_retained_block_references",
+        "Number of block iterators retaining a reference to their last loaded SST data block",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_ITERATOR_SCRATCH_CAPACITY: IntGauge = register_int_gauge!(
+        "kv_engine_sst_iterator_scratch_capacity_bytes",
+        "Total retained capacity in SST table-iterator block and decryption scratch buffers",
+    )
+    .unwrap();
 }
 
 make_static_metric! {

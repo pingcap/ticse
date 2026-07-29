@@ -8,10 +8,16 @@ use bytes::{Buf, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 
 use super::SsTable;
-use crate::table::{
-    InnerKey, Iterator, LocalAddr, search,
-    sstable::{BLOCK_FORMAT_V1, Index},
-    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+use crate::{
+    metrics::{
+        ENGINE_SST_ITERATOR_RETAINED_BLOCK_BYTES, ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES,
+        ENGINE_SST_ITERATOR_SCRATCH_CAPACITY,
+    },
+    table::{
+        InnerKey, Iterator, LocalAddr, search,
+        sstable::{BLOCK_FORMAT_V1, Index},
+        table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+    },
 };
 
 #[derive(Default)]
@@ -35,6 +41,11 @@ pub struct BlockIterator {
     entry_offs: Bytes,
     common_prefix_addr: LocalAddr,
     entries_data_addr: LocalAddr,
+
+    // Observation-only accounting. Parsed slices can retain the allocation even
+    // after `b` is cleared, so track the last loaded block until replacement or
+    // iterator drop.
+    tracked_block_bytes: usize,
 }
 
 impl fmt::Debug for BlockIterator {
@@ -57,6 +68,16 @@ impl fmt::Debug for BlockIterator {
 
 impl BlockIterator {
     fn set_block(&mut self, b: Bytes) {
+        let new_block_bytes = b.len();
+        if self.tracked_block_bytes == 0 && new_block_bytes != 0 {
+            ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES.inc();
+        } else if self.tracked_block_bytes != 0 && new_block_bytes == 0 {
+            ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES.dec();
+        }
+        ENGINE_SST_ITERATOR_RETAINED_BLOCK_BYTES
+            .add(new_block_bytes as i64 - self.tracked_block_bytes as i64);
+        self.tracked_block_bytes = new_block_bytes;
+
         self.b = b;
         self.err = None;
         self.idx = 0;
@@ -194,6 +215,15 @@ impl BlockIterator {
     }
 }
 
+impl Drop for BlockIterator {
+    fn drop(&mut self) {
+        if self.tracked_block_bytes != 0 {
+            ENGINE_SST_ITERATOR_RETAINED_BLOCK_BYTES.sub(self.tracked_block_bytes as i64);
+            ENGINE_SST_ITERATOR_RETAINED_BLOCK_REFERENCES.dec();
+        }
+    }
+}
+
 #[derive(PartialEq, Debug)]
 enum IterState {
     NewVersion,
@@ -216,6 +246,7 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
+    tracked_scratch_capacity: usize,
 }
 
 impl fmt::Debug for TableIterator {
@@ -253,7 +284,18 @@ impl TableIterator {
             iter_state: IterState::NewVersion,
             block_buf: vec![],
             decryption_buf: vec![],
+            tracked_scratch_capacity: 0,
         }
+    }
+
+    fn update_tracked_scratch_capacity(&mut self) {
+        let new_capacity = self
+            .block_buf
+            .capacity()
+            .saturating_add(self.decryption_buf.capacity());
+        ENGINE_SST_ITERATOR_SCRATCH_CAPACITY
+            .add(new_capacity as i64 - self.tracked_scratch_capacity as i64);
+        self.tracked_scratch_capacity = new_capacity;
     }
 
     fn reset(&mut self) {
@@ -273,7 +315,7 @@ impl TableIterator {
         // stack above has no error channel, so returning would read as EOF and
         // silently truncate the scan into a partial result set. A panic fails the
         // request so it retries on another replica.
-        let block = self
+        let block_result = self
             .t
             .load_block(
                 &self.idx,
@@ -282,15 +324,16 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
-            .await
-            .unwrap_or_else(|err| {
-                panic!(
-                    "failed to load block: {:?}, file: {}, block: {:?}",
-                    err,
-                    self.t.id(),
-                    self.b_pos
-                );
-            });
+            .await;
+        self.update_tracked_scratch_capacity();
+        let block = block_result.unwrap_or_else(|err| {
+            panic!(
+                "failed to load block: {:?}, file: {}, block: {:?}",
+                err,
+                self.t.id(),
+                self.b_pos
+            );
+        });
         self.bi.set_block(block);
         true
     }
@@ -308,7 +351,7 @@ impl TableIterator {
     async fn set_old_block(&mut self, b_pos: i32) -> bool {
         self.old_b_pos = b_pos;
         let old_block = self.get_old_idx();
-        let block = match self
+        let block_result = self
             .t
             .load_old_block(
                 &old_block,
@@ -317,8 +360,9 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
-            .await
-        {
+            .await;
+        self.update_tracked_scratch_capacity();
+        let block = match block_result {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
@@ -677,6 +721,14 @@ impl table::Iterator for TableIterator {
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         format!("sst:{:?}", self.t.id())
+    }
+}
+
+impl Drop for TableIterator {
+    fn drop(&mut self) {
+        if self.tracked_scratch_capacity != 0 {
+            ENGINE_SST_ITERATOR_SCRATCH_CAPACITY.sub(self.tracked_scratch_capacity as i64);
+        }
     }
 }
 
