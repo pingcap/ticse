@@ -387,7 +387,8 @@ mod tests {
             query: "rust".to_string(),
             ..Default::default()
         });
-        let total_tokens_by_field = HashMap::from([(query.field(), 0)]);
+        let field = query.bm25_fields()[0];
+        let total_tokens_by_field = HashMap::from([(field, 0)]);
         let doc_freqs_by_term_idx = [0];
         let statistics = BatchBm25Statistics {
             terms: query.bm25_terms(),
@@ -400,7 +401,7 @@ mod tests {
             Bm25StatisticsProvider::doc_freq(&statistics, &query.bm25_terms()[0])?,
             0
         );
-        let uncollected_term = Term::from_field_text(query.field(), "search");
+        let uncollected_term = Term::from_field_text(field, "search");
         assert!(
             Bm25StatisticsProvider::doc_freq(&statistics, &uncollected_term)
                 .unwrap_err()

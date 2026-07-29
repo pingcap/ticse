@@ -57,7 +57,6 @@ struct QueryPhysicalContext {
 
 struct QueryCore {
     info: tipb::FtsQueryInfo,
-    field: Field,
 
     /// Executable query for indexed search and single-document evaluation.
     ///
@@ -192,7 +191,6 @@ impl Query {
 
         Ok(Query(Arc::new(QueryCore {
             info,
-            field,
             tantivy_query: Some(Box::new(BooleanQuery::new(subqueries))),
             match_expr: None,
             physical_context: Some(QueryPhysicalContext {
@@ -283,7 +281,6 @@ impl Query {
     ) -> Result<Self> {
         Ok(Query(Arc::new(QueryCore {
             info,
-            field: crate::SINGLE_TEXT_FIELD,
             tantivy_query: None,
             match_expr: Some(match_expr),
             physical_context: None,
@@ -313,7 +310,6 @@ impl Query {
         )?;
         Ok(Query(Arc::new(QueryCore {
             info,
-            field: crate::SINGLE_TEXT_FIELD,
             tantivy_query: Some(lowered.query),
             match_expr: Some(match_expr),
             physical_context: Some(QueryPhysicalContext {
@@ -335,11 +331,6 @@ impl Query {
     #[inline]
     pub fn uses_match_expr(&self) -> bool {
         self.0.match_expr.is_some()
-    }
-
-    #[inline]
-    pub fn field(&self) -> Field {
-        self.0.field
     }
 
     #[inline]
@@ -624,7 +615,6 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
 
         let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
-        assert_eq!(query.field(), Field::from_field_id(1));
         assert_eq!(query.evaluation_schema()?.num_fields(), 2);
         assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
         assert_eq!(query.document_fields()?.len(), 1);
