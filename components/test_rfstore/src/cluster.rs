@@ -230,7 +230,8 @@ impl<T: Simulator> Cluster<T> {
         let master_key = self
             .dfs
             .get_runtime()
-            .block_on(self.cfg.security.new_master_key());
+            .block_on(self.cfg.security.new_master_key())
+            .unwrap();
         let engines = self.do_create_engine(&dir, master_key);
         (engines, dir)
     }
