@@ -427,6 +427,16 @@ lazy_static! {
         "Flushed mem tables waiting for outstanding references",
     )
     .unwrap();
+    pub static ref ENGINE_ARENA_CAPACITY_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_arena_capacity_bytes",
+        "Allocated capacity of all live memtable arenas",
+    )
+    .unwrap();
+    pub static ref ENGINE_ARENA_COUNT: IntGauge = register_int_gauge!(
+        "kv_engine_arena_count",
+        "Number of live memtable arenas",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE: IntGauge = register_int_gauge!(
         "kv_engine_ia_manager_segments_disk_size",
         "Total disk usage size of IA manager segments",

@@ -19,7 +19,10 @@ use super::{
     WriteBatchEntry,
     skl::{MAX_HEIGHT, Node, deref},
 };
-use crate::metrics::{ENGINE_ARENA_GROW_DURATION_HISTOGRAM, elapsed_secs};
+use crate::metrics::{
+    ENGINE_ARENA_CAPACITY_BYTES, ENGINE_ARENA_COUNT, ENGINE_ARENA_GROW_DURATION_HISTOGRAM,
+    elapsed_secs,
+};
 
 pub const NULL_ARENA_ADDR: u64 = 0;
 
@@ -116,12 +119,14 @@ impl Arena {
         let rand_id = rng.gen_range(0..i32::MAX);
         let total_size = Arc::new(AtomicU32::new(0));
 
-        Self {
+        let arena = Self {
             nodes: ArenaSegment::new(total_size.clone()),
             values: ArenaSegment::new(total_size.clone()),
             total_size,
             rand_id,
-        }
+        };
+        ENGINE_ARENA_COUNT.inc();
+        arena
     }
 
     pub fn put_key(&self, key: &[u8]) -> ArenaAddr {
@@ -197,6 +202,17 @@ impl Arena {
     pub fn size(&self) -> usize {
         self.total_size.load(Ordering::Acquire) as usize
     }
+
+    pub fn capacity(&self) -> usize {
+        self.nodes.capacity() + self.values.capacity()
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        ENGINE_ARENA_CAPACITY_BYTES.sub(self.capacity() as i64);
+        ENGINE_ARENA_COUNT.dec();
+    }
 }
 
 struct ArenaSegment {
@@ -250,6 +266,7 @@ impl ArenaSegment {
         self.blocks[new_block_idx].store(new_block, Ordering::Release);
         self.block_idx
             .store(new_block_idx as u32, Ordering::Release);
+        ENGINE_ARENA_CAPACITY_BYTES.add(new_block_size as i64);
         ENGINE_ARENA_GROW_DURATION_HISTOGRAM.observe(elapsed_secs(timer))
     }
 
@@ -266,6 +283,16 @@ impl ArenaSegment {
                 );
             }
         }
+    }
+
+    fn capacity(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| {
+                let block = block.load(Ordering::Acquire);
+                unsafe { block.as_ref().map_or(0, |block| block.cap as usize) }
+            })
+            .sum()
     }
 
     fn get_bytes(&self, addr: ArenaAddr) -> &[u8] {

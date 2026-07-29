@@ -141,6 +141,14 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.skl_size()).sum()
     }
 
+    pub fn arena_size(&self) -> usize {
+        self.arena.size()
+    }
+
+    pub fn arena_capacity(&self) -> usize {
+        self.arena.capacity()
+    }
+
     pub fn set_snap_version(&self, snap_ver: SnapVersion) {
         self.snap_ver.store(snap_ver)
     }
@@ -307,6 +315,65 @@ mod tests {
             assert!(it.valid());
             assert_eq!(it.key().deref(), format!("key_{}", cf).as_bytes());
         }
+    }
+
+    #[test]
+    fn test_arena_accounting_dense_vs_sparse_tables() {
+        const ROWS: usize = 2048;
+        const VALUE_SIZE: usize = 64;
+
+        fn put_row(table: &CfTable, i: usize) {
+            let key = format!("key-{i:08}");
+            let mut wb = WriteBatch::new();
+            wb.put(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                0,
+                &[],
+                1,
+                &[b'x'; VALUE_SIZE],
+            );
+            table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        }
+
+        let dense = CfTable::new();
+        for i in 0..ROWS {
+            put_row(&dense, i);
+        }
+
+        let sparse = (0..ROWS)
+            .map(|i| {
+                let table = CfTable::new();
+                put_row(&table, i);
+                table
+            })
+            .collect::<Vec<_>>();
+        let sparse_logical = sparse
+            .iter()
+            .map(|table| table.skip_list_size())
+            .sum::<usize>();
+        let sparse_used = sparse.iter().map(|table| table.arena_size()).sum::<usize>();
+        let sparse_capacity = sparse
+            .iter()
+            .map(|table| table.arena_capacity())
+            .sum::<usize>();
+
+        println!(
+            "PROBE5501_ARENA shape=dense tables=1 logical_bytes={} used_bytes={} capacity_bytes={}",
+            dense.skip_list_size(),
+            dense.arena_size(),
+            dense.arena_capacity(),
+        );
+        println!(
+            "PROBE5501_ARENA shape=sparse tables={} logical_bytes={} used_bytes={} capacity_bytes={}",
+            sparse.len(),
+            sparse_logical,
+            sparse_used,
+            sparse_capacity,
+        );
+
+        assert!(dense.arena_capacity() < dense.skip_list_size() * 2);
+        assert!(sparse_capacity > sparse_logical * 8);
+        assert!(sparse_capacity > sparse_used * 3);
     }
 
     /// Test data bound checking
