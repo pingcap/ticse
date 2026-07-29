@@ -437,7 +437,7 @@ slog = { version = "2.3", features = [
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "4b3b74a764ef83c61e9bc92e6f6c5db0c2c80938", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", branch = "apiv3" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "059694ae4472276644613acccefa24cbc89d959f" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
