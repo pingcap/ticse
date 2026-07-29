@@ -65,6 +65,10 @@ struct DocumentBatch {
 /// ([`crate::Query::prepared_bm25`]).
 struct BatchBm25Statistics<'a> {
     terms: &'a [Term],
+    /// Number of input row slots in the batch, including `None` placeholders.
+    ///
+    /// This matches Tantivy's `max_doc` semantics. Token totals and document
+    /// frequencies still come only from prepared documents.
     total_docs: u64,
     total_tokens_by_field: &'a HashMap<Field, u64>,
     doc_freqs_by_term_idx: &'a [u64],
@@ -157,7 +161,7 @@ impl BruteScoredSearcher {
             query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
         };
         self.query
-            .tantivy_query()
+            .tantivy_query()?
             .single_document_evaluator(context)
             .map_err(map_evaluator_error)
     }
@@ -274,6 +278,10 @@ impl BruteScoredSearcher {
     }
 
     #[inline]
+    /// Returns the number of input row slots, including placeholders added by
+    /// [`Self::add_null`].
+    ///
+    /// Batch-local BM25 uses this value as its Tantivy-compatible `max_doc`.
     pub fn total_num_docs(&self) -> usize {
         self.batch.documents.len()
     }
@@ -282,6 +290,11 @@ impl BruteScoredSearcher {
         self.batch.documents.reserve(additional);
     }
 
+    /// Clears the current document batch while retaining reusable query state.
+    ///
+    /// The document preparer and any cached evaluator remain valid because the
+    /// query is immutable. Scored evaluators that depend on batch-local BM25
+    /// statistics are constructed per [`Self::search`] and are never cached.
     pub fn clear(&mut self) {
         self.batch.documents.clear();
         self.batch
@@ -418,6 +431,8 @@ mod tests {
         brute.search(&mut results)?;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, 0);
+        // Keep brute-force results aligned with indexed no-score search, whose
+        // public contract returns a constant score of 1.0.
         assert_eq!(results[0].score, 1.0);
         Ok(())
     }

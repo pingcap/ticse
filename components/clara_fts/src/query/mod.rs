@@ -384,10 +384,16 @@ impl Query {
         &self.0.bm25_fields
     }
 
-    /// Returns the tantivy query object.
+    /// Returns the executable Tantivy query.
+    ///
+    /// Returns an error until a match-expression query has been resolved
+    /// against an index layout.
     #[inline]
-    pub fn tantivy_query(&self) -> &(dyn TantivyQuery + 'static) {
-        &self.0.tantivy_query
+    pub fn tantivy_query(&self) -> Result<&(dyn TantivyQuery + 'static)> {
+        if self.uses_match_expr() && !self.is_match_expr_resolved() {
+            bail!("match_expr query must be resolved with an index layout before execution");
+        }
+        Ok(&self.0.tantivy_query)
     }
 
     /// Returns the prepared BM25 statistics if available.
@@ -651,6 +657,13 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("does not have a resolved physical index context")
+        );
+        assert!(
+            query
+                .tantivy_query()
+                .unwrap_err()
+                .to_string()
+                .contains("must be resolved with an index layout")
         );
         let err = match reader.search_new(&query) {
             Ok(_) => panic!("expected unresolved match_expr query to fail"),
