@@ -244,8 +244,8 @@ class ConfigTest(unittest.TestCase):
         )
 
         with mock.patch.object(tg_m1, "verify_remote_host"), mock.patch.object(
-            tg_m1, "remote_command", return_value=result
-        ) as remote_command:
+            tg_m1, "remote_write_json"
+        ), mock.patch.object(tg_m1, "remote_command", return_value=result) as remote_command:
             tg_m1.command_gate_u7_run(arguments, gate)
 
         remote_argv = remote_command.call_args.args[1]
@@ -267,6 +267,38 @@ class ConfigTest(unittest.TestCase):
             + tg_m1.GATE_U7_REMOTE_RUN_KILL_AFTER_SECONDS,
             tg_m1.GATE_U7_LOCAL_RUN_TIMEOUT_SECONDS,
         )
+
+    def test_gate_u7_public_run_materializes_the_requested_remote_config(self) -> None:
+        gate = json.loads((SCRIPT_DIR / "config/gate-u7.json").read_text())
+        arguments = tg_m1.build_parser().parse_args(
+            ["gate-u7-run", "--run", "gate-u7-config", "--profile", "formal"]
+        )
+        result = tg_m1.CommandResult(
+            argv=[],
+            started_at="start",
+            ended_at="end",
+            elapsed_seconds=1.0,
+            exit_code=0,
+            stdout="",
+            stderr="",
+        )
+        expected = (
+            Path(gate["paths"]["remote_root"])
+            / "control"
+            / "gate-u7-configs"
+            / f"{tg_m1.sha256_json(gate)}.json"
+        )
+
+        with mock.patch.object(tg_m1, "verify_remote_host"), mock.patch.object(
+            tg_m1, "remote_write_json"
+        ) as remote_write_json, mock.patch.object(
+            tg_m1, "remote_command", return_value=result
+        ) as remote_command:
+            tg_m1.command_gate_u7_run(arguments, gate)
+
+        remote_write_json.assert_called_once_with(gate, expected, gate)
+        remote_argv = remote_command.call_args.args[1]
+        self.assertEqual(str(expected), remote_argv[remote_argv.index("--config") + 1])
 
     def test_gate_u7_config_rejects_mechanics_gate_eligibility(self) -> None:
         gate = json.loads((SCRIPT_DIR / "config/gate-u7.json").read_text())

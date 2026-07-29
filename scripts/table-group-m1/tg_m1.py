@@ -7933,12 +7933,28 @@ def gate_u7_bundle(config: dict[str, Any], run: str) -> PurePosixPath:
 
 
 def gate_u7_remote_config(config: dict[str, Any]) -> PurePosixPath:
-    return remote_cse_script(config).parent / "config/gate-u7.json"
+    root = config["paths"]["remote_root"]
+    return safe_remote_path(
+        root,
+        str(
+            PurePosixPath(root)
+            / "control"
+            / "gate-u7-configs"
+            / f"{sha256_json(config)}.json"
+        ),
+    )
+
+
+def materialize_gate_u7_remote_config(config: dict[str, Any]) -> PurePosixPath:
+    path = gate_u7_remote_config(config)
+    remote_write_json(config, path, config)
+    return path
 
 
 def command_gate_u7_seal(args: argparse.Namespace, config: dict[str, Any]) -> None:
     verify_remote_host(config)
     bundle = gate_u7_bundle(config, args.run)
+    remote_config = materialize_gate_u7_remote_config(config)
     result = remote_command(
         config,
         [
@@ -7946,7 +7962,7 @@ def command_gate_u7_seal(args: argparse.Namespace, config: dict[str, Any]) -> No
             str(remote_cse_script(config)),
             "_gate-u7-remote-seal",
             "--config",
-            str(gate_u7_remote_config(config)),
+            str(remote_config),
             "--bundle",
             str(bundle),
         ],
@@ -7957,6 +7973,7 @@ def command_gate_u7_seal(args: argparse.Namespace, config: dict[str, Any]) -> No
 
 def command_gate_u7_run(args: argparse.Namespace, config: dict[str, Any]) -> None:
     verify_remote_host(config)
+    remote_config = materialize_gate_u7_remote_config(config)
     result = remote_command(
         config,
         [
@@ -7968,7 +7985,7 @@ def command_gate_u7_run(args: argparse.Namespace, config: dict[str, Any]) -> Non
             str(remote_cse_script(config)),
             "_gate-u7-remote-run",
             "--config",
-            str(gate_u7_remote_config(config)),
+            str(remote_config),
             "--run",
             args.run,
             "--profile",
@@ -7985,6 +8002,7 @@ def command_gate_u7_run(args: argparse.Namespace, config: dict[str, Any]) -> Non
 def command_gate_u7_validate(args: argparse.Namespace, config: dict[str, Any]) -> None:
     verify_remote_host(config)
     bundle = gate_u7_bundle(config, args.run)
+    remote_config = materialize_gate_u7_remote_config(config)
     result = remote_command(
         config,
         [
@@ -7992,7 +8010,7 @@ def command_gate_u7_validate(args: argparse.Namespace, config: dict[str, Any]) -
             str(remote_cse_script(config)),
             "_gate-u7-remote-validate",
             "--config",
-            str(gate_u7_remote_config(config)),
+            str(remote_config),
             "--bundle",
             str(bundle),
         ],
