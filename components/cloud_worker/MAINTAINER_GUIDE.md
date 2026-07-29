@@ -660,6 +660,10 @@ Reasoning:
 - Worker creation completes only when the dedicated Pod's Ready condition is
   true and the Pod is not terminating. Pod phase alone does not guarantee that
   the worker can serve requests.
+- Cleanup already requested by task-state reconciliation does not depend on the
+  Pod remaining Ready. After initialization, each observed unready or
+  terminating state counts toward the existing query-failure threshold, so a
+  persistently unready Pod reaches a bounded cleanup outcome.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
