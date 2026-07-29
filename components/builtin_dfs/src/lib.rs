@@ -377,6 +377,12 @@ impl BuiltinDfs {
                 store_ids
             }
         };
+        if stores.is_empty() {
+            return Err(dfs::Error::Other(format!(
+                "create file {} failed: no writable stores",
+                file_id
+            )));
+        }
         let (tx, mut rx) = tokio::sync::mpsc::channel(stores.len());
         for &store_id in &stores {
             let store_addr = self.get_store_addr(store_id).await?;
@@ -422,8 +428,7 @@ impl BuiltinDfs {
                 }
             }
         }
-        // No need for errors when there is only 1 replica
-        if remaining_success_cnt > 0 && stores.len() > 1 {
+        if remaining_success_cnt > 0 {
             return Err(errors.pop().unwrap());
         }
         Ok(())

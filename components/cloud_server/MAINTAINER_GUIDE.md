@@ -554,6 +554,9 @@ DFS controls where data files are stored and how reads are performed.
 
 Paths and semantics.
 - builtin DFS uses PD-backed metadata for local operations.
+- A successful builtin DFS create means the write quorum actually persisted
+  the file. HTTP or storage failures must propagate even for a one-store
+  Region; otherwise a ChangeSet can durably reference a missing local file.
 - S3 DFS uses an object store for file persistence.
 - In-memory DFS is only for tests and does not persist data.
 

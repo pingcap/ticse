@@ -2284,6 +2284,10 @@ impl StatusServer {
         req: Request<Body>,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        fail::fail_point!("builtin_dfs_file_create_error", |_| Ok(make_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "injected builtin DFS file create error",
+        )));
         let id_opt = Self::get_dfs_file_id(&req);
         if id_opt.is_none() {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
