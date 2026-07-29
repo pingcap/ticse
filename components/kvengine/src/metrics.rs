@@ -685,6 +685,28 @@ lazy_static! {
     .unwrap();
 }
 
+lazy_static! {
+    pub static ref ENGINE_RETIRED_SHARD_COUNT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_retired_shard_count",
+        "Shard objects replaced in the engine map but not yet dropped",
+        &["reason"],
+    )
+    .unwrap();
+    pub static ref ENGINE_RETIRED_SHARD_ARENA_EXPOSURE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_retired_shard_arena_capacity_exposure_bytes",
+        "Unique memtable arena capacity retained by replaced shard objects",
+        &["reason"],
+    )
+    .unwrap();
+    pub static ref ENGINE_RETIRED_SHARD_HOLD_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_retired_shard_hold_duration_seconds",
+        "Time from engine-map replacement to final shard-object drop",
+        &["reason"],
+        exponential_buckets(0.01, 2.0, 18).unwrap(),
+    )
+    .unwrap();
+}
+
 // Keep compaction metrics in their own `lazy_static!` block to keep the
 // TT-muncher recursion depth within the default limit.
 lazy_static! {

@@ -36,7 +36,10 @@ use crate::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
-    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
+    metrics::{
+        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, ENGINE_RETIRED_SHARD_ARENA_EXPOSURE,
+        ENGINE_RETIRED_SHARD_COUNT, ENGINE_RETIRED_SHARD_HOLD_DURATION,
+    },
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
@@ -199,8 +202,16 @@ pub struct Shard {
     ///    cases
     pub(crate) unapplied_pending_files: Mutex<BTreeMap<u64, PendingFileInfo>>,
 
+    map_retirement: Mutex<Option<MapRetirement>>,
+
     #[cfg(any(test, feature = "testexport"))]
     pub(crate) max_used_gc_safe_point: RwLock<TimeStamp>,
+}
+
+struct MapRetirement {
+    reason: &'static str,
+    arena_capacity: i64,
+    retired_at: Instant,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -369,6 +380,7 @@ impl Shard {
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
             unapplied_pending_files: Mutex::new(BTreeMap::new()),
+            map_retirement: Mutex::new(None),
             #[cfg(any(test, feature = "testexport"))]
             max_used_gc_safe_point: RwLock::new(0.into()),
         };
@@ -394,6 +406,35 @@ impl Shard {
             }
         }
         shard
+    }
+
+    pub(crate) fn mark_map_retired(&self, reason: &'static str) {
+        let mut retirement = self.map_retirement.lock().unwrap();
+        if retirement.is_some() {
+            return;
+        }
+        let data = self.get_data();
+        let mut arenas = HashSet::new();
+        let arena_capacity = data
+            .mem_tbls
+            .iter()
+            .filter_map(|table| {
+                arenas
+                    .insert(table.arena_identity())
+                    .then(|| table.arena_capacity() as i64)
+            })
+            .sum();
+        ENGINE_RETIRED_SHARD_COUNT
+            .with_label_values(&[reason])
+            .inc();
+        ENGINE_RETIRED_SHARD_ARENA_EXPOSURE
+            .with_label_values(&[reason])
+            .add(arena_capacity);
+        *retirement = Some(MapRetirement {
+            reason,
+            arena_capacity,
+            retired_at: Instant::now_coarse(),
+        });
     }
 
     pub fn new_for_ingest(
@@ -3072,6 +3113,23 @@ impl Shard {
                 *current = gc_safe_point;
             }
         }
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        let Some(retirement) = self.map_retirement.get_mut().unwrap().take() else {
+            return;
+        };
+        ENGINE_RETIRED_SHARD_COUNT
+            .with_label_values(&[retirement.reason])
+            .dec();
+        ENGINE_RETIRED_SHARD_ARENA_EXPOSURE
+            .with_label_values(&[retirement.reason])
+            .sub(retirement.arena_capacity);
+        ENGINE_RETIRED_SHARD_HOLD_DURATION
+            .with_label_values(&[retirement.reason])
+            .observe(retirement.retired_at.saturating_elapsed().as_secs_f64());
     }
 }
 

@@ -263,7 +263,9 @@ impl Engine {
                 let _ = shards.try_insert(id, shard.clone());
             } else {
                 let shards = self.shards.pin();
-                shards.insert(id, shard.clone());
+                if let Some(retired) = shards.insert(id, shard.clone()) {
+                    retired.mark_map_retired("split");
+                }
             }
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
