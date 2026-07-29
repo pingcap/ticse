@@ -32,9 +32,6 @@ lazy_static! {
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
-    // Tantivy initializes one analyzer slot per schema field and requests its
-    // fallback `default` tokenizer even for numeric and bytes fields.
-    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
     manager.register(
         "EXACT_VALUE_V1",
         TextAnalyzer::from(RawTokenizer::default()),
@@ -50,7 +47,13 @@ fn all_tokenizers() -> TokenizerManager {
 /// hierarchy tokenizers. Keeping the manager per index allows configurable
 /// analyzer parameters without global tokenizer-name collisions.
 pub(crate) fn index_tokenizers() -> TokenizerManager {
-    all_tokenizers()
+    let manager = all_tokenizers();
+    // Tantivy's SegmentWriter creates a field-id-aligned analyzer slot for
+    // every schema field. Native fields have no text indexing options, so it
+    // looks up the fallback `default`; that slot is never used to encode their
+    // terms.
+    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
+    manager
 }
 
 #[cfg(test)]
