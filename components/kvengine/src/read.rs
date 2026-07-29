@@ -151,7 +151,7 @@ pub struct AccessPath {
 /// Dataset-selection statistics for timestamp-pruned iterators.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct TsFilterStats {
-    /// Non-empty memtables considered for selection.
+    /// Memtables considered for selection.
     pub candidate_memtables: usize,
     /// Key-overlapping L0 tables considered for selection.
     pub candidate_l0s: usize,
@@ -975,14 +975,15 @@ impl SnapAccessCore {
 
         for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
             let cf_skl = mem_tbl.get_cf(cf);
-            if cf_skl.is_empty() {
+            if i > 0 && cf_skl.is_empty() {
                 continue;
             }
             stats.candidate_memtables += 1;
-            // The writable memtable (index 0) is never pruned: `data_max_ts`
-            // is updated after entries are inserted into the skiplist, so a
-            // concurrent reader could observe a stale upper bound.  Frozen
-            // memtables (index > 0) are immutable and safe to prune.
+            // The writable memtable (index 0) is never pruned: both its size
+            // counters and `data_max_ts` are updated after entries are inserted
+            // into the skiplist, so a concurrent reader could observe stale
+            // metadata. Frozen memtables (index > 0) are immutable and safe to
+            // prune.
             if i > 0 && cf_skl.data_max_ts() <= ts_threshold {
                 stats.pruned_memtables_by_max_ts += 1;
                 continue;

@@ -1719,9 +1719,11 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 200, true, &mut stats);
 
-    assert_eq!(stats.candidate_memtables, 1);
+    // The writable memtable is retained even when empty because its size
+    // counter may lag behind a concurrent insert.
+    assert_eq!(stats.candidate_memtables, 2);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
-    assert_eq!(stats.surviving_memtables, 0);
+    assert_eq!(stats.surviving_memtables, 1);
     iter.seek(InnerKey::from_inner_buf(raw_key));
     assert!(!iter.valid());
 }
@@ -1811,9 +1813,11 @@ fn test_build_pruned_extra_cf_iters_prunes_sources_when_max_ts_equals_threshold(
     let snap = shard.new_snap_access();
     let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 30);
 
-    assert_eq!(stats.candidate_memtables, 1);
+    // The writable memtable is retained even when empty because its size
+    // counter may lag behind a concurrent insert.
+    assert_eq!(stats.candidate_memtables, 2);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
-    assert_eq!(stats.surviving_memtables, 0);
+    assert_eq!(stats.surviving_memtables, 1);
     assert_eq!(stats.candidate_l0s, 1);
     assert_eq!(stats.pruned_l0s_by_max_ts, 1);
     assert_eq!(stats.surviving_l0s, 0);

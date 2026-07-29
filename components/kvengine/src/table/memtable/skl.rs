@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use fail::fail_point;
 
 use super::arena::*;
 use crate::{
@@ -385,6 +386,11 @@ impl SkipListCore {
         }
         let data_size = batch.buf.len() + batch.entries.len() * AVG_NODE_SIZE;
         let entries = batch.entries.len();
+        fail_point!(
+            "extra_cf_after_link_before_size_update",
+            cf == crate::EXTRA_CF && entries > 0,
+            |_| ()
+        );
         // NOTE: user_data_size is not accurate when there are delete entries. So there
         // is a possibility of `self.is_empty() == true` but `self.size() > 0`.
         self.user_data_size
