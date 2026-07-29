@@ -3711,13 +3711,6 @@ mod tests {
         result
     }
 
-    fn run_db9_remote_request(
-        req: coppb::Request,
-        snap: <TestKvEngine as crate::storage::Engine>::Snap,
-    ) -> Result<MemoryTraceGuard<coppb::Response>> {
-        run_remote_cop_request(req, snap)
-    }
-
     #[test]
     fn test_cache_hit_skips_remote_coprocessor_dispatch() {
         let mut engine = TestKvEngine::new().unwrap();
@@ -5498,7 +5491,7 @@ mod tests {
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_require_row_fetch(false);
 
-        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+        let err = run_remote_cop_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
         assert!(
             err.to_string()
@@ -5531,7 +5524,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         dag.mut_limit().set_limit(1);
 
-        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+        let err = run_remote_cop_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
         assert!(
             err.to_string()

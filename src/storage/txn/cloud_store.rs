@@ -405,9 +405,11 @@ impl<S: Snapshot> CloudStore<S> {
         }
         stats.lock.seek_tombstone += iter.take_skipped_tombstones();
 
-        // `check_locks_in_range` is only used by `delegate_coprocessor` and the
-        // status server's dump-snapshot API. Neither uses the coprocessor cache,
-        // so checking newer-ts data is unnecessary here.
+        // A defense in depth, asserts that `check_locks_in_range` is not
+        // called with `check_new_ts` enabled. As `check_locks_in_range` is only
+        // used by `delegate_coprocessor` and the status server's dump-snapshot
+        // API. Neither uses the coprocessor cache, checking newer-ts data
+        // is unnecessary here.
         assert!(
             !check_new_ts,
             "check_locks_in_range should not check newer ts data"
