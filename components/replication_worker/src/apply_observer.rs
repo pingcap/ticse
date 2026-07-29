@@ -216,7 +216,9 @@ impl ApplyObserver for CdcApplyObserver {
 }
 
 struct EventBuilder {
-    snap_access: SnapAccess,
+    snap_access: Option<SnapAccess>,
+    region_id: u64,
+    region_version: u64,
     index: u64,
     rows: cdcpb::EventEntries,
     tracked_locks: Vec<(Vec<u8>, u64)>,
@@ -228,10 +230,14 @@ struct EventBuilder {
 impl EventBuilder {
     fn new(snap_access: SnapAccess, index: u64) -> Self {
         let snapshot_arena_capacity = snap_access.memtable_arena_capacity() as i64;
+        let region_id = snap_access.get_id();
+        let region_version = snap_access.get_version();
         REP_APPLY_OBSERVER_PENDING_SNAPSHOTS.inc();
         REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY.add(snapshot_arena_capacity);
         Self {
-            snap_access,
+            snap_access: Some(snap_access),
+            region_id,
+            region_version,
             index,
             rows: cdcpb::EventEntries::default(),
             tracked_locks: Vec::new(),
@@ -245,16 +251,20 @@ impl EventBuilder {
         if !self.completed {
             self.completed = true;
             REP_APPLY_OBSERVER_COMPLETED_SNAPSHOTS.inc();
+            self.release_snapshot();
         }
     }
 
     fn region_version(&self) -> u64 {
-        self.snap_access.get_version()
+        self.region_version
     }
 
     #[inline]
     fn tag(&self) -> ShardTag {
-        self.snap_access.get_tag()
+        self.snap_access
+            .as_ref()
+            .expect("snapshot must exist while building an event")
+            .get_tag()
     }
 
     fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
@@ -386,15 +396,17 @@ impl EventBuilder {
     }
 
     async fn fetch_old_values(&mut self) {
+        let snap_access = self
+            .snap_access
+            .as_ref()
+            .expect("snapshot must exist while fetching old values");
         for row in self.rows.entries.iter_mut() {
             if row.get_type() != cdcpb::EventLogType::Committed {
                 continue;
             }
-            let mut keyspace_key =
-                ApiV2::get_keyspace_prefix_by_id(self.snap_access.get_keyspace_id());
+            let mut keyspace_key = ApiV2::get_keyspace_prefix_by_id(snap_access.get_keyspace_id());
             keyspace_key.extend_from_slice(row.get_key());
-            let old_item = self
-                .snap_access
+            let old_item = snap_access
                 .get_async(WRITE_CF, &keyspace_key, row.commit_ts - 1)
                 .await;
             if !old_item.get_value().is_empty() {
@@ -406,14 +418,15 @@ impl EventBuilder {
     fn build_event(&mut self) -> cdcpb::Event {
         let mut event = cdcpb::Event::default();
         event.index = self.index;
-        event.region_id = self.snap_access.get_id();
+        event.region_id = self.region_id;
         event.mut_entries().set_entries(self.rows.take_entries());
         event
     }
-}
 
-impl Drop for EventBuilder {
-    fn drop(&mut self) {
+    fn release_snapshot(&mut self) {
+        if self.snap_access.take().is_none() {
+            return;
+        }
         REP_APPLY_OBSERVER_PENDING_SNAPSHOTS.dec();
         REP_APPLY_OBSERVER_SNAPSHOT_ARENA_CAPACITY.sub(self.snapshot_arena_capacity);
         if self.completed {
@@ -421,6 +434,12 @@ impl Drop for EventBuilder {
         }
         REP_APPLY_OBSERVER_SNAPSHOT_HOLD_DURATION
             .observe(self.snapshot_created_at.elapsed().as_secs_f64());
+    }
+}
+
+impl Drop for EventBuilder {
+    fn drop(&mut self) {
+        self.release_snapshot();
     }
 }
 
@@ -568,7 +587,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_apply_observer_retains_flushed_memtable_until_wal_sync() {
+    fn probe_completed_apply_observer_releases_snapshot_before_wal_sync() {
         ::test_util::init_log_for_test();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -587,7 +606,6 @@ mod tests {
 
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
         let mut retired_cores = Vec::new();
-        let mut retired_size = 0;
         const ROUNDS: usize = 8;
 
         for round in 0..ROUNDS {
@@ -602,7 +620,6 @@ mod tests {
 
             let shard = engine.get_shard(1).unwrap();
             let retired = shard.get_writable_mem_table();
-            retired_size += retired.skip_list_size();
             retired_cores.push(Arc::downgrade(&retired.core));
 
             let mut lock_key = keyspace_prefix.clone();
@@ -649,14 +666,13 @@ mod tests {
             apply(switch);
 
             let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline
-                && (ENGINE_PENDING_FREE_MEM_BYTES.get() != retired_size as i64
-                    || ENGINE_PENDING_FREE_MEM_TABLES.get() != round as i64 + 1)
-            {
+            while Instant::now() < deadline && retired_cores[round].upgrade().is_some() {
                 thread::sleep(Duration::from_millis(50));
             }
-            assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), retired_size as i64);
-            assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), round as i64 + 1);
+            assert!(
+                retired_cores[round].upgrade().is_none(),
+                "completed observer task should no longer retain the retired memtable"
+            );
         }
 
         println!(
@@ -674,32 +690,22 @@ mod tests {
                 .map(std::sync::Weak::strong_count)
                 .collect::<Vec<_>>(),
         );
-        assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), retired_size as i64);
-        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), ROUNDS as i64);
-        assert!(
-            retired_cores
-                .iter()
-                .all(|retired_core| retired_core.strong_count() == 2)
+        assert_eq!(
+            observer.join_handles.values().map(Vec::len).sum::<usize>(),
+            ROUNDS
         );
-
-        observer.flush();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline
-            && (retired_cores
-                .iter()
-                .any(|retired_core| retired_core.upgrade().is_some())
-                || ENGINE_PENDING_FREE_MEM_BYTES.get() != 0
-                || ENGINE_PENDING_FREE_MEM_TABLES.get() != 0)
-        {
-            thread::sleep(Duration::from_millis(50));
-        }
         assert!(
             retired_cores
                 .iter()
                 .all(|retired_core| retired_core.upgrade().is_none())
         );
-        assert_eq!(ENGINE_PENDING_FREE_MEM_BYTES.get(), 0);
-        assert_eq!(ENGINE_PENDING_FREE_MEM_TABLES.get(), 0);
+
+        observer.flush();
+        assert!(
+            retired_cores
+                .iter()
+                .all(|retired_core| retired_core.upgrade().is_none())
+        );
     }
 
     #[test]
