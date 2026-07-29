@@ -176,7 +176,7 @@ fn index_tokenizers_from_index_fields(
             FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
                 manager.register(
                     tokenizer_name,
-                    ngram_spec(index_field, field_idx)?.text_analyzer(),
+                    ngram_spec(index_field, field_idx)?.index_analyzer(),
                 );
             }
             FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
