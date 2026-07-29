@@ -21,6 +21,10 @@ pub struct PackKeyspaceSelectArgs {
     #[clap(long = "keyspace-select.cluster-id-like", value_name = "REGEXP")]
     pub cluster_id_like: Option<String>,
 
+    /// File containing one exact serverless_cluster_id per line
+    #[clap(long = "keyspace-select.cluster-id-in", value_name = "FILE")]
+    pub cluster_id_in: Option<PathBuf>,
+
     /// Regular expression matched against the keyspace name
     #[clap(long = "keyspace-select.name-like", value_name = "REGEXP")]
     pub name_like: Option<String>,
@@ -44,6 +48,9 @@ impl PackKeyspaceSelectArgs {
         }
         if let Some(value) = &self.cluster_id_like {
             select.cluster_id_like = Some(value.clone());
+        }
+        if let Some(value) = &self.cluster_id_in {
+            select.cluster_id_in = Some(value.clone());
         }
         if let Some(value) = &self.name_like {
             select.name_like = Some(value.clone());
@@ -240,6 +247,7 @@ offline = false
 tenant_id_like = "^config-tenant$"
 project_id_like = "^config-project$"
 cluster_id_like = "^config-cluster$"
+cluster_id_in = "/config/cluster-ids"
 name_like = "^config-name$"
 shard_number = 1
 shard_total = 8
@@ -265,6 +273,7 @@ encryption-context = { tenant = "config-tenant" }
             backup_name: "backup.meta".to_owned(),
             keyspace_select: PackKeyspaceSelectArgs {
                 tenant_id_like: Some("^cli-tenant$".to_owned()),
+                cluster_id_in: Some(PathBuf::from("/cli/cluster-ids")),
                 name_like: Some("^cli-name$".to_owned()),
                 shard_number: Some(3),
                 ..Default::default()
@@ -289,6 +298,7 @@ encryption-context = { tenant = "config-tenant" }
                 tenant_id_like: Some("^cli-tenant$".to_owned()),
                 project_id_like: Some("^config-project$".to_owned()),
                 cluster_id_like: Some("^config-cluster$".to_owned()),
+                cluster_id_in: Some(PathBuf::from("/cli/cluster-ids")),
                 name_like: Some("^cli-name$".to_owned()),
                 shard_number: Some(3),
                 shard_total: Some(8),

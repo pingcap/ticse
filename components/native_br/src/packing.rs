@@ -3,6 +3,8 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
+    fs::File,
+    io::{BufRead, BufReader},
     mem,
     path::{Path, PathBuf},
     sync::Arc,
@@ -408,6 +410,8 @@ pub struct PackKeyspaceSelectorConfig {
     pub project_id_like: Option<String>,
     /// Regular expression matched against `serverless_cluster_id`.
     pub cluster_id_like: Option<String>,
+    /// Path to a file containing one exact `serverless_cluster_id` per line.
+    pub cluster_id_in: Option<PathBuf>,
     /// Regular expression matched against the keyspace name.
     pub name_like: Option<String>,
     /// Selected remainder of `keyspace_id % shard_total`.
@@ -431,6 +435,7 @@ struct PackKeyspaceSelector {
     tenant_id_like: Option<Regex>,
     project_id_like: Option<Regex>,
     cluster_id_like: Option<Regex>,
+    cluster_id_in: Option<HashSet<String>>,
     name_like: Option<Regex>,
     shard: Option<(u32, u32)>,
     description: String,
@@ -442,6 +447,11 @@ impl PackKeyspaceSelector {
         let tenant_id_like = compile_selector_regexp("tenant-id-like", &select.tenant_id_like)?;
         let project_id_like = compile_selector_regexp("project-id-like", &select.project_id_like)?;
         let cluster_id_like = compile_selector_regexp("cluster-id-like", &select.cluster_id_like)?;
+        let cluster_id_in = select
+            .cluster_id_in
+            .as_deref()
+            .map(load_cluster_ids)
+            .transpose()?;
         let name_like = compile_selector_regexp("name-like", &select.name_like)?;
         let shard = match (select.shard_number, select.shard_total) {
             (None, None) => None,
@@ -466,6 +476,7 @@ impl PackKeyspaceSelector {
         if tenant_id_like.is_none()
             && project_id_like.is_none()
             && cluster_id_like.is_none()
+            && cluster_id_in.is_none()
             && name_like.is_none()
             && shard.is_none()
         {
@@ -477,6 +488,7 @@ impl PackKeyspaceSelector {
             tenant_id_like,
             project_id_like,
             cluster_id_like,
+            cluster_id_in,
             name_like,
             shard,
             description: format!("{:?}", select),
@@ -484,19 +496,22 @@ impl PackKeyspaceSelector {
     }
 
     fn matches(&self, keyspace: &KeyspaceMeta) -> bool {
+        let cluster_id = keyspace.config.get(SERVERLESS_CLUSTER_ID);
         matches_optional_config(
             &self.tenant_id_like,
             keyspace.config.get(SERVERLESS_TENANT_ID),
         ) && matches_optional_config(
             &self.project_id_like,
             keyspace.config.get(SERVERLESS_PROJECT_ID),
-        ) && matches_optional_config(
-            &self.cluster_id_like,
-            keyspace.config.get(SERVERLESS_CLUSTER_ID),
-        ) && self
-            .name_like
-            .as_ref()
-            .is_none_or(|regex| regex.is_match(&keyspace.name))
+        ) && matches_optional_config(&self.cluster_id_like, cluster_id)
+            && self
+                .cluster_id_in
+                .as_ref()
+                .is_none_or(|cluster_ids| cluster_id.is_some_and(|id| cluster_ids.contains(id)))
+            && self
+                .name_like
+                .as_ref()
+                .is_none_or(|regex| regex.is_match(&keyspace.name))
             && self
                 .shard
                 .is_none_or(|(number, total)| keyspace.id % total == number)
@@ -505,6 +520,32 @@ impl PackKeyspaceSelector {
     fn description(&self) -> &str {
         &self.description
     }
+}
+
+fn load_cluster_ids(path: &Path) -> Result<HashSet<String>> {
+    let file = File::open(path).map_err(|err| {
+        Error::Other(box_err!(
+            "open keyspace-select.cluster-id-in file {:?} failed: {}",
+            path,
+            err
+        ))
+    })?;
+    let mut cluster_ids = HashSet::new();
+    for (line_index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|err| {
+            Error::Other(box_err!(
+                "read keyspace-select.cluster-id-in file {:?} line {} failed: {}",
+                path,
+                line_index + 1,
+                err
+            ))
+        })?;
+        let cluster_id = line.trim();
+        if !cluster_id.is_empty() {
+            cluster_ids.insert(cluster_id.to_owned());
+        }
+    }
+    Ok(cluster_ids)
 }
 
 fn compile_selector_regexp(field: &str, pattern: &Option<String>) -> Result<Option<Regex>> {
@@ -1958,6 +1999,8 @@ mod tests {
 
     #[test]
     fn test_pack_keyspace_selector_validation_and_matching() {
+        let cluster_ids_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(cluster_ids_file.path(), " 101 \n\n202\r\n").unwrap();
         let candidates = vec![
             keyspace_with_config(
                 3,
@@ -2025,6 +2068,13 @@ mod tests {
             ),
             (
                 PackKeyspaceSelectorConfig {
+                    cluster_id_in: Some(cluster_ids_file.path().to_owned()),
+                    ..Default::default()
+                },
+                vec![3, 4, 7],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
                     name_like: Some(r"^tenant-\d+$".to_owned()),
                     ..Default::default()
                 },
@@ -2044,6 +2094,7 @@ mod tests {
                     tenant_id_like: Some("^alpha$".to_owned()),
                     project_id_like: Some("^project-1$".to_owned()),
                     cluster_id_like: Some("^101$".to_owned()),
+                    cluster_id_in: Some(cluster_ids_file.path().to_owned()),
                     name_like: Some(r"^tenant-\d+$".to_owned()),
                     shard_number: Some(3),
                     shard_total: Some(4),
@@ -2067,6 +2118,7 @@ mod tests {
             );
         }
 
+        let missing_cluster_ids_dir = tempfile::tempdir().unwrap();
         let invalid = [
             (PackKeyspaceSelectorConfig::default(), "at least one"),
             (
@@ -2089,6 +2141,13 @@ mod tests {
                     ..Default::default()
                 },
                 "cluster-id-like must not be empty",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    cluster_id_in: Some(missing_cluster_ids_dir.path().join("missing")),
+                    ..Default::default()
+                },
+                "open keyspace-select.cluster-id-in file",
             ),
             (
                 PackKeyspaceSelectorConfig {

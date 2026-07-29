@@ -320,6 +320,8 @@ fn execute_show(args: ShowArgs) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::Parser;
 
     use super::{Cli, Commands, pack_backup::PackKeyspaceSelectArgs};
@@ -399,6 +401,8 @@ mod tests {
             "^project-[0-9]+$",
             "--keyspace-select.cluster-id-like",
             "^cluster-[0-9]+$",
+            "--keyspace-select.cluster-id-in",
+            "/tmp/cluster-ids",
             "--keyspace-select.name-like",
             "^keyspace-[0-9]+$",
             "--keyspace-select.shard-number",
@@ -418,6 +422,7 @@ mod tests {
                 tenant_id_like: Some("^tenant-[0-9]+$".to_owned()),
                 project_id_like: Some("^project-[0-9]+$".to_owned()),
                 cluster_id_like: Some("^cluster-[0-9]+$".to_owned()),
+                cluster_id_in: Some(PathBuf::from("/tmp/cluster-ids")),
                 name_like: Some("^keyspace-[0-9]+$".to_owned()),
                 shard_number: Some(3),
                 shard_total: Some(16),
