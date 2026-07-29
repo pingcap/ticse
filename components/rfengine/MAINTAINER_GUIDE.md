@@ -666,10 +666,12 @@ Runtime enable state:
 - The worker accepts WAL, rotate, flush, and snapshot work when either
   `Configured` or pending durability work is present. Health is tracked
   separately and becomes true after initialization or snapshot recovery.
-- `Progress` is reset at each worker start and stop. Its optional snapshot
-  lower bound records the smallest snapshot epoch uploaded during that run.
-  `EnsureWalDurable` rejects a request below this epoch because the new snapshot
-  cannot prove that older backup boundary is restorable.
+- `RecoveryAnchor` records the earliest known uploaded snapshot followed by a
+  continuous remote WAL chain. Initialization establishes it only after finding
+  a snapshot and validating the subsequent WAL. A WAL continuity failure
+  invalidates it, and a successful recovery snapshot establishes a new anchor.
+- Without a recovery anchor, `EnsureWalDurable` remains pending and requests a
+  recovery snapshot. A request below an established anchor is rejected.
 
 Snapshot state:
 
@@ -785,9 +787,11 @@ tagged with the session ID. A failure carries its DFS-side reason through the
 service worker to the backup response. Dropping a callback reports a specific
 failure, and stale session results are ignored.
 
-After the worker uploads a snapshot, later durability requests cannot move
-below the smallest snapshot epoch uploaded in the same worker run. This avoids
-reporting an older boundary as durable only because a newer snapshot exists.
+The worker reports a WAL boundary durable only when it has a recovery anchor
+and the WAL remains continuous from that snapshot through the requested
+boundary. Initialization may recover the anchor from existing remote objects.
+A WAL gap clears it; a later recovery snapshot establishes a new anchor.
+Requests below the anchor are rejected.
 
 An `EnsureWalDurable` request starts an unconfigured DFS worker without changing
 the externally visible lightweight backup configuration. After the last

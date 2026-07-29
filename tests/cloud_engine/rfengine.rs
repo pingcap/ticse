@@ -140,8 +140,8 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     assert!(!raft.is_lightweight_backup_enabled());
     assert!(!raft.is_dfs_worker_healthy());
 
-    // A slow backup must upload the WAL tail written while lightweight backup
-    // was disabled, even when initialization does not need a recovery snapshot.
+    // A slow backup must establish a recovery anchor and upload the WAL tail
+    // written while lightweight backup was disabled.
     oss.set_put_delay("wal_chunks", Duration::from_secs(1));
     let initial_backup = start_backup(&raft, true);
     wait_health(&raft, true, "wait for temporary DFS run");
@@ -435,6 +435,7 @@ fn list_rfengine_objects(dfs: &dyn Dfs) -> Vec<String> {
 fn assert_remote_wal_covers(dfs: &dyn Dfs, backup: &rfenginepb::StoreBackupMeta) {
     let mut chunks = list_rfengine_objects(dfs)
         .into_iter()
+        .filter(|key| key.contains("/wal_chunks/"))
         .filter_map(|key| rfengine::WalChunkMeta::try_from(key).ok())
         .filter(|chunk| chunk.epoch == backup.epoch)
         .collect::<Vec<_>>();
