@@ -569,7 +569,11 @@ impl Applier {
         kv: &kvengine::Engine,
         log_index: u64,
     ) -> std::result::Result<SnapAccess, EncryptionApplyPause> {
-        match kv.try_get_snap_access(self.region_id(), self.region_version()) {
+        match kv.try_get_snap_access_with_owner(
+            self.region_id(),
+            self.region_version(),
+            "rfstore_apply",
+        ) {
             Ok(Some(snap)) => Ok(snap),
             Ok(None) => panic!(
                 "{} snapshot missing while applying log {}, region version {}",
@@ -2727,7 +2731,9 @@ impl Applier {
                 .engine
                 .get_shard(region_id)
                 .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.try_new_snap_access().map_err(Error::from)
+            shard
+                .try_new_snap_access_with_owner("rfstore_apply_read")
+                .map_err(Error::from)
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),

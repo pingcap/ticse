@@ -270,7 +270,11 @@ impl ops::Deref for LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.try_get_snap_access(region_id, region_ver)? {
+        if let Some(snap) = self.kv_engine.try_get_snap_access_with_owner(
+            region_id,
+            region_ver,
+            "rfstore_local_read",
+        )? {
             // LocalReader bypasses raftstore and returns the snapshot directly.
             // Populate `term` from the cached delegate so storage can do term-based checks
             // (e.g. in-memory pessimistic lock table) deterministically.

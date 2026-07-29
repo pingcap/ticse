@@ -909,7 +909,7 @@ impl ReplicationWorker {
             self.apply_ctx.flush_observer_region(region_id);
         }
 
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.new_snap_access_with_owner("replication_worker_register");
         if need_scan_locks
             && self
                 .tx
@@ -1427,7 +1427,7 @@ impl ReplicationWorker {
                     // Flush pending events in observer. Ref `handle_register`.
                     self.apply_ctx.flush_observer_region(region_id);
 
-                    let snap_access = shard.new_snap_access();
+                    let snap_access = shard.new_snap_access_with_owner("replication_worker_resume");
                     for (req_key, init_id) in resume_reqs {
                         let conn_id = req_key.conn_id;
                         let request_id = req_key.request_id;

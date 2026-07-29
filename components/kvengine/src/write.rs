@@ -244,7 +244,7 @@ impl Engine {
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.try_new_snap_access()?;
+        let snap = shard.try_new_snap_access_with_owner("kvengine_write")?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl

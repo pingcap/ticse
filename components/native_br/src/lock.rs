@@ -153,7 +153,7 @@ impl LockResolver {
         // Confirm all locks have been resolved.
         // Note: get a new SnapAccess for scan locks.
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.try_new_snap_access()?;
+        let snap = shard.try_new_snap_access_with_owner("native_br_lock")?;
         let mut reader = CloudReader::new(snap, false);
         let start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
@@ -180,7 +180,7 @@ impl LockResolver {
         let mut shared_lock_lifecycle = false;
 
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.try_new_snap_access()?;
+        let snap = shard.try_new_snap_access_with_owner("native_br_lock")?;
         let mut reader = CloudReader::new(snap, false); // TODO: check memory usage & enable fill_cache
         let mut start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
@@ -430,7 +430,7 @@ impl LockResolver {
         shard_id: u64,
     ) -> Result<usize /* lock_txn_files_cnt */> {
         let shard = self.en.get_shard(shard_id).unwrap();
-        let snap = shard.try_new_snap_access()?;
+        let snap = shard.try_new_snap_access_with_owner("native_br_lock")?;
 
         let lock_txn_files = snap.get_lock_txn_files();
         for lock_txn_file in lock_txn_files {
@@ -678,7 +678,7 @@ impl TxnStatus {
                 .en
                 .get_shard(shard_id)
                 .ok_or(kvengine::Error::ShardNotFound)?;
-            let mut snap = shard.try_new_snap_access()?;
+            let mut snap = shard.try_new_snap_access_with_owner("native_br_lock")?;
             if snap.has_unloaded_tables() {
                 let guard = self.apply_locks.lock(shard_id).await;
                 self.en
@@ -688,7 +688,7 @@ impl TxnStatus {
                     .en
                     .get_shard(shard_id)
                     .ok_or(kvengine::Error::ShardNotFound)?;
-                snap = shard.try_new_snap_access()?;
+                snap = shard.try_new_snap_access_with_owner("native_br_lock")?;
             }
             // TODO: check memory usage & enable fill_cache
             e.insert(CloudReader::new(snap, false));

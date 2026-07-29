@@ -1883,7 +1883,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
-        let snap = match shard.try_new_snap_access() {
+        let snap = match shard.try_new_snap_access_with_owner("rfstore_split_scan") {
             Ok(snap) => snap,
             Err(err) => {
                 warn!(

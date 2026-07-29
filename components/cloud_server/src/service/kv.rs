@@ -449,7 +449,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 };
             for region in &regions {
                 tikv_util::set_current_region(region.id());
-                let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                let snap = match kv.try_get_snap_access_with_owner(
+                    region.id(),
+                    region.ver(),
+                    "cloud_server_unsafe_destroy",
+                ) {
                     Ok(Some(snap)) => snap,
                     Ok(None) => continue,
                     Err(err) => {
@@ -519,7 +523,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     let mut applied = true;
                     for region in &regions {
                         tikv_util::set_current_region(region.id());
-                        let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                        let snap = match kv.try_get_snap_access_with_owner(
+                            region.id(),
+                            region.ver(),
+                            "cloud_server_unsafe_destroy",
+                        ) {
                             Ok(Some(snap)) => snap,
                             Ok(None) => continue,
                             Err(err) => {

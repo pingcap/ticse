@@ -2713,6 +2713,10 @@ impl Shard {
     /// callers should prefer [`Self::try_new_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
+        self.new_snap_access_with_owner("unattributed")
+    }
+
+    pub fn new_snap_access_with_owner(&self, owner: &'static str) -> SnapAccess {
         self.ensure_encryption_key_ready().unwrap_or_else(|err| {
             panic!(
                 "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
@@ -2720,15 +2724,19 @@ impl Shard {
                 err
             )
         });
-        SnapAccess::new(self)
+        SnapAccess::new_with_owner(self, owner)
     }
 
     /// Returns a snapshot, reporting encryption-key readiness failures.
     ///
     /// This is the fallible counterpart of [`Self::new_snap_access`].
     pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
+        self.try_new_snap_access_with_owner("unattributed")
+    }
+
+    pub fn try_new_snap_access_with_owner(&self, owner: &'static str) -> Result<SnapAccess> {
         self.ensure_encryption_key_ready()?;
-        Ok(SnapAccess::new(self))
+        Ok(SnapAccess::new_with_owner(self, owner))
     }
 
     pub fn get_writable_mem_table_state(

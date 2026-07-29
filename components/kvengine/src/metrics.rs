@@ -439,6 +439,25 @@ lazy_static! {
         &["scope"],
     )
     .unwrap();
+    pub static ref ENGINE_SNAPSHOT_OWNER_COUNT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_snapshot_owner_count",
+        "Live SnapAccessCore instances by creation owner",
+        &["owner"],
+    )
+    .unwrap();
+    pub static ref ENGINE_SNAPSHOT_OWNER_ARENA_EXPOSURE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_snapshot_owner_arena_capacity_exposure_bytes",
+        "Sum of unique per-snapshot memtable arena capacity by creation owner",
+        &["owner"],
+    )
+    .unwrap();
+    pub static ref ENGINE_SNAPSHOT_OWNER_HOLD_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_snapshot_owner_hold_duration_seconds",
+        "Lifetime of SnapAccessCore instances by creation owner",
+        &["owner"],
+        exponential_buckets(0.01, 2.0, 18).unwrap(),
+    )
+    .unwrap();
     pub static ref ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE: IntGauge = register_int_gauge!(
         "kv_engine_ia_manager_segments_disk_size",
         "Total disk usage size of IA manager segments",

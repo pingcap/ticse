@@ -160,7 +160,10 @@ impl ApplyObserver for CdcApplyObserver {
         }
 
         let write_cf = wb.get_cf(WRITE_CF);
-        let snap_access = self.kv.get_snap_access(region_id).unwrap();
+        let snap_access = self
+            .kv
+            .get_snap_access_with_owner(region_id, "replication_apply_observer")
+            .unwrap();
         debug_assert_eq!(snap_access.get_version(), region_version);
         let mut event_builder = EventBuilder::new(snap_access, log_index);
         write_cf.iterate(|entry, buf| {
@@ -434,7 +437,10 @@ impl CdcApplyObserver {
         log_index: u64,
         txn_file_refs_bin: &[u8],
     ) {
-        let snap_access = self.kv.get_snap_access(region_id).unwrap();
+        let snap_access = self
+            .kv
+            .get_snap_access_with_owner(region_id, "replication_apply_observer")
+            .unwrap();
         assert_eq!(snap_access.get_version(), region_version);
 
         let tag = snap_access.get_tag();

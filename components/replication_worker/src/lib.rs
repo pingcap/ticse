@@ -648,7 +648,7 @@ impl ReplicationService {
         let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.new_snap_access_with_owner("replication_service_scan_locks");
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
 
         let locks = match runtime
@@ -915,7 +915,7 @@ impl Tikv for ReplicationService {
         let scan_range =
             Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let read_ts = Some(req.get_version());
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.new_snap_access_with_owner("replication_service_kv_scan");
         let task = async move {
             tikv_util::set_current_region(region_id);
             // TODO: handle locks.
@@ -987,7 +987,7 @@ impl Tikv for ReplicationService {
                 return;
             }
         };
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.new_snap_access_with_owner("replication_service_kv_get");
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
         let task = async move {
             tikv_util::set_current_region(region_id);

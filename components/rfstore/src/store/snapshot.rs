@@ -27,7 +27,9 @@ pub struct RegionSnapshot {
 
 impl RegionSnapshot {
     pub fn from_raw(db: &kvengine::Engine, region: &Region) -> RegionSnapshot {
-        let snap = db.get_snap_access(region.get_id()).unwrap();
+        let snap = db
+            .get_snap_access_with_owner(region.get_id(), "rfstore_snapshot")
+            .unwrap();
         RegionSnapshot::from_snapshot(snap, db.get_value_cache(), Some(Arc::new(region.clone())))
     }
 

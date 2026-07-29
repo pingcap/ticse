@@ -125,7 +125,7 @@ impl CmdObserver for CdcObserver {
         assert!(cmd_batches.iter().all(|b| b.region_id == region_id));
         // Create a snapshot here for preventing the old value was GC-ed.
         let shard = self.engine.get_shard(region_id).unwrap();
-        let snapshot = shard.new_snap_access();
+        let snapshot = shard.new_snap_access_with_owner("cdc_observer");
         let txn_file_loader = Some(TxnFileLoaderContext {
             region_id,
             region_version: snapshot.get_version(),

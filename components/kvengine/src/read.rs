@@ -187,7 +187,11 @@ pub struct SnapAccess {
 
 impl SnapAccess {
     pub fn new(shard: &Shard) -> Self {
-        let core = Arc::new(SnapAccessCore::new(shard));
+        Self::new_with_owner(shard, "unattributed")
+    }
+
+    pub fn new_with_owner(shard: &Shard, owner: &'static str) -> Self {
+        let core = Arc::new(SnapAccessCore::new_with_owner(shard, owner));
         Self { core }
     }
 
@@ -440,6 +444,9 @@ impl BoundedDataSet for SnapAccess {
 }
 
 pub struct SnapAccessCore {
+    owner: &'static str,
+    owner_arena_capacity: i64,
+    owner_created_at: Instant,
     tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
@@ -459,13 +466,36 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
+        Self::new_with_owner(shard, "unattributed")
+    }
+
+    pub fn new_with_owner(shard: &Shard, owner: &'static str) -> Self {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
+        let mut arenas = HashSet::new();
+        let owner_arena_capacity = data
+            .mem_tbls
+            .iter()
+            .filter_map(|table| {
+                arenas
+                    .insert(table.arena_identity())
+                    .then(|| table.arena_capacity() as i64)
+            })
+            .sum();
         let is_sync = data.is_sync();
         let storage_class_spec = shard.get_storage_class_spec();
+        ENGINE_SNAPSHOT_OWNER_COUNT
+            .with_label_values(&[owner])
+            .inc();
+        ENGINE_SNAPSHOT_OWNER_ARENA_EXPOSURE
+            .with_label_values(&[owner])
+            .add(owner_arena_capacity);
         Self {
+            owner,
+            owner_arena_capacity,
+            owner_created_at: Instant::now(),
             tag: shard.tag(),
             write_sequence,
             meta_seq,
@@ -500,7 +530,7 @@ impl SnapAccessCore {
         write_cf_only: bool,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
-        let mut ret = Self::new(&shard);
+        let mut ret = Self::new_with_owner(&shard, "remote_constructed");
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         Ok(ret)
     }
@@ -2674,6 +2704,20 @@ impl SnapAccessCore {
 
     #[inline]
     async fn check_sync_async(&self, _: usize) {}
+}
+
+impl Drop for SnapAccessCore {
+    fn drop(&mut self) {
+        ENGINE_SNAPSHOT_OWNER_COUNT
+            .with_label_values(&[self.owner])
+            .dec();
+        ENGINE_SNAPSHOT_OWNER_ARENA_EXPOSURE
+            .with_label_values(&[self.owner])
+            .sub(self.owner_arena_capacity);
+        ENGINE_SNAPSHOT_OWNER_HOLD_DURATION
+            .with_label_values(&[self.owner])
+            .observe(self.owner_created_at.elapsed().as_secs_f64());
+    }
 }
 
 struct ExtraCfPrefixBound {

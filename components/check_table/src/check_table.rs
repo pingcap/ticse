@@ -604,7 +604,7 @@ impl BackupReader {
 
     fn get_snap(&self, meta: &ShardMeta) -> SnapAccess {
         if let Some(shard) = self.kv.get_shard(meta.id) {
-            return shard.new_snap_access();
+            return shard.new_snap_access_with_owner("check_table");
         }
         let cached = self.snap_cache.lock().unwrap().clone();
         if let Some(snap) = cached {

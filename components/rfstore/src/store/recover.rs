@@ -274,7 +274,7 @@ impl RecoverHandler {
             return Ok(());
         }
 
-        let snap = match shard.try_new_snap_access() {
+        let snap = match shard.try_new_snap_access_with_owner("rfstore_recover") {
             Ok(snap) => snap,
             Err(kvengine::Error::EncryptionKeyUnavailable(_)) => {
                 warn!(
@@ -667,7 +667,7 @@ pub fn apply_custom_log_in_recover(
     let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
-    let snap = shard.try_new_snap_access()?;
+    let snap = shard.try_new_snap_access_with_owner("rfstore_recover")?;
     let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;

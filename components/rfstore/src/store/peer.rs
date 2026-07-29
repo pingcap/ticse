@@ -5207,12 +5207,11 @@ impl RequestInspector for Peer {
 
 impl ReadExecutor for RaftContext {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self
-            .global
-            .engines
-            .kv
-            .try_get_snap_access(region_id, region_ver)?
-        {
+        if let Some(snap) = self.global.engines.kv.try_get_snap_access_with_owner(
+            region_id,
+            region_ver,
+            "rfstore_peer",
+        )? {
             return Ok(RegionSnapshot::from_snapshot(
                 snap,
                 self.global.engines.kv.get_value_cache(),
