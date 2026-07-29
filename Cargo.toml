@@ -639,6 +639,7 @@ openssl = { version = "0.10", default-features = true }
 papaya = { version = "0.2.3", default-features = true }
 parking_lot = { version = "0.12.5", default-features = true }
 paste = { version = "1.0.15", default-features = true }
+seize = { version = "0.5.0", default-features = true }
 pdqselect = { version = "0.1", default-features = true }
 pin-project = { version = "1.0", default-features = true }
 pnet_datalink = { version = "0.23", default-features = true }

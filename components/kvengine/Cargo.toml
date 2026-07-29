@@ -76,6 +76,7 @@ num_cpus = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
+seize = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }

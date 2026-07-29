@@ -175,7 +175,7 @@ impl Engine {
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
-            shards: papaya::HashMap::new(),
+            shards: new_shard_map(),
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
@@ -507,6 +507,12 @@ pub struct EngineCore {
     pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
+}
+
+pub(crate) fn new_shard_map() -> papaya::HashMap<u64, Arc<Shard>> {
+    papaya::HashMap::builder()
+        .collector(seize::Collector::new().batch_size(1))
+        .build()
 }
 
 impl Drop for EngineCore {

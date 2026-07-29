@@ -32,6 +32,7 @@ use crate::{
     apply::ChangeSet,
     context::IaCtx,
     dfs::FileType,
+    engine::new_shard_map,
     error::IoContext,
     ia::{
         ia_auto_file::IaAutoFile,
@@ -147,7 +148,7 @@ impl EngineCore {
 
         Self {
             engine_id: AtomicU64::new(1),
-            shards: papaya::HashMap::new(),
+            shards: new_shard_map(),
             keyspace_shards: DashMap::new(),
             opts,
             per_keyspace_configs: Arc::new(HashMap::new()),
