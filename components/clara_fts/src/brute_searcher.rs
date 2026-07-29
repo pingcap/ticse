@@ -123,7 +123,6 @@ impl BruteScoredSearcher {
             }
             query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
         }
-        query.tantivy_query()?;
         Ok(Self {
             query: query.clone(),
             evaluator_state: None,
