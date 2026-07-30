@@ -9,6 +9,38 @@ use tantivy::{
 
 use crate::{PhysicalFieldType, PhysicalIndexSchema};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolvedFieldKind {
+    Text,
+    NativeExact(PhysicalFieldType),
+}
+
+/// Classifies one analyzer/physical-type pair after schema resolution.
+///
+/// Keeping this matrix shared makes schema validation and query lowering
+/// enforce the same exact-versus-text invariant.
+pub(crate) fn resolve_field_kind(
+    analyzer_type: FullTextAnalyzerType,
+    field_type: PhysicalFieldType,
+) -> Result<ResolvedFieldKind> {
+    match (analyzer_type, field_type) {
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, PhysicalFieldType::Text) => {
+            bail!("EXACT_VALUE_V1 requires a native physical field")
+        }
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, field_type) => {
+            Ok(ResolvedFieldKind::NativeExact(field_type))
+        }
+        (_, PhysicalFieldType::Text) => Ok(ResolvedFieldKind::Text),
+        (analyzer_type, field_type) => {
+            bail!(
+                "FTS analyzer {:?} requires a text physical field, got {:?}",
+                analyzer_type,
+                field_type,
+            )
+        }
+    }
+}
+
 pub(crate) fn build_physical_index_analysis(
     index_fields: &[FullTextIndexFieldDef],
     layout: &crate::IndexLayout,
@@ -126,23 +158,12 @@ pub(crate) fn validate_resolved_field_types(
 ) -> Result<()> {
     for (field_layout, index_field) in layout.fields().iter().zip(index_fields) {
         let analyzer_type = index_field.get_index_field_option().get_analyzer_type();
-        match (analyzer_type, field_layout.field_type()) {
-            (FullTextAnalyzerType::FtsAnalyzerExactValueV1, PhysicalFieldType::Text) => {
-                bail!(
-                    "EXACT_VALUE_V1 field with col_id {} requires a native physical field",
-                    index_field.get_col_id()
-                );
-            }
-            (FullTextAnalyzerType::FtsAnalyzerExactValueV1, _) | (_, PhysicalFieldType::Text) => {}
-            (_, field_type) => {
-                bail!(
-                    "FTS analyzer {:?} for column {} requires a text physical field, got {:?}",
-                    analyzer_type,
-                    index_field.get_col_id(),
-                    field_type,
-                );
-            }
-        }
+        resolve_field_kind(analyzer_type, field_layout.field_type()).with_context(|| {
+            format!(
+                "invalid physical FTS field for column {}",
+                index_field.get_col_id()
+            )
+        })?;
     }
     Ok(())
 }

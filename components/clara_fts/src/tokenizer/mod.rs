@@ -49,13 +49,7 @@ fn all_tokenizers() -> TokenizerManager {
 /// hierarchy tokenizers. Keeping the manager per index allows configurable
 /// analyzer parameters without global tokenizer-name collisions.
 pub(crate) fn index_tokenizers() -> TokenizerManager {
-    let manager = all_tokenizers();
-    // Tantivy's SegmentWriter creates a field-id-aligned analyzer slot for
-    // every schema field. Native fields have no text indexing options, so it
-    // looks up the fallback `default`; that slot is never used to encode their
-    // terms.
-    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
-    manager
+    all_tokenizers()
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use tantivy::{
 };
 
 use super::{FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode};
+use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
 
 #[derive(Clone)]
 struct ResolvedMatchField {
@@ -244,30 +245,18 @@ fn lower_field_match(
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     let analyzer_type = analyzer_type(&resolved.index_field)?;
-    let field_type = resolved.field_layout.field_type();
     // The analyzer decides how the single wire `query` payload is interpreted.
     // EXACT_VALUE_V1 always means one Base64-encoded typed value on a native
     // field; every other analyzer analyzes text and requires a text field. Both
     // are independent of enable_bm25, which only controls scoring capability.
-    let uses_native_exact_terms = match (analyzer_type, field_type) {
-        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, crate::PhysicalFieldType::Text) => {
-            return Err(anyhow!(
-                "EXACT_VALUE_V1 field for column {} resolved to a text physical field; \
-                 exact fields must resolve to a native physical type from ColumnInfo",
+    let field_kind = resolve_field_kind(analyzer_type, resolved.field_layout.field_type())
+        .map_err(|err| {
+            anyhow!(
+                "invalid physical FTS field for column {}: {}",
                 resolved.index_field.get_col_id(),
-            ));
-        }
-        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, _) => true,
-        (_, crate::PhysicalFieldType::Text) => false,
-        (analyzer_type, field_type) => {
-            return Err(anyhow!(
-                "FTS analyzer {:?} for column {} requires a text physical field, got {:?}",
-                analyzer_type,
-                resolved.index_field.get_col_id(),
-                field_type,
-            ));
-        }
-    };
+                err,
+            )
+        })?;
 
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
@@ -277,8 +266,14 @@ fn lower_field_match(
         );
     }
 
-    if uses_native_exact_terms {
-        return lower_native_exact_field_match(predicate, resolved, score_contributes, bm25_terms);
+    if let ResolvedFieldKind::NativeExact(field_type) = field_kind {
+        return lower_native_exact_field_match(
+            predicate,
+            resolved,
+            field_type,
+            score_contributes,
+            bm25_terms,
+        );
     }
 
     let record_option = if resolved.field_layout.enable_bm25() && score_contributes {
@@ -316,6 +311,7 @@ fn lower_field_match(
 fn lower_native_exact_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
+    field_type: crate::PhysicalFieldType,
     score_contributes: bool,
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
@@ -335,9 +331,8 @@ fn lower_native_exact_field_match(
             err
         )
     })?;
-    let field_type = resolved.field_layout.field_type();
     let field = resolved.field_layout.field();
-    let term = crate::exact_term_from_query(field, field_type, &raw)?;
+    let term = crate::ExactValue::from_query_payload(field_type, raw)?.into_term(field);
     if score_contributes {
         bm25_terms.push(term.clone());
     }
