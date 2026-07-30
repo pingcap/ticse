@@ -1027,6 +1027,7 @@ pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::{Assertion, Context, ExtraOp};
@@ -1758,7 +1759,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let cm = concurrency_manager::ConcurrencyManager::new(1.into());
         let mut statistics = Statistics::default();
         let key = b"shared-lifecycle";
