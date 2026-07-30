@@ -33,7 +33,9 @@ use crate::{
     },
     storage::{
         local_txn::{PessimisticLockIntent, PessimisticLockRequest},
-        table_group_codec::{Datum, KeyOwnerKind, RowHandle, encode_row_handle},
+        table_group_codec::{
+            Datum, KeyOwnerKind, RowHandle, TableGroupKeyCodec, encode_row_handle,
+        },
     },
 };
 
@@ -207,7 +209,7 @@ impl CurrentValueWorkspace {
             .ok_or(Error::RuntimeInvariant)?;
         let encoded_handle =
             encode_row_handle(&dependency.primary_columns, handle).map_err(map_codec_error)?;
-        let codec = plan.catalog().codec()?;
+        let codec = plan.catalog().data_codec(transaction.group())?;
         let key = codec
             .row_key(
                 dependency.table_id,
@@ -587,8 +589,9 @@ async fn lock_current_rows_inner(
         });
     }
 
+    let codec = plan.catalog().data_codec(transaction.group())?;
     let (prepared, input_to_unique, request_bytes, prepared_bytes) =
-        prepare_lock_keys(plan, dependency, handles)?;
+        prepare_lock_keys(codec, plan, dependency, handles)?;
     let primary_key = workspace
         .primary_key
         .clone()
@@ -772,7 +775,8 @@ fn execute_delete_inner(
     context.validate_plan(transaction, plan)?;
     workspace.validate(transaction, plan)?;
 
-    let (prepared, _, _, statement_bytes) = prepare_lock_keys(plan, dependency, handles)?;
+    let codec = plan.catalog().data_codec(transaction.group())?;
+    let (prepared, _, _, statement_bytes) = prepare_lock_keys(codec, plan, dependency, handles)?;
     if prepared.len() > usize::from(plan.mutation().maximum_rows())
         || statement_bytes > plan.bounds().maximum_workspace_bytes
     {
@@ -860,7 +864,8 @@ async fn execute_update_inner(
         }
     }
 
-    let (prepared, _, _, prepared_bytes) = prepare_lock_keys(plan, dependency, handles)?;
+    let codec = plan.catalog().data_codec(transaction.group())?;
+    let (prepared, _, _, prepared_bytes) = prepare_lock_keys(codec, plan, dependency, handles)?;
     let mut pending = Vec::with_capacity(prepared.len());
     let mut statement_bytes = prepared_bytes;
     for prepared in prepared {
@@ -963,6 +968,7 @@ struct PreparedLockKey {
 }
 
 fn prepare_lock_keys(
+    codec: TableGroupKeyCodec,
     plan: &LocalTpccPlan,
     dependency: &BoundCatalogDependency,
     handles: &[RowHandle],
@@ -972,7 +978,6 @@ fn prepare_lock_keys(
     {
         return Err(resource_limit());
     }
-    let codec = plan.catalog().codec()?;
     let mut prepared = Vec::with_capacity(handles.len());
     let mut prepared_bytes = usize_to_u64(
         handles
@@ -1969,6 +1974,26 @@ mod tests {
             transaction.puts.get(key.as_encoded()).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fragmented_update_keys_use_the_transaction_fragment_codec() {
+        let catalog = CatalogSnapshot::for_test_with_fragmented_tables(
+            &TPCC_TABLES.iter().collect::<Vec<_>>(),
+        );
+        let plan = plan(&catalog, TpccRunStatementId::PaymentUpdateDistrict);
+        let group = PinnedTableGroup::for_fragment_test(1, 1, 4, catalog.versions().metadata, 5);
+        let codec = plan.catalog().data_codec(&group).unwrap();
+        let dependency = &plan.dependencies()[0];
+
+        let (prepared, ..) =
+            prepare_lock_keys(codec, &plan, dependency, &[handle(&[1, 2])]).unwrap();
+        assert_eq!(prepared.len(), 1);
+        codec.decode_owner(&prepared[0].key).unwrap();
+        TableGroupKeyCodec::for_fragment(1, 1, 0)
+            .unwrap()
+            .decode_owner(&prepared[0].key)
+            .unwrap_err();
     }
 
     #[test]

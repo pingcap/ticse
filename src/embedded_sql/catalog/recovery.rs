@@ -1099,6 +1099,7 @@ fn classify_local_transaction_error(error: crate::storage::local_txn::Error) -> 
         | crate::storage::local_txn::Error::Capacity { .. } => RecoveryPhaseError::Retryable,
         crate::storage::local_txn::Error::Registry { source } => match source {
             RegistryError::NotFound { .. }
+            | RegistryError::RouteNotFound { .. }
             | RegistryError::NotReady { .. }
             | RegistryError::CatalogTransitionCapacity { .. } => RecoveryPhaseError::Retryable,
             RegistryError::Shutdown => RecoveryPhaseError::ShuttingDown,

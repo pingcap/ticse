@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, net::SocketAddr};
+use std::{
+    convert::TryFrom,
+    net::{IpAddr, SocketAddr},
+};
 
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use txn_types::Key;
@@ -262,8 +265,10 @@ impl TpccConfig {
 pub struct Config {
     /// Enables the restart-only embedded SQL listener.
     pub enabled: bool,
-    /// Loopback socket address used by the plaintext listener.
+    /// Loopback or private socket address used by the plaintext listener.
     pub listen_address: String,
+    /// Private address advertised to TiProxy, or empty for legacy loopback.
+    pub advertise_address: String,
     /// Ready Table Group Region used for every U5 transaction.
     pub region_id: u64,
     /// Sole MySQL username accepted by the listener.
@@ -299,6 +304,7 @@ impl Default for Config {
         Self {
             enabled: false,
             listen_address: "127.0.0.1:4000".to_owned(),
+            advertise_address: String::new(),
             region_id: 0,
             username: "root".to_owned(),
             password_file: String::new(),
@@ -327,11 +333,7 @@ impl Config {
                 .map_err(|_| Error::InvalidConfiguration {
                     reason: ConfigurationError::InvalidAddress,
                 })?;
-        if !address.ip().is_loopback() {
-            return Err(Error::InvalidConfiguration {
-                reason: ConfigurationError::NonLoopbackAddress,
-            });
-        }
+        self.validate_addresses(address)?;
 
         if self.tpcc.enabled && !self.enabled {
             return Err(Error::InvalidConfiguration {
@@ -407,6 +409,54 @@ impl Config {
         }
     }
 
+    pub(crate) fn advertised_address(&self, bound_address: SocketAddr) -> Result<SocketAddr> {
+        if self.advertise_address.is_empty() {
+            return Ok(bound_address);
+        }
+        let mut address = self.advertise_address.parse::<SocketAddr>().map_err(|_| {
+            Error::InvalidConfiguration {
+                reason: ConfigurationError::InvalidAddress,
+            }
+        })?;
+        if address.port() == 0 {
+            address.set_port(bound_address.port());
+        }
+        Ok(address)
+    }
+
+    fn validate_addresses(&self, listen_address: SocketAddr) -> Result<()> {
+        if self.advertise_address.is_empty() {
+            if !listen_address.ip().is_loopback() {
+                return Err(Error::InvalidConfiguration {
+                    reason: ConfigurationError::NonLoopbackAddress,
+                });
+            }
+            return Ok(());
+        }
+
+        let advertise_address = self.advertise_address.parse::<SocketAddr>().map_err(|_| {
+            Error::InvalidConfiguration {
+                reason: ConfigurationError::InvalidAddress,
+            }
+        })?;
+        if !is_private_sql_ip(advertise_address.ip()) || advertise_address.ip().is_unspecified() {
+            return Err(Error::InvalidConfiguration {
+                reason: ConfigurationError::NonPrivateAddress,
+            });
+        }
+        if !listen_address.ip().is_unspecified() && !is_private_sql_ip(listen_address.ip()) {
+            return Err(Error::InvalidConfiguration {
+                reason: ConfigurationError::NonPrivateAddress,
+            });
+        }
+        if listen_address.ip().is_loopback() && !advertise_address.ip().is_loopback() {
+            return Err(Error::InvalidConfiguration {
+                reason: ConfigurationError::IncompatibleAdvertiseAddress,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn maximum_encoded_fixture_key_bytes(&self) -> Option<u64> {
         let user_key_bytes = usize::try_from(self.max_key_bytes.0).ok()?;
         let raw_key_bytes = 4_usize
@@ -414,6 +464,13 @@ impl Config {
             .checked_add(user_key_bytes)?;
         let encoded_key = Key::from_raw(&vec![0; raw_key_bytes]);
         u64::try_from(encoded_key.len()).ok()
+    }
+}
+
+fn is_private_sql_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.is_loopback() || address.is_private(),
+        IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
     }
 }
 
@@ -596,6 +653,38 @@ mod tests {
         let mut config = enabled_config();
         config.listen_address = "0.0.0.0:4000".to_owned();
         assert_invalid(config, ConfigurationError::NonLoopbackAddress);
+
+        let mut config = enabled_config();
+        config.listen_address = "0.0.0.0:4000".to_owned();
+        config.advertise_address = "172.31.0.10:4000".to_owned();
+        config.validate().unwrap();
+        assert_eq!(
+            config
+                .advertised_address("0.0.0.0:4123".parse().unwrap())
+                .unwrap(),
+            "172.31.0.10:4000".parse().unwrap()
+        );
+
+        let mut dynamic_port = enabled_config();
+        dynamic_port.advertise_address = "127.0.0.1:0".to_owned();
+        assert_eq!(
+            dynamic_port
+                .advertised_address("127.0.0.1:4123".parse().unwrap())
+                .unwrap(),
+            "127.0.0.1:4123".parse().unwrap()
+        );
+
+        let mut public = enabled_config();
+        public.listen_address = "0.0.0.0:4000".to_owned();
+        public.advertise_address = "8.8.8.8:4000".to_owned();
+        assert_invalid(public, ConfigurationError::NonPrivateAddress);
+
+        let mut unreachable = enabled_config();
+        unreachable.advertise_address = "172.31.0.10:4000".to_owned();
+        assert_invalid(
+            unreachable,
+            ConfigurationError::IncompatibleAdvertiseAddress,
+        );
 
         let mut config = enabled_config();
         config.region_id = 0;

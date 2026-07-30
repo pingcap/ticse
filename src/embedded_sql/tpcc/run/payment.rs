@@ -326,6 +326,7 @@ impl PaymentExecution {
         let mut index_workspace = SecondaryIndexWorkspace::new(plan)?;
         let mut cursor = secondary_index_prefix_cursor(
             plan,
+            transaction.group(),
             &mut index_workspace,
             0,
             &prefix,

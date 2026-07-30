@@ -134,6 +134,12 @@ pub enum RegistryError {
         region_id: u64,
         phase: TableGroupPhase,
     },
+    #[error("table group route {keyspace_id}/{table_group_id}/{fragment_id} is not registered")]
+    RouteNotFound {
+        keyspace_id: u32,
+        table_group_id: u64,
+        fragment_id: u32,
+    },
     #[error("table group Region {region_id} failed validation: {reason:?}")]
     Validation {
         region_id: u64,
@@ -256,6 +262,10 @@ impl TableGroupSnapshot {
     /// Returns the number of canonical fragments in the logical group.
     pub fn fragment_count(&self) -> u32 {
         self.fragment_count
+    }
+
+    fn route_fragment(&self, routing_value: u64) -> u32 {
+        (routing_value % u64::from(self.fragment_count)) as u32
     }
 
     /// Returns the zero-based fragment owned by this Region.
@@ -678,6 +688,75 @@ impl TableGroupRegistry {
             region_id,
             phase: entry.phase,
         })
+    }
+
+    /// Resolves one unsigned routing value through a complete validated
+    /// authority and returns the exact Ready fragment snapshot.
+    pub fn route_snapshot(
+        &self,
+        keyspace_id: u32,
+        table_group_id: u64,
+        routing_value: u64,
+    ) -> Result<Arc<TableGroupSnapshot>, RegistryError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RegistryError::Shutdown);
+        }
+        let guard = self.entries.pin();
+        let authority = guard
+            .iter()
+            .filter(|(_, entry)| entry.phase == TableGroupPhase::Ready)
+            .filter_map(|(_, entry)| entry.snapshot.as_ref())
+            .find(|snapshot| {
+                snapshot.keyspace_id == keyspace_id && snapshot.table_group_id == table_group_id
+            })
+            .cloned()
+            .ok_or(RegistryError::RouteNotFound {
+                keyspace_id,
+                table_group_id,
+                fragment_id: 0,
+            })?;
+        let fragment_id = authority.route_fragment(routing_value);
+        let entry = guard
+            .iter()
+            .map(|(_, entry)| entry)
+            .find(|entry| {
+                entry
+                    .mirror
+                    .map(|mirror| {
+                        mirror.keyspace_id == keyspace_id
+                            && mirror.table_group_id == table_group_id
+                            && mirror.fragment_id == fragment_id
+                    })
+                    .unwrap_or_else(|| {
+                        entry.snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.keyspace_id == keyspace_id
+                                && snapshot.table_group_id == table_group_id
+                                && snapshot.fragment_id == fragment_id
+                        })
+                    })
+            })
+            .ok_or(RegistryError::RouteNotFound {
+                keyspace_id,
+                table_group_id,
+                fragment_id,
+            })?;
+        if entry.phase != TableGroupPhase::Ready {
+            return Err(RegistryError::NotReady {
+                region_id: entry.region_id,
+                phase: entry.phase,
+            });
+        }
+        let snapshot = entry.snapshot.as_ref().ok_or(RegistryError::NotReady {
+            region_id: entry.region_id,
+            phase: entry.phase,
+        })?;
+        if snapshot.record != authority.record {
+            return Err(RegistryError::Validation {
+                region_id: entry.region_id,
+                reason: QuarantineReason::InvalidAuthority,
+            });
+        }
+        Ok(Arc::clone(snapshot))
     }
 
     /// Issues one immutable proof for a prepared membership transition.
@@ -2725,6 +2804,15 @@ mod tests {
             assert_eq!(snapshot.fragment_count(), 9);
             assert!(snapshot.is_fragmented());
             assert_eq!(snapshot.region_id(), region.get_id());
+        }
+
+        for routing_value in 0_u64..27 {
+            let snapshot = registry
+                .route_snapshot(KEYSPACE_ID, TABLE_GROUP_ID, routing_value)
+                .unwrap();
+            let fragment_id = routing_value as u32 % 9;
+            assert_eq!(snapshot.fragment_id(), fragment_id);
+            assert_eq!(snapshot.region_id(), REGION_ID + u64::from(fragment_id));
         }
     }
 

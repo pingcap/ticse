@@ -1409,9 +1409,17 @@ impl TikvServer {
             &self.config.embedded_sql,
         )
         .unwrap_or_else(|error| fatal!("failed to start embedded SQL server: {}", error));
+        let advertised_address = server.advertised_address();
+        self.servers
+            .as_mut()
+            .expect("servers must exist before embedded SQL starts")
+            .node
+            .update_sql_address(Some(&advertised_address.to_string()))
+            .unwrap_or_else(|error| fatal!("failed to advertise embedded SQL server: {}", error));
         info!(
             "embedded SQL server started";
-            "address" => %server.bound_address(),
+            "bind_address" => %server.bound_address(),
+            "advertised_address" => %advertised_address,
         );
         self.embedded_sql = Some(server);
     }
@@ -1461,6 +1469,17 @@ impl TikvServer {
                 "cancelled_connections" => report.cancelled_connections,
                 "active_connections" => report.active_connections,
             );
+        }
+        if self.config.embedded_sql.enabled {
+            if let Err(error) = self
+                .servers
+                .as_mut()
+                .expect("servers must exist while embedded SQL stops")
+                .node
+                .update_sql_address(None)
+            {
+                warn!("failed to clear embedded SQL address from PD"; "error" => ?error);
+            }
         }
         self.embedded_sql_membership.take();
         if let Some(local_transaction) = self.local_transaction.take() {

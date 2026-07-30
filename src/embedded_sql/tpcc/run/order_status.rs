@@ -167,6 +167,7 @@ impl OrderStatusExecution {
         let mut workspace = SecondaryIndexWorkspace::new(plan)?;
         let mut cursor = secondary_index_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,
@@ -227,6 +228,7 @@ impl OrderStatusExecution {
         let mut workspace = SecondaryIndexWorkspace::new(plan)?;
         let mut cursor = secondary_index_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,
@@ -334,6 +336,7 @@ impl OrderStatusExecution {
         let mut workspace = SecondaryIndexWorkspace::new(plan)?;
         let mut cursor = secondary_index_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,
@@ -398,6 +401,7 @@ impl OrderStatusExecution {
         let mut workspace = PrimaryRangeWorkspace::new(plan)?;
         let mut cursor = primary_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,

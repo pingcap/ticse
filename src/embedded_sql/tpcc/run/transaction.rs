@@ -41,7 +41,7 @@ impl TpccTransactionContext {
 
         let group_result = plan
             .catalog()
-            .matches_group(transaction.group())
+            .matches_data_group(transaction.group())
             .then_some(())
             .ok_or_else(catalog_conflict);
         record_tpcc_run_proof(TpccRunMetricProof::Group, group_result.as_ref().err());

@@ -190,6 +190,7 @@ impl StockLevelExecution {
         let mut range_workspace = PrimaryRangeWorkspace::new(plan)?;
         let mut cursor = primary_window_cursor(
             plan,
+            transaction.group(),
             &mut range_workspace,
             0,
             &start,

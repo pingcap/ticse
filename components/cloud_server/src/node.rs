@@ -226,6 +226,18 @@ impl Node {
         self.system.router()
     }
 
+    /// Publishes or clears the ready embedded-SQL endpoint on the existing
+    /// Store record. The local copy advances only after PD accepts the update.
+    pub fn update_sql_address(&mut self, address: Option<&str>) -> Result<()> {
+        let mut store = self.store.clone();
+        store.set_sql_address(address.unwrap_or_default().to_owned());
+        info!("put SQL address to PD"; "store_id" => store.get_id(), "ready" => address.is_some());
+        let status = self.pd_client.put_store(store.clone())?;
+        self.store = store;
+        self.load_all_stores(status);
+        Ok(())
+    }
+
     pub fn mut_raft_batch_system(&mut self) -> &mut RaftBatchSystem {
         &mut self.system
     }

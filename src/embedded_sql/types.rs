@@ -9,6 +9,10 @@ pub enum ConfigurationError {
     InvalidAddress,
     /// The plaintext listener address is not loopback.
     NonLoopbackAddress,
+    /// The plaintext listener or advertised address is not private.
+    NonPrivateAddress,
+    /// The advertised address cannot be reached through the configured bind.
+    IncompatibleAdvertiseAddress,
     /// No Table Group Region was configured.
     MissingRegion,
     /// Neither a password verifier nor explicit empty-password mode exists.

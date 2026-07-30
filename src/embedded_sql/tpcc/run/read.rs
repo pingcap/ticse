@@ -404,7 +404,7 @@ async fn primary_point_get_inner(
 
     workspace.reserve_input_keys(plan, 1)?;
     let prepared = prepare_key(
-        plan.catalog().codec()?,
+        plan.catalog().data_codec(transaction.group())?,
         dependency,
         handle,
         &mut workspace.budget,
@@ -464,7 +464,7 @@ async fn primary_batch_get_inner(
     reserve_array::<u16>(&mut workspace.budget, handles.len())?;
     let mut prepared = Vec::with_capacity(handles.len());
     let mut input_to_unique = vec![0_u16; handles.len()];
-    let codec = plan.catalog().codec()?;
+    let codec = plan.catalog().data_codec(transaction.group())?;
     for (input_index, handle) in handles.iter().enumerate() {
         let input_index = u16::try_from(input_index).map_err(|_| resource_limit())?;
         let mut key = prepare_key(codec, dependency, handle, &mut workspace.budget)?;
@@ -1024,6 +1024,47 @@ mod tests {
         assert_eq!(transaction.requests.len(), 2);
         assert_eq!(missing.usage().input_key_count(), 1);
         assert_eq!(missing.usage().storage_request_count(), 1);
+    }
+
+    #[test]
+    fn fragmented_point_read_uses_the_transaction_fragment_codec() {
+        let catalog = CatalogSnapshot::for_test_with_fragmented_tables(
+            &TPCC_TABLES.iter().collect::<Vec<_>>(),
+        );
+        let plan =
+            LocalTpccPlan::compile(TpccRunStatementId::StockLevelSelectDistrict, catalog).unwrap();
+        let group = PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5);
+        let handle = handle(&[1, 2]);
+        let dependency = &plan.dependencies()[0];
+        let encoded_handle = encode_row_handle(&dependency.primary_columns, &handle).unwrap();
+        let key = plan
+            .catalog()
+            .data_codec(&group)
+            .unwrap()
+            .row_key(
+                dependency.table_id,
+                dependency.partition_id,
+                &encoded_handle,
+            )
+            .unwrap();
+        let (_, value) = encoded_row(&plan, 0, &handle);
+        let mut transaction =
+            FakeTransaction::new(BTreeMap::from([(key.as_encoded().to_vec(), value)]));
+        transaction.group = group;
+        let mut context = TpccTransactionContext::default();
+        let mut workspace = PrimaryReadWorkspace::new(&plan).unwrap();
+
+        let result = block_on(primary_point_get(
+            &mut context,
+            &mut transaction,
+            &plan,
+            &mut workspace,
+            0,
+            &handle,
+        ))
+        .unwrap();
+        assert_eq!(result.row().unwrap().handle(), &handle);
+        assert_eq!(transaction.requests, vec![key.as_encoded().to_vec()]);
     }
 
     #[test]

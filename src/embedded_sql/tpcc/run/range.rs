@@ -28,7 +28,7 @@ use crate::{
         types::RowErrorKind,
     },
     storage::{
-        local_txn::ScanRequest,
+        local_txn::{PinnedTableGroup, ScanRequest},
         table_group_codec::{
             self, Datum, KeyOwnerKind, KeyRange, MAX_RAW_KEY_BYTES, RowHandle, encode_key_datums,
         },
@@ -266,6 +266,7 @@ impl Debug for PrimaryRangeCursor {
 /// Builds one exact clustered-handle prefix cursor through the storage codec.
 pub(crate) fn primary_prefix_cursor(
     plan: &LocalTpccPlan,
+    group: &PinnedTableGroup,
     workspace: &mut PrimaryRangeWorkspace,
     dependency_index: usize,
     prefix: &[Datum],
@@ -281,7 +282,7 @@ pub(crate) fn primary_prefix_cursor(
             .map_err(map_input_codec_error)?;
         let range = plan
             .catalog()
-            .codec()?
+            .data_codec(group)?
             .row_handle_prefix_range(
                 dependency.table_id,
                 dependency.partition_id,
@@ -308,6 +309,7 @@ pub(crate) fn primary_prefix_cursor(
 /// Builds the exact StockLevel order window through typed start/end handles.
 pub(crate) fn primary_window_cursor(
     plan: &LocalTpccPlan,
+    group: &PinnedTableGroup,
     workspace: &mut PrimaryRangeWorkspace,
     dependency_index: usize,
     start: &[Datum],
@@ -326,7 +328,7 @@ pub(crate) fn primary_window_cursor(
         let encoded_end = encode_key_datums(columns, end).map_err(map_input_codec_error)?;
         let range = plan
             .catalog()
-            .codec()?
+            .data_codec(group)?
             .row_handle_range(
                 dependency.table_id,
                 dependency.partition_id,
@@ -507,7 +509,7 @@ impl PrimaryRangeCursor {
         )?;
         workspace.budget.reserve(decoded_container_bytes)?;
 
-        let codec = plan.catalog().codec()?;
+        let codec = plan.catalog().data_codec(transaction.group())?;
         let mut decoded_heap_bytes = 0_u64;
         let mut previous_key: Option<Vec<u8>> = None;
         for (raw_key, value) in rows {
@@ -1254,6 +1256,44 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_primary_cursor_uses_the_transaction_fragment_range() {
+        let catalog = CatalogSnapshot::for_test_with_fragmented_tables(
+            &TPCC_TABLES.iter().collect::<Vec<_>>(),
+        );
+        let plan = LocalTpccPlan::compile(TpccRunStatementId::OrderStatusSelectOrderLines, catalog)
+            .unwrap();
+        let group = PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5);
+        let prefix = [Datum::Int(1), Datum::Int(1), Datum::Int(1)];
+        let dependency = &plan.dependencies()[0];
+        let encoded_prefix =
+            encode_key_datums(&dependency.primary_columns[..prefix.len()], &prefix).unwrap();
+        let (expected_start, expected_end) = plan
+            .catalog()
+            .data_codec(&group)
+            .unwrap()
+            .row_handle_prefix_range(
+                dependency.table_id,
+                dependency.partition_id,
+                &encoded_prefix,
+            )
+            .unwrap()
+            .into_bounds();
+        let mut workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
+
+        let cursor = primary_prefix_cursor(
+            &plan,
+            &group,
+            &mut workspace,
+            0,
+            &prefix,
+            options(PrimaryRangeDirection::Forward, 2, 15),
+        )
+        .unwrap();
+        assert_eq!(cursor.next_start, expected_start);
+        assert_eq!(cursor.next_end, expected_end);
+    }
+
+    #[test]
     fn forward_and_reverse_pages_make_strict_progress_and_release_workspace() {
         let plan = plan(TpccRunStatementId::OrderStatusSelectOrderLines);
         let rows = order_lines(&plan, 5);
@@ -1261,6 +1301,7 @@ mod tests {
         let mut forward_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut forward = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut forward_workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],
@@ -1289,6 +1330,7 @@ mod tests {
         let mut reverse_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut reverse = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut reverse_workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],
@@ -1323,6 +1365,7 @@ mod tests {
         let mut empty_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut empty = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut empty_workspace,
             0,
             &prefix,
@@ -1345,6 +1388,7 @@ mod tests {
         let mut maximum_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut maximum = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut maximum_workspace,
             0,
             &prefix,
@@ -1367,6 +1411,7 @@ mod tests {
         let mut overflow_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut overflow = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut overflow_workspace,
             0,
             &prefix,
@@ -1388,6 +1433,7 @@ mod tests {
         assert!(matches!(
             primary_prefix_cursor(
                 &plan,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut overflow_workspace,
                 0,
                 &prefix,
@@ -1407,6 +1453,7 @@ mod tests {
         let mut count_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut count_cursor = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut count_workspace,
             0,
             &prefix,
@@ -1434,6 +1481,7 @@ mod tests {
         let mut order_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut order_cursor = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut order_workspace,
             0,
             &prefix,
@@ -1458,6 +1506,7 @@ mod tests {
         let mut repeated_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut repeated = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut repeated_workspace,
             0,
             &prefix,
@@ -1492,6 +1541,7 @@ mod tests {
         let mut out_of_range_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut out_of_range = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut out_of_range_workspace,
             0,
             &prefix,
@@ -1518,6 +1568,7 @@ mod tests {
         let mut corrupt_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut corrupt_cursor = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut corrupt_workspace,
             0,
             &prefix,
@@ -1541,6 +1592,7 @@ mod tests {
         let mut oversized_workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let mut oversized = primary_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut oversized_workspace,
             0,
             &prefix,
@@ -1595,9 +1647,16 @@ mod tests {
         ] {
             let mut workspace = PrimaryRangeWorkspace::new(&delivery).unwrap();
             assert_eq!(
-                primary_prefix_cursor(&delivery, &mut workspace, 0, &prefix, invalid)
-                    .unwrap_err()
-                    .class(),
+                primary_prefix_cursor(
+                    &delivery,
+                    &PinnedTableGroup::for_test(1, 1, 1, 1),
+                    &mut workspace,
+                    0,
+                    &prefix,
+                    invalid,
+                )
+                .unwrap_err()
+                .class(),
                 ErrorClass::InvalidParameter
             );
             assert_eq!(workspace.usage().storage_request_count(), 0);
@@ -1607,6 +1666,7 @@ mod tests {
         assert_eq!(
             primary_prefix_cursor(
                 &delivery,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut workspace,
                 0,
                 &[Datum::Int(1)],
@@ -1626,6 +1686,7 @@ mod tests {
         let mut workspace = PrimaryRangeWorkspace::new(&plan).unwrap();
         let _cursor = primary_window_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut workspace,
             0,
             &valid_start,
@@ -1640,6 +1701,7 @@ mod tests {
         assert_eq!(
             primary_window_cursor(
                 &plan,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut invalid_workspace,
                 0,
                 &valid_start,
@@ -1659,6 +1721,7 @@ mod tests {
         for district_id in 1..=10 {
             primary_prefix_cursor(
                 &delivery_plan,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut workspace,
                 0,
                 &[Datum::Int(1), Datum::Int(district_id), Datum::Int(1)],
@@ -1671,6 +1734,7 @@ mod tests {
         assert_eq!(
             primary_prefix_cursor(
                 &delivery_plan,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut workspace,
                 0,
                 &[Datum::Int(1), Datum::Int(1), Datum::Int(2)],
@@ -1685,6 +1749,7 @@ mod tests {
         let mut drift_workspace = PrimaryRangeWorkspace::new(&point_plan).unwrap();
         let mut drift = primary_prefix_cursor(
             &point_plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut drift_workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],
@@ -1706,6 +1771,7 @@ mod tests {
         assert!(matches!(
             primary_prefix_cursor(
                 &point_plan,
+                &PinnedTableGroup::for_test(1, 1, 1, 1),
                 &mut drift_workspace,
                 0,
                 &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],
@@ -1717,6 +1783,7 @@ mod tests {
         let mut zero_workspace = PrimaryRangeWorkspace::new(&point_plan).unwrap();
         let mut zero_cursor = primary_prefix_cursor(
             &point_plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut zero_workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],
@@ -1742,6 +1809,7 @@ mod tests {
         let mut foreign_workspace = PrimaryRangeWorkspace::new(&point_plan).unwrap();
         let mut bound_cursor = primary_prefix_cursor(
             &point_plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut bound_workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(1)],

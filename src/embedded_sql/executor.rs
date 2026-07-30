@@ -434,11 +434,42 @@ impl Executor {
         &self,
         mode: TransactionMode,
     ) -> Result<Box<dyn ExecutionTransaction>> {
+        self.begin_with_route(mode, None, false).await
+    }
+
+    pub(crate) async fn begin_table_group(
+        &self,
+        mode: TransactionMode,
+        routing_value: Option<u64>,
+    ) -> Result<Box<dyn ExecutionTransaction>> {
+        self.begin_with_route(mode, routing_value, true).await
+    }
+
+    async fn begin_with_route(
+        &self,
+        mode: TransactionMode,
+        routing_value: Option<u64>,
+        table_group_route: bool,
+    ) -> Result<Box<dyn ExecutionTransaction>> {
+        let request = if table_group_route {
+            let snapshot = self.catalog_snapshot()?.ok_or_else(invalid_session_state)?;
+            let (keyspace_id, table_group_id, fragmented) = snapshot.table_group_route();
+            if fragmented {
+                BeginRequest::routed(
+                    keyspace_id,
+                    table_group_id,
+                    routing_value.ok_or_else(invalid_session_state)?,
+                    mode,
+                    IsolationLevel::Si,
+                )
+            } else {
+                BeginRequest::new(self.region_id, mode, IsolationLevel::Si)
+            }
+        } else {
+            BeginRequest::new(self.region_id, mode, IsolationLevel::Si)
+        };
         let started = Instant::now();
-        let result = self
-            .api
-            .begin(BeginRequest::new(self.region_id, mode, IsolationLevel::Si))
-            .await;
+        let result = self.api.begin(request).await;
         EMBEDDED_SQL_DURATION_SECONDS
             .begin
             .observe(started.elapsed().as_secs_f64());
@@ -452,15 +483,37 @@ impl Executor {
         result
     }
 
+    pub(crate) async fn execute_table_group_autocommit(
+        &self,
+        template: &PreparedTemplate,
+        parameters: &[ParameterValue],
+        routing_value: Option<u64>,
+    ) -> Result<QueryResult> {
+        self.execute_autocommit_inner(template, parameters, routing_value, true)
+            .await
+    }
+
     pub(crate) async fn execute_autocommit(
         &self,
         template: &PreparedTemplate,
         parameters: &[ParameterValue],
     ) -> Result<QueryResult> {
+        self.execute_autocommit_inner(template, parameters, None, false)
+            .await
+    }
+
+    async fn execute_autocommit_inner(
+        &self,
+        template: &PreparedTemplate,
+        parameters: &[ParameterValue],
+        routing_value: Option<u64>,
+        table_group_route: bool,
+    ) -> Result<QueryResult> {
         let is_tpcc_insert = matches!(template.plan, PhysicalPlan::TpccInsert(_));
         let check_id = match &template.plan {
             PhysicalPlan::TpccCheck(plan) => Some(plan.id()),
             PhysicalPlan::Begin
+            | PhysicalPlan::SetRoutingValue(_)
             | PhysicalPlan::Commit
             | PhysicalPlan::Rollback
             | PhysicalPlan::InProcessPointGet { .. }
@@ -480,7 +533,12 @@ impl Executor {
             self.validate_parameters(&template.parameters, parameters)?;
             let insert_evidence = self.insert_evidence(template)?;
             self.validate_check_evidence(template)?;
-            let mut transaction = self.begin(TransactionMode::Optimistic).await?;
+            let mut transaction = if table_group_route {
+                self.begin_table_group(TransactionMode::Optimistic, routing_value)
+                    .await?
+            } else {
+                self.begin(TransactionMode::Optimistic).await?
+            };
             let execution = self
                 .execute_validated(transaction.as_mut(), template, parameters)
                 .await;
@@ -653,6 +711,7 @@ impl Executor {
                 .await
             }
             PhysicalPlan::Begin
+            | PhysicalPlan::SetRoutingValue(_)
             | PhysicalPlan::Commit
             | PhysicalPlan::Rollback
             | PhysicalPlan::UnboundTpccInsert(_)
@@ -744,6 +803,12 @@ impl Executor {
             }
         }
         Ok(())
+    }
+}
+
+fn invalid_session_state() -> Error {
+    Error::InvalidInput {
+        class: ErrorClass::InvalidSessionState,
     }
 }
 

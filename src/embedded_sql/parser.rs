@@ -213,7 +213,7 @@ fn bind_statement(
             }
             Ok(BoundOperation::Explain(Box::new(inner)))
         }
-        Statement::Set(set) => bind_set(set),
+        Statement::Set(set) => bind_set(set, config),
         Statement::Use(use_statement) => bind_use(use_statement),
         _ => Err(unsupported()),
     }
@@ -422,7 +422,7 @@ fn bind_literal(value: &[u8], max_bytes: u64) -> Result<BoundOperand> {
     Ok(BoundOperand::Literal(value.to_vec()))
 }
 
-fn bind_set(set: &Set) -> Result<BoundOperation> {
+fn bind_set(set: &Set, config: &Config) -> Result<BoundOperation> {
     match set {
         Set::SetNames {
             charset_name,
@@ -450,6 +450,27 @@ fn bind_set(set: &Set) -> Result<BoundOperation> {
                 SessionInitialization::SetAutocommit(enabled),
             ))
         }
+        Set::SingleAssignment {
+            scope: Some(ContextModifier::Session),
+            hivevar: false,
+            variable,
+            values,
+        } if config.tpcc.enabled
+            && object_name_is(variable, "tidb_table_group_routing_value")
+            && values.len() == 1 =>
+        {
+            bind_routing_value(&values[0]).map(BoundOperation::SetRoutingValue)
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn bind_routing_value(expression: &Expr) -> Result<u64> {
+    match expression {
+        Expr::Value(value) => match &value.value {
+            Value::Number(value, false) => value.parse().map_err(|_| invalid_parameter()),
+            _ => Err(unsupported()),
+        },
         _ => Err(unsupported()),
     }
 }
@@ -508,6 +529,12 @@ fn ident_is(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
 fn unsupported() -> Error {
     Error::Unsupported {
         class: ErrorClass::UnsupportedStatement,
+    }
+}
+
+fn invalid_parameter() -> Error {
+    Error::InvalidInput {
+        class: ErrorClass::InvalidParameter,
     }
 }
 
@@ -906,6 +933,52 @@ mod tests {
             BoundOperation::Explain(inner)
                 if matches!(*inner, BoundOperation::PointGet { .. })
         ));
+    }
+
+    #[test]
+    fn routing_value_is_one_bounded_tpcc_session_assignment() {
+        let mut config = Config::default();
+        config.tpcc.enabled = true;
+        assert_eq!(
+            parse_and_bind(
+                "SET SESSION tidb_table_group_routing_value = 18446744073709551615",
+                &config,
+            )
+            .unwrap()
+            .operation,
+            BoundOperation::SetRoutingValue(u64::MAX)
+        );
+
+        for sql in [
+            "SET tidb_table_group_routing_value = 1",
+            "SET GLOBAL tidb_table_group_routing_value = 1",
+            "SET SESSION tidb_table_group_routing_value = -1",
+            "SET SESSION tidb_table_group_routing_value = '1'",
+        ] {
+            assert_eq!(
+                parse_and_bind(sql, &config).unwrap_err().class(),
+                ErrorClass::UnsupportedStatement,
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            parse_and_bind(
+                "SET SESSION tidb_table_group_routing_value = 18446744073709551616",
+                &config,
+            )
+            .unwrap_err()
+            .class(),
+            ErrorClass::InvalidParameter
+        );
+        assert_eq!(
+            parse_and_bind(
+                "SET SESSION tidb_table_group_routing_value = 1",
+                &Config::default(),
+            )
+            .unwrap_err()
+            .class(),
+            ErrorClass::UnsupportedStatement
+        );
     }
 
     #[test]

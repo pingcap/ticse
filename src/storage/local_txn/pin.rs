@@ -24,11 +24,21 @@ pub(super) fn create_region_pin<R: RegionInfoProvider>(
     local_store_id: u64,
     request: BeginRequest,
 ) -> Result<RegionPin> {
-    let snapshot = registry
-        .snapshot(request.region_id())
-        .map_err(Error::from)?;
+    let snapshot = match request.table_group_route() {
+        Some(route) => registry
+            .route_snapshot(
+                route.keyspace_id(),
+                route.table_group_id(),
+                route.routing_value(),
+            )
+            .map_err(Error::from)?,
+        None => registry
+            .snapshot(request.region_id())
+            .map_err(Error::from)?,
+    };
+    let region_id = snapshot.region_id();
     let current = region_info
-        .find_region_by_id(request.region_id())
+        .find_region_by_id(region_id)
         .ok_or(Error::RegionUnavailable)?;
     let leader =
         current_region_leader(&snapshot, &current, local_store_id).map_err(|mismatch| {

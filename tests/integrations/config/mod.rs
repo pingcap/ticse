@@ -746,6 +746,7 @@ fn test_serde_custom_tikv_config() {
     value.embedded_sql = EmbeddedSqlConfig {
         enabled: false,
         listen_address: "127.0.0.1:4400".to_owned(),
+        advertise_address: "127.0.0.1:4401".to_owned(),
         region_id: 77,
         username: "benchmark".to_owned(),
         password_file: "/run/secrets/tikv-sql-password".to_owned(),

@@ -106,6 +106,7 @@ impl CatalogAuthority {
         )
     }
 
+    #[cfg(test)]
     fn matches_group(&self, group: &PinnedTableGroup) -> bool {
         // Status-only authority refreshes advance the Registry generation
         // without changing the catalog metadata guarded below. The local
@@ -119,6 +120,13 @@ impl CatalogAuthority {
             && self.region_epoch == *group.region_epoch()
             && self.shard_id == group.shard_id()
             && self.shard_version == group.shard_version()
+    }
+
+    fn matches_data_group(&self, group: &PinnedTableGroup) -> bool {
+        self.keyspace_id == group.keyspace_id()
+            && self.table_group_id == group.table_group_id()
+            && self.fragmented_key_layout == group.uses_fragmented_key_layout()
+            && self.metadata_version == group.metadata_version()
     }
 
     fn from_membership(snapshot: &MembershipSnapshot, pin: &CatalogPin) -> Result<Self> {
@@ -478,8 +486,37 @@ impl CatalogSnapshot {
         self.authority.codec()
     }
 
+    #[cfg(test)]
     pub(crate) fn matches_group(&self, group: &PinnedTableGroup) -> bool {
         self.authority.matches_group(group)
+    }
+
+    pub(crate) fn matches_data_group(&self, group: &PinnedTableGroup) -> bool {
+        self.authority.matches_data_group(group)
+    }
+
+    pub(crate) fn data_codec(&self, group: &PinnedTableGroup) -> Result<TableGroupKeyCodec> {
+        if !self.matches_data_group(group) {
+            return Err(catalog_error(CatalogErrorKind::VersionConflict));
+        }
+        let codec = if group.uses_fragmented_key_layout() {
+            TableGroupKeyCodec::for_fragment(
+                group.keyspace_id(),
+                group.table_group_id(),
+                group.fragment_id(),
+            )
+        } else {
+            TableGroupKeyCodec::new(group.keyspace_id(), group.table_group_id())
+        };
+        codec.map_err(map_codec_error)
+    }
+
+    pub(crate) fn table_group_route(&self) -> (u32, u64, bool) {
+        (
+            self.authority.keyspace_id,
+            self.authority.table_group_id,
+            self.authority.fragmented_key_layout,
+        )
     }
 
     #[cfg(test)]
@@ -497,6 +534,16 @@ impl CatalogSnapshot {
             metadata: 1,
         };
         Self::for_test_with_table_versions(templates, &vec![versions; templates.len()], versions)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_fragmented_tables(
+        templates: &[&'static crate::embedded_sql::tpcc::schema::TableSchema],
+    ) -> Arc<Self> {
+        let mut snapshot = Arc::try_unwrap(Self::for_test_with_tables(templates))
+            .expect("test catalog snapshot has one owner");
+        snapshot.authority.fragmented_key_layout = true;
+        Arc::new(snapshot)
     }
 
     #[cfg(test)]
@@ -1192,6 +1239,19 @@ mod tests {
 
         snapshot.authority.authority_generation += 1;
         assert!(snapshot.matches_group(&group));
+    }
+
+    #[test]
+    fn fragmented_catalog_matches_data_pin_and_derives_its_fragment_codec() {
+        let snapshot = CatalogSnapshot::for_test_with_fragmented_tables(&[]);
+        let group = PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5);
+
+        assert!(!snapshot.matches_group(&group));
+        assert!(snapshot.matches_data_group(&group));
+        let codec = snapshot.data_codec(&group).unwrap();
+        assert!(codec.is_fragmented());
+        assert_eq!(codec.fragment_id(), 4);
+        assert_eq!(snapshot.codec().unwrap().fragment_id(), 0);
     }
 
     #[test]

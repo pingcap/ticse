@@ -47,7 +47,7 @@ pub(crate) async fn execute(
     page_bytes: u64,
     workspace_bytes: u64,
 ) -> Result<QueryResult> {
-    if !snapshot.matches_group(transaction.group()) {
+    if !snapshot.matches_data_group(transaction.group()) {
         return Err(catalog_error(CatalogErrorKind::VersionConflict));
     }
     let limits = ScanLimits {
@@ -551,7 +551,7 @@ async fn check_01(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<(Option<Decimal>, Option<Decimal>)>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let district = RowTable::load(snapshot, "district")?;
     let warehouse = RowTable::load(snapshot, "warehouse")?;
 
@@ -611,7 +611,7 @@ async fn check_02(
     let order_warehouse = warehouse_parameter(parameters, 0)?;
     let new_order_warehouse = warehouse_parameter(parameters, 1)?;
     let district_warehouse = warehouse_parameter(parameters, 2)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let orders = RowTable::load(snapshot, "orders")?;
     let new_order = RowTable::load(snapshot, "new_order")?;
     let district = RowTable::load(snapshot, "district")?;
@@ -720,7 +720,7 @@ async fn check_03(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<[Option<MinMaxCount>; DISTRICTS_PER_WAREHOUSE]>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let new_order = RowTable::load(snapshot, "new_order")?;
     let mut state: [Option<MinMaxCount>; DISTRICTS_PER_WAREHOUSE] = [None; DISTRICTS_PER_WAREHOUSE];
     scan_rows(
@@ -784,7 +784,7 @@ async fn check_04(
     validate_workspace::<Workspace>(limits.workspace_bytes)?;
     let line_warehouse = warehouse_parameter(parameters, 0)?;
     let order_warehouse = warehouse_parameter(parameters, 1)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let order_line = RowTable::load(snapshot, "order_line")?;
     let orders = RowTable::load(snapshot, "orders")?;
 
@@ -863,7 +863,7 @@ async fn check_05(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<(Option<OrderKey>, Option<OrderKey>, i64)>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let orders = RowTable::load(snapshot, "orders")?;
     let new_order = RowTable::load(snapshot, "new_order")?;
     let (order_limits, new_order_limits) = split_merge_limits(limits)?;
@@ -907,7 +907,7 @@ async fn check_06(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<(Option<OrderKey>, Option<OrderLineGroup>, i64)>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let orders = RowTable::load(snapshot, "orders")?;
     let order_line = RowTable::load(snapshot, "order_line")?;
     let (order_limits, line_limits) = split_merge_limits(limits)?;
@@ -952,7 +952,7 @@ async fn check_07(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<(Option<OrderKey>, Option<OrderLineGroup>, i64)>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let orders = RowTable::load(snapshot, "orders")?;
     let order_line = RowTable::load(snapshot, "order_line")?;
     let (order_limits, line_limits) = split_merge_limits(limits)?;
@@ -1000,7 +1000,7 @@ async fn check_08(
 ) -> Result<Vec<Vec<OutputValue>>> {
     validate_workspace::<(bool, bool, Option<Decimal>, Option<Decimal>)>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let history = RowTable::load(snapshot, "history")?;
     let warehouse = RowTable::load(snapshot, "warehouse")?;
 
@@ -1068,7 +1068,7 @@ async fn check_09(
     validate_workspace::<Workspace>(limits.workspace_bytes)?;
     let history_warehouse = warehouse_parameter(parameters, 0)?;
     let district_warehouse = warehouse_parameter(parameters, 1)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let district = RowTable::load(snapshot, "district")?;
     let history = RowTable::load(snapshot, "history")?;
 
@@ -1153,7 +1153,7 @@ async fn check_10(
     let order_warehouse = warehouse_parameter(parameters, 0)?;
     let history_customer_warehouse = warehouse_parameter(parameters, 1)?;
     let customer_warehouse = warehouse_parameter(parameters, 2)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let customer = RowTable::load(snapshot, "customer")?;
     let orders = RowTable::load(snapshot, "orders")?;
     let order_line = RowTable::load(snapshot, "order_line")?;
@@ -1226,7 +1226,7 @@ async fn check_11(
     );
     validate_workspace::<Workspace>(limits.workspace_bytes)?;
     let warehouse_id = warehouse_parameter(parameters, 0)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let orders = RowTable::load(snapshot, "orders")?;
     let new_order = RowTable::load(snapshot, "new_order")?;
     let customer = RowTable::load(snapshot, "customer")?;
@@ -1287,7 +1287,7 @@ async fn check_12(
 ) -> Result<Vec<Vec<OutputValue>>> {
     let order_warehouse = warehouse_parameter(parameters, 0)?;
     let customer_warehouse = warehouse_parameter(parameters, 1)?;
-    let codec = snapshot.codec()?;
+    let codec = snapshot.data_codec(transaction.group())?;
     let customer = RowTable::load(snapshot, "customer")?;
     let orders = RowTable::load(snapshot, "orders")?;
     let order_line = RowTable::load(snapshot, "order_line")?;

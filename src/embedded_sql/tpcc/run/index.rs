@@ -28,7 +28,7 @@ use crate::{
         types::RowErrorKind,
     },
     storage::{
-        local_txn::ScanRequest,
+        local_txn::{PinnedTableGroup, ScanRequest},
         table_group_codec::{
             self, ColumnDescriptor, Datum, KeyOwnerKind, KeyRange, MAX_RAW_KEY_BYTES, RowHandle,
             decode_index_value, decode_secondary_index_suffix, encode_key_datums,
@@ -292,6 +292,7 @@ impl Debug for SecondaryIndexCursor {
 /// Builds one exact secondary-index value-prefix cursor through the codec.
 pub(crate) fn secondary_index_prefix_cursor(
     plan: &LocalTpccPlan,
+    group: &PinnedTableGroup,
     workspace: &mut SecondaryIndexWorkspace,
     dependency_index: usize,
     prefix: &[Datum],
@@ -305,7 +306,7 @@ pub(crate) fn secondary_index_prefix_cursor(
             .map_err(map_input_codec_error)?;
         let range = plan
             .catalog()
-            .codec()?
+            .data_codec(group)?
             .secondary_index_value_prefix_range(
                 dependency.table_id,
                 dependency.partition_id,
@@ -510,7 +511,7 @@ impl SecondaryIndexCursor {
         )?;
         workspace.budget.reserve(entry_container_bytes)?;
 
-        let codec = plan.catalog().codec()?;
+        let codec = plan.catalog().data_codec(transaction.group())?;
         let mut entry_heap_bytes = 0_u64;
         let mut last_key = None;
         for (raw_key, index_value) in rows {
@@ -1618,6 +1619,53 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_secondary_cursor_uses_the_transaction_fragment_range() {
+        let catalog = CatalogSnapshot::for_test_with_fragmented_tables(
+            &TPCC_TABLES.iter().collect::<Vec<_>>(),
+        );
+        let plan = LocalTpccPlan::compile(
+            TpccRunStatementId::PaymentSelectCustomersByLastName,
+            catalog,
+        )
+        .unwrap();
+        let group = PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5);
+        let prefix = [
+            Datum::Int(1),
+            Datum::Int(1),
+            Datum::Bytes(b"SMITH".to_vec()),
+        ];
+        let dependency = &plan.dependencies()[0];
+        let index = bound_index(&plan);
+        let columns = index_columns(dependency, index).unwrap();
+        let encoded_prefix = encode_key_datums(&columns[..prefix.len()], &prefix).unwrap();
+        let (expected_start, expected_end) = plan
+            .catalog()
+            .data_codec(&group)
+            .unwrap()
+            .secondary_index_value_prefix_range(
+                dependency.table_id,
+                dependency.partition_id,
+                index.object_id,
+                &encoded_prefix,
+            )
+            .unwrap()
+            .into_bounds();
+        let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
+
+        let cursor = secondary_index_prefix_cursor(
+            &plan,
+            &group,
+            &mut workspace,
+            0,
+            &prefix,
+            options(SecondaryIndexDirection::Forward, 2, 3_000),
+        )
+        .unwrap();
+        assert_eq!(cursor.next_start, expected_start);
+        assert_eq!(cursor.next_end, expected_end);
+    }
+
+    #[test]
     fn customer_index_orders_first_name_then_complete_handle_and_releases_pages() {
         let plan = plan(TpccRunStatementId::PaymentSelectCustomersByLastName);
         let mut rows = BTreeMap::new();
@@ -1629,6 +1677,7 @@ mod tests {
         let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut workspace,
             0,
             &[
@@ -1676,6 +1725,7 @@ mod tests {
         let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut workspace,
             0,
             &[
@@ -1697,6 +1747,7 @@ mod tests {
         let mut missing_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut missing = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut missing_workspace,
             0,
             &[
@@ -1730,6 +1781,7 @@ mod tests {
         let mut mismatch_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut mismatch = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut mismatch_workspace,
             0,
             &[
@@ -1768,6 +1820,7 @@ mod tests {
         let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut workspace,
             0,
             &[Datum::Int(1), Datum::Int(1), Datum::Int(7)],
@@ -1793,6 +1846,7 @@ mod tests {
         let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut workspace,
             0,
             &[
@@ -1829,6 +1883,7 @@ mod tests {
         let mut empty_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut empty = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut empty_workspace,
             0,
             &prefix,
@@ -1858,6 +1913,7 @@ mod tests {
         let mut maximum_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut maximum = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut maximum_workspace,
             0,
             &prefix,
@@ -1880,6 +1936,7 @@ mod tests {
         let mut overflow_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut overflow = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut overflow_workspace,
             0,
             &prefix,
@@ -1915,9 +1972,16 @@ mod tests {
         ] {
             let mut workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
             assert_eq!(
-                secondary_index_prefix_cursor(&plan, &mut workspace, 0, &prefix, invalid)
-                    .unwrap_err()
-                    .class(),
+                secondary_index_prefix_cursor(
+                    &plan,
+                    &PinnedTableGroup::for_test(1, 1, 1, 1),
+                    &mut workspace,
+                    0,
+                    &prefix,
+                    invalid,
+                )
+                .unwrap_err()
+                .class(),
                 ErrorClass::InvalidParameter
             );
         }
@@ -1929,6 +1993,7 @@ mod tests {
         let mut corrupt_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut corrupt = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut corrupt_workspace,
             0,
             &prefix,
@@ -1961,6 +2026,7 @@ mod tests {
         let mut range_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut range_cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut range_workspace,
             0,
             &prefix,
@@ -1985,6 +2051,7 @@ mod tests {
         let mut handle_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut handle_cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut handle_workspace,
             0,
             &prefix,
@@ -2008,6 +2075,7 @@ mod tests {
         let mut byte_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut byte_cursor = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut byte_workspace,
             0,
             &prefix,
@@ -2031,6 +2099,7 @@ mod tests {
         let mut repeated_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut repeated = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut repeated_workspace,
             0,
             &prefix,
@@ -2055,6 +2124,7 @@ mod tests {
         let mut drift_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut drift = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut drift_workspace,
             0,
             &prefix,
@@ -2084,6 +2154,7 @@ mod tests {
         let mut lookup_workspace = SecondaryIndexWorkspace::new(&lookup_plan).unwrap();
         let mut lookup_cursor = secondary_index_prefix_cursor(
             &lookup_plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut lookup_workspace,
             0,
             &prefix,
@@ -2104,6 +2175,7 @@ mod tests {
         let mut foreign_workspace = SecondaryIndexWorkspace::new(&plan).unwrap();
         let mut bound = secondary_index_prefix_cursor(
             &plan,
+            &PinnedTableGroup::for_test(1, 1, 1, 1),
             &mut bound_workspace,
             0,
             &prefix,

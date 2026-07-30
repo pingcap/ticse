@@ -158,7 +158,7 @@ enum ConnectionAdmission {
     Shutdown,
 }
 
-/// Owns the bounded loopback MySQL runtime for one `tikv-server` process.
+/// Owns the bounded private MySQL runtime for one `tikv-server` process.
 pub struct EmbeddedSqlServer {
     runtime: Option<Runtime>,
     accept_task: Option<JoinHandle<()>>,
@@ -167,12 +167,13 @@ pub struct EmbeddedSqlServer {
     evidence: Arc<RuntimeEvidence>,
     catalog: Option<Arc<CatalogRuntime>>,
     bound_address: SocketAddr,
+    advertised_address: SocketAddr,
     shutdown_timeout: Duration,
     shutdown_report: Option<ShutdownReport>,
 }
 
 impl EmbeddedSqlServer {
-    /// Prefetches U4 leases, binds the configured loopback listener, and waits
+    /// Prefetches U4 leases, binds the configured private listener, and waits
     /// until its bounded accept loop is ready.
     pub fn start(handle: LocalTransactionHandle, config: &Config) -> Result<Self> {
         Self::start_with_membership(handle, None, config)
@@ -221,6 +222,7 @@ impl EmbeddedSqlServer {
             .block_on(TcpListener::bind(listen_address))
             .map_err(Error::from)?;
         let bound_address = listener.local_addr().map_err(Error::from)?;
+        let advertised_address = config.advertised_address(bound_address)?;
         let catalog = if config.tpcc.enabled {
             let membership = membership.ok_or(Error::Catalog {
                 kind: CatalogErrorKind::NotReady,
@@ -287,14 +289,20 @@ impl EmbeddedSqlServer {
             evidence,
             catalog,
             bound_address,
+            advertised_address,
             shutdown_timeout: config.shutdown_timeout.0,
             shutdown_report: None,
         })
     }
 
-    /// Returns the actual loopback address owned by this server.
+    /// Returns the actual bind address owned by this server.
     pub fn bound_address(&self) -> SocketAddr {
         self.bound_address
+    }
+
+    /// Returns the private ready address advertised to TiProxy through PD.
+    pub fn advertised_address(&self) -> SocketAddr {
+        self.advertised_address
     }
 
     /// Returns whether the accept loop can admit new connections.
@@ -988,6 +996,7 @@ mod tests {
         let server = EmbeddedSqlServer::start(handle, &config()).unwrap();
         assert!(server.is_ready());
         assert!(server.bound_address().ip().is_loopback());
+        assert_eq!(server.advertised_address(), server.bound_address());
         assert_eq!(api.prefetches.load(Ordering::Relaxed), 1);
 
         let connection = StdTcpStream::connect(server.bound_address()).unwrap();

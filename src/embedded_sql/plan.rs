@@ -38,6 +38,7 @@ pub(crate) struct BoundStatement {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BoundOperation {
     Begin,
+    SetRoutingValue(u64),
     Commit,
     Rollback,
     PointGet {
@@ -174,6 +175,7 @@ pub(crate) struct ExplainPlan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PhysicalPlan {
     Begin,
+    SetRoutingValue(u64),
     Commit,
     Rollback,
     InProcessPointGet {
@@ -245,6 +247,7 @@ impl PreparedTemplate {
                 return Err(Error::RuntimeInvariant);
             }
             PhysicalPlan::Begin
+            | PhysicalPlan::SetRoutingValue(_)
             | PhysicalPlan::Commit
             | PhysicalPlan::Rollback
             | PhysicalPlan::InProcessPointGet { .. }
@@ -307,6 +310,7 @@ pub(crate) fn prepare(sql: &str, config: &Config) -> Result<PreparedTemplate> {
 fn optimize(operation: BoundOperation) -> Result<PhysicalPlan> {
     match operation {
         BoundOperation::Begin => Ok(PhysicalPlan::Begin),
+        BoundOperation::SetRoutingValue(value) => Ok(PhysicalPlan::SetRoutingValue(value)),
         BoundOperation::Commit => Ok(PhysicalPlan::Commit),
         BoundOperation::Rollback => Ok(PhysicalPlan::Rollback),
         BoundOperation::PointGet { key } => Ok(PhysicalPlan::InProcessPointGet { key }),
@@ -389,6 +393,7 @@ fn visit_operands(
         }
         BoundOperation::Explain(operation) => visit_operands(operation, visitor),
         BoundOperation::Begin
+        | BoundOperation::SetRoutingValue(_)
         | BoundOperation::Commit
         | BoundOperation::Rollback
         | BoundOperation::TpccInsert(_)
@@ -407,6 +412,7 @@ fn result_metadata(plan: &PhysicalPlan) -> ResultMetadata {
         PhysicalPlan::TpccCheck(plan) => plan.descriptor().result.columns,
         PhysicalPlan::UnboundTpccRun(_) | PhysicalPlan::TpccRun(_) => NO_RESULT_COLUMNS,
         PhysicalPlan::Begin
+        | PhysicalPlan::SetRoutingValue(_)
         | PhysicalPlan::Commit
         | PhysicalPlan::Rollback
         | PhysicalPlan::InProcessPut { .. }

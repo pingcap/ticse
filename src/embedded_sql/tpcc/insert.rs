@@ -218,7 +218,7 @@ impl InsertPlan {
         if start_ts.is_zero() {
             return Err(Error::LocalTransactionInvariant);
         }
-        if !snapshot.matches_group(group)
+        if !snapshot.matches_data_group(group)
             || snapshot.table_by_id(self.table.table_id()) != Some(&self.table)
         {
             return Err(catalog_error(CatalogErrorKind::VersionConflict));
@@ -228,7 +228,7 @@ impl InsertPlan {
             .table
             .template()
             .map_err(|_| catalog_error(CatalogErrorKind::CorruptRecord))?;
-        let codec = snapshot.codec()?;
+        let codec = snapshot.data_codec(group)?;
         let primary_columns = primary_columns(schema, &self.columns);
         let index_ids = self.table.secondary_index_ids().collect::<Vec<_>>();
         if index_ids.len() != schema.secondary_indexes.len() {

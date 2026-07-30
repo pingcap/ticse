@@ -426,8 +426,31 @@ impl fmt::Debug for PessimisticLockBatchResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BeginRequest {
     region_id: u64,
+    route: Option<BeginTableGroupRoute>,
     mode: TransactionMode,
     isolation_level: IsolationLevel,
+}
+
+/// One bounded logical Table Group route selected before transaction begin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BeginTableGroupRoute {
+    keyspace_id: u32,
+    table_group_id: u64,
+    routing_value: u64,
+}
+
+impl BeginTableGroupRoute {
+    pub fn keyspace_id(self) -> u32 {
+        self.keyspace_id
+    }
+
+    pub fn table_group_id(self) -> u64 {
+        self.table_group_id
+    }
+
+    pub fn routing_value(self) -> u64 {
+        self.routing_value
+    }
 }
 
 /// Fixed reason a catalog-transition request cannot be constructed.
@@ -540,6 +563,27 @@ impl BeginRequest {
     pub fn new(region_id: u64, mode: TransactionMode, isolation_level: IsolationLevel) -> Self {
         Self {
             region_id,
+            route: None,
+            mode,
+            isolation_level,
+        }
+    }
+
+    /// Creates a request resolved from one Table Group routing value.
+    pub fn routed(
+        keyspace_id: u32,
+        table_group_id: u64,
+        routing_value: u64,
+        mode: TransactionMode,
+        isolation_level: IsolationLevel,
+    ) -> Self {
+        Self {
+            region_id: 0,
+            route: Some(BeginTableGroupRoute {
+                keyspace_id,
+                table_group_id,
+                routing_value,
+            }),
             mode,
             isolation_level,
         }
@@ -547,6 +591,10 @@ impl BeginRequest {
 
     pub fn region_id(self) -> u64 {
         self.region_id
+    }
+
+    pub fn table_group_route(self) -> Option<BeginTableGroupRoute> {
+        self.route
     }
 
     pub fn mode(self) -> TransactionMode {
@@ -699,6 +747,20 @@ impl PinnedTableGroup {
             shard_version: 1,
             authority_generation: 1,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_fragment_test(
+        keyspace_id: u32,
+        table_group_id: u64,
+        fragment_id: u32,
+        metadata_version: u64,
+        region_id: u64,
+    ) -> Self {
+        let mut group = Self::for_test(keyspace_id, table_group_id, metadata_version, region_id);
+        group.fragment_id = fragment_id;
+        group.fragmented_key_layout = true;
+        group
     }
 
     pub fn keyspace_id(&self) -> u32 {
@@ -1101,6 +1163,28 @@ pub enum ConfigurationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn begin_request_preserves_region_and_table_group_route_contracts() {
+        let legacy = BeginRequest::new(42, TransactionMode::Optimistic, IsolationLevel::Si);
+        assert_eq!(legacy.region_id(), 42);
+        assert_eq!(legacy.table_group_route(), None);
+
+        let routed = BeginRequest::routed(
+            7,
+            99,
+            u64::MAX,
+            TransactionMode::Pessimistic,
+            IsolationLevel::Si,
+        );
+        assert_eq!(routed.region_id(), 0);
+        let route = routed.table_group_route().unwrap();
+        assert_eq!(route.keyspace_id(), 7);
+        assert_eq!(route.table_group_id(), 99);
+        assert_eq!(route.routing_value(), u64::MAX);
+        assert_eq!(routed.mode(), TransactionMode::Pessimistic);
+        assert_eq!(routed.isolation_level(), IsolationLevel::Si);
+    }
 
     #[test]
     fn pessimistic_lock_request_is_checked_and_redacted() {

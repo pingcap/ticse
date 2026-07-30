@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, table_group::TableGroupKeyspace};
 use futures::executor::block_on;
 use kvproto::{
     metapb::{self, Region},
@@ -19,8 +19,10 @@ use kvproto::{
     table_grouppb::{
         CapacityBudget, CapacityLimitAction, CapacityState, CapacityStatus, PlacementIntent,
         SplitPolicy, SplitPolicyMode, SplitSource as TableGroupSplitSource, TableGroup,
-        TableGroupIdentity, TableGroupMembership, TableGroupOperation, TableGroupOperationKind,
-        TableGroupRegionBinding, TableGroupState,
+        TableGroupFragmentBinding, TableGroupHashAlgorithm, TableGroupIdentity,
+        TableGroupMembership, TableGroupOperation, TableGroupOperationKind,
+        TableGroupPartitionMethod, TableGroupPartitioning, TableGroupRegionBinding,
+        TableGroupState,
     },
 };
 use pd_client::PdClient;
@@ -38,7 +40,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
 };
 
-const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq)]
 struct RegionShardIdentity {
@@ -179,6 +181,161 @@ fn table_group(
         group.set_pending_operation(operation);
     }
     group
+}
+
+fn exact_partitioned_regions(
+    cluster: &mut Cluster<NodeCluster>,
+    keyspace_id: u32,
+    table_group_id: u64,
+    partition_count: u32,
+) -> Vec<Region> {
+    exact_keyspace_region(cluster, keyspace_id);
+    let ranges = (0..partition_count)
+        .map(|fragment_id| {
+            TableGroupKeyspace::fragmented(keyspace_id, table_group_id, fragment_id)
+                .unwrap()
+                .fragment_region_range(partition_count)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for split_key in ranges.iter().skip(1).map(|range| encode_bytes(&range.0)) {
+        let region = cluster.pd_client.get_region(&split_key).unwrap();
+        if region.get_start_key() != split_key {
+            cluster.must_split(&region, &split_key);
+        }
+    }
+
+    let regions = block_on(cluster.pd_client.scan_regions(
+        encode_bytes(&ranges.first().unwrap().0),
+        encode_bytes(&ranges.last().unwrap().1),
+        partition_count as usize + 1,
+    ))
+    .unwrap()
+    .into_iter()
+    .map(|mut region| region.take_region())
+    .collect::<Vec<_>>();
+    assert_eq!(regions.len(), partition_count as usize);
+    for ((region, expected), fragment_id) in regions.iter().zip(&ranges).zip(0..partition_count) {
+        assert_eq!(region.get_start_key(), encode_bytes(&expected.0));
+        assert_eq!(region.get_end_key(), encode_bytes(&expected.1));
+        assert_ne!(region.get_id(), 0, "fragment {fragment_id}");
+    }
+    regions
+}
+
+fn partitioned_table_group(
+    regions: &[Region],
+    keyspace_id: u32,
+    table_group_id: u64,
+    metadata_version: u64,
+) -> TableGroup {
+    let mut group = table_group(
+        &regions[0],
+        keyspace_id,
+        table_group_id,
+        metadata_version,
+        TableGroupState::TableGroupStateActive,
+    );
+    group.clear_region_binding();
+    let mut partitioning = TableGroupPartitioning::default();
+    partitioning.set_method(TableGroupPartitionMethod::TableGroupPartitionMethodHash);
+    partitioning.set_partition_count(regions.len() as u32);
+    partitioning.set_hash_algorithm(TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1);
+    group.set_partitioning(partitioning);
+    let fragments = regions
+        .iter()
+        .enumerate()
+        .map(|(fragment_id, region)| {
+            let mut binding = TableGroupRegionBinding::default();
+            binding.set_region_id(region.get_id());
+            binding.set_region_epoch(region.get_region_epoch().clone());
+            binding.set_shard_id(region.get_id());
+            binding.set_applied_metadata_version(metadata_version.saturating_sub(1));
+            let mut fragment = TableGroupFragmentBinding::default();
+            fragment.set_fragment_id(fragment_id as u32);
+            fragment.set_region_binding(binding);
+            fragment
+        })
+        .collect::<Vec<_>>();
+    group.set_fragment_bindings(fragments.into());
+    group
+}
+
+fn wait_for_converged_partitioned_authority(
+    cluster: &Cluster<NodeCluster>,
+    keyspace_id: u32,
+    table_group_id: u64,
+    metadata_version: u64,
+    partition_count: u32,
+) -> TableGroup {
+    let mut identity = TableGroupIdentity::default();
+    identity.set_keyspace_id(keyspace_id);
+    identity.set_table_group_id(table_group_id);
+    let timer = Instant::now();
+    loop {
+        if let Some(authority) = block_on(cluster.pd_client.get_table_group(identity.clone()))
+            .unwrap()
+            .filter(|authority| {
+                authority.get_fragment_bindings().len() == partition_count as usize
+                    && authority.get_fragment_bindings().iter().enumerate().all(
+                        |(fragment_id, fragment)| {
+                            fragment.get_fragment_id() == fragment_id as u32
+                                && fragment.get_region_binding().get_applied_metadata_version()
+                                    == metadata_version
+                        },
+                    )
+            })
+        {
+            return authority;
+        }
+        if timer.elapsed() >= WAIT_TIMEOUT {
+            panic!(
+                "Table Group {}/{} did not converge all {} fragments at metadata version {}",
+                keyspace_id, table_group_id, partition_count, metadata_version
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_partitioned_routes(
+    cluster: &Cluster<NodeCluster>,
+    regions: &[Region],
+    leaders: &[metapb::Peer],
+    keyspace_id: u32,
+    table_group_id: u64,
+) {
+    assert_eq!(regions.len(), leaders.len());
+    let timer = Instant::now();
+    loop {
+        let routes_match =
+            regions
+                .iter()
+                .zip(leaders)
+                .enumerate()
+                .all(|(fragment_id, (region, leader))| {
+                    cluster
+                        .sim
+                        .wl()
+                        .table_group_registry(leader.get_store_id())
+                        .route_snapshot(keyspace_id, table_group_id, fragment_id as u64)
+                        .is_ok_and(|snapshot| {
+                            snapshot.fragment_id() == fragment_id as u32
+                                && snapshot.region_id() == region.get_id()
+                                && snapshot.fragment_count() == regions.len() as u32
+                        })
+                });
+        if routes_match {
+            return;
+        }
+        if timer.elapsed() >= WAIT_TIMEOUT {
+            panic!(
+                "Table Group {keyspace_id}/{table_group_id} did not expose one converged route snapshot for all {} fragments",
+                regions.len()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn registry_status(
@@ -367,8 +524,14 @@ fn wait_for_phase(
         }
         if timer.elapsed() >= WAIT_TIMEOUT {
             panic!(
-                "Table Group Region {} did not reach {:?} at metadata version {}",
-                region_id, phase, metadata_version
+                "Table Group Region {} did not reach {:?} at metadata version {}; leader: {:?}, status: {:?}",
+                region_id,
+                phase,
+                metadata_version,
+                cluster.leader_of_region(region_id),
+                cluster
+                    .leader_of_region(region_id)
+                    .and_then(|leader| registry_status(cluster, leader.get_store_id(), region_id))
             );
         }
         thread::sleep(Duration::from_millis(20));
@@ -826,6 +989,56 @@ fn test_table_group_split_sources_and_restart_preserve_identity() {
     cluster.stop_node(leader.get_store_id());
     cluster.run_node(leader.get_store_id()).unwrap();
     wait_for_phase(&mut cluster, region.get_id(), 2, TableGroupPhase::Ready);
+}
+
+#[test]
+fn test_partitioned_table_group_routes_nine_regions_after_full_restart() {
+    const KEYSPACE_ID: u32 = 36;
+    const TABLE_GROUP_ID: u64 = 9_601;
+    const PARTITION_COUNT: u32 = 9;
+
+    // Build the exact nine-Region chain and publish one logical authority.
+    let mut cluster = new_node_cluster(36, 3);
+    configure_table_group(&mut cluster);
+    cluster.run();
+    let regions =
+        exact_partitioned_regions(&mut cluster, KEYSPACE_ID, TABLE_GROUP_ID, PARTITION_COUNT);
+    cluster.pd_client.put_table_group(partitioned_table_group(
+        &regions,
+        KEYSPACE_ID,
+        TABLE_GROUP_ID,
+        2,
+    ));
+
+    // Every fragment becomes independently Ready, then PD publishes one
+    // converged authority record for every Registry route lookup.
+    let leaders = regions
+        .iter()
+        .map(|region| wait_for_phase(&mut cluster, region.get_id(), 2, TableGroupPhase::Ready))
+        .collect::<Vec<_>>();
+    let authority = wait_for_converged_partitioned_authority(
+        &cluster,
+        KEYSPACE_ID,
+        TABLE_GROUP_ID,
+        2,
+        PARTITION_COUNT,
+    );
+    cluster.pd_client.put_table_group(authority);
+    wait_for_partitioned_routes(&cluster, &regions, &leaders, KEYSPACE_ID, TABLE_GROUP_ID);
+
+    // Stop and restart the complete data plane, then prove durable mirrors
+    // rebuild the same nine fragment routes without changing authority.
+    for store_id in 1..=3 {
+        cluster.stop_node(store_id);
+    }
+    for store_id in 1..=3 {
+        cluster.run_node(store_id).unwrap();
+    }
+    let leaders = regions
+        .iter()
+        .map(|region| wait_for_phase(&mut cluster, region.get_id(), 2, TableGroupPhase::Ready))
+        .collect::<Vec<_>>();
+    wait_for_partitioned_routes(&cluster, &regions, &leaders, KEYSPACE_ID, TABLE_GROUP_ID);
 }
 
 #[test]

@@ -251,6 +251,7 @@ impl DeliveryExecution {
         let prefix = [Datum::Int(warehouse_id), Datum::Int(district)];
         let mut cursor = primary_prefix_cursor(
             plan,
+            transaction.group(),
             &mut range_workspace,
             0,
             &prefix,
@@ -555,6 +556,7 @@ async fn collect_order_line_handles(
         ];
         let mut cursor = primary_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,
@@ -594,6 +596,7 @@ async fn aggregate_order_line_amounts(
         ];
         let mut cursor = primary_prefix_cursor(
             plan,
+            transaction.group(),
             &mut workspace,
             0,
             &prefix,

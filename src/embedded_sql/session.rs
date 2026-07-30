@@ -75,6 +75,7 @@ pub(crate) struct Session {
     transaction: Transaction,
     autocommit: bool,
     current_database: CurrentDatabase,
+    routing_value: Option<u64>,
     tpcc_run_enabled: bool,
     evidence: Arc<EvidenceRecorder>,
 }
@@ -113,6 +114,7 @@ impl Session {
             transaction: Transaction::Idle,
             autocommit: true,
             current_database: CurrentDatabase::None,
+            routing_value: None,
             tpcc_run_enabled: config.tpcc.enabled,
             evidence,
         }
@@ -205,6 +207,7 @@ impl Session {
                 &mut self.transaction,
                 &mut self.autocommit,
                 &mut self.current_database,
+                &mut self.routing_value,
                 self.tpcc_run_enabled,
                 template,
                 &parameters,
@@ -235,6 +238,7 @@ impl Session {
                         &mut self.transaction,
                         &mut self.autocommit,
                         &mut self.current_database,
+                        &mut self.routing_value,
                         self.tpcc_run_enabled,
                         &template,
                         &[],
@@ -442,6 +446,7 @@ async fn execute_template(
     transaction: &mut Transaction,
     autocommit: &mut bool,
     current_database: &mut CurrentDatabase,
+    routing_value: &mut Option<u64>,
     tpcc_run_enabled: bool,
     template: &PreparedTemplate,
     parameters: &[ParameterValue],
@@ -450,12 +455,20 @@ async fn execute_template(
     executor.validate_parameters(&template.parameters, parameters)?;
     match &template.plan {
         PhysicalPlan::Begin => {
+            if !matches!(transaction, Transaction::Idle) {
+                return Err(invalid_session_state());
+            }
+            let routing_value = routing_value.take();
             begin(
                 executor,
                 transaction,
                 tpcc_run_enabled && *current_database == CurrentDatabase::Tpcc,
+                routing_value,
             )
             .await
+        }
+        PhysicalPlan::SetRoutingValue(value) => {
+            set_routing_value(transaction, routing_value, *value)
         }
         PhysicalPlan::Commit => commit(executor, transaction, evidence).await,
         PhysicalPlan::Rollback => rollback(executor, transaction, evidence).await,
@@ -464,11 +477,27 @@ async fn execute_template(
         }
         PhysicalPlan::UnboundTpccInsert(_) => Err(Error::RuntimeInvariant),
         PhysicalPlan::TpccInsert(_) => {
-            execute_tpcc_insert(executor, transaction, *autocommit, template, parameters).await
+            execute_tpcc_insert(
+                executor,
+                transaction,
+                *autocommit,
+                routing_value,
+                template,
+                parameters,
+            )
+            .await
         }
         PhysicalPlan::UnboundTpccCheck(_) => Err(Error::RuntimeInvariant),
         PhysicalPlan::TpccCheck(_) => {
-            execute_tpcc_check(executor, transaction, *autocommit, template, parameters).await
+            execute_tpcc_check(
+                executor,
+                transaction,
+                *autocommit,
+                routing_value,
+                template,
+                parameters,
+            )
+            .await
         }
         PhysicalPlan::UnboundTpccRun(_) => Err(Error::RuntimeInvariant),
         PhysicalPlan::TpccRun(_) => {
@@ -546,6 +575,7 @@ async fn begin(
     executor: &Executor,
     transaction: &mut Transaction,
     tpcc_run: bool,
+    routing_value: Option<u64>,
 ) -> Result<QueryResult> {
     if !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
@@ -555,7 +585,12 @@ async fn begin(
     } else {
         TransactionMode::Optimistic
     };
-    match executor.begin(mode).await {
+    let begin = if tpcc_run {
+        executor.begin_table_group(mode, routing_value).await
+    } else {
+        executor.begin(mode).await
+    };
+    match begin {
         Ok(active) => {
             *transaction = Transaction::Active {
                 transaction: active,
@@ -571,6 +606,18 @@ async fn begin(
             Err(error)
         }
     }
+}
+
+fn set_routing_value(
+    transaction: &Transaction,
+    routing_value: &mut Option<u64>,
+    value: u64,
+) -> Result<QueryResult> {
+    if !matches!(transaction, Transaction::Idle) {
+        return Err(invalid_session_state());
+    }
+    *routing_value = Some(value);
+    Ok(QueryResult::affected(0))
 }
 
 async fn execute_ddl(
@@ -821,13 +868,17 @@ async fn execute_tpcc_insert(
     executor: &Executor,
     transaction: &mut Transaction,
     autocommit: bool,
+    routing_value: &mut Option<u64>,
     template: &PreparedTemplate,
     parameters: &[ParameterValue],
 ) -> Result<QueryResult> {
     if !autocommit || !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
     }
-    let result = executor.execute_autocommit(template, parameters).await;
+    let routing_value = routing_value.take();
+    let result = executor
+        .execute_table_group_autocommit(template, parameters, routing_value)
+        .await;
     if result
         .as_ref()
         .is_err_and(|error| error.class() == ErrorClass::Undetermined)
@@ -841,13 +892,17 @@ async fn execute_tpcc_check(
     executor: &Executor,
     transaction: &mut Transaction,
     autocommit: bool,
+    routing_value: &mut Option<u64>,
     template: &PreparedTemplate,
     parameters: &[ParameterValue],
 ) -> Result<QueryResult> {
     if !autocommit || !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
     }
-    let result = executor.execute_autocommit(template, parameters).await;
+    let routing_value = routing_value.take();
+    let result = executor
+        .execute_table_group_autocommit(template, parameters, routing_value)
+        .await;
     if result
         .as_ref()
         .is_err_and(|error| error.class() == ErrorClass::Undetermined)
@@ -943,6 +998,7 @@ fn invalid_parameter() -> Error {
 fn evidence_operation(plan: &PhysicalPlan) -> EvidenceOperation {
     match plan {
         PhysicalPlan::Begin => EvidenceOperation::Begin,
+        PhysicalPlan::SetRoutingValue(_) => EvidenceOperation::Other,
         PhysicalPlan::InProcessPointGet { .. } => EvidenceOperation::PointRead,
         PhysicalPlan::InProcessPut { .. }
         | PhysicalPlan::UnboundTpccInsert(_)
@@ -1582,6 +1638,109 @@ mod tests {
             TransactionMode::Optimistic
         );
         block_on(fixture_session.execute_text("ROLLBACK", &tpcc_config)).unwrap();
+    }
+
+    #[test]
+    fn partitioned_tpcc_routing_is_required_consumed_and_immutable_per_transaction() {
+        let snapshot =
+            CatalogSnapshot::for_test_with_fragmented_tables(&[table_schema("warehouse").unwrap()]);
+        let catalog = Arc::new(FakeCatalog {
+            submissions: AtomicU64::new(0),
+            snapshot_loads: AtomicU64::new(0),
+            snapshot: Mutex::new(Some(snapshot)),
+            insert_statements: AtomicU64::new(0),
+            insert_rows: AtomicU64::new(0),
+            insert_mutations: AtomicU64::new(0),
+        });
+        let state = FakeState::with_group(
+            crate::storage::local_txn::PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5),
+        );
+        let mut config = config();
+        config.tpcc.enabled = true;
+        let mut session = session_with_catalog(Arc::clone(&state), catalog, &config);
+        session.init_database("tpcc").unwrap();
+
+        assert_eq!(
+            block_on(session.execute_text("BEGIN", &config))
+                .unwrap_err()
+                .class(),
+            ErrorClass::InvalidSessionState
+        );
+        assert_eq!(state.begins.load(Ordering::Relaxed), 0);
+
+        block_on(session.execute_text("SET SESSION tidb_table_group_routing_value = 13", &config))
+            .unwrap();
+        block_on(session.execute_text("BEGIN", &config)).unwrap();
+        let request = state.begin_requests.lock().unwrap()[0];
+        let route = request.table_group_route().unwrap();
+        assert_eq!(route.keyspace_id(), 1);
+        assert_eq!(route.table_group_id(), 1);
+        assert_eq!(route.routing_value(), 13);
+        assert_eq!(request.mode(), TransactionMode::Pessimistic);
+
+        assert_eq!(
+            block_on(
+                session.execute_text("SET SESSION tidb_table_group_routing_value = 22", &config,)
+            )
+            .unwrap_err()
+            .class(),
+            ErrorClass::InvalidSessionState
+        );
+        block_on(session.execute_text("ROLLBACK", &config)).unwrap();
+
+        assert_eq!(
+            block_on(session.execute_text("BEGIN", &config))
+                .unwrap_err()
+                .class(),
+            ErrorClass::InvalidSessionState
+        );
+        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn partitioned_tpcc_autocommit_consumes_one_route_before_u4_begin() {
+        let snapshot =
+            CatalogSnapshot::for_test_with_fragmented_tables(&[table_schema("item").unwrap()]);
+        let catalog = Arc::new(FakeCatalog {
+            submissions: AtomicU64::new(0),
+            snapshot_loads: AtomicU64::new(0),
+            snapshot: Mutex::new(Some(snapshot)),
+            insert_statements: AtomicU64::new(0),
+            insert_rows: AtomicU64::new(0),
+            insert_mutations: AtomicU64::new(0),
+        });
+        let state = FakeState::with_group(
+            crate::storage::local_txn::PinnedTableGroup::for_fragment_test(1, 1, 4, 1, 5),
+        );
+        let mut config = config();
+        config.tpcc.enabled = true;
+        let mut session = session_with_catalog(Arc::clone(&state), catalog, &config);
+        session.init_database("tpcc").unwrap();
+
+        block_on(session.execute_text("SET SESSION tidb_table_group_routing_value = 13", &config))
+            .unwrap();
+        assert_eq!(
+            block_on(session.execute_text(ITEM_INSERT, &config))
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.begin_requests.lock().unwrap()[0]
+                .table_group_route()
+                .unwrap()
+                .routing_value(),
+            13
+        );
+
+        assert_eq!(
+            block_on(session.execute_text(ITEM_INSERT, &config))
+                .unwrap_err()
+                .class(),
+            ErrorClass::InvalidSessionState
+        );
+        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
     }
 
     #[test]

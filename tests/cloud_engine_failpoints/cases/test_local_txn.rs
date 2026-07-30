@@ -6,20 +6,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, table_group::TableGroupKeyspace};
 use futures::executor::block_on;
 use kvproto::{
     kvrpcpb::IsolationLevel,
     metapb::Region,
     table_grouppb::{
         CapacityBudget, CapacityLimitAction, CapacityState, CapacityStatus, PlacementIntent,
-        SplitPolicy, SplitPolicyMode, TableGroup, TableGroupIdentity, TableGroupMembership,
-        TableGroupOperation, TableGroupOperationKind, TableGroupRegionBinding, TableGroupState,
+        SplitPolicy, SplitPolicyMode, TableGroup, TableGroupFragmentBinding,
+        TableGroupHashAlgorithm, TableGroupIdentity, TableGroupMembership, TableGroupOperation,
+        TableGroupOperationKind, TableGroupPartitionMethod, TableGroupPartitioning,
+        TableGroupRegionBinding, TableGroupState,
     },
 };
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec};
+use test_rfstore::load_region_local_state;
 use tikv::{
     config::TikvConfig,
     storage::local_txn::{
@@ -81,6 +84,41 @@ fn exact_keyspace_region(cluster: &ServerCluster) -> Region {
     region
 }
 
+fn exact_partitioned_regions(cluster: &ServerCluster, partition_count: u32) -> Vec<Region> {
+    exact_keyspace_region(cluster);
+    let ranges = (0..partition_count)
+        .map(|fragment_id| {
+            TableGroupKeyspace::fragmented(KEYSPACE_ID, TABLE_GROUP_ID, fragment_id)
+                .unwrap()
+                .fragment_region_range(partition_count)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let client = cluster.new_client();
+    for split_key in ranges.iter().skip(1).map(|range| &range.0) {
+        client.try_split_by_pd(split_key, 10).unwrap();
+    }
+    for range in &ranges {
+        cluster.wait_region_replicated(&range.0, 1);
+    }
+
+    let regions = ranges
+        .iter()
+        .map(|range| {
+            cluster
+                .get_pd_client()
+                .get_region(&encode_bytes(&range.0))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for ((region, expected), fragment_id) in regions.iter().zip(&ranges).zip(0..partition_count) {
+        assert_eq!(region.get_start_key(), encode_bytes(&expected.0));
+        assert_eq!(region.get_end_key(), encode_bytes(&expected.1));
+        assert_ne!(region.get_id(), 0, "fragment {fragment_id}");
+    }
+    regions
+}
+
 fn table_group(region: &Region, metadata_version: u64, state: TableGroupState) -> TableGroup {
     let mut identity = TableGroupIdentity::default();
     identity.set_keyspace_id(KEYSPACE_ID);
@@ -136,6 +174,70 @@ fn table_group(region: &Region, metadata_version: u64, state: TableGroupState) -
     group
 }
 
+fn partitioned_table_group(regions: &[Region], metadata_version: u64) -> TableGroup {
+    let mut group = table_group(
+        &regions[0],
+        metadata_version,
+        TableGroupState::TableGroupStateActive,
+    );
+    group.clear_region_binding();
+    let mut partitioning = TableGroupPartitioning::default();
+    partitioning.set_method(TableGroupPartitionMethod::TableGroupPartitionMethodHash);
+    partitioning.set_partition_count(regions.len() as u32);
+    partitioning.set_hash_algorithm(TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1);
+    group.set_partitioning(partitioning);
+    let fragments = regions
+        .iter()
+        .enumerate()
+        .map(|(fragment_id, region)| {
+            let mut binding = TableGroupRegionBinding::default();
+            binding.set_region_id(region.get_id());
+            binding.set_region_epoch(region.get_region_epoch().clone());
+            binding.set_shard_id(region.get_id());
+            binding.set_applied_metadata_version(metadata_version.saturating_sub(1));
+            let mut fragment = TableGroupFragmentBinding::default();
+            fragment.set_fragment_id(fragment_id as u32);
+            fragment.set_region_binding(binding);
+            fragment
+        })
+        .collect::<Vec<_>>();
+    group.set_fragment_bindings(fragments.into());
+    group
+}
+
+fn wait_for_converged_partitioned_authority(
+    cluster: &ServerCluster,
+    metadata_version: u64,
+    partition_count: u32,
+) -> TableGroup {
+    let mut identity = TableGroupIdentity::default();
+    identity.set_keyspace_id(KEYSPACE_ID);
+    identity.set_table_group_id(TABLE_GROUP_ID);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if let Some(authority) = block_on(cluster.get_pd_client().get_table_group(identity.clone()))
+            .unwrap()
+            .filter(|authority| {
+                authority.get_fragment_bindings().len() == partition_count as usize
+                    && authority.get_fragment_bindings().iter().enumerate().all(
+                        |(fragment_id, fragment)| {
+                            fragment.get_fragment_id() == fragment_id as u32
+                                && fragment.get_region_binding().get_applied_metadata_version()
+                                    == metadata_version
+                        },
+                    )
+            })
+        {
+            return authority;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "partitioned Table Group authority did not converge"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_for_applied_mirror(cluster: &ServerCluster, region_id: u64, metadata_version: u64) {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
@@ -159,6 +261,41 @@ fn wait_for_applied_mirror(cluster: &ServerCluster, region_id: u64, metadata_ver
             Instant::now() < deadline,
             "Table Group mirror did not reach metadata version {}",
             metadata_version,
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_persisted_mirror(
+    cluster: &ServerCluster,
+    node_id: u16,
+    region: &Region,
+    metadata_version: u64,
+) {
+    let store_id = cluster.get_store_id(node_id);
+    let peer = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == store_id)
+        .unwrap();
+    let engine = cluster.get_rfengine(node_id);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let persisted = load_region_local_state(&engine, peer.get_id()).is_some_and(|state| {
+            state.get_region().has_table_group()
+                && state
+                    .get_region()
+                    .get_table_group()
+                    .get_applied_metadata_version()
+                    == metadata_version
+        });
+        if persisted {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Table Group mirror did not reach durable metadata version {}",
+            metadata_version
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -211,6 +348,43 @@ fn begin_request(region_id: u64) -> BeginRequest {
 
 fn wait_for_begin(runtime: &LocalTransactionHandle, region_id: u64) -> Box<dyn LocalTransaction> {
     wait_for_begin_with_mode(runtime, region_id, TransactionMode::Optimistic)
+}
+
+fn wait_for_routed_begin(
+    runtime: &LocalTransactionHandle,
+    routing_value: u64,
+) -> Box<dyn LocalTransaction> {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let request = BeginRequest::routed(
+            KEYSPACE_ID,
+            TABLE_GROUP_ID,
+            routing_value,
+            TransactionMode::Optimistic,
+            IsolationLevel::Si,
+        );
+        match block_on(runtime.begin(request)) {
+            Ok(transaction) => return transaction,
+            Err(
+                Error::Registry { .. }
+                | Error::RegionUnavailable
+                | Error::NotLocalLeader
+                | Error::StalePin { .. }
+                | Error::Capacity {
+                    failure: CapacityFailure::Unknown,
+                },
+            ) => {}
+            Err(error) => panic!(
+                "routed local transaction begin failed permanently: {}",
+                error
+            ),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "routed local transaction runtime did not become ready"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn wait_for_pessimistic_begin(
@@ -318,6 +492,58 @@ fn assert_one_pc(result: tikv::storage::local_txn::CommitResult) {
     assert!(result.applied());
     assert_eq!(result.participant_count(), 1);
     assert!(!result.commit_ts().unwrap().is_zero());
+}
+
+#[test]
+fn routed_partitioned_begin_recovers_after_apply_publication_crash() {
+    const PARTITION_COUNT: u32 = 9;
+    const ROUTING_VALUE: u64 = 8;
+
+    // Persist all nine fragment mirrors while suppressing their volatile
+    // Registry publication, matching a crash at the apply/publication seam.
+    let failpoint = FailpointGuard::new().cfg("table_group_before_apply_publication", "return");
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let mut cluster = ServerCluster::new(node_ids, configure_local_transactions);
+    cluster.wait_region_replicated(&[], 1);
+    let regions = exact_partitioned_regions(&cluster, PARTITION_COUNT);
+    cluster
+        .get_pd_client()
+        .put_table_group(partitioned_table_group(&regions, 1));
+    for region in &regions {
+        wait_for_persisted_mirror(&cluster, node_id, region, 1);
+    }
+    let runtime = cluster.get_local_transaction(node_id).unwrap();
+    block_on(runtime.prefetch_leases()).unwrap();
+    let blocked = block_on(runtime.begin(BeginRequest::routed(
+        KEYSPACE_ID,
+        TABLE_GROUP_ID,
+        ROUTING_VALUE,
+        TransactionMode::Optimistic,
+        IsolationLevel::Si,
+    )));
+    assert!(matches!(blocked, Err(Error::Registry { .. })));
+    drop(runtime);
+
+    // Restart without the failpoint, converge one complete authority record,
+    // and prove routing value eight pins the nonzero fragment eight Region.
+    drop(failpoint);
+    cluster.restart_node(node_id, Duration::ZERO, false, |_, _| {});
+    for region in &regions {
+        wait_for_applied_mirror(&cluster, region.get_id(), 1);
+    }
+    let authority = wait_for_converged_partitioned_authority(&cluster, 1, PARTITION_COUNT);
+    cluster.get_pd_client().put_table_group(authority);
+    let runtime = cluster.get_local_transaction(node_id).unwrap();
+    block_on(runtime.prefetch_leases()).unwrap();
+    let transaction = wait_for_routed_begin(&runtime, ROUTING_VALUE);
+    assert_eq!(transaction.group().fragment_id(), ROUTING_VALUE as u32);
+    assert_eq!(
+        transaction.group().region_id(),
+        regions[ROUTING_VALUE as usize].get_id()
+    );
+    assert!(transaction.group().uses_fragmented_key_layout());
+    block_on(transaction.rollback()).unwrap();
 }
 
 #[test]
