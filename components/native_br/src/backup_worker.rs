@@ -821,6 +821,11 @@ impl BackupGcBarrier {
             .checked_sub(1)
             .expect("finishing slow backup without a GC blocker");
         if self.slow_backup_blockers == 0 {
+            // Known issue: if the slow backup failed and periodic backup is
+            // disabled, there may be no deferred safe point to publish, so the
+            // pinned service safe point remains until its TTL expires. This
+            // intentionally leaves time to retry the same snapshot. Periodic
+            // backup is expected to be enabled in normal deployments.
             self.deferred_safe_point.take()
         } else {
             None

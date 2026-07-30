@@ -1296,6 +1296,11 @@ impl ObjectStorageWorker {
     }
 
     fn rebuild_missing_snapshot_wal(&mut self, prepared_snap: &PreparedSnapshot) -> Result<bool> {
+        // This repair is needed for runtime enable: the DFS worker may start
+        // after the delayed WAL epochs of its first snapshot have already
+        // closed, so it never uploaded them. Before runtime enable, lightweight
+        // backup ran continuously and uploaded every closed epoch, so existing
+        // snapshot data does not need this repair.
         let snapshot_epoch = prepared_snap.store_meta.epoch;
         let delayed_to_epoch = prepared_snap.get_delayed_to_epoch();
         if snapshot_epoch >= delayed_to_epoch {
