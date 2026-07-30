@@ -733,6 +733,62 @@ fn test_shared_and_exclusive_pessimistic_locks_conflict() {
         key_errors[0].has_locked(),
         "exclusive request should be blocked by shared lock"
     );
+    assert!(
+        !key_errors[0].has_conflict(),
+        "exclusive request should not retry instead of waiting: {:?}",
+        key_errors[0]
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_external_exclusive_nowait_on_shared_lock_returns_locked() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(32);
+    let primary = i_to_key(33);
+    let shared_start_ts = client.get_ts();
+    let shared_for_update_ts = client.get_ts();
+    client
+        .kv_shared_pessimistic_lock(
+            primary.clone().into(),
+            vec![key.clone().into()],
+            shared_start_ts,
+            3000,
+            shared_for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            Some(-1),
+        )
+        .unwrap();
+    assert_eq!(key_errors.len(), 1);
+    assert!(
+        key_errors[0].has_locked(),
+        "NOWAIT exclusive request should be blocked by shared lock: {:?}",
+        key_errors[0]
+    );
+    assert!(
+        !key_errors[0].has_conflict(),
+        "NOWAIT exclusive request should not retry instead of waiting: {:?}",
+        key_errors[0]
+    );
 
     cluster.stop();
 }

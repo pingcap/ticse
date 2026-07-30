@@ -180,6 +180,8 @@ pub enum ErrorInner {
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
     #[error("key is locked by shared locks without shrink-only flag: {0:?}")]
     NotInShrinkMode(SharedLocks),
+    #[error("shared-lock upgrade requires entering shrink-only mode: {0:?}")]
+    SharedLockUpgradeNeedsShrink(SharedLocks),
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
     #[error("{0:?}")]
@@ -325,6 +327,9 @@ impl ErrorInner {
             ErrorInner::NotInShrinkMode(shared_locks) => {
                 Some(ErrorInner::NotInShrinkMode(shared_locks.clone()))
             }
+            ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks) => Some(
+                ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks.clone()),
+            ),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
@@ -440,6 +445,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::LockIfExistsFailed { .. } => error_code::storage::LOCK_IF_EXISTS_FAILED,
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
             ErrorInner::NotInShrinkMode(_) => error_code::storage::UNKNOWN,
+            ErrorInner::SharedLockUpgradeNeedsShrink(_) => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
