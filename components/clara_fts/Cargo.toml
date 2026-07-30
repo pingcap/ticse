@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
+base64 = { workspace = true }
 charabia = { workspace = true }
+codec = { workspace = true }
 fastrand = { workspace = true }
 kvenginepb = { workspace = true }
 lazy_static = { workspace = true }
@@ -20,6 +22,7 @@ serde_json = { workspace = true }
 stable_deref_trait = { workspace = true }
 tantivy = { workspace = true }
 tempfile = { workspace = true }
+tidb_query_datatype = { workspace = true }
 tipb = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 

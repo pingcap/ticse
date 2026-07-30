@@ -11,7 +11,7 @@ use tantivy::{
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
     schema::IndexRecordOption,
-    tokenizer::{RawTokenizer, TextAnalyzer, TokenStream},
+    tokenizer::{TextAnalyzer, TokenStream},
 };
 
 use super::{FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode};
@@ -122,11 +122,19 @@ pub(crate) fn lower_match_expr_query(
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
+    lower_match_expr_query_with_resolver(info, expr, &resolver)
+}
+
+fn lower_match_expr_query_with_resolver(
+    info: &tipb::FtsQueryInfo,
+    expr: &FtsMatchExpr,
+    resolver: &MatchFieldResolver,
+) -> Result<LoweredMatchExprQuery> {
     let mut bm25_terms = Vec::new();
     let query = lower_expr(
         expr,
         info.get_query_type(),
-        &resolver,
+        resolver,
         false,
         &mut bm25_terms,
     )?
@@ -235,6 +243,32 @@ fn lower_field_match(
     score_contributes: bool,
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
+    let analyzer_type = analyzer_type(&resolved.index_field)?;
+    let field_type = resolved.field_layout.field_type();
+    // The analyzer decides how the single wire `query` payload is interpreted.
+    // EXACT_VALUE_V1 always means one Base64-encoded typed value on a native
+    // field; every other analyzer analyzes text and requires a text field. Both
+    // are independent of enable_bm25, which only controls scoring capability.
+    let uses_native_exact_terms = match (analyzer_type, field_type) {
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, crate::PhysicalFieldType::Text) => {
+            return Err(anyhow!(
+                "EXACT_VALUE_V1 field for column {} resolved to a text physical field; \
+                 exact fields must resolve to a native physical type from ColumnInfo",
+                resolved.index_field.get_col_id(),
+            ));
+        }
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, _) => true,
+        (_, crate::PhysicalFieldType::Text) => false,
+        (analyzer_type, field_type) => {
+            return Err(anyhow!(
+                "FTS analyzer {:?} for column {} requires a text physical field, got {:?}",
+                analyzer_type,
+                resolved.index_field.get_col_id(),
+                field_type,
+            ));
+        }
+    };
+
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
             "FTS field {} for column {} is filter-only and cannot contribute score",
@@ -243,7 +277,10 @@ fn lower_field_match(
         );
     }
 
-    let analyzer_type = analyzer_type(&resolved.index_field)?;
+    if uses_native_exact_terms {
+        return lower_native_exact_field_match(predicate, resolved, score_contributes, bm25_terms);
+    }
+
     let record_option = if resolved.field_layout.enable_bm25() && score_contributes {
         IndexRecordOption::WithFreqsAndPositions
     } else {
@@ -251,7 +288,7 @@ fn lower_field_match(
     };
     match analyzer_type {
         FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-            match path_hierarchy_query_term(&resolved.index_field, &predicate.query_text)? {
+            match path_hierarchy_query_term(&resolved.index_field, &predicate.query)? {
                 PathHierarchyQueryTerm::MatchAll => Ok(LoweredQuery::Query(Box::new(AllQuery))),
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
@@ -274,6 +311,40 @@ fn lower_field_match(
             bm25_terms,
         ),
     }
+}
+
+fn lower_native_exact_field_match(
+    predicate: &FtsMatchPredicate,
+    resolved: &ResolvedMatchField,
+    score_contributes: bool,
+    bm25_terms: &mut Vec<Term>,
+) -> Result<LoweredQuery> {
+    if predicate.fields.len() != 1 {
+        bail!(
+            "native exact field for column {} requires exactly one field",
+            resolved.index_field.get_col_id()
+        );
+    }
+    if predicate.match_type != FtsMatchType::Word {
+        bail!("native exact fields only support exact word matching");
+    }
+    let raw = base64::decode(&predicate.query).map_err(|err| {
+        anyhow!(
+            "invalid exact query base64 for column {}: {}",
+            resolved.index_field.get_col_id(),
+            err
+        )
+    })?;
+    let field_type = resolved.field_layout.field_type();
+    let field = resolved.field_layout.field();
+    let term = crate::exact_term_from_query(field, field_type, &raw)?;
+    if score_contributes {
+        bm25_terms.push(term.clone());
+    }
+    Ok(LoweredQuery::Query(Box::new(TermQuery::new(
+        term,
+        IndexRecordOption::Basic,
+    ))))
 }
 
 fn lower_and(children: Vec<LoweredQuery>) -> LoweredQuery {
@@ -345,7 +416,7 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_terms(index_field, &predicate.query_text)?;
+    let analyzed_terms = analyzed_terms(index_field, &predicate.query)?;
     if analyzed_terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }
@@ -436,7 +507,10 @@ fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
         })?;
     match option.get_analyzer_type() {
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-            Ok(TextAnalyzer::from(RawTokenizer::default()))
+            bail!(
+                "EXACT_VALUE_V1 field with col_id {} has no text analyzer",
+                index_field.get_col_id()
+            )
         }
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),

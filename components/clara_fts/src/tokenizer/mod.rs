@@ -32,10 +32,12 @@ lazy_static! {
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
-    manager.register(
-        "EXACT_VALUE_V1",
-        TextAnalyzer::from(RawTokenizer::default()),
-    );
+    // Tantivy initializes one analyzer slot per schema field and requests its
+    // fallback `default` tokenizer even for numeric/bytes fields.
+    manager.register("default", TextAnalyzer::from(RawTokenizer::default()));
+    // EXACT_VALUE_V1 is deliberately not registered. It is a typed physical
+    // value encoding rather than a tokenizer, so it can never be bound to a
+    // text field and legacy text queries naming it must fail closed.
     manager.register("STANDARD_V1", standard_v1());
     manager.register("MULTILINGUAL_V1", multilingual_v1());
     manager

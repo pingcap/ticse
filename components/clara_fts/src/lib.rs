@@ -33,9 +33,11 @@ mod field_layout;
 pub use field_layout::*;
 
 mod physical_index_analysis;
-
 mod physical_index_schema;
 pub use physical_index_schema::*;
+
+mod exact_value;
+pub use exact_value::*;
 
 mod directory;
 pub use directory::*;

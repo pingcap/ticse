@@ -473,30 +473,40 @@ mod tests {
     }
 
     #[test]
-    fn test_build_schema_with_exact_and_path_text_fields() -> Result<()> {
+    fn test_build_text_schema_rejects_exact_field() {
         let layout = crate::IndexLayout::new(vec![
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
         ]);
         let exact_field = index_field(
             kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
             false,
             None,
         );
+
+        // Exact fields are typed physical values, so a text-only schema built
+        // without ColumnInfo cannot describe them.
+        build_schema_with_index_fields(&[standard_index_field(true), exact_field], &layout)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_build_schema_with_path_text_field() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
         let path_field = index_field(
             kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
             false,
             Some("/"),
         );
 
-        let schema = build_schema_with_index_fields(
-            &[standard_index_field(true), exact_field, path_field],
-            &layout,
-        )?;
+        let schema =
+            build_schema_with_index_fields(&[standard_index_field(true), path_field], &layout)?;
 
         layout.validate_schema(&schema)?;
-        for field_id in 0..3 {
+        for field_id in 0..2 {
             assert!(matches!(
                 schema
                     .get_field_entry(Field::from_field_id(field_id))
@@ -504,42 +514,27 @@ mod tests {
                 FieldType::Str(_)
             ));
         }
-        let FieldType::Str(exact_options) =
+        let FieldType::Str(path_options) =
             schema.get_field_entry(Field::from_field_id(1)).field_type()
         else {
             unreachable!()
         };
         assert_eq!(
-            exact_options.get_indexing_options().unwrap().tokenizer(),
-            "EXACT_VALUE_V1"
-        );
-        let FieldType::Str(path_options) =
-            schema.get_field_entry(Field::from_field_id(2)).field_type()
-        else {
-            unreachable!()
-        };
-        assert_eq!(
             path_options.get_indexing_options().unwrap().tokenizer(),
-            "PATH_HIERARCHY_V1_FIELD_2"
+            "PATH_HIERARCHY_V1_FIELD_1"
         );
         Ok(())
     }
 
     #[test]
-    fn test_write_exact_and_path_hierarchy_terms() -> Result<()> {
+    fn test_write_path_hierarchy_terms() -> Result<()> {
         let layout = crate::IndexLayout::new(vec![
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(3), "3", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", true),
         ]);
         let index_fields = [
             standard_index_field(true),
-            index_field(
-                kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
-                false,
-                None,
-            ),
             index_field(
                 kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
                 false,
@@ -556,13 +551,12 @@ mod tests {
         writer.add_document_fields([
             (Field::from_field_id(0), "target"),
             (Field::from_field_id(1), "/src/pkg/main.go"),
-            (Field::from_field_id(2), "/src/pkg/main.go"),
-            (Field::from_field_id(3), "database::table::column"),
+            (Field::from_field_id(2), "database::table::column"),
         ])?;
         let index = writer.finalize()?;
         let schema = index.schema();
         let FieldType::Str(scored_path_options) =
-            schema.get_field_entry(Field::from_field_id(3)).field_type()
+            schema.get_field_entry(Field::from_field_id(2)).field_type()
         else {
             unreachable!()
         };
@@ -577,27 +571,20 @@ mod tests {
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
                 Field::from_field_id(1),
-                "/src/pkg/main.go",
-            ))?,
-            1
-        );
-        assert_eq!(
-            searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(2),
                 "/src",
             ))?,
             1
         );
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(2),
+                Field::from_field_id(1),
                 "/src/pkg/main.go",
             ))?,
             1
         );
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(3),
+                Field::from_field_id(2),
                 "database::table",
             ))?,
             1
