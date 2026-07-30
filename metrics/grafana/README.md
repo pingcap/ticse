@@ -66,6 +66,8 @@ uv add <package-name>
 | `tikv_details_serverless.json` | Generated serverless JSON — do not edit manually |
 | `tikv_details_serverless.json.sha256` | SHA256 checksum of `tikv_details_serverless.json` (generated alongside the JSON) |
 | `pyproject.toml` | Project metadata and dependency declarations |
+| `tenant_resource_diagnosis.py` | Standalone tenant/RU/TiKV resource-diagnosis dashboard template |
+| `tenant_resource_diagnosis.json` | Generated tenant resource-diagnosis dashboard |
 
 ## Keyspace fair read-pool panels
 

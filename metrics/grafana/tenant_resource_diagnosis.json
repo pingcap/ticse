@@ -1,0 +1,753 @@
+{
+  "uid": "tenant-resource-diagnosis",
+  "title": "Tenant Resource Diagnosis",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "tags": [
+    "tenant",
+    "resource-control",
+    "read-pool",
+    "fairness"
+  ],
+  "inputs": [
+    {
+      "name": "DS_TEST-CLUSTER",
+      "label": "test-cluster",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "k8s_cluster",
+        "label": "K8s cluster",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": {
+          "qry": "label_values(tikv_unified_read_pool_running_tasks, k8s_cluster)"
+        },
+        "includeAll": false
+      },
+      {
+        "name": "tidb_cluster",
+        "label": "Physical TiKV cluster",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": {
+          "qry": "label_values(tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\"}, tidb_cluster)"
+        },
+        "includeAll": false
+      },
+      {
+        "name": "tenant",
+        "label": "Logical tenant",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": {
+          "qry": "label_values(tidb_server_query_total{scope=\"user\"}, tidb_cluster)"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "[0-9]+"
+      },
+      {
+        "name": "tikv_instance",
+        "label": "TiKV instance",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": {
+          "qry": "label_values(tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\"}, instance)"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*"
+      },
+      {
+        "name": "keyspace_id",
+        "label": "Keyspace ID",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": {
+          "qry": "label_values(tikv_yatp_pool_keyspace_task_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\"}, keyspace_id)"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 100,
+      "type": "row",
+      "title": "TiDB \u00b7 Tenants",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 1,
+      "title": "Tenants",
+      "type": "stat",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "count(count by (tidb_cluster) (tidb_server_query_total{scope=\"user\",tidb_cluster=~\"$tenant\"}))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "QPS",
+      "type": "stat",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "gridPos": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(tidb_server_query_total{scope=\"user\",tidb_cluster=~\"$tenant\",result=\"OK\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "P99 latency",
+      "type": "stat",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(tidb_server_handle_query_duration_seconds_bucket{scope=\"user\",tidb_cluster=~\"$tenant\"}[$__rate_interval])) )",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Error QPS",
+      "type": "stat",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "gridPos": {
+        "x": 18,
+        "y": 1,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(tidb_server_query_total{scope=\"user\",tidb_cluster=~\"$tenant\",result=\"Error\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "QPS by tenant",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Tenant SQL protocol throughput. Keep error series near zero.",
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "sum by (tidb_cluster,result) (rate(tidb_server_query_total{scope=\"user\",tidb_cluster=~\"$tenant\"}[$__rate_interval]))",
+          "legendFormat": "{{tidb_cluster}} / {{result}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Latency by tenant",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Tenant-facing TiDB query latency.",
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (tidb_cluster,le) (rate(tidb_server_handle_query_duration_seconds_bucket{scope=\"user\",tidb_cluster=~\"$tenant\"}[$__rate_interval])))",
+          "legendFormat": "{{tidb_cluster}} / p99",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 101,
+      "type": "row",
+      "title": "RU \u00b7 Resource Control",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 7,
+      "title": "RU / s",
+      "type": "stat",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(resource_manager_resource_unit_read_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval])) + sum(rate(resource_manager_resource_unit_write_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "RU by group",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "PD resource-manager demand for selected tenants.",
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "sum by (keyspace_name,resource_group) (rate(resource_manager_resource_unit_read_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval]) + rate(resource_manager_resource_unit_write_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval]))",
+          "legendFormat": "{{keyspace_name}} / {{resource_group}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "RU / query",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "A rising value at stable QPS is a useful resource-control signal.",
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "(sum by (keyspace_name,resource_group) (rate(resource_manager_resource_unit_read_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval]) + rate(resource_manager_resource_unit_write_request_unit_sum{keyspace_name=~\"$tenant\",tidb_cluster=~\"[0-9]+\",type=\"tp\"}[$__rate_interval]))) / on (keyspace_name,resource_group) group_left sum by (keyspace_name,resource_group) (rate(tidb_session_resource_group_query_total{scope=\"user\",tidb_cluster=~\"$tenant\"}[$__rate_interval]))",
+          "legendFormat": "{{keyspace_name}} / {{resource_group}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 102,
+      "type": "row",
+      "title": "TiKV \u00b7 Read Pool",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 10,
+      "title": "Running tasks",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Physical unified read-pool concurrency for the selected TiKV instances.",
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (tikv_unified_read_pool_running_tasks{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "title": "TiKV CPU",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Whole-process CPU / configured CPU quota; use it to locate hot stores.",
+      "gridPos": {
+        "x": 12,
+        "y": 31,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])) / on (instance) group_left sum by (instance) (tikv_server_cpu_cores_quota{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "title": "Global read-pool CPU",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "CPU-throttle monitor ratio. Compare with Keyspace read-pool CPU; no data normally means cpu-throttle telemetry is disabled or not scraped.",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "avg by (instance) (tikv_cpu_usage_monitor_global_ratio{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "title": "Keyspace read-pool CPU",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Not total TiKV CPU: only keyspace-tagged Unified Read Pool / coprocessor CPU is counted. Writes, Raft, and background work are excluded.",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "avg by (instance,keyspace_id) (tikv_cpu_usage_monitor_keyspace_ratio{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",keyspace_id=~\"$keyspace_id\"})",
+          "legendFormat": "{{instance}} / KS{{keyspace_id}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 103,
+      "type": "row",
+      "title": "Fair Queue \u00b7 Keyspaces",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "title": "CPU / wall \u00b7 Top 10",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "YATP task poll CPU and wall time. Aggregated across selected instances and limited to Top 10.",
+      "gridPos": {
+        "x": 0,
+        "y": 50,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "legendFormat": "CPU KS{{keyspace_id}}",
+          "refId": "A",
+          "instant": false
+        },
+        {
+          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval])))",
+          "legendFormat": "wall KS{{keyspace_id}}",
+          "refId": "B",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "title": "Slice wait P99 \u00b7 Top 10",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Time from pushing a task slice to popping it from the fair queue.",
+      "gridPos": {
+        "x": 12,
+        "y": 50,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id,le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))))",
+          "legendFormat": "KS{{keyspace_id}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "title": "Queue depth P99 \u00b7 Top 10",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Queue depth observed when each task slice enters the fair queue.",
+      "gridPos": {
+        "x": 0,
+        "y": 59,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id,le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"}[$__rate_interval]))))",
+          "legendFormat": "KS{{keyspace_id}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Active groups by TiKV",
+      "type": "timeseries",
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Active fairness keyspace groups per TiKV. A cardinality guardrail, not a CPU metric.",
+      "gridPos": {
+        "x": 12,
+        "y": 59,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "expr": "max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\"})",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

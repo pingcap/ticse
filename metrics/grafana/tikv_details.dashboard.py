@@ -9723,8 +9723,8 @@ def ResourceControl() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Global Read-pool CPU Ratio",
-                description="CPU-throttle monitor ratio for the TiKV read-pool path (0.0 - 1.0). Compare this with the per-keyspace panel: a non-zero global ratio with a near-zero keyspace ratio means the read-pool CPU was not attributed to that selected keyspace.",
+                title="Global CPU Usage Ratio",
+                description="Global CPU usage ratio (0.0 - 1.0)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
                     target(
@@ -9741,8 +9741,8 @@ def ResourceControl() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Keyspace Read-pool CPU Ratio",
-                description="Only CPU time attributed to keyspace-tagged Unified Read Pool / coprocessor requests (0.0 - 1.0); this is not total TiKV CPU. Writes, Raft, and storage background work are excluded. No data normally means resource-control.cpu-throttle.enabled is off or the metric is not scraped; a near-zero value can simply be light attributable read traffic.",
+                title="Per-Keyspace CPU Usage Ratio",
+                description="Per-keyspace CPU usage ratio (0.0 - 1.0)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
                     target(

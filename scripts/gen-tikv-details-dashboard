@@ -21,4 +21,8 @@ docker run \
                 /metrics/grafana/\$name.dashboard.py
             sha256sum ./metrics/grafana/\$name.json > /metrics/grafana/\$name.json.sha256
         done
+        python /metrics/grafana/tenant_resource_diagnosis.py \
+            -o /metrics/grafana/tenant_resource_diagnosis.json
+        sha256sum ./metrics/grafana/tenant_resource_diagnosis.json > \
+            /metrics/grafana/tenant_resource_diagnosis.json.sha256
     "
