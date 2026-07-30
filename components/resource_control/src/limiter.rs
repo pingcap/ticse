@@ -81,7 +81,11 @@ impl ReadLimiter {
     }
 
     pub fn is_cpu_throttle_enabled(&self) -> bool {
-        self.cpu_throttle_manager.read().unwrap().is_some()
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|manager| manager.is_enabled())
     }
 
     pub fn is_low_priority_dag_cpu_throttle_enabled(&self) -> bool {
@@ -155,36 +159,11 @@ impl ReadLimiter {
         if let Some(ref manager) = *guard {
             manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
         } else {
-            // CPU throttling not enabled - return a no-op token handle
-            Ok(crate::CpuTokenHandle {
+            Ok(crate::CpuTokenHandle::noop(
                 keyspace_id,
-                allocated_us: std::sync::atomic::AtomicU64::new(estimated_cpu_us),
-                keyspace_allocated_us: std::sync::atomic::AtomicU64::new(0),
-                global_allocated_us: std::sync::atomic::AtomicU64::new(0),
-                actual_used_us: std::sync::atomic::AtomicU64::new(0),
-                global_bucket: Arc::new(crate::CpuTokenBucket::new(
-                    u64::MAX,
-                    u64::MAX,
-                    Duration::from_millis(100),
-                    0, // interval_allocation_limit (0 = disabled)
-                )),
-                keyspace_bucket: None,
-                low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
-                low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
-                low_priority_inflight_allocated_us: None,
-                is_burst: std::sync::atomic::AtomicBool::new(false),
+                estimated_cpu_us,
                 request_deadline,
-                skip_throttle: true,
-                keyspace_burst_allowed: true,
-                cpu_usage_monitor: None,
-                config: None,
-                adaptive_estimator: None,
-                burst_usage_token: None,
-                burst_usage_tracker: None,
-                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
-                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
-            })
+            ))
         }
     }
 

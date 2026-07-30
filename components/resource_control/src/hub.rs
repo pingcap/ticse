@@ -284,6 +284,12 @@ impl EventHub {
             }
             ResourceEvent::UpdateConfig(config) => {
                 info!("resource control event hub update config {:?}", config);
+                if self.enabled.load(Relaxed) && !config.enabled {
+                    // Do not let metrics or usage accumulated before disable
+                    // affect policy after resource control is enabled again.
+                    metrics.clear();
+                    data.usage.clear();
+                }
                 self.update_config(config, data);
                 data.dispatch(event);
             }

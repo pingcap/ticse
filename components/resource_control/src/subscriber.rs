@@ -57,11 +57,28 @@ impl ReadSubscriberData {
         if let Some(ref manager) = self.cpu_throttle_manager {
             let old_cpu = &self.config.cpu_throttle;
             let new_cpu = &new_config.cpu_throttle;
+            let old_cpu_throttle_enabled = self.config.get_cpu_throttle_enabled();
+            let new_cpu_throttle_enabled = new_config.get_cpu_throttle_enabled();
             let old_tenant_cap_enabled = old_cpu.tenant_max_cpu_ratio > 0.0;
             let new_tenant_cap_enabled = new_cpu.tenant_max_cpu_ratio > 0.0;
 
+            // Disable first so all following settings changes happen while
+            // request admission is bypassed. Enabling is published last.
+            if old_cpu_throttle_enabled && !new_cpu_throttle_enabled {
+                manager.update_enabled(false);
+            }
+
             if self.config.debug != new_config.debug {
                 manager.update_debug(new_config.debug);
+            }
+
+            if self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
+                let refill_interval_ms = manager.refill_interval_ms();
+                let global_cpu_us = (cpu_cores
+                    * new_config.max_read_cpu_ratio
+                    * refill_interval_ms as f64
+                    * 1000.0) as u64;
+                manager.update_global_cpu_budget(global_cpu_us);
             }
 
             if old_tenant_cap_enabled && !new_tenant_cap_enabled {
@@ -111,7 +128,9 @@ impl ReadSubscriberData {
             }
 
             if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
+                || old_cpu_throttle_enabled != new_cpu_throttle_enabled
                 || old_tenant_cap_enabled != new_tenant_cap_enabled
+                || self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio
                 || old_cpu.pd_service_limit_fetch_interval
                     != new_cpu.pd_service_limit_fetch_interval
                 || old_cpu.pd_service_limit_request_timeout
@@ -173,6 +192,10 @@ impl ReadSubscriberData {
                     "old" => ?old_cpu.burst_window,
                     "new" => ?new_cpu.burst_window,
                 );
+            }
+
+            if !old_cpu_throttle_enabled && new_cpu_throttle_enabled {
+                manager.update_enabled(true);
             }
         }
         self.config = new_config.clone()
@@ -337,6 +360,9 @@ impl TotalCpuSubscriberData {
     fn update_config(&mut self, config: &Config) {
         self.monitor
             .set_max_staleness(config.stats_interval.0.saturating_mul(2));
+        if !config.enabled {
+            self.monitor.clear();
+        }
     }
 
     fn on_usages(&mut self, usages: &Usages) {
@@ -586,5 +612,48 @@ mod tests {
             manager.keyspace_available(keyspace_id),
             Some(expected_quota)
         );
+    }
+
+    #[test]
+    fn test_effective_cpu_throttle_switch_and_global_budget_hot_update() {
+        let old_config = Config::default();
+        let read_limiter = ReadLimiter::new(old_config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            old_config.to_cpu_throttle_config(),
+            100_000,
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), old_config.clone());
+        data.set_cpu_throttle_manager(manager.clone());
+
+        assert!(!manager.is_enabled());
+        assert!(!read_limiter.is_cpu_throttle_enabled());
+
+        let mut resource_only = old_config.clone();
+        resource_only.enabled = true;
+        data.update_config(&resource_only);
+        assert!(!manager.is_enabled());
+
+        let mut cpu_enabled = resource_only;
+        cpu_enabled.cpu_throttle.enabled = true;
+        data.update_config(&cpu_enabled);
+        assert!(manager.is_enabled());
+        assert!(read_limiter.is_cpu_throttle_enabled());
+
+        let mut ratio_updated = cpu_enabled;
+        ratio_updated.max_read_cpu_ratio = 0.25;
+        data.update_config(&ratio_updated);
+        let expected_global_cpu_us = (SysQuota::cpu_cores_quota().max(1.0)
+            * ratio_updated.max_read_cpu_ratio
+            * manager.refill_interval_ms() as f64
+            * 1000.0) as u64;
+        assert_eq!(manager.global_refill_rate(), expected_global_cpu_us);
+
+        let mut resource_disabled = ratio_updated;
+        resource_disabled.enabled = false;
+        data.update_config(&resource_disabled);
+        assert!(!manager.is_enabled());
+        assert!(!read_limiter.is_cpu_throttle_enabled());
     }
 }

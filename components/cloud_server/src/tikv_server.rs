@@ -434,35 +434,33 @@ impl TikvServer {
         }
         init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
-        if config.resource_control.get_cpu_throttle_enabled()
-            && (config.resource_control.cpu_throttle.enable_pd_service_limit
-                || config.resource_control.cpu_throttle.tenant_max_cpu_ratio > 0.0)
-        {
-            if let Some(read_limiter) = resource_controller.get_read_limiter() {
-                if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
-                    let fetcher = resource_control::ServiceLimitFetcher::start(
-                        pd_client.clone(),
-                        manager,
-                        config.resource_control.to_cpu_throttle_config(),
-                        config.pd.endpoints.clone(),
-                    );
-                    read_limiter.set_service_limit_fetcher(fetcher.clone());
-                    to_stop.push(Box::new(fetcher));
-                    info!(
-                        "[CPU throttle] PD service_limit fetcher started";
-                        "fetch_interval_ms" => config
-                            .resource_control
-                            .cpu_throttle
-                            .pd_service_limit_fetch_interval
-                            .as_millis(),
-                        "override_config" => config.resource_control.cpu_throttle.pd_override_config,
-                    );
-                } else {
-                    warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");
-                }
+        // Keep the fetcher resident even when CPU throttle is disabled. It is
+        // dormant while the manager is disabled and can therefore start
+        // applying PD service_limit immediately after an online enable.
+        if let Some(read_limiter) = resource_controller.get_read_limiter() {
+            if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
+                let fetcher = resource_control::ServiceLimitFetcher::start(
+                    pd_client.clone(),
+                    manager,
+                    config.resource_control.to_cpu_throttle_config(),
+                    config.pd.endpoints.clone(),
+                );
+                read_limiter.set_service_limit_fetcher(fetcher.clone());
+                to_stop.push(Box::new(fetcher));
+                info!(
+                    "[CPU throttle] PD service_limit fetcher started";
+                    "fetch_interval_ms" => config
+                        .resource_control
+                        .cpu_throttle
+                        .pd_service_limit_fetch_interval
+                        .as_millis(),
+                    "override_config" => config.resource_control.cpu_throttle.pd_override_config,
+                );
             } else {
-                warn!("[CPU throttle] PD service_limit fetcher skipped (read limiter unavailable)");
+                warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");
             }
+        } else {
+            warn!("[CPU throttle] PD service_limit fetcher skipped (read limiter unavailable)");
         }
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
@@ -1830,55 +1828,49 @@ impl TikvServer {
         let mut read_subscriber =
             ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
 
-        // Initialize CPU throttle manager if enabled
-        if config.resource_control.get_cpu_throttle_enabled() {
-            use std::collections::HashMap;
+        use std::collections::HashMap;
 
-            use resource_control::CpuThrottleConfig;
+        use resource_control::CpuThrottleConfig;
 
-            let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
+        // Keep the manager resident so both resource-control.enabled and
+        // cpu-throttle.enabled can be changed online. Its effective enabled
+        // flag controls whether request paths enforce or bypass the buckets.
+        let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
-            // Calculate global CPU quota using the same formula as subscriber:
-            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
-            // This ensures baseline alignment between ratio calculation and fair
-            // allocation.
-            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
-            let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
-            let global_cpu_us =
-                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+        // Calculate global CPU quota using the same formula as subscriber:
+        // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
+        // This ensures baseline alignment between ratio calculation and fair
+        // allocation.
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+        let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
+        let global_cpu_us =
+            (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
 
-            // Parse keyspace quotas from config string
-            // Note: parse_keyspace_quotas already converts millicores to us per interval
-            let keyspace_cpu_us: HashMap<u32, u64> = CpuThrottleConfig::parse_keyspace_quotas(
-                &cpu_throttle_config.keyspace_cpu_quotas,
-                cpu_throttle_config.refill_interval_ms,
-            );
+        // Parse keyspace quotas from config string.
+        let keyspace_cpu_us: HashMap<u32, u64> = CpuThrottleConfig::parse_keyspace_quotas(
+            &cpu_throttle_config.keyspace_cpu_quotas,
+            cpu_throttle_config.refill_interval_ms,
+        );
+        let keyspace_count = keyspace_cpu_us.len();
 
-            let keyspace_count = keyspace_cpu_us.len();
+        let cpu_throttle_manager = Arc::new(CpuThrottleManager::new(
+            cpu_throttle_config,
+            global_cpu_us,
+            keyspace_cpu_us,
+        ));
+        read_limiter.set_cpu_throttle_manager(cpu_throttle_manager.clone());
+        read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
 
-            // Create CpuThrottleManager with parsed config
-            let cpu_throttle_manager = Arc::new(CpuThrottleManager::new(
-                cpu_throttle_config,
-                global_cpu_us,
-                keyspace_cpu_us,
-            ));
-
-            // Inject into ReadLimiter
-            read_limiter.set_cpu_throttle_manager(cpu_throttle_manager.clone());
-
-            // Inject into ReadSubscriber
-            read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
-
-            info!(
-                "[CPU throttle] CPU throttle manager initialized";
-                "global_cpu_us" => global_cpu_us,
-                "cpu_cores" => cpu_cores,
-                "max_read_cpu_ratio" => max_read_cpu_ratio,
-                "refill_interval_ms" => refill_interval_ms,
-                "keyspace_count" => keyspace_count,
-            );
-        }
+        info!(
+            "[CPU throttle] CPU throttle manager initialized";
+            "enabled" => config.resource_control.get_cpu_throttle_enabled(),
+            "global_cpu_us" => global_cpu_us,
+            "cpu_cores" => cpu_cores,
+            "max_read_cpu_ratio" => max_read_cpu_ratio,
+            "refill_interval_ms" => refill_interval_ms,
+            "keyspace_count" => keyspace_count,
+        );
 
         resource_controller.register_subscriber(
             ResourceType::Cpu {

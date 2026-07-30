@@ -284,27 +284,32 @@ impl ServiceLimitFetcher {
                 break;
             }
 
-            let _timer = SERVICE_LIMIT_FETCH_DURATION.start_timer();
-            let result = runtime.block_on(self.fetch_and_update());
-            match result {
-                Ok(()) => {
-                    SERVICE_LIMIT_FETCH_TOTAL
-                        .with_label_values(&["success"])
-                        .inc();
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64();
-                    SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.set(ts);
-                }
-                Err(err) => {
-                    SERVICE_LIMIT_FETCH_TOTAL
-                        .with_label_values(&["error"])
-                        .inc();
-                    warn!(
-                        "[ServiceLimitFetcher] fetch failed";
-                        "error" => %err,
-                    );
+            // A resident but disabled fetcher is dormant, not a successful
+            // fetch. Avoid advancing success metrics until a request was
+            // actually eligible to run.
+            if self.can_apply_service_limit() {
+                let _timer = SERVICE_LIMIT_FETCH_DURATION.start_timer();
+                let result = runtime.block_on(self.fetch_and_update());
+                match result {
+                    Ok(()) => {
+                        SERVICE_LIMIT_FETCH_TOTAL
+                            .with_label_values(&["success"])
+                            .inc();
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs_f64();
+                        SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.set(ts);
+                    }
+                    Err(err) => {
+                        SERVICE_LIMIT_FETCH_TOTAL
+                            .with_label_values(&["error"])
+                            .inc();
+                        warn!(
+                            "[ServiceLimitFetcher] fetch failed";
+                            "error" => %err,
+                        );
+                    }
                 }
             }
 
@@ -697,7 +702,8 @@ impl ServiceLimitFetcher {
     }
 
     fn can_apply_service_limit(&self) -> bool {
-        self.cpu_throttle_manager.pd_service_limit_enabled()
+        self.cpu_throttle_manager.is_enabled()
+            && self.cpu_throttle_manager.pd_service_limit_enabled()
             && !self.cpu_throttle_manager.tenant_cap_enabled()
     }
 
@@ -769,6 +775,7 @@ mod tests {
 
     fn service_limit_config() -> CpuThrottleConfig {
         let mut config = CpuThrottleConfig::default();
+        config.enabled = true;
         config.enforce_global_limit = true;
         config.enable_pd_service_limit = true;
         config.tenant_max_cpu_ratio = 0.0;

@@ -497,6 +497,12 @@ Where it matters.
   (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
   legacy request admission, and runtime token allocation retry at the exact
   absolute deadline of the bucket that blocked them.
+- The CPU throttle manager and PD service-limit fetcher stay resident while
+  throttling is disabled. The effective switch
+  (`resource-control.enabled && cpu-throttle.enabled`) and
+  `max-read-cpu-ratio` update online. When YATP keyspace fairness is enabled,
+  its global CPU admission controller is also installed at pool construction
+  and bypasses admission while the effective switch is off.
 - The `100ms` burst-window default preserves the effective bucket capacity from
   before this separation. Raising it to `300ms` or `500ms` would allow three or
   five times as many cached tokens and therefore requires explicit burst/cap

@@ -267,6 +267,12 @@ impl ResourceUsage {
         self.window_size = window_size;
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.global_usages = GlobalUsages::default();
+        self.keyspace_usages = KeyspaceUsages::default();
+        self.report_sample_metrics();
+    }
+
     pub(crate) fn get_keyspace_usage(
         &self,
         resource_type: ResourceType,

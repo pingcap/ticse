@@ -334,11 +334,14 @@ impl ReadPoolTaskOptions {
 struct FairGlobalCpuPermit {
     manager: Arc<CpuThrottleManager>,
     read_limiter: ReadLimiter,
+    lifecycle_generation: u64,
 }
 
 impl FairCpuPermit for FairGlobalCpuPermit {
     fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
-        let has_debt = self.manager.consume_fair_global_cpu(cpu_delta_us);
+        let has_debt = self
+            .manager
+            .consume_fair_global_cpu_for_generation(self.lifecycle_generation, cpu_delta_us);
         // Keep actual usage and debt observable in dry-run mode without
         // enforcing the simulated debt on the running task.
         if has_debt && !self.read_limiter.is_dry_run() {
@@ -392,9 +395,13 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         if deadline.is_some_and(|deadline| StdInstant::now() >= deadline) {
             return FairAdmitOutcome::Bypassed;
         }
+        let Some(lifecycle_generation) = self.manager.fair_cpu_generation() else {
+            return FairAdmitOutcome::Bypassed;
+        };
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
             manager: self.manager.clone(),
             read_limiter: self.read_limiter.clone(),
+            lifecycle_generation,
         }))
     }
 }
@@ -1621,9 +1628,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             destroy_tls_engine::<E>();
         });
 
-    // TODO(#5480): this controller is captured when the read pool is built. If
-    // CPU throttle is enabled dynamically after boot, the fair global CPU gate
-    // requires a read-pool restart/rebuild before it becomes active.
+    // The manager and controller stay resident while CPU throttle is disabled.
+    // This lets resource-control.enabled and cpu-throttle.enabled take effect
+    // online without rebuilding the YATP fair queue.
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter.and_then(|limiter| {
             let manager = limiter.get_cpu_throttle_manager()?;
@@ -3779,6 +3786,43 @@ mod tests {
             controller.precheck(),
             FairQueueAdmissionResult::Pending { .. }
         ));
+    }
+
+    #[test]
+    fn test_fair_global_cpu_admission_tracks_online_enable_lifecycle() {
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let controller = FairGlobalCpuAdmissionController::new(manager.clone(), read_limiter);
+
+        let mut old_permit = match controller.admit(1, FairCpuTaskType::DagSelect as u8, None) {
+            FairAdmitOutcome::Admitted(permit) => permit,
+            FairAdmitOutcome::Bypassed => panic!("enabled throttle should admit"),
+        };
+
+        manager.update_enabled(false);
+        assert!(matches!(
+            controller.precheck(),
+            FairQueueAdmissionResult::Ready
+        ));
+        assert!(matches!(
+            controller.admit(1, FairCpuTaskType::DagSelect as u8, None),
+            FairAdmitOutcome::Bypassed
+        ));
+
+        manager.update_enabled(true);
+        assert_eq!(manager.global_available(), 1_000);
+        assert_eq!(
+            old_permit.consume(500),
+            FairCpuBudgetAction::Continue,
+            "a permit from the old lifecycle must not charge new buckets"
+        );
+        assert_eq!(manager.global_available(), 1_000);
+
+        let mut new_permit = match controller.admit(1, FairCpuTaskType::DagSelect as u8, None) {
+            FairAdmitOutcome::Admitted(permit) => permit,
+            FairAdmitOutcome::Bypassed => panic!("re-enabled throttle should admit"),
+        };
+        assert_eq!(new_permit.consume(500), FairCpuBudgetAction::Continue);
+        assert_eq!(manager.global_available(), 500);
     }
 
     #[test]
