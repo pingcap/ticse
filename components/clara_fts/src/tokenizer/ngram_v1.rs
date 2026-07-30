@@ -65,12 +65,12 @@ enum NgramV1Granularity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct NgramGramRange {
+struct GramRange {
     min: usize,
     max: usize,
 }
 
-impl NgramGramRange {
+impl GramRange {
     fn new(min: usize, max: usize) -> Self {
         Self { min, max }
     }
@@ -90,9 +90,9 @@ enum NgramAnalyzerKind {
 impl NgramAnalyzerKind {
     fn active_gram_range(
         self,
-        configured_gram_range: NgramGramRange,
+        configured_gram_range: GramRange,
         input_char_count: usize,
-    ) -> NgramGramRange {
+    ) -> GramRange {
         match self {
             NgramAnalyzerKind::Index => configured_gram_range,
             NgramAnalyzerKind::Query => configured_gram_range.longest_query_range(input_char_count),
@@ -107,7 +107,7 @@ impl NgramAnalyzerKind {
 /// expansion logic is shared.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NgramV1Spec {
-    gram_range: NgramGramRange,
+    gram_range: GramRange,
     granularity: NgramV1Granularity,
     lower_case: bool,
 }
@@ -143,7 +143,7 @@ impl NgramV1Spec {
         };
 
         Ok(Self {
-            gram_range: NgramGramRange::new(usize::try_from(min_gram)?, usize::try_from(max_gram)?),
+            gram_range: GramRange::new(usize::try_from(min_gram)?, usize::try_from(max_gram)?),
             granularity,
             lower_case: option.get_lower_case(),
         })
@@ -211,8 +211,8 @@ struct NgramSpan {
 /// `he`, `hel`, `el`, `ell`, `ll`, `llo`, `lo`.
 #[derive(Clone)]
 struct NgramSpanState {
-    configured_gram_range: NgramGramRange,
-    active_gram_range: NgramGramRange,
+    configured_gram_range: GramRange,
+    active_gram_range: GramRange,
     boundaries: VecDeque<usize>,
     char_start: usize,
     next_gram_len: usize,
@@ -220,7 +220,7 @@ struct NgramSpanState {
 }
 
 impl NgramSpanState {
-    fn new(configured_gram_range: NgramGramRange, analyzer_kind: NgramAnalyzerKind) -> Self {
+    fn new(configured_gram_range: GramRange, analyzer_kind: NgramAnalyzerKind) -> Self {
         let mut boundaries = VecDeque::with_capacity(configured_gram_range.max + 1);
         boundaries.push_back(0);
         Self {
@@ -313,7 +313,7 @@ struct NgramTokenizer<T> {
 }
 
 impl<T: Tokenizer> NgramTokenizer<T> {
-    fn new(inner: T, gram_range: NgramGramRange, analyzer_kind: NgramAnalyzerKind) -> Self {
+    fn new(inner: T, gram_range: GramRange, analyzer_kind: NgramAnalyzerKind) -> Self {
         debug_assert!(gram_range.min > 0);
         debug_assert!(gram_range.min <= gram_range.max);
         Self {
@@ -601,7 +601,7 @@ mod tests {
             fixed_token("world", 22, 14),
         ]);
         let mut tokenizer =
-            NgramTokenizer::new(inner, NgramGramRange::new(3, 3), NgramAnalyzerKind::Index);
+            NgramTokenizer::new(inner, GramRange::new(3, 3), NgramAnalyzerKind::Index);
         let mut stream = tokenizer.token_stream("xxxxxxxxxxhello.....a.world");
         let mut tokens = Vec::new();
         stream.process(&mut |token| tokens.push(token.clone()));
@@ -633,7 +633,7 @@ mod tests {
     fn test_ngram_wrapper_empty_input_emits_no_tokens() {
         let mut tokenizer = NgramTokenizer::new(
             RawTokenizer::default(),
-            NgramGramRange::new(2, 3),
+            GramRange::new(2, 3),
             NgramAnalyzerKind::Index,
         );
         assert!(!tokenizer.token_stream("").advance());
