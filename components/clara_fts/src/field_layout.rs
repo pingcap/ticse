@@ -3,17 +3,40 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
-use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Type};
 
 pub const SINGLE_TEXT_FIELD: Field = Field::from_field_id(0);
+
+/// Tantivy value type selected for one physical index field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PhysicalFieldType {
+    Text,
+    I64,
+    U64,
+    F64,
+    Bytes,
+}
+
+impl PhysicalFieldType {
+    fn tantivy_value_type(self) -> Type {
+        match self {
+            Self::Text => Type::Str,
+            Self::I64 => Type::I64,
+            Self::U64 => Type::U64,
+            Self::F64 => Type::F64,
+            Self::Bytes => Type::Bytes,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SingleFieldLayout {
     field: Field,
     field_name: String,
-    /// Whether the physical text field stores BM25 frequencies, positions and
-    /// field norms. Query scoring/filter behavior remains a query-AST choice.
+    /// Whether the physical field stores field norms required for BM25.
+    /// Query scoring/filter behavior remains a query-AST choice.
     enable_bm25: bool,
+    field_type: PhysicalFieldType,
 }
 
 impl Default for SingleFieldLayout {
@@ -36,12 +59,22 @@ impl SingleFieldLayout {
         field_name: impl Into<String>,
         enable_bm25: bool,
     ) -> Self {
+        Self::new_with_field_type_and_bm25(field, field_name, PhysicalFieldType::Text, enable_bm25)
+    }
+
+    pub fn new_with_field_type_and_bm25(
+        field: Field,
+        field_name: impl Into<String>,
+        field_type: PhysicalFieldType,
+        enable_bm25: bool,
+    ) -> Self {
         let field_name = field_name.into();
         assert!(!field_name.is_empty());
         Self {
             field,
             field_name,
             enable_bm25,
+            field_type,
         }
     }
 
@@ -64,6 +97,11 @@ impl SingleFieldLayout {
         self.enable_bm25
     }
 
+    #[inline]
+    pub fn field_type(&self) -> PhysicalFieldType {
+        self.field_type
+    }
+
     pub fn validate_schema(&self, schema: &Schema) -> Result<()> {
         let field = schema.get_field(self.field_name())?;
         if field != self.field() {
@@ -74,34 +112,38 @@ impl SingleFieldLayout {
                 field.field_id()
             );
         }
-        let field_type = schema.get_field_entry(field).field_type();
-        match field_type {
-            FieldType::Str(options) => {
-                let indexing = options.get_indexing_options().ok_or_else(|| {
-                    anyhow::anyhow!("FTS text field {:?} is not indexed", self.field_name())
-                })?;
-                let expected_record = if self.enable_bm25 {
-                    IndexRecordOption::WithFreqsAndPositions
-                } else {
-                    IndexRecordOption::Basic
-                };
-                if indexing.fieldnorms() != self.enable_bm25
-                    || indexing.index_option() != expected_record
-                {
-                    bail!(
-                        "unexpected text index options for field {:?}, expected bm25={}, got fieldnorms={} and record={:?}",
-                        self.field_name(),
-                        self.enable_bm25,
-                        indexing.fieldnorms(),
-                        indexing.index_option()
-                    );
-                }
-            }
-            actual => {
+        let actual = schema.get_field_entry(field).field_type();
+        if actual.value_type() != self.field_type.tantivy_value_type() {
+            bail!(
+                "unexpected physical type for field {:?}, expected {:?}, got {:?}",
+                self.field_name(),
+                self.field_type,
+                actual
+            );
+        }
+        if !actual.is_indexed() {
+            bail!("FTS field {:?} is not indexed", self.field_name());
+        }
+        if actual.has_fieldnorms() != self.enable_bm25 {
+            bail!(
+                "unexpected fieldnorm option for field {:?}, expected bm25={}, got fieldnorms={}",
+                self.field_name(),
+                self.enable_bm25,
+                actual.has_fieldnorms(),
+            );
+        }
+        if self.field_type == PhysicalFieldType::Text {
+            let expected_record = if self.enable_bm25 {
+                IndexRecordOption::WithFreqsAndPositions
+            } else {
+                IndexRecordOption::Basic
+            };
+            if actual.get_index_record_option() != Some(expected_record) {
                 bail!(
-                    "unexpected physical type for field {:?}, expected indexed text, got {:?}",
+                    "unexpected text index record option for field {:?}, expected {:?}, got {:?}",
                     self.field_name(),
-                    actual
+                    expected_record,
+                    actual.get_index_record_option(),
                 );
             }
         }
