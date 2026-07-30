@@ -884,7 +884,7 @@ impl ObjectStorageWorker {
                     let uploading_wal_epoch = self.uploading_wal_epoch().unwrap_or(u32::MAX);
                     if delayed_to_epoch < uploading_wal_epoch {
                         let prepared = self.snapshot_state.take_prepared_snapshot();
-                        self.persist_snapshot(prepared);
+                        self.handle_snapshot(prepared);
                     }
                 }
             }
@@ -1060,29 +1060,36 @@ impl ObjectStorageWorker {
         }
     }
 
-    // Write wal chunk from `start_off` to end of current epoch in a single write.
-    fn rebuild_wal_chunk(&mut self) -> Result<()> {
+    // Upload the remaining data of a closed WAL epoch as its last chunk without
+    // changing the live WAL cursor.
+    fn rebuild_wal_chunk(&mut self, epoch_id: u32, start_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
         let mut fd = fs::File::open(wal_file_name(
             self.config.dir.as_path(),
-            self.epoch_id,
+            epoch_id,
             self.epoch_rotate_len,
         ))?;
-        if self.start_off > 0 {
-            fd.seek(SeekFrom::Start(self.start_off))?;
+        if start_off > 0 {
+            fd.seek(SeekFrom::Start(start_off))?;
         }
+        let mut wal_data = Vec::new();
         let sync_len = fd
-            .read_to_end(&mut self.buf)
+            .read_to_end(&mut wal_data)
             .ctx("rebuild_wal_chunk_read_wal")?;
-        self.check_overwritten_epoch("rebuild_wal_chunk")?;
+        self.check_overwritten_epoch_id(epoch_id, "rebuild_wal_chunk")?;
 
-        self.sync_off = self.start_off + sync_len as u64;
-        info!("{}: rebuild_wal_chunk", store_id; "epoch" => self.epoch_id,
-            "start_off" => self.start_off, "sync_off" => self.sync_off);
-        let file_key =
-            last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
-        let chunk = self.take_chunk_data()?;
-        let wal_chunk = self.new_wal_chunk(true);
+        let end_off = start_off + sync_len as u64;
+        info!("{}: rebuild_wal_chunk", store_id; "epoch" => epoch_id,
+            "start_off" => start_off, "end_off" => end_off);
+        let file_key = last_wal_chunk_file_key(store_id, epoch_id, start_off, end_off);
+        let wal_chunk = WalChunkMeta {
+            key: file_key.clone(),
+            epoch: epoch_id,
+            start_off,
+            end_off,
+            last: true,
+        };
+        let chunk = self.encode_chunk_data(&wal_data)?;
         let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
         let stat = Arc::clone(&self.statistic);
@@ -1101,7 +1108,12 @@ impl ObjectStorageWorker {
             chunk: wal_chunk,
             join_handle: handle,
         };
-        self.background_uploads.push_back(bg_upload);
+        let insert_at = self
+            .background_uploads
+            .iter()
+            .position(|upload| upload.chunk.epoch > epoch_id)
+            .unwrap_or(self.background_uploads.len());
+        self.background_uploads.insert(insert_at, bg_upload);
         Ok(())
     }
 
@@ -1151,7 +1163,7 @@ impl ObjectStorageWorker {
 
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
-                self.rebuild_wal_chunk()?;
+                self.rebuild_wal_chunk(rebuild_epoch, self.start_off)?;
                 self.reset(rebuild_epoch + 1);
             }
         }
@@ -1229,10 +1241,14 @@ impl ObjectStorageWorker {
     }
 
     fn check_overwritten_epoch(&self, ctx: &str) -> Result<()> {
+        self.check_overwritten_epoch_id(self.epoch_id, ctx)
+    }
+
+    fn check_overwritten_epoch_id(&self, epoch_id: u32, ctx: &str) -> Result<()> {
         let overwritten_epoch = self.overwritten_epoch();
-        if self.epoch_id <= overwritten_epoch {
+        if epoch_id <= overwritten_epoch {
             error!("{}: {}: epoch is overwritten", self.get_engine_id(), ctx;
-                    "dfs_worker.epoch" => self.epoch_id, "overwritten_epoch" => overwritten_epoch);
+                    "wal.epoch" => epoch_id, "overwritten_epoch" => overwritten_epoch);
             Err(Error::Other(format!("{ctx}: epoch is overwritten")))
         } else {
             Ok(())
@@ -1279,6 +1295,37 @@ impl ObjectStorageWorker {
         get_integral_wal_chunks(&chunks, epoch_id).2
     }
 
+    fn rebuild_missing_snapshot_wal(&mut self, prepared_snap: &PreparedSnapshot) -> Result<bool> {
+        let snapshot_epoch = prepared_snap.store_meta.epoch;
+        let delayed_to_epoch = prepared_snap.get_delayed_to_epoch();
+        if snapshot_epoch >= delayed_to_epoch {
+            return Ok(false);
+        }
+
+        let current_epoch = self.service_worker_epoch.load(Ordering::SeqCst);
+        if delayed_to_epoch >= current_epoch {
+            return Err(Error::Dfs(format!(
+                "snapshot delayed-to epoch {delayed_to_epoch} is not before current WAL epoch \
+                 {current_epoch}"
+            )));
+        }
+
+        let missing_epochs = (snapshot_epoch + 1..=delayed_to_epoch)
+            .filter(|epoch| !self.has_complete_uploaded_wal_epoch(*epoch))
+            .collect::<Vec<_>>();
+        if missing_epochs.is_empty() {
+            return Ok(false);
+        }
+
+        for epoch_id in missing_epochs {
+            // A full replacement chunk supersedes partial or failed attempts for
+            // this closed epoch.
+            self.upload_results.retain(|(wal, _)| wal.epoch != epoch_id);
+            self.rebuild_wal_chunk(epoch_id, 0)?;
+        }
+        Ok(true)
+    }
+
     fn handle_snapshot(&mut self, prepared_snap: PreparedSnapshot) {
         let uploading_wal_epoch = self.uploading_wal_epoch().unwrap_or(u32::MAX);
         if prepared_snap.get_delayed_to_epoch() >= uploading_wal_epoch {
@@ -1286,6 +1333,25 @@ impl ObjectStorageWorker {
             // possibility that the delayed wal may fail.
             self.snapshot_state = SnapshotState::WaitingWal(prepared_snap);
             return;
+        }
+        match self.rebuild_missing_snapshot_wal(&prepared_snap) {
+            Ok(true) => {
+                self.snapshot_state = SnapshotState::WaitingWal(prepared_snap);
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                error!(
+                    "{}: failed to rebuild WAL required by prepared snapshot",
+                    self.get_engine_id();
+                    "err" => ?err,
+                );
+                self.snapshot_state = SnapshotState::Idle;
+                self.fail_pending_wal_durability(format!(
+                    "failed to rebuild WAL required by recovery snapshot: {err}"
+                ));
+                return;
+            }
         }
         self.persist_snapshot(prepared_snap);
     }
@@ -1386,24 +1452,27 @@ impl ObjectStorageWorker {
         self.sync_off = self.start_off + self.buf.len() as u64;
     }
 
-    pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
-        debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
+    fn encode_chunk_data(&self, data: &[u8]) -> Result<Vec<u8>> {
         let chunk_header = ChunkHeader::new(self.compression_type());
-        let buf_len = self.buf.len();
+        let buf_len = data.len();
         let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
         chunk_header.encode_to(&mut chunk);
-        let res = if self.need_compression() {
-            compress_lz4(&self.buf, &mut chunk)
+        if self.need_compression() {
+            compress_lz4(data, &mut chunk)
                 .map(|_| chunk)
                 .map_err(|err| {
-                    error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
+                    error!("{} encode chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
                     Error::Io(IoError::new(err, "compress_chunk".to_string()))
                 })
         } else {
-            chunk.extend_from_slice(&self.buf);
+            chunk.extend_from_slice(data);
             Ok(chunk)
-        };
+        }
+    }
 
+    pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
+        debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
+        let res = self.encode_chunk_data(&self.buf);
         // Always clear the buf. Otherwise, when error occurs, chunks of different epoch
         // will be combined.
         self.buf.clear();
@@ -1413,9 +1482,9 @@ impl ObjectStorageWorker {
 
     /// Wait all background uploads to finish.
     fn wait_uploads(&mut self) {
-        std::mem::take(&mut self.background_uploads)
-            .into_iter()
-            .for_each(|upload| self.wait_upload(upload));
+        while let Some(upload) = self.background_uploads.pop_front() {
+            self.wait_upload(upload);
+        }
     }
 
     fn new_wal_chunk(&self, rotate: bool) -> WalChunkMeta {
@@ -1789,7 +1858,7 @@ impl Drop for MemoryLimiterGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{path::Path, sync::Mutex};
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -2392,6 +2461,7 @@ mod tests {
     }
 
     fn new_snapshot_state_test_worker(
+        dir: &Path,
         dfs: Arc<SnapshotUploadTestDfs>,
         store_id: u64,
         epoch_id: u32,
@@ -2400,7 +2470,7 @@ mod tests {
         let (tx, _) = tikv_util::mpsc::unbounded();
         ObjectStorageWorker::new(
             LightweightBackupConfig::new(
-                std::env::temp_dir(),
+                dir.to_path_buf(),
                 1024 * 1024,
                 0,
                 DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
@@ -2454,8 +2524,10 @@ mod tests {
         const DELAYED_EPOCHS: u32 = 2;
         const BACKUP_EPOCH: u32 = 100;
 
+        let dir = tempfile::tempdir().unwrap();
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let mut worker = new_snapshot_state_test_worker(dfs.clone(), STORE_ID, BACKUP_EPOCH);
+        let mut worker =
+            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, BACKUP_EPOCH);
         let snapshot_rlog_key = crate::snapshot_rlog_key(STORE_ID, MANIFEST_EPOCH + DELAYED_EPOCHS);
 
         // WAL epochs 98 and 99 have no upload records, so the prepared
@@ -2486,14 +2558,168 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_rebuilds_missing_delayed_wal_without_mutating_live_cursor() {
+        const STORE_ID: u64 = 1;
+        const MANIFEST_EPOCH: u32 = 97;
+        const DELAYED_EPOCHS: u32 = 2;
+        const CURRENT_EPOCH: u32 = 100;
+        const EPOCH_ROTATE_LEN: usize = 4;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_data = [
+            (MANIFEST_EPOCH + 1, b"wal epoch 98".as_slice()),
+            (MANIFEST_EPOCH + 2, b"longer wal epoch 99".as_slice()),
+        ];
+        for (epoch_id, data) in wal_data {
+            fs::write(wal_file_name(dir.path(), epoch_id, EPOCH_ROTATE_LEN), data).unwrap();
+        }
+        fs::write(
+            wal_file_name(dir.path(), CURRENT_EPOCH, EPOCH_ROTATE_LEN),
+            b"current WAL",
+        )
+        .unwrap();
+
+        let dfs = Arc::new(SnapshotUploadTestDfs::new());
+        let mut worker =
+            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, CURRENT_EPOCH);
+        // A later live upload may already be queued when the prepared snapshot
+        // arrives. Snapshot WAL reconstruction must be processed before it.
+        worker.rebuild_wal_chunk(CURRENT_EPOCH, 0).unwrap();
+        worker.start_off = 11;
+        worker.sync_off = 15;
+        worker.buf = b"live".to_vec();
+        let live_wal_state = (
+            worker.epoch_id,
+            worker.start_off,
+            worker.sync_off,
+            worker.buf.clone(),
+        );
+        assert!(worker.async_wal_file.is_none());
+        assert!(worker.pending_wal_durability.is_empty());
+
+        worker.handle_snapshot(new_prepared_snapshot(
+            STORE_ID,
+            MANIFEST_EPOCH,
+            DELAYED_EPOCHS,
+        ));
+
+        assert!(matches!(
+            worker.snapshot_state,
+            SnapshotState::WaitingWal(_)
+        ));
+        assert_eq!(
+            worker
+                .background_uploads
+                .iter()
+                .map(|upload| upload.chunk.epoch)
+                .collect::<Vec<_>>(),
+            vec![MANIFEST_EPOCH + 1, MANIFEST_EPOCH + 2, CURRENT_EPOCH]
+        );
+        assert!(
+            !dfs.calls().iter().any(
+                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/"))
+            ),
+            "snapshot was published before its delayed WAL uploads completed"
+        );
+        assert_eq!(
+            (
+                worker.epoch_id,
+                worker.start_off,
+                worker.sync_off,
+                worker.buf.clone(),
+            ),
+            live_wal_state
+        );
+
+        let upload = worker.background_uploads.pop_front().unwrap();
+        assert_eq!(upload.chunk.epoch, MANIFEST_EPOCH + 1);
+        worker.wait_upload(upload);
+        assert!(matches!(
+            worker.snapshot_state,
+            SnapshotState::WaitingWal(_)
+        ));
+        assert!(
+            !dfs.calls().iter().any(
+                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/"))
+            ),
+            "snapshot was published before all delayed WAL uploads completed"
+        );
+
+        let upload = worker.background_uploads.pop_front().unwrap();
+        assert_eq!(upload.chunk.epoch, MANIFEST_EPOCH + 2);
+        worker.wait_upload(upload);
+        assert!(matches!(
+            worker.snapshot_state,
+            SnapshotState::Persisting(_)
+        ));
+        assert_eq!(
+            worker.background_uploads.front().unwrap().chunk.epoch,
+            CURRENT_EPOCH
+        );
+        worker.wait_snap_and_recover_healthy();
+
+        let calls = dfs.calls();
+        let first_snapshot_put = calls
+            .iter()
+            .position(
+                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/")),
+            )
+            .unwrap();
+
+        for (epoch_id, data) in wal_data {
+            let expected_key = last_wal_chunk_file_key(STORE_ID, epoch_id, 0, data.len() as u64);
+            let (chunk, success) = worker
+                .upload_results
+                .iter()
+                .find(|(chunk, _)| chunk.epoch == epoch_id)
+                .unwrap();
+            assert!(*success);
+            assert_eq!(chunk.start_off, 0);
+            assert_eq!(chunk.end_off, data.len() as u64);
+            assert!(chunk.last);
+            assert_eq!(chunk.key, expected_key);
+            let wal_put = calls
+                .iter()
+                .position(|call| matches!(call, UploadCall::Put { key, .. } if key == &chunk.key))
+                .unwrap();
+            assert!(
+                wal_put < first_snapshot_put,
+                "snapshot upload preceded required WAL {}: {:?}",
+                chunk.key,
+                calls
+            );
+        }
+
+        assert_eq!(
+            worker.recovery_anchor.last_fully_covered_epoch,
+            Some(MANIFEST_EPOCH + DELAYED_EPOCHS)
+        );
+        assert_eq!(
+            (
+                worker.epoch_id,
+                worker.start_off,
+                worker.sync_off,
+                worker.buf.clone(),
+            ),
+            live_wal_state
+        );
+        assert!(worker.async_wal_file.is_none());
+        assert!(worker.pending_wal_durability.is_empty());
+        worker.wait_uploads();
+        worker.exited_normally = true;
+    }
+
+    #[test]
     fn test_snapshot_is_published_with_complete_delayed_wal_coverage() {
         const STORE_ID: u64 = 1;
         const MANIFEST_EPOCH: u32 = 97;
         const DELAYED_EPOCHS: u32 = 2;
         const BACKUP_EPOCH: u32 = 100;
 
+        let dir = tempfile::tempdir().unwrap();
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let mut worker = new_snapshot_state_test_worker(dfs.clone(), STORE_ID, BACKUP_EPOCH);
+        let mut worker =
+            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, BACKUP_EPOCH);
         let delayed_to_epoch = MANIFEST_EPOCH + DELAYED_EPOCHS;
         for epoch_id in MANIFEST_EPOCH + 1..=delayed_to_epoch {
             let chunk = last_wal_chunk_file_key(STORE_ID, epoch_id, 0, 4096)

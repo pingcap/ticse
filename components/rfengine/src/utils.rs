@@ -208,7 +208,8 @@ impl std::convert::TryFrom<String> for WalChunkMeta {
 /// overlapping separated chunks.
 ///
 /// The algorithm is simple and greedy, and may not be optimal. It just picks
-/// the largest one from chunks with same start offset.
+/// the largest one from chunks with same start offset. For an equal range, it
+/// prefers the chunk marked as the last one.
 ///
 /// It's based on how abnormal chunks are generated, which would be lost, or
 /// re-written with larger size.
@@ -250,14 +251,16 @@ pub fn get_integral_wal_chunks(
             has_last_chunk = chunk.last;
         } else if chunk.start_off == last_start_off {
             debug_assert!(
-                chunk.end_off > last_end_off,
+                chunk.end_off >= last_end_off,
                 "disorder chunks: {:?}",
                 chunks
             );
-            integral_chunks.pop();
-            integral_chunks.push(chunk.clone());
-            last_end_off = chunk.end_off;
-            has_last_chunk = chunk.last;
+            if chunk.end_off > last_end_off || chunk.last && !has_last_chunk {
+                integral_chunks.pop();
+                integral_chunks.push(chunk.clone());
+                last_end_off = chunk.end_off;
+                has_last_chunk = chunk.last;
+            }
         } else if chunk.start_off > last_end_off {
             // Some chunks in the middle missed.
             break;
@@ -728,6 +731,7 @@ mod tests {
             (vec![(1, 100, true)], vec![], 0, false),
             (vec![(0, 100, false)], vec![0], 100, false),
             (vec![(0, 100, true)], vec![0], 100, true),
+            (vec![(0, 100, false), (0, 100, true)], vec![1], 100, true),
             (
                 vec![(0, 100, false), (100, 200, true)],
                 vec![0, 1],

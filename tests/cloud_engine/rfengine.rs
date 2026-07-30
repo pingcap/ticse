@@ -130,6 +130,8 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     rf_cfg.target_file_size = ReadableSize::kb(512);
     rf_cfg.lightweight_backup = false;
     rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
+    rf_cfg.delay_compaction_epoches = 2;
+    rf_cfg.epoch_rotate_len = 6;
     rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
     fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
 
@@ -137,11 +139,15 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     let dfs = new_dfs_from_config(dfs_conf);
     let raft = open_engine(dir.as_path(), &rf_cfg, dfs.clone());
     init_raft_data(&raft);
+    let mut entry_index = 1;
+    let entry_size = 64 * 1024;
+    write_wal_to_epoch(&raft, &mut entry_index, entry_size, 5);
     assert!(!raft.is_lightweight_backup_enabled());
     assert!(!raft.is_dfs_worker_healthy());
+    assert!(list_rfengine_objects(dfs.as_ref()).is_empty());
 
-    // A slow backup must establish a recovery anchor and upload the WAL tail
-    // written while lightweight backup was disabled.
+    // With no remote snapshot, a slow backup must rebuild the delayed WAL,
+    // establish a recovery anchor, and upload the requested WAL tail.
     oss.set_put_delay("wal_chunks", Duration::from_secs(1));
     let initial_backup = start_backup(&raft, true);
     wait_health(&raft, true, "wait for temporary DFS run");
@@ -153,8 +159,6 @@ fn test_rfengine_backup_accepts_slowness_and_restores_disabled_state() {
     assert!(!raft.is_lightweight_backup_enabled());
     assert!(!raft.is_dfs_worker_healthy());
 
-    let mut entry_index = 1;
-    let entry_size = 64 * 1024;
     let objects_before_backup = list_rfengine_objects(dfs.as_ref());
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 7);
     futures::executor::block_on(raft.upload_wal_chunk());

@@ -758,10 +758,15 @@ The snapshot is prepared by the compaction worker:
 
 The DFS worker then:
 
-- Verifies every WAL epoch after the snapshot manifest through
-  `delayed_to_epoch` has a successful, contiguous chunk chain from offset zero
-  through a `.last` chunk. A missing upload record is incomplete coverage, not
-  success.
+- For a prepared snapshot with delayed compaction, checks the required closed
+  WAL epochs in `(manifest.epoch, delayed_to_epoch]`. If an epoch lacks complete
+  uploaded coverage, it rebuilds that epoch from offset zero in the local async
+  WAL and uploads a `.last` chunk without changing the live DFS WAL cursor.
+  This snapshot-completeness step does not depend on an `EnsureWalDurable`
+  waiter.
+- Waits for those uploads, then verifies every required epoch has a successful,
+  contiguous chunk chain from offset zero through a `.last` chunk. If local WAL
+  is unavailable or an upload fails, the snapshot is not published.
 - Uploads snapshot meta first.
 - Uploads the inline rlog object or completes the multipart rlog object last.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
