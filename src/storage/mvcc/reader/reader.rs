@@ -13,6 +13,7 @@ use txn_types::{
 };
 
 use crate::storage::{
+    config::ExtraCfScanMode,
     kv::{
         Cursor, CursorBuilder, Error as KvError, ScanMode, Snapshot as EngineSnapshot, Statistics,
     },
@@ -66,10 +67,27 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     }
 
     pub fn new_with_ctx(start_ts: TimeStamp, snapshot: S, ctx: &Context) -> Self {
+        Self::new_with_ctx_and_scan_mode(start_ts, snapshot, ctx, ExtraCfScanMode::default())
+    }
+
+    /// Creates a reader with an explicitly owned EXTRA_CF scan mode.
+    ///
+    /// Storage commands that perform EXTRA_CF conflict checks must use this
+    /// constructor so concurrent Storage instances cannot affect each other.
+    pub fn new_with_ctx_and_scan_mode(
+        start_ts: TimeStamp,
+        snapshot: S,
+        ctx: &Context,
+        extra_cf_scan_mode: ExtraCfScanMode,
+    ) -> Self {
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
         let snap = snapshot.get_kvengine_snap().unwrap();
-        let cloud_reader = CloudReader::new(snap.clone(), !ctx.get_not_fill_cache());
+        let cloud_reader = CloudReader::new_with_scan_mode(
+            snap.clone(),
+            !ctx.get_not_fill_cache(),
+            extra_cf_scan_mode,
+        );
         SnapshotReader {
             start_ts,
             cloud_reader,
@@ -80,7 +98,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         }
     }
 
-    pub fn new_with_ctx_and_scan_mode(
+    pub fn new_with_ctx_and_kv_scan_mode(
         start_ts: TimeStamp,
         snapshot: S,
         _scan_mode: Option<ScanMode>,

@@ -1,9 +1,8 @@
 // Copyright 20211 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
-use std::collections::HashMap;
-
-use api_version::{ActiveLayout, KvFormat};
+use api_version::{ActiveLayout, KeyspaceIdentity, KvFormat};
+use collections::HashMap;
 use kvproto::kvrpcpb::*;
 use tikv::{
     server::{
@@ -28,10 +27,41 @@ pub const MAX_BATCH_GET_REQUEST_COUNT: usize = 10;
 pub const MIN_BATCH_GET_REQUEST_COUNT: usize = 4;
 pub const MAX_QUEUE_SIZE_PER_WORKER: usize = 16;
 
-pub struct ReqBatcher {
+struct PendingGetBatch {
+    keyspace_identity: KeyspaceIdentity,
     gets: Vec<GetRequest>,
-    get_ids: Vec<u64>,
-    get_trackers: Vec<TrackerToken>,
+    ids: Vec<u64>,
+    trackers: Vec<TrackerToken>,
+}
+
+impl PendingGetBatch {
+    fn new(keyspace_identity: KeyspaceIdentity, capacity: usize) -> Self {
+        Self {
+            keyspace_identity,
+            gets: Vec::with_capacity(capacity),
+            ids: Vec::with_capacity(capacity),
+            trackers: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, req: GetRequest, id: u64, tracker: TrackerToken) {
+        debug_assert_eq!(
+            ActiveLayout::identity_from_context(req.get_context()).ok(),
+            Some(self.keyspace_identity)
+        );
+        self.gets.push(req);
+        self.ids.push(id);
+        self.trackers.push(tracker);
+    }
+
+    fn len(&self) -> usize {
+        self.gets.len()
+    }
+}
+
+pub struct ReqBatcher {
+    get_batches: HashMap<KeyspaceIdentity, PendingGetBatch>,
+    ready_get_batches: Vec<PendingGetBatch>,
     begin_instant: Instant,
     batch_size: usize,
 }
@@ -40,9 +70,8 @@ impl ReqBatcher {
     pub fn new(batch_size: usize) -> ReqBatcher {
         let begin_instant = Instant::now_coarse();
         ReqBatcher {
-            gets: vec![],
-            get_ids: vec![],
-            get_trackers: vec![],
+            get_batches: HashMap::default(),
+            ready_get_batches: vec![],
             begin_instant,
             batch_size: std::cmp::min(batch_size, MAX_BATCH_GET_REQUEST_COUNT),
         }
@@ -50,6 +79,7 @@ impl ReqBatcher {
 
     pub fn can_batch_get(&self, req: &GetRequest) -> bool {
         req.get_context().get_priority() == CommandPri::Normal
+            && ActiveLayout::identity_from_context(req.get_context()).is_ok()
     }
 
     pub fn add_get_request(&mut self, req: GetRequest, id: u64) {
@@ -58,9 +88,18 @@ impl ReqBatcher {
             RequestType::KvBatchGetCommand,
             req.get_version(),
         )));
-        self.gets.push(req);
-        self.get_ids.push(id);
-        self.get_trackers.push(tracker);
+        let keyspace_identity = ActiveLayout::identity_from_context(req.get_context())
+            .expect("can_batch_get must reject requests without a valid keyspace identity");
+        let batch_size = self.batch_size;
+        let batch = self
+            .get_batches
+            .entry(keyspace_identity)
+            .or_insert_with(|| PendingGetBatch::new(keyspace_identity, batch_size));
+        batch.push(req, id, tracker);
+        if batch.len() >= self.batch_size {
+            self.ready_get_batches
+                .push(self.get_batches.remove(&keyspace_identity).unwrap());
+        }
     }
 
     pub fn maybe_commit<E: Engine, L: LockManager, F: KvFormat>(
@@ -68,11 +107,8 @@ impl ReqBatcher {
         storage: &Storage<E, L, F>,
         tx: &Sender<MeasuredSingleResponse>,
     ) {
-        if self.gets.len() >= self.batch_size {
-            let gets = std::mem::take(&mut self.gets);
-            let ids = std::mem::take(&mut self.get_ids);
-            let trackers = std::mem::take(&mut self.get_trackers);
-            future_batch_get_command(storage, ids, gets, trackers, tx.clone(), self.begin_instant);
+        for batch in self.ready_get_batches.drain(..) {
+            dispatch_get_batch(storage, tx, batch, self.begin_instant);
         }
     }
 
@@ -81,17 +117,38 @@ impl ReqBatcher {
         storage: &Storage<E, L, F>,
         tx: &Sender<MeasuredSingleResponse>,
     ) {
-        if !self.gets.is_empty() {
-            future_batch_get_command(
-                storage,
-                self.get_ids,
-                self.gets,
-                self.get_trackers,
-                tx.clone(),
-                self.begin_instant,
-            );
+        for batch in self
+            .ready_get_batches
+            .into_iter()
+            .chain(self.get_batches.into_values())
+        {
+            dispatch_get_batch(storage, tx, batch, self.begin_instant);
         }
     }
+}
+
+fn dispatch_get_batch<E: Engine, L: LockManager, F: KvFormat>(
+    storage: &Storage<E, L, F>,
+    tx: &Sender<MeasuredSingleResponse>,
+    batch: PendingGetBatch,
+    begin_instant: Instant,
+) {
+    debug_assert!(
+        batch.gets.iter().all(|req| {
+            ActiveLayout::identity_from_context(req.get_context()).ok()
+                == Some(batch.keyspace_identity)
+        }),
+        "a scheduled Get batch must belong to one keyspace"
+    );
+    future_batch_get_command(
+        storage,
+        batch.keyspace_identity.keyspace_id().get(),
+        batch.ids,
+        batch.gets,
+        batch.trackers,
+        tx.clone(),
+        begin_instant,
+    );
 }
 
 pub struct BatcherBuilder {
@@ -107,6 +164,9 @@ impl BatcherBuilder {
         }
     }
     pub fn build(&self, queue_per_worker: usize, req_batch_size: usize) -> Option<ReqBatcher> {
+        fail::fail_point!("force_batch_get_command", |_| {
+            self.enable_batch.then(|| ReqBatcher::new(req_batch_size))
+        });
         if !self.enable_batch {
             return None;
         }
@@ -166,6 +226,12 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
                 )),
             }
         }
+        with_tls_tracker(|tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
 
         let res = batch_commands_response::Response {
             cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
@@ -213,6 +279,7 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
 
 fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     storage: &Storage<E, L, F>,
+    keyspace_id: u32,
     requests: Vec<u64>,
     gets: Vec<GetRequest>,
     trackers: Vec<TrackerToken>,
@@ -235,6 +302,7 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         })
         .collect();
     let res = storage.batch_get_command(
+        keyspace_id,
         gets,
         requests,
         trackers.clone(),
@@ -275,6 +343,8 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[cfg(feature = "api-v3-only")]
     #[test]
     fn test_api_v3_txn_prefix_from_context_uses_identity() {
@@ -289,5 +359,70 @@ mod tests {
             super::api_v3_txn_prefix_from_context(&ctx),
             Some(vec![b'x', 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
         );
+    }
+
+    fn new_get_request(keyspace_id: u32) -> GetRequest {
+        let mut req = GetRequest::default();
+        req.mut_context().set_priority(CommandPri::Normal);
+        #[cfg(not(feature = "api-v3-only"))]
+        req.mut_context().set_keyspace_id(keyspace_id);
+        #[cfg(feature = "api-v3-only")]
+        {
+            let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+            identity.set_namespace_id(1);
+            identity.set_keyspace_id(keyspace_id);
+            req.mut_context().set_api_version(ApiVersion::V3);
+            req.mut_context().set_keyspace_identity(identity);
+        }
+        req
+    }
+
+    fn remove_trackers(batcher: &ReqBatcher) {
+        for batch in batcher
+            .ready_get_batches
+            .iter()
+            .chain(batcher.get_batches.values())
+        {
+            for tracker in &batch.trackers {
+                GLOBAL_TRACKERS.remove(*tracker);
+            }
+        }
+    }
+
+    #[test]
+    fn test_req_batcher_partitions_gets_by_keyspace() {
+        const KEYSPACE_A: u32 = 11;
+        const KEYSPACE_B: u32 = 22;
+        let mut batcher = ReqBatcher::new(2);
+
+        batcher.add_get_request(new_get_request(KEYSPACE_A), 1);
+        batcher.add_get_request(new_get_request(KEYSPACE_B), 2);
+        batcher.add_get_request(new_get_request(KEYSPACE_A), 3);
+
+        assert_eq!(batcher.ready_get_batches.len(), 1);
+        let ready_batch = &batcher.ready_get_batches[0];
+        assert_eq!(
+            ready_batch.keyspace_identity.keyspace_id().get(),
+            KEYSPACE_A
+        );
+        assert_eq!(ready_batch.ids, vec![1, 3]);
+        assert!(ready_batch.gets.iter().all(|req| {
+            ActiveLayout::identity_from_context(req.get_context())
+                .map(|identity| identity.keyspace_id().get() == KEYSPACE_A)
+                .unwrap_or(false)
+        }));
+
+        let identity_a = KeyspaceIdentity::from_keyspace_id(KEYSPACE_A).unwrap();
+        let identity_b = KeyspaceIdentity::from_keyspace_id(KEYSPACE_B).unwrap();
+        assert!(!batcher.get_batches.contains_key(&identity_a));
+        let pending_batch = batcher.get_batches.get(&identity_b).unwrap();
+        assert_eq!(pending_batch.ids, vec![2]);
+        assert!(pending_batch.gets.iter().all(|req| {
+            ActiveLayout::identity_from_context(req.get_context())
+                .map(|identity| identity.keyspace_id().get() == KEYSPACE_B)
+                .unwrap_or(false)
+        }));
+
+        remove_trackers(&batcher);
     }
 }

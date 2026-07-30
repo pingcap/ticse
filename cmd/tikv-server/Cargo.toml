@@ -18,6 +18,7 @@ cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
 api-v3-only = ["tikv/api-v3-only"]
+testexport = ["tikv/testexport"]
 
 [dependencies]
 clap = "2.32"

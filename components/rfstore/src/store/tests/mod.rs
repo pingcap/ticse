@@ -33,6 +33,11 @@ use crate::{
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
+    let region = initial_region(1, 1, 1);
+    new_test_engines_with_region(&region)
+}
+
+fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -84,8 +89,13 @@ pub(crate) fn new_test_engines() -> (Engines, TempDir) {
 
     let engines = Engines::new(kvengine, rf_engine, tikv_util::mpsc::unbounded(), None);
 
-    let region = initial_region(1, 1, 1);
-    prepare_bootstrap_cluster(&engines, &region, 1).unwrap();
+    let peer_id = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == 1)
+        .unwrap()
+        .get_id();
+    prepare_bootstrap_cluster(&engines, region, peer_id).unwrap();
 
     (engines, tmp_dir)
 }

@@ -46,7 +46,7 @@ impl CommandExt for MvccByStartTs {
 impl<S: Snapshot + 'static> ReadCommand<S> for MvccByStartTs {
     #[maybe_async]
     async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
-        let mut reader = SnapshotReader::new_with_ctx_and_scan_mode(
+        let mut reader = SnapshotReader::new_with_ctx_and_kv_scan_mode(
             TimeStamp::max(),
             snapshot,
             Some(ScanMode::Forward),

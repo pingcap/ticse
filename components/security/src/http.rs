@@ -22,7 +22,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::{BodyStream, StreamBody};
 use hyper::{Body, Uri, client::HttpConnector, server::conn::AddrIncoming};
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
@@ -514,27 +514,10 @@ fn convert_headers(headers: &http1::HeaderMap, target: &mut http::HeaderMap) -> 
 fn convert_response(
     resp: http1::Response<hyper1::body::Incoming>,
 ) -> Result<hyper::Response<Body>> {
-    let (parts, mut body) = resp.into_parts();
+    let (parts, body) = resp.into_parts();
     let status = StatusCode::from_u16(parts.status.as_u16())
         .map_err(|err| Error::Compatibility(format!("invalid response status: {err}")))?;
-    let (mut tx, hyper_body) = Body::channel();
-    tokio::spawn(async move {
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(frame) => {
-                    if let Ok(data) = frame.into_data() {
-                        if tx.send_data(data).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(_) => {
-                    tx.abort();
-                    return;
-                }
-            }
-        }
-    });
+    let hyper_body = convert_body(body);
 
     let mut builder = hyper::Response::builder()
         .status(status)
@@ -546,6 +529,25 @@ fn convert_response(
     builder
         .body(hyper_body)
         .map_err(|err| Error::Compatibility(format!("failed to build response: {err}")))
+}
+
+fn convert_body<B>(body: B) -> Body
+where
+    B: http_body::Body<Data = Bytes, Error = hyper1::Error> + Send + Unpin + 'static,
+{
+    // Lazily bridge the hyper 1.x body into a hyper 0.14 Body, mirroring
+    // convert_request. No detached task, so dropping the consumer drops the
+    // upstream body and releases the connection.
+    Body::wrap_stream(
+        BodyStream::new(body)
+            .filter_map(|frame| async move {
+                match frame {
+                    Ok(frame) => frame.into_data().ok().map(Ok),
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .boxed(),
+    )
 }
 
 #[derive(Clone)]
@@ -691,14 +693,22 @@ impl RestfulClient {
                             err = Some(Error::Timeout(format!("{}: read body timeout", tag)));
                             continue;
                         };
-                        let body = body.unwrap();
+                        let body = match body {
+                            Ok(body) => body,
+                            Err(e) => {
+                                err = Some(Error::Hyper(e));
+                                continue;
+                            }
+                        };
                         debug!("{}: success: {}", tag, body.to_str_lossy());
                         if current_ep_idx != last_ep_idx {
                             self.set_last_endpoint_idx(current_ep_idx);
                         }
                         return Ok(body);
                     } else {
-                        let body = body_res.map(|body| body.unwrap()).unwrap_or_default();
+                        // Body is only used for the error message, so a read
+                        // failure falls back to an empty message.
+                        let body = body_res.ok().and_then(|body| body.ok()).unwrap_or_default();
                         let msg = body.to_str_lossy();
                         error!("{}: http client error: {}: {}", tag, status, msg.as_ref());
                         let this_err = Error::Http(status, msg.to_string());
@@ -749,22 +759,44 @@ impl RestfulClient {
                     None => Body::empty(),
                 })
                 .unwrap();
-            let resp = client.request(req).await;
+            let resp = tokio::time::timeout(self.req_timeout, client.request(req)).await;
             match resp {
-                Err(e) => err = Some(box_err!("{tag}: return error: {}", e.to_string())),
-                Ok(resp) => {
+                Err(_elapsed) => err = Some(Error::Timeout(format!("{}: request timeout", tag))),
+                Ok(Err(e)) => err = Some(box_err!("{tag}: return error: {}", e.to_string())),
+                Ok(Ok(resp)) => {
                     let status = resp.status();
-                    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    let body_res = tokio::time::timeout(
+                        self.req_timeout,
+                        hyper::body::to_bytes(resp.into_body()),
+                    )
+                    .await;
                     if status.is_success() {
+                        // A success needs the full body, so a read failure is
+                        // retryable.
+                        let Ok(body) = body_res else {
+                            err = Some(Error::Timeout(format!("{}: read body timeout", tag)));
+                            continue;
+                        };
+                        let body = match body {
+                            Ok(body) => body,
+                            Err(e) => {
+                                err = Some(Error::Hyper(e));
+                                continue;
+                            }
+                        };
                         debug!("{}: success: {}", tag, body.to_str_lossy());
                         if current_ep_idx != last_ep_idx {
                             self.set_last_endpoint_idx(current_ep_idx);
                         }
                         return Ok((status, body));
                     } else if status.is_client_error() {
+                        // The status is authoritative, so a body-read failure
+                        // falls back to an empty body.
+                        let body = body_res.ok().and_then(|body| body.ok()).unwrap_or_default();
                         debug!("{}: client error: {}", tag, body.to_str_lossy());
                         return Ok((status, body));
                     } else {
+                        let body = body_res.ok().and_then(|body| body.ok()).unwrap_or_default();
                         err = Some(box_err!(
                             "{tag}: return error: {status}: {}",
                             body.to_str_lossy()
@@ -890,7 +922,49 @@ impl RestfulClient {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::atomic::AtomicBool,
+        thread,
+    };
+
     use super::*;
+
+    // A hyper 1.x body that never yields a frame and flips a flag when dropped.
+    struct StallBody(Arc<AtomicBool>);
+
+    impl Drop for StallBody {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl http_body::Body for StallBody {
+        type Data = Bytes;
+        type Error = hyper1::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<StdResult<Frame<Bytes>, hyper1::Error>>> {
+            Poll::Pending
+        }
+    }
+
+    // Dropping the converted body must drop the upstream body. Otherwise a
+    // stalled HTTPS response leaks the bridge that owns the upstream connection.
+    #[tokio::test]
+    async fn test_convert_body_releases_upstream_when_consumer_dropped() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let hyper_body = convert_body(StallBody(dropped.clone()));
+        drop(hyper_body);
+        tokio::task::yield_now().await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "converting the body must not leak a task that owns the upstream body"
+        );
+    }
 
     #[test]
     fn test_restful_client() {
@@ -907,6 +981,148 @@ mod tests {
                 "127.0.0.2:4379".to_string(),
                 "127.0.0.3:4380".to_string(),
             ]
+        );
+    }
+
+    // Runs `respond` for each accepted connection and returns the server
+    // address. Body-read tests use it to send crafted or stalled responses.
+    fn spawn_server(respond: impl Fn(&mut TcpStream) + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                respond(&mut stream);
+            }
+        });
+        addr
+    }
+
+    fn test_client(
+        addr: SocketAddr,
+        req_timeout: Duration,
+        retry_timeout: Duration,
+    ) -> RestfulClient {
+        let mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+        let mut client = RestfulClient::new("test", vec![addr.to_string()], mgr).unwrap();
+        client.set_timeout(req_timeout, retry_timeout);
+        client
+    }
+
+    // Promise 100 body bytes but write 5 then close, so the body read fails with
+    // an incomplete-message error.
+    const TRUNCATED_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort";
+
+    // A truncated response body must surface as Err, not panic the caller.
+    // ServiceLimitFetcher runs request_with_status on a production background
+    // thread, so a body-read failure there previously crashed that thread.
+    #[tokio::test]
+    async fn test_request_with_status_truncated_body_returns_err_not_panic() {
+        let addr = spawn_server(|s| {
+            let _ = s.write_all(TRUNCATED_200);
+        });
+        let client = test_client(addr, Duration::from_secs(1), Duration::from_millis(200));
+        let res = client.request_with_status("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Err(Error::Hyper(_))),
+            "truncated body should return a Hyper body error, got {:?}",
+            res
+        );
+    }
+
+    // request() shares the same body-read path and must also return Err.
+    #[tokio::test]
+    async fn test_request_truncated_body_returns_err_not_panic() {
+        let addr = spawn_server(|s| {
+            let _ = s.write_all(TRUNCATED_200);
+        });
+        let client = test_client(addr, Duration::from_secs(1), Duration::from_millis(200));
+        let res = client.request("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Err(Error::Hyper(_))),
+            "truncated body should return a Hyper body error, got {:?}",
+            res
+        );
+    }
+
+    // A non-success status whose body then fails must not panic while building
+    // the error message from that body.
+    #[tokio::test]
+    async fn test_request_error_status_truncated_body_returns_err_not_panic() {
+        let addr = spawn_server(|s| {
+            let _ = s
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\nshort");
+        });
+        let client = test_client(addr, Duration::from_secs(1), Duration::from_millis(200));
+        let res = client.request("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Err(Error::Http(status, _)) if status == StatusCode::SERVICE_UNAVAILABLE),
+            "5xx with truncated body should return the HTTP status error, got {:?}",
+            res
+        );
+    }
+
+    // A body that never arrives must time out, not hang the caller.
+    #[tokio::test]
+    async fn test_request_with_status_stalled_body_times_out() {
+        // Send headers promising a body, then hold the connection without
+        // sending it; without the read timeout the caller would hang.
+        let addr = spawn_server(|s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            thread::sleep(Duration::from_secs(3));
+        });
+        let client = test_client(addr, Duration::from_millis(300), Duration::from_millis(50));
+        let start = Instant::now_coarse();
+        let res = client.request_with_status("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Err(Error::Timeout(_))),
+            "stalled body should time out, got {:?}",
+            res
+        );
+        assert!(
+            start.saturating_elapsed() < Duration::from_secs(2),
+            "body read must time out instead of hanging"
+        );
+    }
+
+    // A peer that accepts the request but never sends response headers must time
+    // out at the request phase, not hang the caller before the body is reached.
+    #[tokio::test]
+    async fn test_request_with_status_no_response_headers_times_out() {
+        let addr = spawn_server(|_s| {
+            // Read the request but send nothing back, holding the connection so
+            // the client waits for response headers that never arrive.
+            thread::sleep(Duration::from_secs(3));
+        });
+        let client = test_client(addr, Duration::from_millis(300), Duration::from_millis(50));
+        let start = Instant::now_coarse();
+        let res = client.request_with_status("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Err(Error::Timeout(_))),
+            "missing response headers should time out, got {:?}",
+            res
+        );
+        assert!(
+            start.saturating_elapsed() < Duration::from_secs(2),
+            "request must time out instead of hanging"
+        );
+    }
+
+    // A client-error status must be preserved even if its body read fails, since
+    // get_with_status treats a status like 404 as data, not an error to retry.
+    #[tokio::test]
+    async fn test_request_with_status_client_error_truncated_body_preserves_status() {
+        let addr = spawn_server(|s| {
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\nshort");
+        });
+        let client = test_client(addr, Duration::from_secs(1), Duration::from_millis(200));
+        let res = client.request_with_status("path", Method::GET, None).await;
+        assert!(
+            matches!(res, Ok((status, _)) if status == StatusCode::NOT_FOUND),
+            "client-error status must be preserved on body failure, got {:?}",
+            res
         );
     }
 }

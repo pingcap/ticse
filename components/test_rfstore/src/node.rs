@@ -20,7 +20,7 @@ use rfstore::{
     store::{
         Callback, Engines, LocalReader, RaftBatchSystem, StoreMeta, StoreMsg, Transport,
         TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
-        config_manager::RfstoreConfigManager,
+        config_manager::RfstoreConfigManager, worker::AutoSplitController,
     },
 };
 use sst_importer::SstImporter;
@@ -184,6 +184,7 @@ impl Simulator for NodeCluster {
             cm,
             resource_controller,
             HealthController::default(),
+            AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
         )?;
         assert!(node_id == 0 || node_id == node.id());

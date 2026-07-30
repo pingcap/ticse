@@ -683,12 +683,61 @@ pub fn call_option_inner(inner: &Inner) -> CallOption {
 }
 
 /// Do a request in synchronized fashion.
-pub fn sync_request<F, R>(client: &Client, mut retry: usize, func: F) -> Result<R>
+pub fn sync_request<F, R>(client: &Client, retry: usize, func: F) -> Result<R>
 where
     F: Fn(&PdClientStub, CallOption) -> GrpcResult<R>,
 {
+    sync_request_with_error_mapper(client, retry, func, Error::Grpc)
+}
+
+fn should_retry_sync_request_error(err: &Error, retry: usize) -> bool {
+    retry > 0 && err.retryable()
+}
+
+fn retry_sync_request<F, R, Reconnect>(
+    mut retry: usize,
+    mut request: F,
+    mut reconnect: Reconnect,
+) -> Result<R>
+where
+    F: FnMut() -> Result<R>,
+    Reconnect: FnMut() -> Result<()>,
+{
     loop {
-        let ret = {
+        match request() {
+            Ok(r) => {
+                return Ok(r);
+            }
+            Err(e) => {
+                error!(?e; "request failed");
+                if !should_retry_sync_request_error(&e, retry) {
+                    return Err(e);
+                }
+            }
+        }
+        // try reconnect
+        retry -= 1;
+        if let Err(e) = reconnect() {
+            error!(?e; "reconnect failed");
+            thread::sleep(REQUEST_RECONNECT_INTERVAL);
+        }
+    }
+}
+
+/// Do a request in synchronized fashion with a custom gRPC error mapper.
+pub(crate) fn sync_request_with_error_mapper<F, M, R>(
+    client: &Client,
+    retry: usize,
+    func: F,
+    map_err: M,
+) -> Result<R>
+where
+    F: Fn(&PdClientStub, CallOption) -> GrpcResult<R>,
+    M: Fn(grpcio::Error) -> Error,
+{
+    retry_sync_request(
+        retry,
+        || {
             // Drop the read lock immediately to prevent the deadlock between the caller
             // thread which may hold the read lock and wait for PD client thread
             // completing the request and the PD client thread which may block
@@ -698,26 +747,10 @@ where
                 (inner.client_stub.clone(), call_option_inner(&inner))
             };
 
-            func(&client_stub, option).map_err(Error::Grpc)
-        };
-        match ret {
-            Ok(r) => {
-                return Ok(r);
-            }
-            Err(e) => {
-                error!(?e; "request failed");
-                if retry == 0 {
-                    return Err(e);
-                }
-            }
-        }
-        // try reconnect
-        retry -= 1;
-        if let Err(e) = block_on(client.reconnect(true)) {
-            error!(?e; "reconnect failed");
-            thread::sleep(REQUEST_RECONNECT_INTERVAL);
-        }
-    }
+            func(&client_stub, option).map_err(&map_err)
+        },
+        || block_on(client.reconnect(true)),
+    )
 }
 
 pub type StubTuple = (
@@ -1509,12 +1542,82 @@ mod test {
         Ordering::{Equal, Greater, Less},
     };
 
+    use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
     use kvproto::{metapb, metapb::BucketStats};
 
     use super::*;
     use crate::merge_bucket_stats;
 
     const BASE_BACKOFF: Duration = Duration::from_millis(100);
+
+    fn unavailable_grpc_error() -> Error {
+        Error::Grpc(GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNAVAILABLE,
+            "temporary unavailable".to_owned(),
+        )))
+    }
+
+    #[test]
+    fn test_sync_request_retry_decision_respects_error_retryability() {
+        let grpc_err = unavailable_grpc_error();
+        assert!(should_retry_sync_request_error(&grpc_err, 1));
+        assert!(!should_retry_sync_request_error(&grpc_err, 0));
+
+        assert!(!should_retry_sync_request_error(&Error::Incompatible, 1));
+        assert!(!should_retry_sync_request_error(
+            &Error::KeyspaceNotFound(7),
+            1
+        ));
+    }
+
+    #[test]
+    fn test_retry_sync_request_does_not_retry_non_retryable_error() {
+        let mut attempts = 0;
+        let mut reconnects = 0;
+
+        let err = retry_sync_request(
+            3,
+            || -> Result<()> {
+                attempts += 1;
+                Err(Error::Incompatible)
+            },
+            || -> Result<()> {
+                reconnects += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Incompatible));
+        assert_eq!(attempts, 1);
+        assert_eq!(reconnects, 0);
+    }
+
+    #[test]
+    fn test_retry_sync_request_keeps_retrying_grpc_errors() {
+        let mut attempts = 0;
+        let mut reconnects = 0;
+
+        retry_sync_request(
+            2,
+            || -> Result<()> {
+                attempts += 1;
+                if attempts == 3 {
+                    Ok(())
+                } else {
+                    Err(unavailable_grpc_error())
+                }
+            },
+            || -> Result<()> {
+                reconnects += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 3);
+        assert_eq!(reconnects, 2);
+    }
 
     #[test]
     fn test_merge_bucket_stats() {

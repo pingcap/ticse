@@ -561,6 +561,7 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
+        extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
@@ -612,7 +613,8 @@ impl TxnFileCommand {
 
             let start_ts = self.ts();
             let for_update_ts = self.lock_prefix.as_ref().unwrap().for_update_ts;
-            let reader = CloudReader::new(snap_access.clone(), true);
+            let reader =
+                CloudReader::new_with_scan_mode(snap_access.clone(), true, extra_cf_scan_mode);
             let current_raw_key = ActiveLayout::keyspace_start_key(
                 api_version::KeyspaceIdentity::from_keyspace_id(snap_access.get_keyspace_id())
                     .expect("keyspace id must fit in 24 bits"),
@@ -1236,8 +1238,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                     .await?
             }
             Command::PrewritePessimistic(_) => {
-                self.process_pessimistic_prewrite(snap, &txn.concurrency_manager)
-                    .await?
+                self.process_pessimistic_prewrite(
+                    snap,
+                    &txn.concurrency_manager,
+                    context.extra_cf_scan_mode,
+                )
+                .await?
             }
             Command::Commit(commit) => {
                 let pr = self
@@ -1564,8 +1570,8 @@ impl TxnFilePessimisticActionChecker {
         // try amend the lock
         if let Some(user_meta) = self.reader.find_extra_cf_conflict_record_with_raw_key(
             &self.current_raw_key,
-            Some(self.start_ts),
-            Some(self.start_ts),
+            self.start_ts,
+            self.start_ts,
         )? {
             if user_meta.is_rollback() {
                 warn!(

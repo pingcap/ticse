@@ -19,7 +19,7 @@ use hyper::{
 };
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -449,8 +449,26 @@ async fn execute_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            error!("compaction failed {}", err_str);
+            let (status, body) = match &e {
+                kvengine::Error::TableError(kvengine::table::Error::SchemaOutOfDate(info)) => (
+                    SCHEMA_OUT_OF_DATE_ERROR_CODE,
+                    hyper::Body::from(serde_json::to_string(info).unwrap()),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    hyper::Body::from(err_str),
+                ),
+            };
+            Ok(hyper::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap())
+        }
+        Err(join_err) => {
+            let err_str = join_err.to_string();
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder()
@@ -689,9 +707,20 @@ async fn handle_remote_coprocessor_internal(
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
