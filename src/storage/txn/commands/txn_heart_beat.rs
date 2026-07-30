@@ -128,6 +128,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
 
 #[cfg(test)]
 pub mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     use tikv_util::deadline::Deadline;
@@ -160,15 +161,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -292,7 +292,7 @@ pub mod tests {
 
     #[test]
     fn test_txn_heart_beat_rejects_shared_secondary_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-heartbeat";
         write_shared_locks(&engine, key, 5);
 

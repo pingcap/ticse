@@ -278,6 +278,7 @@ pub(super) fn make_write_data(
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{Context, ExtraOp};
     use txn_types::{Lock, LockInfoExt, LockType, SharedLocks, TimeStamp};
@@ -391,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_acquire_marks_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
         assert!(result.to_be_write.extra.shared_lock_lifecycle);
@@ -402,7 +403,7 @@ mod tests {
 
     #[test]
     fn test_shrink_only_update_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
         engine
             .write(&Context::default(), result.to_be_write)
@@ -455,7 +456,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_retry_preserves_return_value_and_existence() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
         must_commit(&mut engine, b"k-value", 5, 20);
@@ -544,7 +545,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_acquire_rejects_primary_key() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let err = match process_acquire_pessimistic_lock_with_primary_and_options(
             &mut engine,
             b"k",

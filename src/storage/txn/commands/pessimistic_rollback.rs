@@ -174,6 +174,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
 
 #[cfg(test)]
 pub mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     use tikv_util::deadline::Deadline;
@@ -215,25 +216,31 @@ pub mod tests {
                 ))
                 .unwrap();
         }
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
     fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
         match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
             Either::Right(shared_locks) => shared_locks,
             Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
         }
+    }
+
+    #[cfg(test)]
+    fn must_unlocked_from_cloud(engine: &mut TestKvEngine, key: &[u8]) {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+        assert!(reader.load_lock(&Key::from_raw(key)).unwrap().is_none());
     }
 
     pub fn must_success<E: Engine>(
@@ -369,7 +376,7 @@ pub mod tests {
 
     #[test]
     fn test_pessimistic_rollback_shared_lock_removes_only_matching_holder() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-pessimistic-rollback";
         let primary = b"primary";
         write_shared_pessimistic_locks(&engine, key, primary, &[(10, 15), (20, 25)]);
@@ -386,13 +393,13 @@ pub mod tests {
         must_get_commit_ts_none(&mut engine, key, 10);
 
         must_success(&mut engine, key, 20, 25);
-        must_unlocked(&mut engine, key);
+        must_unlocked_from_cloud(&mut engine, key);
         must_get_commit_ts_none(&mut engine, key, 20);
     }
 
     #[test]
     fn test_pessimistic_rollback_rejects_shared_lock_primary() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-pessimistic-rollback-primary";
         write_shared_pessimistic_locks(&engine, key, key, &[(10, 15)]);
 

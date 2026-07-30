@@ -1182,6 +1182,8 @@ pub mod tests {
     #[cfg(test)]
     use std::sync::Arc;
 
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
@@ -1263,15 +1265,14 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[cfg(test)]
@@ -1354,7 +1355,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_primary_key() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1377,7 +1378,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_requires_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let cm = ConcurrencyManager::new(ts);
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1402,7 +1403,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_put_on_shared_pessimistic_lock() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-put";
         let primary = b"pk";
@@ -1428,7 +1429,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_rejects_shared_pessimistic_lock_primary() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let ts = TimeStamp::new(10);
         let key = b"shared-pessimistic-primary";
         write_shared_pessimistic_lock(&engine, key, key, ts, ts);
