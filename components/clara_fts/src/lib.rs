@@ -34,6 +34,9 @@ pub use field_layout::*;
 
 mod physical_index_analysis;
 
+mod physical_index_schema;
+pub use physical_index_schema::*;
+
 mod directory;
 pub use directory::*;
 mod index_writer;
