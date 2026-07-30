@@ -78,6 +78,9 @@ impl ReadSubscriberData {
                     * new_config.max_read_cpu_ratio
                     * refill_interval_ms as f64
                     * 1000.0) as u64;
+                // Keep this before update_enabled(true): enabling replaces the
+                // buckets and intentionally sizes the fresh lifecycle from
+                // the base refill rate updated here.
                 manager.update_global_cpu_budget(global_cpu_us);
             }
 
@@ -345,6 +348,7 @@ impl ResourceSubscriber for ReadSubscriber {
 pub struct TotalCpuSubscriberData {
     cpu_cores: f64,
     monitor: Arc<TotalCpuMonitor>,
+    enabled: bool,
 }
 
 impl TotalCpuSubscriberData {
@@ -352,6 +356,7 @@ impl TotalCpuSubscriberData {
         let mut subscriber = Self {
             cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
             monitor,
+            enabled: config.enabled,
         };
         subscriber.update_config(&config);
         subscriber
@@ -360,9 +365,10 @@ impl TotalCpuSubscriberData {
     fn update_config(&mut self, config: &Config) {
         self.monitor
             .set_max_staleness(config.stats_interval.0.saturating_mul(2));
-        if !config.enabled {
+        if self.enabled && !config.enabled {
             self.monitor.clear();
         }
+        self.enabled = config.enabled;
     }
 
     fn on_usages(&mut self, usages: &Usages) {
@@ -571,6 +577,23 @@ mod tests {
             (ratio - expected_ratio).abs() < 1e-6,
             "expected ratio {expected_ratio}, got {ratio}"
         );
+    }
+
+    #[test]
+    fn test_total_cpu_subscriber_clears_monitor_only_when_disabled() {
+        let monitor = Arc::new(TotalCpuMonitor::default());
+        let mut config = Config::default();
+        config.enabled = true;
+        let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), config.clone());
+        monitor.set_ratio(0.42);
+
+        config.enabled = false;
+        subscriber.on_event(&ResourceEvent::UpdateConfig(config.clone()));
+        assert!(monitor.ratio().is_none());
+
+        monitor.set_ratio(0.24);
+        subscriber.on_event(&ResourceEvent::UpdateConfig(config));
+        assert_eq!(monitor.ratio(), Some(0.24));
     }
 
     #[test]

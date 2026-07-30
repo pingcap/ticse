@@ -284,40 +284,46 @@ impl ServiceLimitFetcher {
                 break;
             }
 
-            // A resident but disabled fetcher is dormant, not a successful
-            // fetch. Avoid advancing success metrics until a request was
-            // actually eligible to run.
-            if self.can_apply_service_limit() {
-                let _timer = SERVICE_LIMIT_FETCH_DURATION.start_timer();
-                let result = runtime.block_on(self.fetch_and_update());
-                match result {
-                    Ok(()) => {
-                        SERVICE_LIMIT_FETCH_TOTAL
-                            .with_label_values(&["success"])
-                            .inc();
-                        let ts = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs_f64();
-                        SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.set(ts);
-                    }
-                    Err(err) => {
-                        SERVICE_LIMIT_FETCH_TOTAL
-                            .with_label_values(&["error"])
-                            .inc();
-                        warn!(
-                            "[ServiceLimitFetcher] fetch failed";
-                            "error" => %err,
-                        );
-                    }
-                }
-            }
+            self.run_fetch_cycle(&runtime);
 
             let guard = self.sleep_mutex.lock().unwrap();
             let _ = self
                 .sleep_cond
                 .wait_timeout(guard, self.fetch_interval())
                 .unwrap();
+        }
+    }
+
+    fn run_fetch_cycle(&self, runtime: &tokio::runtime::Runtime) {
+        // A resident but disabled fetcher is dormant, not a successful fetch.
+        // Avoid advancing success metrics until a request was actually
+        // eligible to run.
+        if !self.can_apply_service_limit() {
+            return;
+        }
+
+        let _timer = SERVICE_LIMIT_FETCH_DURATION.start_timer();
+        let result = runtime.block_on(self.fetch_and_update());
+        match result {
+            Ok(()) => {
+                SERVICE_LIMIT_FETCH_TOTAL
+                    .with_label_values(&["success"])
+                    .inc();
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.set(ts);
+            }
+            Err(err) => {
+                SERVICE_LIMIT_FETCH_TOTAL
+                    .with_label_values(&["error"])
+                    .inc();
+                warn!(
+                    "[ServiceLimitFetcher] fetch failed";
+                    "error" => %err,
+                );
+            }
         }
     }
 
@@ -817,6 +823,31 @@ mod tests {
 
         // Stale results must not have created a quota.
         assert_eq!(manager.keyspace_available(7), None);
+    }
+
+    #[test]
+    fn test_dormant_fetch_cycle_does_not_report_success() {
+        let mut config = service_limit_config();
+        config.enabled = false;
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.clone(),
+            100_000,
+            HashMap::new(),
+        ));
+        manager.update_pd_service_limit_enabled(true);
+        let fetcher = ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager, config);
+        let success = SERVICE_LIMIT_FETCH_TOTAL.with_label_values(&["success"]);
+        let success_before = success.get();
+        let timestamp_before = SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.get();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        fetcher.run_fetch_cycle(&runtime);
+
+        assert_eq!(success.get(), success_before);
+        assert_eq!(SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.get(), timestamp_before);
     }
 
     #[test]

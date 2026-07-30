@@ -645,11 +645,11 @@ impl CpuTokenBucket {
             });
     }
 
-    /// Clear fair-gate debt after a dry-run sample.
+    /// Reset all token and interval state to a full bucket.
     ///
-    /// Production admission never resets a bucket this way. The manager only
-    /// calls it from `reset_fair_global_cpu_after_dry_run` after the fair gate
-    /// has explicitly registered its dry-run reset hook.
+    /// Used when leaving fair-gate dry-run mode and when disabling a lifecycle.
+    /// Disabled buckets remain disabled after the reset, so stale handles
+    /// cannot charge or refund them.
     fn reset_to_capacity(&self) {
         let now_ms = self.elapsed_since_start_ms();
         let interval_ms = self.refill_interval.as_millis().max(1) as u64;
@@ -1721,6 +1721,8 @@ pub struct CpuThrottleManager {
     /// permits capture this value so permits admitted before a transition
     /// cannot charge a freshly enabled bucket.
     lifecycle_generation: AtomicU64,
+    /// Serializes effective enable/disable transitions.
+    lifecycle_mutex: Mutex<()>,
     /// Global token bucket
     global_bucket: CpuTokenBucketSlot,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
@@ -1728,7 +1730,7 @@ pub struct CpuThrottleManager {
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: CpuTokenBucketSlot,
     /// Tokens currently held by in-flight low-priority DAG requests.
-    low_priority_dag_inflight_allocated_us: Arc<AtomicU64>,
+    low_priority_dag_inflight_allocated_us: ArcSwap<AtomicU64>,
     /// Per-keyspace token buckets
     keyspace_buckets: Arc<DashMap<u32, Arc<CpuTokenBucket>>>,
     /// CPU usage monitor
@@ -1755,7 +1757,7 @@ pub struct CpuThrottleManager {
     /// cannot interleave.
     tenant_cap_lifecycle: Mutex<()>,
     /// Per-keyspace inflight allocated tokens (microseconds)
-    keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
+    keyspace_inflight_allocated_us: ArcSwap<DashMap<u32, AtomicU64>>,
     /// Whether the low-priority DAG global bucket is enabled
     low_priority_dag_enabled: AtomicBool,
     /// Low-priority DAG global ratio (f64 bits)
@@ -1827,12 +1829,36 @@ impl CpuThrottleManager {
         if !self.is_enabled() {
             return None;
         }
-        let generation = self.lifecycle_generation.load(Ordering::Acquire);
-        self.is_enabled().then_some(generation)
+        // A transition may begin immediately after this snapshot. Consumers
+        // validate the generation before charging and deliberately fail open
+        // when it is stale.
+        Some(self.lifecycle_generation.load(Ordering::Acquire))
     }
 
     fn lifecycle_is_current(&self, generation: u64) -> bool {
         self.is_enabled() && self.lifecycle_generation.load(Ordering::Acquire) == generation
+    }
+
+    fn finish_allocation_for_generation(
+        &self,
+        generation: u64,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+        result: Result<(CpuTokenHandle, bool), ThrottleError>,
+    ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
+        if self.lifecycle_is_current(generation) {
+            return result;
+        }
+
+        // The allocation crossed an effective disable/enable boundary. Drop a
+        // successful handle to roll back every bucket and inflight counter it
+        // captured, and bypass instead of returning a stale error.
+        drop(result);
+        Ok((
+            CpuTokenHandle::noop(keyspace_id, estimated_cpu_us, request_deadline),
+            false,
+        ))
     }
 
     fn reset_runtime_state(&self) {
@@ -1852,6 +1878,14 @@ impl CpuThrottleManager {
     }
 
     fn replace_buckets_for_enable(&self) {
+        // Inflight accounting is lifecycle-local for the same reason buckets
+        // are: an old handle must not reserve capacity in, or subtract from,
+        // the freshly enabled lifecycle.
+        self.keyspace_inflight_allocated_us
+            .store(Arc::new(DashMap::new()));
+        self.low_priority_dag_inflight_allocated_us
+            .store(Arc::new(AtomicU64::new(0)));
+
         let refill_interval = Duration::from_millis(self.refill_interval_ms.max(1));
         let global_refill_rate_us = self.global_bucket.base_refill_rate();
         let global_capacity_us = refill_rate_to_capacity(
@@ -1861,6 +1895,8 @@ impl CpuThrottleManager {
         );
         let burst_threshold = f64::from_bits(self.burst_threshold_bits.load(Ordering::Acquire));
         let global_interval_limit = burst_cap_us(global_refill_rate_us, burst_threshold);
+        // A new lifecycle intentionally starts at the configured base rate;
+        // dynamic-adjustment state from the previous lifecycle is discarded.
         let old_global = self.global_bucket.replace(Arc::new(CpuTokenBucket::new(
             global_capacity_us,
             global_refill_rate_us,
@@ -1933,6 +1969,7 @@ impl CpuThrottleManager {
             CPU_THROTTLE_KEYSPACE_REFILL_RATE
                 .with_label_values(&[keyspace_label.as_ref()])
                 .set(clamp_gauge_value(entry.value().current_refill_rate()));
+            update_keyspace_inflight_metrics(*entry.key(), 0, entry.value().capacity());
         }
     }
 
@@ -1943,6 +1980,7 @@ impl CpuThrottleManager {
     /// publishing the active flag, so refunds from the previous lifecycle can
     /// never replenish the new lifecycle.
     pub fn update_enabled(&self, enabled: bool) {
+        let _guard = self.lifecycle_mutex.lock().unwrap();
         if enabled {
             if self.is_enabled() {
                 return;
@@ -2044,7 +2082,7 @@ impl CpuThrottleManager {
             refill_interval,
             0,
         ));
-        let low_priority_dag_inflight_allocated_us = Arc::new(AtomicU64::new(0));
+        let low_priority_dag_inflight_allocated_us = ArcSwap::from(Arc::new(AtomicU64::new(0)));
         let keyspace_buckets = Arc::new(DashMap::new());
 
         // Initialize keyspace buckets (no per-interval limit for keyspace buckets)
@@ -2073,7 +2111,7 @@ impl CpuThrottleManager {
             keyspace_quotas.insert(*keyspace_id, millicores);
             config_keyspaces.insert(*keyspace_id);
         }
-        let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+        let keyspace_inflight_allocated_us = ArcSwap::from(Arc::new(DashMap::new()));
         let low_priority_dag_enabled = AtomicBool::new(config.low_priority_dag_global_enabled);
         let low_priority_dag_ratio_bits =
             AtomicU64::new(config.low_priority_dag_global_ratio.to_bits());
@@ -2180,6 +2218,7 @@ impl CpuThrottleManager {
         CpuThrottleManager {
             enabled: AtomicBool::new(config.enabled),
             lifecycle_generation: AtomicU64::new(0),
+            lifecycle_mutex: Mutex::new(()),
             global_bucket: CpuTokenBucketSlot::new(global_bucket),
             fair_global_cpu_gate_registered: AtomicBool::new(false),
             low_priority_dag_bucket: CpuTokenBucketSlot::new(low_priority_dag_bucket),
@@ -2358,6 +2397,11 @@ impl CpuThrottleManager {
 
         let idle_ttl =
             Duration::from_millis(self.tenant_cap_idle_ttl_ms.load(Ordering::Acquire).max(1));
+        // Snapshot every lifecycle-local object before the pre-charge check.
+        // Transitions keep `enabled` false while replacing them, so a current
+        // generation here guarantees that the bucket and counter snapshots
+        // came from the same lifecycle.
+        let keyspace_inflight_allocated_us = self.keyspace_inflight_allocated_us.load_full();
         let stale_keyspaces: Vec<u32> = self
             .tenant_cap_keyspace_last_access
             .iter()
@@ -2366,8 +2410,7 @@ impl CpuThrottleManager {
                 if now.saturating_duration_since(*entry.value()) < idle_ttl {
                     return None;
                 }
-                let inflight_us = self
-                    .keyspace_inflight_allocated_us
+                let inflight_us = keyspace_inflight_allocated_us
                     .get(&keyspace_id)
                     .map(|v| v.load(Ordering::Acquire))
                     .unwrap_or(0);
@@ -2391,8 +2434,7 @@ impl CpuThrottleManager {
             if !still_stale {
                 continue;
             }
-            let inflight_us = self
-                .keyspace_inflight_allocated_us
+            let inflight_us = keyspace_inflight_allocated_us
                 .get(&keyspace_id)
                 .map(|v| v.load(Ordering::Acquire))
                 .unwrap_or(0);
@@ -2667,27 +2709,23 @@ impl CpuThrottleManager {
         };
 
         let result = self.try_allocate_with_burst_for_generation(
+            generation,
             keyspace_id,
             estimated_cpu_us,
             request_deadline,
         );
-        if self.lifecycle_is_current(generation) {
-            return result;
-        }
-
-        // The allocation crossed an effective disable/enable boundary. Drop a
-        // successful handle to roll back every bucket it captured, and bypass
-        // the request instead of returning an error sampled from a stale
-        // lifecycle.
-        drop(result);
-        Ok((
-            CpuTokenHandle::noop(keyspace_id, estimated_cpu_us, request_deadline),
-            false,
-        ))
+        self.finish_allocation_for_generation(
+            generation,
+            keyspace_id,
+            estimated_cpu_us,
+            request_deadline,
+            result,
+        )
     }
 
     fn try_allocate_with_burst_for_generation(
         &self,
+        generation: u64,
         keyspace_id: u32,
         estimated_cpu_us: u64,
         request_deadline: Instant,
@@ -2786,6 +2824,14 @@ impl CpuThrottleManager {
                 .map(|bucket| bucket.value().clone());
         }
 
+        let keyspace_inflight_allocated_us = self.keyspace_inflight_allocated_us.load_full();
+        if !self.lifecycle_is_current(generation) {
+            return Ok((
+                CpuTokenHandle::noop(keyspace_id, estimated_cpu_us, request_deadline),
+                false,
+            ));
+        }
+
         if let Some(bucket) = keyspace_bucket {
             if bucket.try_allocate(estimated_cpu_us) {
                 // Normal mode: keyspace allocation succeeded
@@ -2839,9 +2885,7 @@ impl CpuThrottleManager {
                     global_bucket: global_bucket.clone(),
                     keyspace_bucket: Some(bucket.clone()),
                     low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: Some(
-                        self.keyspace_inflight_allocated_us.clone(),
-                    ),
+                    keyspace_inflight_allocated_us: Some(keyspace_inflight_allocated_us),
                     low_priority_allocated_us: AtomicU64::new(0),
                     low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(false),
@@ -3196,12 +3240,28 @@ impl CpuThrottleManager {
         }
 
         let low_priority_bucket = self.low_priority_dag_bucket.snapshot();
+        // Keep the bucket/counter pair lifecycle-consistent; see the equivalent
+        // keyspace snapshot check in `try_allocate_with_burst_for_generation`.
+        let low_priority_inflight_allocated_us =
+            self.low_priority_dag_inflight_allocated_us.load_full();
+        if !self.lifecycle_is_current(generation) {
+            return Ok((
+                CpuTokenHandle::noop(keyspace_id, estimated_cpu_us, request_deadline),
+                false,
+            ));
+        }
         low_priority_bucket.refill();
         if !low_priority_bucket.try_allocate(estimated_cpu_us) {
             CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS
                 .with_label_values(&["low_priority_global_exhausted"])
                 .inc();
-            return Err(ThrottleError::LowPriorityDagGlobalCpuExhausted);
+            return self.finish_allocation_for_generation(
+                generation,
+                keyspace_id,
+                estimated_cpu_us,
+                request_deadline,
+                Err(ThrottleError::LowPriorityDagGlobalCpuExhausted),
+            );
         }
 
         let allocation_result = if self.tenant_cap_quota_us().is_some()
@@ -3214,9 +3274,13 @@ impl CpuThrottleManager {
 
         let result = match allocation_result {
             Ok((mut handle, is_burst)) => {
+                // The inner allocation can only return a no-op after a
+                // lifecycle transition. Attaching the low-priority allocation
+                // is safe because the outer generation check below then drops
+                // this handle, rolling back the exact bucket/counter pair.
                 handle.low_priority_bucket = Some(low_priority_bucket.clone());
                 handle.low_priority_inflight_allocated_us =
-                    Some(self.low_priority_dag_inflight_allocated_us.clone());
+                    Some(low_priority_inflight_allocated_us);
                 handle.commit_low_priority_allocation(estimated_cpu_us);
                 handle.update_available_metrics();
                 CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS
@@ -3234,15 +3298,13 @@ impl CpuThrottleManager {
             }
         };
 
-        if self.lifecycle_is_current(generation) {
-            return result;
-        }
-
-        drop(result);
-        Ok((
-            CpuTokenHandle::noop(keyspace_id, estimated_cpu_us, request_deadline),
-            false,
-        ))
+        self.finish_allocation_for_generation(
+            generation,
+            keyspace_id,
+            estimated_cpu_us,
+            request_deadline,
+            result,
+        )
     }
 
     /// Update CPU usage from resource monitor
@@ -3305,7 +3367,7 @@ impl CpuThrottleManager {
 
     /// Adjust refill rates based on CPU usage (for dynamic adjustment feature)
     pub fn adjust_refill_rates(&self) {
-        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire) {
+        if !self.is_enabled() || !self.dynamic_adjustment_enabled.load(Ordering::Acquire) {
             return;
         }
 
@@ -3526,6 +3588,7 @@ impl CpuThrottleManager {
         );
         let inflight_us = self
             .low_priority_dag_inflight_allocated_us
+            .load()
             .load(Ordering::Acquire);
         self.low_priority_dag_bucket
             .update_quota_reserving_inflight(capacity_us, refill_rate_us, inflight_us);
@@ -3757,6 +3820,7 @@ impl CpuThrottleManager {
             refill_rate_to_capacity(quota_us, self.refill_interval_ms, self.burst_window_ms);
         let inflight_us = self
             .keyspace_inflight_allocated_us
+            .load()
             .get(&keyspace_id)
             .map(|v| v.load(Ordering::Acquire))
             .unwrap_or(0);
@@ -3919,7 +3983,9 @@ impl CpuThrottleManager {
         self.keyspace_buckets.remove(&keyspace_id);
         self.keyspace_quotas.remove(&keyspace_id);
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
-        self.keyspace_inflight_allocated_us.remove(&keyspace_id);
+        self.keyspace_inflight_allocated_us
+            .load()
+            .remove(&keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -5373,6 +5439,7 @@ mod tests {
         assert_eq!(
             manager
                 .low_priority_dag_inflight_allocated_us
+                .load()
                 .load(Ordering::Acquire),
             600
         );
@@ -5393,6 +5460,7 @@ mod tests {
         assert_eq!(
             manager
                 .low_priority_dag_inflight_allocated_us
+                .load()
                 .load(Ordering::Acquire),
             0
         );
@@ -6326,5 +6394,135 @@ mod tests {
         drop(new_handle);
         assert_eq!(manager.global_available(), 100);
         assert_eq!(manager.keyspace_available(1), Some(100));
+    }
+
+    #[test]
+    fn test_enable_isolates_inflight_counters_from_old_handles() {
+        let mut config = test_cpu_throttle_config();
+        config.enforce_global_limit = true;
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+        config.enable_runtime_token_management = false;
+        let manager = CpuThrottleManager::new(config, 100, [(1, 100)].into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let old_handle = manager
+            .try_allocate_low_priority_dag(1, 60, deadline)
+            .unwrap();
+        let old_keyspace_inflight = manager.keyspace_inflight_allocated_us.load_full();
+        let old_low_priority_inflight = manager.low_priority_dag_inflight_allocated_us.load_full();
+        assert_eq!(
+            old_keyspace_inflight
+                .get(&1)
+                .map(|value| value.load(Ordering::Acquire)),
+            Some(60)
+        );
+        assert_eq!(old_low_priority_inflight.load(Ordering::Acquire), 60);
+
+        manager.update_enabled(false);
+        manager.update_enabled(true);
+        let new_keyspace_inflight = manager.keyspace_inflight_allocated_us.load_full();
+        let new_low_priority_inflight = manager.low_priority_dag_inflight_allocated_us.load_full();
+        assert!(!Arc::ptr_eq(&old_keyspace_inflight, &new_keyspace_inflight));
+        assert!(!Arc::ptr_eq(
+            &old_low_priority_inflight,
+            &new_low_priority_inflight
+        ));
+        assert!(new_keyspace_inflight.get(&1).is_none());
+        assert_eq!(new_low_priority_inflight.load(Ordering::Acquire), 0);
+
+        let new_handle = manager
+            .try_allocate_low_priority_dag(1, 30, deadline)
+            .unwrap();
+        assert_eq!(
+            new_keyspace_inflight
+                .get(&1)
+                .map(|value| value.load(Ordering::Acquire)),
+            Some(30)
+        );
+        assert_eq!(new_low_priority_inflight.load(Ordering::Acquire), 30);
+
+        drop(old_handle);
+        assert_eq!(
+            new_keyspace_inflight
+                .get(&1)
+                .map(|value| value.load(Ordering::Acquire)),
+            Some(30)
+        );
+        assert_eq!(new_low_priority_inflight.load(Ordering::Acquire), 30);
+
+        manager.update_keyspace_quota(1, 100);
+        manager.update_low_priority_dag_settings(true, 1.0);
+        assert_eq!(manager.keyspace_available(1), Some(70));
+        assert_eq!(manager.low_priority_dag_available(), 70);
+
+        drop(new_handle);
+        assert_eq!(manager.keyspace_available(1), Some(100));
+        assert_eq!(manager.low_priority_dag_available(), 100);
+    }
+
+    #[test]
+    fn test_stale_legacy_allocation_is_rolled_back_and_bypassed() {
+        let mut config = test_cpu_throttle_config();
+        config.enforce_global_limit = true;
+        let manager = CpuThrottleManager::new(config, 100, [(1, 100)].into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let generation = manager.fair_cpu_generation().unwrap();
+        let result = manager.try_allocate_with_burst_for_generation(generation, 1, 60, deadline);
+        assert_eq!(manager.global_available(), 40);
+
+        manager.update_enabled(false);
+        manager.update_enabled(true);
+        let (handle, is_burst) = manager
+            .finish_allocation_for_generation(generation, 1, 60, deadline, result)
+            .unwrap();
+
+        assert!(handle.skip_throttle);
+        assert!(!is_burst);
+        assert_eq!(manager.global_available(), 100);
+        assert_eq!(manager.keyspace_available(1), Some(100));
+    }
+
+    #[test]
+    fn test_concurrent_enable_updates_create_one_lifecycle() {
+        let mut config = test_cpu_throttle_config();
+        config.enabled = false;
+        let manager = Arc::new(CpuThrottleManager::new(
+            config,
+            100,
+            std::collections::HashMap::new(),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                manager.update_enabled(true);
+            }));
+        }
+        barrier.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert!(manager.is_enabled());
+        assert_eq!(manager.lifecycle_generation.load(Ordering::Acquire), 1);
+        assert_eq!(manager.global_available(), 100);
+    }
+
+    #[test]
+    fn test_dynamic_adjustment_is_dormant_while_disabled() {
+        let mut config = test_cpu_throttle_config();
+        config.enabled = false;
+        config.enable_dynamic_adjustment = true;
+        let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
+        manager.global_bucket.set_refill_rate(75);
+        manager.update_global_ratio(1.0);
+
+        manager.adjust_refill_rates();
+
+        assert_eq!(manager.global_bucket.current_refill_rate(), 75);
     }
 }

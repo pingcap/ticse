@@ -344,3 +344,38 @@ impl ResourceHub for EventHub {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CpuType, Resource, Severity};
+
+    #[test]
+    fn test_disable_clears_pending_metrics_and_usage() {
+        let mut config = Config::default();
+        config.enabled = true;
+        let hub = EventHub::new(config.clone(), ResourceUsage::new(config.clone()));
+        let metric = Metric {
+            resource: Resource::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+                cpu_time: 1.0,
+            },
+            scope: Scope::Global,
+            severity: Severity::Normal,
+        };
+        hub.on_events(&[ResourceEvent::CollectMetric(metric)]);
+        {
+            let mut data = hub.data.write().unwrap();
+            assert_eq!(data.usage.total(), 1);
+            data.metrics = Some(vec![metric]);
+        }
+
+        config.enabled = false;
+        hub.on_events(&[ResourceEvent::UpdateConfig(config)]);
+
+        assert!(!hub.get_enabled());
+        let data = hub.data.read().unwrap();
+        assert_eq!(data.usage.total(), 0);
+        assert!(data.metrics.as_ref().is_some_and(Vec::is_empty));
+    }
+}

@@ -449,6 +449,7 @@ impl TikvServer {
                 to_stop.push(Box::new(fetcher));
                 info!(
                     "[CPU throttle] PD service_limit fetcher started";
+                    "effective_enabled" => config.resource_control.get_cpu_throttle_enabled(),
                     "fetch_interval_ms" => config
                         .resource_control
                         .cpu_throttle
