@@ -180,7 +180,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
-                return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+                return Err(ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks).into());
             }
         }
     }
