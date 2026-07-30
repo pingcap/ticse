@@ -1021,6 +1021,18 @@ impl UnpackRun {
                 remap(&mut vfile.id, "VectorIndexFile")?;
             }
         }
+        for file in snap.mut_fts_l0_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l1_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l2_files().iter_mut() {
+            remap(&mut file.id, "FtsDedicatedFile")?;
+        }
+        for pending_l0_id in snap.mut_fts_pending_l0_ids() {
+            remap(pending_l0_id, "FtsPendingColumnarL0")?;
+        }
 
         let properties = kvengine::shard::Properties::new().apply_pb(snap.get_properties());
         let mut helper =
