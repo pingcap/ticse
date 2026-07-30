@@ -123,19 +123,11 @@ pub(crate) fn lower_match_expr_query(
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
-    lower_match_expr_query_with_resolver(info, expr, &resolver)
-}
-
-fn lower_match_expr_query_with_resolver(
-    info: &tipb::FtsQueryInfo,
-    expr: &FtsMatchExpr,
-    resolver: &MatchFieldResolver,
-) -> Result<LoweredMatchExprQuery> {
     let mut bm25_terms = Vec::new();
     let query = lower_expr(
         expr,
         info.get_query_type(),
-        resolver,
+        &resolver,
         false,
         &mut bm25_terms,
     )?

@@ -260,14 +260,6 @@ impl Query {
             tracked_index_fields,
             index_layout,
         )?;
-        Self::new_lowered_match_expr(info, match_expr, lowered)
-    }
-
-    fn new_lowered_match_expr(
-        info: tipb::FtsQueryInfo,
-        match_expr: FtsMatchExpr,
-        lowered: tantivy_query::LoweredMatchExprQuery,
-    ) -> Result<Self> {
         let mut bm25_fields = lowered
             .bm25_terms
             .iter()

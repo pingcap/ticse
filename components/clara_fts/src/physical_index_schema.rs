@@ -123,14 +123,6 @@ pub fn resolve_physical_index_layout(
     index_layout: &IndexLayout,
 ) -> Result<IndexLayout> {
     validate_index_fields(index_fields, index_layout)?;
-    resolve_physical_index_layout_validated(index_fields, columns, index_layout)
-}
-
-fn resolve_physical_index_layout_validated(
-    index_fields: &[FullTextIndexFieldDef],
-    columns: &[ColumnInfo],
-    index_layout: &IndexLayout,
-) -> Result<IndexLayout> {
     let fields = index_layout
         .fields()
         .iter()
