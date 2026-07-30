@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
-use tantivy::directory::RamDirectory;
+use tantivy::{directory::RamDirectory, schema::OwnedValue};
 
 use super::super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
@@ -390,36 +390,42 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
-        let mut text_fields = vec![];
+        let mut document_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                text_fields.truncate(0);
-                text_fields.reserve(index.resolved_col_positions.len());
+                document_fields.clear();
+                document_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    // Filter analyzers intentionally share the same UTF-8
-                    // decoding path as full-text analyzers. This is search
-                    // analyzer semantics, not TiDB collation semantics.
-                    let text = match (stringifiers[index_i][field_i])(value_ref) {
-                        Ok(text) if !text.is_empty() => text,
-                        _ => continue,
+                    let value = if field_layout.field_type() == clara_fts::PhysicalFieldType::Text {
+                        match (stringifiers[index_i][field_i])(value_ref) {
+                            Ok(text) if !text.is_empty() => OwnedValue::Str(text.into_owned()),
+                            _ => continue,
+                        }
+                    } else {
+                        clara_fts::exact_value_from_column_buffer(
+                            &schema.columns[col_pos],
+                            value_ref,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "failed to decode exact FTS column {}",
+                                schema.columns[col_pos].get_column_id()
+                            )
+                        })?
                     };
-                    text_fields.push((field_layout.field(), text));
+                    document_fields.push((field_layout.field(), value));
                 }
-                if text_fields.is_empty() {
+                if document_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
-                    indexers[index_i].add_document_fields(
-                        text_fields
-                            .iter()
-                            .map(|(field, text)| (*field, text.as_ref())),
-                    )?;
+                    indexers[index_i].add_document_values(document_fields.drain(..))?;
                 }
             }
         }

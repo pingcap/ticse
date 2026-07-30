@@ -3200,7 +3200,7 @@ impl ShardDataBuilder {
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
-        fts_levels.track_missing_fts_index_fields(schema_file.as_ref());
+        fts_levels.sync_tracked_index_layouts(schema_file.as_ref());
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
