@@ -11,7 +11,10 @@ use crate::storage::{
     Snapshot,
     kv::WriteData,
     lock_manager::{LockManager, WaitTimeout},
-    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
+    mvcc::{
+        Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SharedLocksShrinkReason,
+        SnapshotReader,
+    },
     txn::{
         Error, ErrorInner, Result, acquire_pessimistic_lock, acquire_pessimistic_lock_async,
         commands::{
@@ -97,8 +100,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
-        let mut updated_shared_lock_info = None;
-        let mut shrink_only_retry_error = None;
+        let mut shrink_error = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
         for (k, should_not_exist, is_shared_lock) in keys {
@@ -159,35 +161,33 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     res.push(PessimisticLockKeyResult::Waiting);
                     break;
                 }
-                Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
-                    let locked_raw_key = k.to_raw()?;
-                    shared_locks.set_shrink_only();
-                    txn.clear();
-                    txn.put_shared_locks(k, &shared_locks, false);
-                    old_values.clear();
-                    res.0.clear();
-                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
-                    break;
-                }
-                Err(MvccError(box MvccErrorInner::SharedLockUpgradeNeedsShrink(
+                Err(MvccError(box MvccErrorInner::SharedLocksNeedShrink {
                     mut shared_locks,
-                ))) => {
+                    reason,
+                })) => {
                     let locked_raw_key = k.to_raw()?;
                     shared_locks.set_shrink_only();
                     txn.clear();
                     txn.put_shared_locks(k, &shared_locks, false);
                     old_values.clear();
                     res.0.clear();
-                    shrink_only_retry_error = Some(StorageError::from(Error::from(
-                        MvccError::from(MvccErrorInner::WriteConflict {
-                            start_ts,
-                            conflict_start_ts: TimeStamp::zero(),
-                            conflict_commit_ts: TimeStamp::zero(),
-                            key: locked_raw_key,
-                            primary: self.primary.clone(),
-                            reason: WriteConflictReason::PessimisticRetry,
-                        }),
-                    )));
+                    shrink_error = Some(match reason {
+                        SharedLocksShrinkReason::NonHolderExclusive => StorageError::from(
+                            Error::from(MvccError::from(MvccErrorInner::KeyIsLocked(
+                                shared_locks.into_lock_info(locked_raw_key),
+                            ))),
+                        ),
+                        SharedLocksShrinkReason::MultiHolderUpgrade => StorageError::from(
+                            Error::from(MvccError::from(MvccErrorInner::WriteConflict {
+                                start_ts,
+                                conflict_start_ts: TimeStamp::zero(),
+                                conflict_commit_ts: TimeStamp::zero(),
+                                key: locked_raw_key,
+                                primary: self.primary.clone(),
+                                reason: WriteConflictReason::PessimisticRetry,
+                            })),
+                        ),
+                    });
                     break;
                 }
                 Err(e) => return Err(Error::from(e)),
@@ -218,12 +218,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 res = Err(err)
             }
         }
-        if let Some(lock_info) = updated_shared_lock_info {
-            res = Err(StorageError::from(Error::from(MvccError::from(
-                MvccErrorInner::KeyIsLocked(lock_info),
-            ))));
-        }
-        if let Some(err) = shrink_only_retry_error {
+        if let Some(err) = shrink_error {
             res = Err(err);
         }
 
@@ -281,15 +276,17 @@ mod tests {
     use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{Context, ExtraOp};
-    use txn_types::{Lock, LockInfoExt, LockType, SharedLocks, TimeStamp};
+    use txn_types::TimeStamp;
 
     use super::*;
     use crate::storage::{
         ProcessResult, TestEngineBuilder,
+        errors::ErrorInner as StorageErrorInner,
         kv::{Engine, Statistics},
         lock_manager::MockLockManager,
-        mvcc::LockStateUpdate,
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
         txn::{
+            Error as TxnError, ErrorInner as TxnErrorInner,
             commands::WriteContext,
             tests::{must_commit, must_prewrite_put},
             txn_status_cache::TxnStatusCache,
@@ -411,47 +408,40 @@ mod tests {
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
         assert!(result.to_be_write.extra.shared_lock_lifecycle);
+        assert!(matches!(
+            result.pr,
+            ProcessResult::PessimisticLockRes {
+                res: Err(StorageError(box StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                    MvccError(box MvccErrorInner::KeyIsLocked(_))
+                )))))
+            }
+        ));
     }
 
     #[test]
-    fn test_shared_lock_upgrade_shrink_only_update_marks_shared_lock_lifecycle() {
-        let mut txn = MvccTxn::new(5.into(), ConcurrencyManager::new(TimeStamp::zero()));
-        let mut shared_locks = SharedLocks::new();
-        shared_locks
-            .insert_lock(Lock::new(
-                LockType::Pessimistic,
-                b"pk1".to_vec(),
-                5.into(),
-                3000,
-                None,
-                5.into(),
-                1,
-                TimeStamp::zero(),
-            ))
-            .unwrap();
-        shared_locks
-            .insert_lock(Lock::new(
-                LockType::Pessimistic,
-                b"pk2".to_vec(),
-                6.into(),
-                3000,
-                None,
-                6.into(),
-                1,
-                TimeStamp::zero(),
-            ))
-            .unwrap();
-        shared_locks.set_shrink_only();
-
-        txn.put_shared_locks(Key::from_raw(b"k"), &shared_locks, false);
-
-        assert!(txn.has_shared_lock_lifecycle());
-        let updates = txn.take_lock_updates();
-        assert_eq!(updates.len(), 1);
-        match &updates[0] {
-            LockStateUpdate::Present(lock_info) => assert!(lock_info.is_shared_lock()),
-            update => panic!("unexpected lock state update: {:?}", update),
+    fn test_multi_holder_upgrade_returns_pessimistic_retry() {
+        let mut engine = TestKvEngine::new().unwrap();
+        for start_ts in [5, 6] {
+            let result =
+                process_acquire_pessimistic_lock(&mut engine, b"k", start_ts, false, true).unwrap();
+            engine
+                .write(&Context::default(), result.to_be_write)
+                .unwrap();
         }
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, false).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+        assert!(matches!(
+            result.pr,
+            ProcessResult::PessimisticLockRes {
+                res: Err(StorageError(box StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                    MvccError(box MvccErrorInner::WriteConflict {
+                        reason: WriteConflictReason::PessimisticRetry,
+                        ..
+                    })
+                )))))
+            }
+        ));
     }
 
     #[test]

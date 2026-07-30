@@ -25,6 +25,16 @@ pub use self::{
     txn::{GcInfo, LockStateUpdate, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
 };
 
+/// Identifies why a shared-lock wrapper must enter shrink-only mode.
+#[derive(Clone, Copy, Debug)]
+pub enum SharedLocksShrinkReason {
+    /// An exclusive requester that doesn't hold a lock in this wrapper.
+    NonHolderExclusive,
+
+    /// A shared-lock holder upgrading while other holders remain.
+    MultiHolderUpgrade,
+}
+
 #[derive(Debug, Error)]
 pub enum ErrorInner {
     #[error("{0}")]
@@ -178,10 +188,14 @@ pub enum ErrorInner {
 
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
-    #[error("key is locked by shared locks without shrink-only flag: {0:?}")]
-    NotInShrinkMode(SharedLocks),
-    #[error("shared-lock upgrade requires entering shrink-only mode: {0:?}")]
-    SharedLockUpgradeNeedsShrink(SharedLocks),
+    #[error(
+        "shared locks need to enter shrink-only mode, reason: {reason:?}, \
+         locks: {shared_locks:?}"
+    )]
+    SharedLocksNeedShrink {
+        shared_locks: SharedLocks,
+        reason: SharedLocksShrinkReason,
+    },
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
     #[error("{0:?}")]
@@ -324,12 +338,13 @@ impl ErrorInner {
                 })
             }
             ErrorInner::InvalidMaxTsUpdate(e) => Some(ErrorInner::InvalidMaxTsUpdate(e.clone())),
-            ErrorInner::NotInShrinkMode(shared_locks) => {
-                Some(ErrorInner::NotInShrinkMode(shared_locks.clone()))
-            }
-            ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks) => Some(
-                ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks.clone()),
-            ),
+            ErrorInner::SharedLocksNeedShrink {
+                shared_locks,
+                reason,
+            } => Some(ErrorInner::SharedLocksNeedShrink {
+                shared_locks: shared_locks.clone(),
+                reason: *reason,
+            }),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
@@ -444,8 +459,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::AssertionFailed { .. } => error_code::storage::ASSERTION_FAILED,
             ErrorInner::LockIfExistsFailed { .. } => error_code::storage::LOCK_IF_EXISTS_FAILED,
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
-            ErrorInner::NotInShrinkMode(_) => error_code::storage::UNKNOWN,
-            ErrorInner::SharedLockUpgradeNeedsShrink(_) => error_code::storage::UNKNOWN,
+            ErrorInner::SharedLocksNeedShrink { .. } => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
