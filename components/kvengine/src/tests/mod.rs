@@ -12,7 +12,7 @@ mod test_txn_file;
 use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
 use rand::prelude::*;
 use rstest::rstest;
@@ -288,6 +288,24 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_shard_registry_reclaims_single_replaced_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_shard_ref = Arc::downgrade(&old_shard);
+    let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    let replaced_shard = engine.insert_shard(Arc::new(new_shard));
+    drop(old_shard);
+    drop(replaced_shard);
+
+    assert!(
+        old_shard_ref.upgrade().is_none(),
+        "a replaced shard should not wait for another registry retirement"
+    );
 }
 
 #[test]
@@ -943,7 +961,7 @@ fn test_lock_cf_repeatable_read() {
             3000,
             [false, false, false],
         );
-        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, None)
+        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
         let l0_file4 = new_l0table_file(
@@ -954,7 +972,7 @@ fn test_lock_cf_repeatable_read() {
             4000,
             [false, true, false],
         );
-        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, None)
+        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
 
@@ -992,7 +1010,10 @@ fn test_lock_cf_repeatable_read() {
             vec![],
         );
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
-        engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+        engine
+            .txn_chunk_mgr
+            .prepare(chunk_id, EncryptionState::Disabled)
+            .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;
 
@@ -1201,7 +1222,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -1381,7 +1402,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -1491,12 +1512,19 @@ fn test_l0table_write_cf_only() {
         [false, false, false],
     );
 
-    let l0table = L0Table::new(file.clone(), BlockCache::None, false, None).unwrap();
+    let l0table = L0Table::new(
+        file.clone(),
+        BlockCache::None,
+        false,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
     assert!(l0table.is_some());
 
     // l0table would be none when `write_cf_only` is true and WRITE_CF is empty.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
-    let l0table_write_cf_only = L0Table::new(file, BlockCache::None, true, None).unwrap();
+    let l0table_write_cf_only =
+        L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled).unwrap();
     assert!(l0table_write_cf_only.is_none());
 }
 
@@ -1619,7 +1647,7 @@ where
         .await
         .unwrap();
     let file = InMemFile::new(id, data).await;
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 #[maybe_async::both]

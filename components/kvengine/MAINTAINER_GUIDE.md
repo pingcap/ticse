@@ -359,6 +359,9 @@ Invariant:
 - Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
+- CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
+  encryption key. If the key is unavailable, the flush worker delays retry
+  instead of failing before the task reaches the retry queue.
 
 Why:
 
@@ -641,6 +644,9 @@ Why:
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
 - Flush emits a ChangeSet with L0Create entries and properties.
+- For CMEK/keyspace-aware shards, builders may run only after the task resolves
+  to a Ready key or Disabled state. Pending state must not be treated as
+  Disabled, because that would write plaintext files for encrypted shards.
 
 Property handling during flush:
 
@@ -803,6 +809,9 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
 

@@ -26,7 +26,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
@@ -326,7 +326,7 @@ impl RemoteContext {
         status_addr: String,
     ) -> Self {
         let client = security_mgr
-            .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             config: kvengine_config.clone(),
@@ -1961,6 +1961,7 @@ mod tests {
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
+        assert_eq!(req.get_paging_size_bytes(), 0);
     }
 
     #[test]
@@ -2033,7 +2034,7 @@ mod tests {
             .mut_executors()
             .push(new_table_scan_executor(1, vec![1, 2, 3]));
         assert_eq!(
-            estimate_remote_dag_dispatch_extra_bytes(&select_dag, &req_ctx, Some(&local_ctx), None),
+            estimate_remote_dag_dispatch_extra_bytes(&select_dag, &req_ctx, Some(&local_ctx), None,),
             0
         );
     }

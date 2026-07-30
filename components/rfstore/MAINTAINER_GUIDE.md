@@ -913,6 +913,15 @@ Encryption flow.
     instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
+- When an encrypted raft entry cannot be parsed or decrypted because of an
+  encryption error, live apply pauses at that raft index instead of panicking.
+  The applier keeps the failed entry and later entries in the paused apply
+  queue. Periodic apply maintenance retries key resolution; once key resolution
+  succeeds, apply resumes from the paused raft index.
+- Raft tick, raft message handling, destroy checks, and leader transfer do not
+  get special KMS-pause bypasses. Operational recovery for a permanently lost
+  key should be handled by an explicit unsafe recovery flow rather than hidden
+  peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
 
 Snapshot and encryption.
@@ -931,6 +940,10 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- If replay reaches an encrypted raft command that cannot be parsed or
+  decrypted because of an encryption error, startup recovery defers the
+  remaining work to live apply so the process can start and the affected region
+  can enter encryption apply pause.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -1014,6 +1027,13 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
+  it drains the same local-peer scoped counters as read bytes, read keys, and
+  query stats, so follower or stale reads served by this store can be included.
+  Real store heartbeat consumes the store-side copy for hot read peer
+  reporting. Fake store heartbeats must not drain these records because the
+  next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1103,6 +1123,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.

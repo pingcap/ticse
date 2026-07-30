@@ -1004,6 +1004,10 @@ impl<E: Engine> Endpoint<E> {
                     0 => None,
                     i => Some(i),
                 };
+                let paging_size_bytes = match req.get_paging_size_bytes() {
+                    0 => None,
+                    i => Some(i),
+                };
                 remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
                     &dag,
                     &req_ctx,
@@ -1045,6 +1049,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_quota_limiter = quota_limiter.clone();
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
+                    let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
@@ -1069,6 +1074,7 @@ impl<E: Engine> Endpoint<E> {
                             local_batch_row_limit,
                             local_is_cache_enabled,
                             local_paging_size,
+                            local_paging_size_bytes,
                             local_max_resp_size,
                             local_quota_limiter,
                         )
@@ -2320,6 +2326,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 0 => None,
                 i => Some(i),
             };
+            let paging_size_bytes = match req.get_paging_size_bytes() {
+                0 => None,
+                i => Some(i),
+            };
             dag::DagHandlerBuilder::new(
                 dag,
                 req_ctx.ranges.clone(),
@@ -2329,6 +2339,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 64,
                 req.get_is_cache_enabled(),
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
             )
@@ -2467,6 +2478,12 @@ pub async fn prefetch_ia_remote_segments(
         debug_assert!(false, "IA must be enabled when snap is async");
         return Ok(None);
     };
+    fail_point!("prefetch_ia_remote_segments_err", |action| {
+        match action.as_deref() {
+            Some("deadline") => Err(Error::DeadlineExceeded),
+            _ => Err(box_err!("injected prefetch segments failure")),
+        }
+    });
 
     let mut segments = vec![];
     let mut total_segments = 0;

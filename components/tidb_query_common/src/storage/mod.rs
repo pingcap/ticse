@@ -45,6 +45,9 @@ pub trait Storage: Send {
 
     fn collect_statistics(&mut self, dest: &mut Self::Statistics);
 
+    /// Returns cumulative scanned bytes without draining storage statistics.
+    fn scanned_bytes(&self) -> usize;
+
     fn get_read_ts(&self) -> u64 {
         u64::MAX
     }
@@ -80,6 +83,10 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
 
     fn collect_statistics(&mut self, dest: &mut Self::Statistics) {
         (**self).collect_statistics(dest);
+    }
+
+    fn scanned_bytes(&self) -> usize {
+        (**self).scanned_bytes()
     }
 }
 

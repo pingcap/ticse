@@ -329,7 +329,10 @@ impl TikvServer {
         ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+        let master_key = dfs
+            .get_runtime()
+            .block_on(config.security.new_master_key())
+            .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -892,7 +895,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -1134,6 +1137,7 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1155,6 +1159,7 @@ impl TikvServer {
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
                 self.causal_ts_provider.clone(),
+                self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
             if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {

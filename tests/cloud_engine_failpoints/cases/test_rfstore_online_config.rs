@@ -13,6 +13,7 @@ use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
 use resource_control::{ResourceController, TransferLeaderLimiter};
+use resource_metering::CollectorRegHandle;
 use rfstore::store::{
     RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
     config_manager::RfstoreConfigManager,
@@ -46,7 +47,8 @@ fn test_rfstore_online_config() {
     );
     let master_key = dfs
         .get_runtime()
-        .block_on(test_cfg.security.new_master_key());
+        .block_on(test_cfg.security.new_master_key())
+        .unwrap_or_else(|e| panic!("failed to decrypt test master key: {}", e));
     let security_manager = Arc::new(SecurityManager::new(&test_cfg.security).unwrap());
     let cfg = Config {
         tikv: test_cfg,
@@ -105,6 +107,7 @@ fn test_rfstore_online_config() {
             HealthController::default(),
             cm,
             resource_controller,
+            CollectorRegHandle::new_for_test(),
         )
         .unwrap();
 

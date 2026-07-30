@@ -188,7 +188,7 @@ impl ReplicationWorker {
         let worker_dir = data_dir.join("rep_worker");
         box_try!(fs::create_dir_all(&worker_dir));
         cleanup_stale_wal_spool_dirs(&worker_dir);
-        let master_key = runtime.block_on(security.new_master_key());
+        let master_key = box_try!(runtime.block_on(security.new_master_key()));
         let force_stop = ForceStop::default();
         let ctx = MergedEngineContext {
             pd,

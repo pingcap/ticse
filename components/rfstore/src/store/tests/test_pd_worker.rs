@@ -67,6 +67,7 @@ impl TestPdRunnerSuite {
             rf_store_cfg.skip_storage_size_metrics_threshold.0,
             false,
             HealthController::new(),
+            resource_metering::CollectorRegHandle::new_for_test(),
         );
 
         pd_worker.start(pd_runner);
