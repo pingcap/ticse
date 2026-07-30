@@ -11,7 +11,7 @@ use txn_types::{
 use crate::storage::{
     Snapshot,
     mvcc::{
-        ErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
+        ErrorInner, MvccTxn, Result as MvccResult, SharedLocksShrinkReason, SnapshotReader,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
     },
     txn::{
@@ -155,7 +155,11 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
-                return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+                return Err(ErrorInner::SharedLocksNeedShrink {
+                    shared_locks,
+                    reason: SharedLocksShrinkReason::NonHolderExclusive,
+                }
+                .into());
             }
             // Upgrading request hits the sole-holder SharedLocks
             Either::Right(mut shared_locks) if shared_locks.len() == 1 => {
@@ -180,7 +184,11 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
-                return Err(ErrorInner::SharedLockUpgradeNeedsShrink(shared_locks).into());
+                return Err(ErrorInner::SharedLocksNeedShrink {
+                    shared_locks,
+                    reason: SharedLocksShrinkReason::MultiHolderUpgrade,
+                }
+                .into());
             }
         }
     }
@@ -2345,7 +2353,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_exclusive_lock_acquire_on_non_shrink_only_shared_wrapper_returns_not_in_shrink_mode() {
+    fn test_non_holder_exclusive_requests_shared_locks_shrink() {
         let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-exclusive-non-shrink-only";
         write_shared_locks(&engine, key, b"primary", &[(10, 15)], false);
@@ -2372,7 +2380,50 @@ pub mod tests {
             false,
         )
         .unwrap_err();
-        assert!(matches!(err, MvccError(box ErrorInner::NotInShrinkMode(_))));
+        assert!(matches!(
+            err,
+            MvccError(box ErrorInner::SharedLocksNeedShrink {
+                reason: SharedLocksShrinkReason::NonHolderExclusive,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_multi_holder_upgrade_requests_shared_locks_shrink() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let key = b"k-multi-holder-upgrade";
+        write_shared_locks(&engine, key, b"primary", &[(10, 15), (20, 25)], false);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts: TimeStamp = 10.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let err = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            b"primary",
+            false,
+            3000,
+            30.into(),
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MvccError(box ErrorInner::SharedLocksNeedShrink {
+                reason: SharedLocksShrinkReason::MultiHolderUpgrade,
+                ..
+            })
+        ));
     }
 
     #[test]
