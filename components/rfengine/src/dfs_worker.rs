@@ -432,7 +432,7 @@ impl ObjectStorageWorker {
     // `init` will rebuild the last wal chunk persistence states. If no wal chunk
     // found in the epoch range from `epoch_id - 3` to `epoch_id`, trigger an
     // instant rfengine snapshot.
-    pub(crate) fn init(&mut self) -> Result<()> {
+    pub(crate) fn init(&mut self, recover_current_epoch: bool) -> Result<()> {
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
         let store_id = self.wait_for_bootstrapped();
@@ -452,7 +452,15 @@ impl ObjectStorageWorker {
         let mut check_epoch = self.persisted_snap_delayed_to_epoch + 1;
         let store_id = self.get_engine_id();
         loop {
-            if check_epoch >= self.epoch_id {
+            if check_epoch > self.epoch_id {
+                break;
+            }
+            if check_epoch == self.epoch_id && !recover_current_epoch {
+                // During regular startup, async WAL may lag behind sync WAL and is
+                // caught up by writes queued before the DFS worker starts. Do not let
+                // remote progress move ahead of those recovery writes. An on-demand
+                // start runs after the service worker has processed them, so it can
+                // safely recover the open epoch.
                 break;
             }
             let scan_prefix = wal_chunk_file_prefix(store_id, check_epoch);
@@ -536,7 +544,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn run(&mut self) {
         if self.configured {
-            self.start(self.epoch_id);
+            self.start(self.epoch_id, false);
         } else {
             self.healthy.set_unhealthy();
         }
@@ -652,7 +660,7 @@ impl ObjectStorageWorker {
         let was_running = self.should_run();
         self.configured = true;
         if !was_running {
-            self.start(epoch_id);
+            self.start(epoch_id, false);
         } else if self.need_snapshot_after_init() {
             self.request_snapshot();
         }
@@ -669,7 +677,7 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn start(&mut self, epoch_id: u32) {
+    fn start(&mut self, epoch_id: u32, recover_current_epoch: bool) {
         debug_assert!(self.should_run());
         self.recovery_anchor = RecoveryAnchor::default();
         self.healthy.set_unhealthy();
@@ -679,7 +687,7 @@ impl ObjectStorageWorker {
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        let init_res = self.init();
+        let init_res = self.init(recover_current_epoch);
         match &init_res {
             Ok(()) => {
                 if self.configured && self.need_snapshot_after_init() {
@@ -758,7 +766,7 @@ impl ObjectStorageWorker {
             callback,
         });
         if !was_running {
-            self.start(epoch_id);
+            self.start(epoch_id, true);
             if self.healthy.is_healthy() {
                 match self.try_make_wal_durable(epoch_id, file_off) {
                     WalDurability::Durable => self.retry_pending_wal_durability(),
@@ -1816,6 +1824,7 @@ mod tests {
         runtime: tokio::runtime::Runtime,
         calls: Mutex<Vec<UploadCall>>,
         listed_objects: Mutex<Vec<ListObjectContent>>,
+        listed_wal_objects: Mutex<Vec<ListObjectContent>>,
     }
 
     impl SnapshotUploadTestDfs {
@@ -1827,11 +1836,22 @@ mod tests {
                     .unwrap(),
                 calls: Mutex::new(vec![]),
                 listed_objects: Mutex::new(vec![]),
+                listed_wal_objects: Mutex::new(vec![]),
             }
         }
 
         fn set_listed_keys(&self, keys: impl IntoIterator<Item = String>) {
             *self.listed_objects.lock().unwrap() = keys
+                .into_iter()
+                .map(|key| ListObjectContent {
+                    key,
+                    ..Default::default()
+                })
+                .collect();
+        }
+
+        fn set_listed_wal_keys(&self, keys: impl IntoIterator<Item = String>) {
+            *self.listed_wal_objects.lock().unwrap() = keys
                 .into_iter()
                 .map(|key| ListObjectContent {
                     key,
@@ -1917,7 +1937,7 @@ mod tests {
             _max_keys: Option<u32>,
         ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
             let objects = if prefix.is_some_and(|prefix| prefix.contains("/wal_chunks/")) {
-                vec![]
+                self.listed_wal_objects.lock().unwrap().clone()
             } else {
                 self.listed_objects.lock().unwrap().clone()
             };
@@ -2291,14 +2311,14 @@ mod tests {
             Arc::new(DfsMeter::default()),
         );
 
-        assert!(worker.init().is_err());
+        assert!(worker.init(false).is_err());
         assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
 
         dfs.set_listed_keys([format!(
             "/{}",
             crate::snapshot_rlog_key(1, snapshot_delayed_to_epoch)
         )]);
-        worker.init().unwrap();
+        worker.init(false).unwrap();
         assert_eq!(
             worker.recovery_anchor.last_fully_covered_epoch,
             Some(snapshot_delayed_to_epoch)
@@ -2307,8 +2327,67 @@ mod tests {
         worker.recovery_anchor.invalidate();
         worker.epoch_id = snapshot_delayed_to_epoch + 2;
         service_epoch.store(snapshot_delayed_to_epoch + 6, Ordering::SeqCst);
-        assert!(worker.init().is_err());
+        assert!(worker.init(false).is_err());
         assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
+        worker.exited_normally = true;
+    }
+
+    #[test]
+    fn test_init_recovers_current_epoch_only_for_on_demand_start() {
+        let store_id = 1;
+        let snapshot_epoch = 100;
+        let current_epoch = snapshot_epoch + 1;
+        let uploaded_offset = 4096;
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        let dfs = Arc::new(SnapshotUploadTestDfs::new());
+        dfs.set_listed_keys([format!(
+            "/{}",
+            crate::snapshot_rlog_key(store_id, snapshot_epoch)
+        )]);
+        dfs.set_listed_wal_keys([wal_chunk_file_key(
+            store_id,
+            current_epoch,
+            0,
+            uploaded_offset,
+        )]);
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                1024 * 1024,
+                0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                1,
+                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                None,
+            ),
+            dfs,
+            false,
+            current_epoch,
+            4,
+            Arc::new(AtomicU64::new(store_id)),
+            Healthy::default(),
+            rx,
+            tx,
+            Arc::new(AtomicU32::new(current_epoch)),
+            Arc::new(DfsMeter::default()),
+        );
+
+        worker.init(false).unwrap();
+        assert_eq!((worker.start_off, worker.sync_off), (0, 0));
+        assert!(worker.upload_results.is_empty());
+
+        worker.init(true).unwrap();
+        assert_eq!(
+            (worker.start_off, worker.sync_off),
+            (uploaded_offset, uploaded_offset)
+        );
+        assert_eq!(worker.upload_results.len(), 1);
         worker.exited_normally = true;
     }
 

@@ -704,6 +704,12 @@ On startup the worker:
 3) Rebuilds chunk state for recent epochs by listing WAL chunks.
 4) If chunks are too far behind and overwriting is imminent, it fails.
 
+Regular startup does not rebuild the open epoch because async WAL may still lag
+the authoritative sync WAL and be catching up through queued recovery writes.
+An unconfigured worker started on demand by `EnsureWalDurable` runs after that
+catch-up and also rebuilds the open epoch so repeated slow backups can resume
+from the previously uploaded prefix.
+
 If initialization fails:
 
 - The health flag remains unhealthy.
