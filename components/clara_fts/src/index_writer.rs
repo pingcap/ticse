@@ -27,11 +27,26 @@ use crate::{
 /// A document value matching the type declared by `PhysicalIndexSchema`.
 #[derive(Clone, Debug)]
 pub enum PhysicalFieldValue<'a> {
+    /// Borrowed because Tantivy copies text into its document representation.
     Text(&'a str),
     I64(i64),
     U64(u64),
     F64(f64),
+    /// Owned because exact-value adapters produce encoded bytes that can be
+    /// moved into `TantivyDocument` without an additional copy.
     Bytes(Vec<u8>),
+}
+
+impl PhysicalFieldValue<'_> {
+    fn value_type(&self) -> PhysicalFieldType {
+        match self {
+            Self::Text(_) => PhysicalFieldType::Text,
+            Self::I64(_) => PhysicalFieldType::I64,
+            Self::U64(_) => PhysicalFieldType::U64,
+            Self::F64(_) => PhysicalFieldType::F64,
+            Self::Bytes(_) => PhysicalFieldType::Bytes,
+        }
+    }
 }
 
 pub struct TantivyIndexWriter<D: Directory> {
@@ -107,10 +122,9 @@ impl<D: Directory> TantivyIndexWriter<D> {
         I: IntoIterator<Item = (tantivy::schema::Field, PhysicalFieldValue<'a>)>,
     {
         let mut doc = TantivyDocument::new();
+        let layout = self.physical_schema.index_layout();
         for (field, value) in fields {
-            let field_layout = self
-                .physical_schema
-                .index_layout()
+            let field_layout = layout
                 .fields()
                 .get(field.field_id() as usize)
                 .ok_or_else(|| {
@@ -119,30 +133,22 @@ impl<D: Directory> TantivyIndexWriter<D> {
                         field.field_id()
                     )
                 })?;
-            match (field_layout.field_type(), value) {
-                (PhysicalFieldType::Text, PhysicalFieldValue::Text(value)) => {
-                    doc.add_text(field, value)
-                }
-                (PhysicalFieldType::I64, PhysicalFieldValue::I64(value)) => {
-                    doc.add_i64(field, value)
-                }
-                (PhysicalFieldType::U64, PhysicalFieldValue::U64(value)) => {
-                    doc.add_u64(field, value)
-                }
-                (PhysicalFieldType::F64, PhysicalFieldValue::F64(value)) => {
-                    doc.add_f64(field, value)
-                }
-                (PhysicalFieldType::Bytes, PhysicalFieldValue::Bytes(value)) => {
-                    doc.add_bytes(field, value)
-                }
-                (expected, actual) => {
-                    bail!(
-                        "value {:?} does not match physical field type {:?} for field {}",
-                        actual,
-                        expected,
-                        field.field_id()
-                    );
-                }
+            let expected = field_layout.field_type();
+            let actual = value.value_type();
+            if actual != expected {
+                bail!(
+                    "value type {:?} does not match physical field type {:?} for field {}",
+                    actual,
+                    expected,
+                    field.field_id()
+                );
+            }
+            match value {
+                PhysicalFieldValue::Text(value) => doc.add_text(field, value),
+                PhysicalFieldValue::I64(value) => doc.add_i64(field, value),
+                PhysicalFieldValue::U64(value) => doc.add_u64(field, value),
+                PhysicalFieldValue::F64(value) => doc.add_f64(field, value),
+                PhysicalFieldValue::Bytes(value) => doc.add_bytes(field, value),
             }
         }
         self.index_writer.add_document(doc)?;
@@ -665,6 +671,42 @@ mod tests {
             ))?,
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_type_mismatch_error_does_not_expose_value() -> Result<()> {
+        let field = Field::from_field_id(0);
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_type_and_bm25(
+                field,
+                "0",
+                crate::PhysicalFieldType::I64,
+                false,
+            ),
+        ]);
+        let index_fields = vec![index_field(
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        )];
+        let mut writer =
+            TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+
+        for (value, payload) in [
+            (PhysicalFieldValue::Text("sensitive-text"), "sensitive-text"),
+            (
+                PhysicalFieldValue::Bytes(b"sensitive-bytes".to_vec()),
+                "sensitive-bytes",
+            ),
+        ] {
+            let error = writer
+                .add_document_values([(field, value)])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("does not match physical field type"));
+            assert!(!error.contains(payload));
+        }
         Ok(())
     }
 

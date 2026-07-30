@@ -89,6 +89,8 @@ impl PhysicalIndexSchema {
     }
 }
 
+/// Exact-value encoding and scoring capability are independent. Enabling BM25
+/// lets a native exact term contribute to scoring instead of being filter-only.
 fn native_numeric_options(enable_bm25: bool) -> NumericOptions {
     let options = NumericOptions::default().set_indexed();
     if enable_bm25 {
@@ -98,6 +100,7 @@ fn native_numeric_options(enable_bm25: bool) -> NumericOptions {
     }
 }
 
+/// See [`native_numeric_options`].
 fn native_bytes_options(enable_bm25: bool) -> BytesOptions {
     let options = BytesOptions::default().set_indexed();
     if enable_bm25 {

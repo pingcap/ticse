@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
-use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Type};
 
 pub const SINGLE_TEXT_FIELD: Field = Field::from_field_id(0);
 
@@ -15,6 +15,18 @@ pub enum PhysicalFieldType {
     U64,
     F64,
     Bytes,
+}
+
+impl PhysicalFieldType {
+    fn tantivy_value_type(self) -> Type {
+        match self {
+            Self::Text => Type::Str,
+            Self::I64 => Type::I64,
+            Self::U64 => Type::U64,
+            Self::F64 => Type::F64,
+            Self::Bytes => Type::Bytes,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -100,58 +112,40 @@ impl SingleFieldLayout {
                 field.field_id()
             );
         }
-        let field_type = schema.get_field_entry(field).field_type();
-        match (self.field_type, field_type) {
-            (PhysicalFieldType::Text, FieldType::Str(options)) => {
-                let indexing = options.get_indexing_options().ok_or_else(|| {
-                    anyhow::anyhow!("FTS text field {:?} is not indexed", self.field_name())
-                })?;
-                let expected_record = if self.enable_bm25 {
-                    IndexRecordOption::WithFreqsAndPositions
-                } else {
-                    IndexRecordOption::Basic
-                };
-                if indexing.fieldnorms() != self.enable_bm25
-                    || indexing.index_option() != expected_record
-                {
-                    bail!(
-                        "unexpected text index options for field {:?}, expected bm25={}, got fieldnorms={} and record={:?}",
-                        self.field_name(),
-                        self.enable_bm25,
-                        indexing.fieldnorms(),
-                        indexing.index_option()
-                    );
-                }
-            }
-            (PhysicalFieldType::I64, FieldType::I64(options))
-            | (PhysicalFieldType::U64, FieldType::U64(options))
-            | (PhysicalFieldType::F64, FieldType::F64(options)) => {
-                self.validate_native_options(options.is_indexed(), options.fieldnorms())?;
-            }
-            (PhysicalFieldType::Bytes, FieldType::Bytes(options)) => {
-                self.validate_native_options(options.is_indexed(), options.fieldnorms())?;
-            }
-            (expected, actual) => {
-                bail!(
-                    "unexpected physical type for field {:?}, expected {:?}, got {:?}",
-                    self.field_name(),
-                    expected,
-                    actual
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_native_options(&self, indexed: bool, fieldnorms: bool) -> Result<()> {
-        if !indexed || fieldnorms != self.enable_bm25 {
+        let actual = schema.get_field_entry(field).field_type();
+        if actual.value_type() != self.field_type.tantivy_value_type() {
             bail!(
-                "unexpected native index options for field {:?}, expected bm25={}, got indexed={} and fieldnorms={}",
+                "unexpected physical type for field {:?}, expected {:?}, got {:?}",
+                self.field_name(),
+                self.field_type,
+                actual
+            );
+        }
+        if !actual.is_indexed() {
+            bail!("FTS field {:?} is not indexed", self.field_name());
+        }
+        if actual.has_fieldnorms() != self.enable_bm25 {
+            bail!(
+                "unexpected fieldnorm option for field {:?}, expected bm25={}, got fieldnorms={}",
                 self.field_name(),
                 self.enable_bm25,
-                indexed,
-                fieldnorms,
+                actual.has_fieldnorms(),
             );
+        }
+        if self.field_type == PhysicalFieldType::Text {
+            let expected_record = if self.enable_bm25 {
+                IndexRecordOption::WithFreqsAndPositions
+            } else {
+                IndexRecordOption::Basic
+            };
+            if actual.get_index_record_option() != Some(expected_record) {
+                bail!(
+                    "unexpected text index record option for field {:?}, expected {:?}, got {:?}",
+                    self.field_name(),
+                    expected_record,
+                    actual.get_index_record_option(),
+                );
+            }
         }
         Ok(())
     }
