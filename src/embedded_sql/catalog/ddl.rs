@@ -860,7 +860,7 @@ impl CatalogDdlExecutor {
         validate_catalog_state(&root, &database, &[], None)
             .map_err(map_codec_error)
             .map_err(DdlFailure::continuing)?;
-        let codec = self.codec().map_err(DdlFailure::continuing)?;
+        let codec = self.codec(&membership).map_err(DdlFailure::continuing)?;
         let write = CatalogWrite {
             region_id: membership.region_binding().region_id(),
             mode: CatalogWriteMode::Ordinary,
@@ -991,7 +991,9 @@ impl CatalogDdlExecutor {
             target_versions.membership,
         )
         .map_err(DdlFailure::continuing)?;
-        let codec = self.codec().map_err(DdlFailure::continuing)?;
+        let codec = self
+            .codec(&base_membership)
+            .map_err(DdlFailure::continuing)?;
         let transition_request = CatalogTransitionRequest::new(
             base_membership.region_binding().region_id(),
             token.to_vec(),
@@ -1133,9 +1135,20 @@ impl CatalogDdlExecutor {
         })
     }
 
-    fn codec(&self) -> Result<TableGroupKeyCodec> {
-        TableGroupKeyCodec::new(self.identity.keyspace_id(), self.identity.table_group_id())
-            .map_err(map_codec_error)
+    fn codec(&self, membership: &MembershipSnapshot) -> Result<TableGroupKeyCodec> {
+        if membership.identity() != self.identity {
+            return Err(conflict_error());
+        }
+        let codec = if membership.partitioning().uses_fragmented_key_layout() {
+            TableGroupKeyCodec::for_fragment(
+                self.identity.keyspace_id(),
+                self.identity.table_group_id(),
+                0,
+            )
+        } else {
+            TableGroupKeyCodec::new(self.identity.keyspace_id(), self.identity.table_group_id())
+        };
+        codec.map_err(map_codec_error)
     }
 
     async fn active_membership(&self) -> DdlResult<MembershipSnapshot> {
@@ -1235,11 +1248,15 @@ impl CatalogDdlExecutor {
                 .map_err(|_| DdlFailure::needs_restart(deadline_error()))?;
             match response {
                 Ok(response) if response.outcome() == PrepareMembershipOutcome::Prepared => {
+                    if !same_physical_layout(base, response.snapshot()) {
+                        return Err(DdlFailure::needs_restart(conflict_error()));
+                    }
                     return Ok(response.snapshot().clone());
                 }
                 Ok(_) => return Err(DdlFailure::needs_restart(conflict_error())),
                 Err(error) if error.is_ambiguous() => {
-                    if let Some(snapshot) = self.reconcile_prepare(&request, deadline).await? {
+                    if let Some(snapshot) = self.reconcile_prepare(base, &request, deadline).await?
+                    {
                         return Ok(snapshot);
                     }
                 }
@@ -1253,6 +1270,7 @@ impl CatalogDdlExecutor {
 
     async fn reconcile_prepare(
         &self,
+        base: &MembershipSnapshot,
         request: &PrepareMembershipRequest,
         deadline: Instant,
     ) -> DdlResult<Option<MembershipSnapshot>> {
@@ -1268,6 +1286,9 @@ impl CatalogDdlExecutor {
                 let Some(snapshot) = response.into_snapshot() else {
                     return Err(DdlFailure::needs_restart(conflict_error()));
                 };
+                if !same_physical_layout(base, &snapshot) {
+                    return Err(DdlFailure::needs_restart(conflict_error()));
+                }
                 if snapshot.state() == MembershipState::Active
                     && snapshot.metadata_version() == request.expected_metadata_version()
                     && snapshot.active_membership() == request.active_membership()
@@ -1299,6 +1320,9 @@ impl CatalogDdlExecutor {
         proposed: Membership,
         token: MembershipOperationToken,
     ) -> DdlResult<MembershipSnapshot> {
+        if !same_physical_layout(base, prepared) {
+            return Err(DdlFailure::needs_restart(conflict_error()));
+        }
         let request = CommitMembershipRequest::new(
             self.identity,
             prepared.metadata_version(),
@@ -1313,9 +1337,16 @@ impl CatalogDdlExecutor {
                 .await
                 .map_err(|_| DdlFailure::needs_restart(deadline_error()))?;
             match response {
-                Ok(response) => return Ok(response.snapshot().clone()),
+                Ok(response) => {
+                    if !same_physical_layout(prepared, response.snapshot()) {
+                        return Err(DdlFailure::needs_restart(conflict_error()));
+                    }
+                    return Ok(response.snapshot().clone());
+                }
                 Err(error) if error.is_ambiguous() || error.is_retryable() => {
-                    if let Some(snapshot) = self.reconcile_commit(&request, deadline).await? {
+                    if let Some(snapshot) =
+                        self.reconcile_commit(prepared, &request, deadline).await?
+                    {
                         return Ok(snapshot);
                     }
                 }
@@ -1326,6 +1357,7 @@ impl CatalogDdlExecutor {
 
     async fn reconcile_commit(
         &self,
+        prepared: &MembershipSnapshot,
         request: &CommitMembershipRequest,
         deadline: Instant,
     ) -> DdlResult<Option<MembershipSnapshot>> {
@@ -1341,6 +1373,9 @@ impl CatalogDdlExecutor {
                 let snapshot = response
                     .into_snapshot()
                     .ok_or_else(|| DdlFailure::needs_restart(conflict_error()))?;
+                if !same_physical_layout(prepared, &snapshot) {
+                    return Err(DdlFailure::needs_restart(conflict_error()));
+                }
                 if snapshot.state() == MembershipState::UpdatingMembership
                     && snapshot.metadata_version() == request.expected_metadata_version()
                     && snapshot.active_membership() == request.active_membership()
@@ -1371,7 +1406,7 @@ impl CatalogDdlExecutor {
         proposed: &Membership,
         metadata_version: u64,
     ) -> DdlResult<MembershipSnapshot> {
-        if active_target_is_applied(initial, self.identity, proposed, metadata_version) {
+        if active_target_is_applied(initial, initial, self.identity, proposed, metadata_version) {
             return Ok(initial.clone());
         }
         let deadline = Instant::now() + self.phase_timeout;
@@ -1390,6 +1425,7 @@ impl CatalogDdlExecutor {
                         .ok_or_else(|| DdlFailure::needs_restart(conflict_error()))?;
                     if active_target_is_applied(
                         &snapshot,
+                        initial,
                         self.identity,
                         proposed,
                         metadata_version,
@@ -1415,15 +1451,40 @@ impl CatalogDdlExecutor {
 
 fn active_target_is_applied(
     snapshot: &MembershipSnapshot,
+    expected_layout: &MembershipSnapshot,
     identity: MembershipIdentity,
     membership: &Membership,
     metadata_version: u64,
 ) -> bool {
-    snapshot.identity() == identity
+    same_physical_layout(snapshot, expected_layout)
+        && snapshot.identity() == identity
         && snapshot.state() == MembershipState::Active
         && snapshot.metadata_version() == metadata_version
         && snapshot.active_membership() == membership
         && snapshot.region_binding().applied_metadata_version() == metadata_version
+}
+
+fn same_physical_layout(left: &MembershipSnapshot, right: &MembershipSnapshot) -> bool {
+    left.partitioning() == right.partitioning()
+        && left.fragment_bindings().len() == right.fragment_bindings().len()
+        && left
+            .fragment_bindings()
+            .iter()
+            .zip(right.fragment_bindings())
+            .all(|(left, right)| {
+                left.fragment_id() == right.fragment_id()
+                    && same_region_binding_spec(left.region_binding(), right.region_binding())
+            })
+}
+
+fn same_region_binding_spec(
+    left: crate::embedded_sql::membership::MembershipRegionBinding,
+    right: crate::embedded_sql::membership::MembershipRegionBinding,
+) -> bool {
+    left.region_id() == right.region_id()
+        && left.region_epoch_version() == right.region_epoch_version()
+        && left.region_epoch_conf_version() == right.region_epoch_conf_version()
+        && left.shard_id() == right.shard_id()
 }
 
 fn membership_with_table(

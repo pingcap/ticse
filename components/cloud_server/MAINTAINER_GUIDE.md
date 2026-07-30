@@ -335,8 +335,11 @@ Region provider, PD lease client, and cloned Storage are available.
   pin before reporting Current.
 - The erased handle exposes one read-only durable mirror identity lookup for
   catalog restart recovery. It accepts mirror-backed Ready, MirrorOnly, and
-  UpdatePending phases but returns only keyspace, Table Group, and Region
-  identity values; SQL receives no Registry or Region provider handle.
+  UpdatePending phases but returns only keyspace, Table Group, fragment, and
+  Region identity values; SQL receives no Registry or Region provider handle.
+- Every ordinary local transaction pin retains the exact fragment and physical
+  key layout from the Registry snapshot. Catalog-transition pins additionally
+  require fragment zero and reject version-one/version-two key-layout drift.
 - The object-erased server seam is intentionally narrow so U5 SQL consumers
   can depend on begin/read/mutate/commit/rollback without taking ownership of
   Storage, scheduler, MVCC, or Raft internals.
@@ -354,12 +357,15 @@ adapter is dropped after embedded SQL stops and before U4 shutdown. It is the
 only cloud_server boundary that converts generated Table Group protobufs into
 the protocol-neutral embedded SQL membership types. It validates the complete
 identity, lifecycle, active/prepared membership, operation token and versions,
-Region/epoch/Shard binding, split policy, capacity, and placement response
-before returning it. Read transport failures and mutating ambiguity have
-different typed outcomes; semantic conflicts are never retried by diagnostic
-text. Fixed operation/outcome metrics and bounded call counts contain no IDs,
-tokens, labels, or arbitrary names. The SQL/catalog modules never receive the
-underlying PD client.
+partition method, canonical fragment ordering, unique Region/Shard bindings,
+split policy, capacity, and placement response before returning it. Legacy
+authority is normalized to fragment zero without changing its version-one key
+layout; partitioned authority retains its version-two layout and exposes
+fragment zero as the sole catalog binding. Read transport failures and mutating
+ambiguity have different typed outcomes; semantic conflicts are never retried
+by diagnostic text. Fixed operation/outcome metrics and bounded call counts
+contain no IDs, tokens, labels, or arbitrary names. The SQL/catalog modules
+never receive the underlying PD client.
 
 Runtime and protocol invariants.
 - Configuration validation requires API V2, local transactions, a non-zero

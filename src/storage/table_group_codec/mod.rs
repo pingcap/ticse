@@ -16,7 +16,14 @@ mod property_tests;
 
 use std::fmt;
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::{
+    ApiV2,
+    api_v2::KEYSPACE_PREFIX_LEN,
+    table_group::{
+        FRAGMENTED_TABLE_GROUP_KEY_VERSION, LEGACY_TABLE_GROUP_KEY_VERSION, TABLE_GROUP_KEY_MAGIC,
+        TableGroupKeyLayout, TableGroupKeyLayoutError, TableGroupKeyspace,
+    },
+};
 use txn_types::Key;
 
 pub use self::{
@@ -34,8 +41,9 @@ pub use self::{
     },
 };
 
-const MAGIC: &[u8; 2] = b"TG";
-const FORMAT_VERSION: u8 = 1;
+const MAGIC: &[u8; 2] = TABLE_GROUP_KEY_MAGIC;
+const FORMAT_VERSION: u8 = LEGACY_TABLE_GROUP_KEY_VERSION;
+const FRAGMENTED_FORMAT_VERSION: u8 = FRAGMENTED_TABLE_GROUP_KEY_VERSION;
 const FAMILY_CATALOG: u8 = 0x00;
 const FAMILY_ROW: u8 = 0x10;
 const FAMILY_SECONDARY_INDEX: u8 = 0x20;
@@ -43,7 +51,6 @@ const CATALOG_ROOT: u8 = 0x00;
 const CATALOG_DATABASE: u8 = 0x01;
 const CATALOG_TABLE_BUNDLE: u8 = 0x02;
 const CATALOG_DDL_OPERATION: u8 = 0x03;
-const COMMON_PREFIX_LEN: usize = KEYSPACE_PREFIX_LEN + MAGIC.len() + 1 + 8;
 const ROW_FIXED_PAYLOAD_LEN: usize = 8 + 8;
 const INDEX_FIXED_PAYLOAD_LEN: usize = 8 + 8 + 8;
 
@@ -51,40 +58,56 @@ const INDEX_FIXED_PAYLOAD_LEN: usize = 8 + 8 + 8;
 pub const MAX_RAW_KEY_BYTES: usize = 8 * 1024;
 const MAX_ENCODED_KEY_BYTES: usize = (MAX_RAW_KEY_BYTES / 8 + 1) * 9;
 
-/// Stateless codec bound to one ApiV2 keyspace and one non-zero Table Group.
+/// Stateless codec bound to one ApiV2 keyspace, Table Group, and key layout.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct TableGroupKeyCodec {
-    keyspace_id: u32,
-    table_group_id: u64,
+    keyspace: TableGroupKeyspace,
 }
 
 impl TableGroupKeyCodec {
     /// Creates a codec only when the keyspace round-trips through ApiV2 and
     /// the Table Group ID is positive.
     pub fn new(keyspace_id: u32, table_group_id: u64) -> Result<Self> {
-        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        if ApiV2::get_u32_keyspace_id_by_key(&prefix) != Some(keyspace_id) {
-            return Err(Error::InvalidKeyspaceId);
-        }
-        if table_group_id == 0 {
-            return Err(Error::InvalidTableGroupId);
-        }
-        Ok(Self {
-            keyspace_id,
-            table_group_id,
-        })
+        let keyspace =
+            TableGroupKeyspace::legacy(keyspace_id, table_group_id).map_err(map_layout_error)?;
+        Ok(Self { keyspace })
+    }
+
+    /// Creates a version-two codec for one zero-based fragment.
+    ///
+    /// Fragment identity is encoded before family, table, partition, and index
+    /// identity, which keeps every family for one fragment in one contiguous
+    /// Region range.
+    pub fn for_fragment(keyspace_id: u32, table_group_id: u64, fragment_id: u32) -> Result<Self> {
+        let keyspace = TableGroupKeyspace::fragmented(keyspace_id, table_group_id, fragment_id)
+            .map_err(map_layout_error)?;
+        Ok(Self { keyspace })
     }
 
     pub fn keyspace_id(self) -> u32 {
-        self.keyspace_id
+        self.keyspace.keyspace_id()
     }
 
     pub fn table_group_id(self) -> u64 {
-        self.table_group_id
+        self.keyspace.table_group_id()
+    }
+
+    /// Returns zero for a legacy group or the encoded version-two fragment.
+    pub fn fragment_id(self) -> u32 {
+        self.keyspace.fragment_id()
+    }
+
+    /// Returns whether this codec emits the fragment-first version-two format.
+    pub fn is_fragmented(self) -> bool {
+        matches!(
+            self.keyspace.layout(),
+            TableGroupKeyLayout::Fragmented { .. }
+        )
     }
 
     /// Returns the key for the singleton catalog root.
     pub fn catalog_root_key(self) -> Result<Key> {
+        self.ensure_catalog_fragment()?;
         let mut raw = self.family_prefix(FAMILY_CATALOG);
         raw.push(CATALOG_ROOT);
         finish_key(raw)
@@ -92,6 +115,7 @@ impl TableGroupKeyCodec {
 
     /// Returns the key for one positive database object ID.
     pub fn catalog_database_key(self, database_id: u64) -> Result<Key> {
+        self.ensure_catalog_fragment()?;
         require_object_id(database_id)?;
         let mut raw = self.family_prefix(FAMILY_CATALOG);
         raw.push(CATALOG_DATABASE);
@@ -101,6 +125,7 @@ impl TableGroupKeyCodec {
 
     /// Returns the key for one atomic table-and-index bundle.
     pub fn catalog_table_bundle_key(self, table_id: u64) -> Result<Key> {
+        self.ensure_catalog_fragment()?;
         require_object_id(table_id)?;
         let mut raw = self.family_prefix(FAMILY_CATALOG);
         raw.push(CATALOG_TABLE_BUNDLE);
@@ -110,6 +135,7 @@ impl TableGroupKeyCodec {
 
     /// Returns the key for one fixed operation-token digest.
     pub fn catalog_ddl_operation_key(self, operation_digest: &[u8; 32]) -> Result<Key> {
+        self.ensure_catalog_fragment()?;
         let mut raw = self.family_prefix(FAMILY_CATALOG);
         raw.push(CATALOG_DDL_OPERATION);
         raw.extend_from_slice(operation_digest);
@@ -142,13 +168,32 @@ impl TableGroupKeyCodec {
         finish_key(raw)
     }
 
-    /// Covers every version-one key for this exact Table Group.
+    /// Covers every key for this logical Table Group and physical format.
+    ///
+    /// A fragmented codec returns the range shared by all of its fragments.
+    /// Use [`Self::fragment_range`] for a single Region-local key range.
     pub fn group_range(self) -> Result<KeyRange> {
+        prefix_range(self.keyspace.group_prefix())
+    }
+
+    /// Covers every catalog, row, and index key for this exact fragment.
+    pub fn fragment_range(self) -> Result<KeyRange> {
         prefix_range(self.common_prefix())
+    }
+
+    /// Returns the full raw transaction-key range assigned to this fragment's
+    /// Region in a contiguous `fragment_count`-Region chain.
+    pub fn fragment_region_range(self, fragment_count: u32) -> Result<KeyRange> {
+        let (start, end) = self
+            .keyspace
+            .fragment_region_range(fragment_count)
+            .map_err(map_layout_error)?;
+        Ok(KeyRange::new(Key::from_raw(&start), Key::from_raw(&end)))
     }
 
     /// Covers every catalog record for this exact Table Group.
     pub fn catalog_range(self) -> Result<KeyRange> {
+        self.ensure_catalog_fragment()?;
         prefix_range(self.family_prefix(FAMILY_CATALOG))
     }
 
@@ -250,8 +295,9 @@ impl TableGroupKeyCodec {
 
     /// Decodes and validates complete ownership for one transaction key.
     ///
-    /// This is the sole reverse path for the version-one format. Variable row
-    /// and index payloads remain opaque until descriptor-aware Step 4 decoding.
+    /// This is the sole reverse path for the legacy and fragment-first formats.
+    /// Variable row and index payloads remain opaque until descriptor-aware
+    /// decoding.
     pub fn decode_owner(self, key: &Key) -> Result<KeyOwner> {
         if key.as_encoded().len() > MAX_ENCODED_KEY_BYTES {
             return Err(Error::KeyTooLong);
@@ -262,7 +308,7 @@ impl TableGroupKeyCodec {
         }
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(&raw).ok_or(Error::InvalidEncodedKey)?;
-        if keyspace_id != self.keyspace_id {
+        if keyspace_id != self.keyspace_id() {
             return Err(Error::KeyspaceMismatch);
         }
 
@@ -270,33 +316,56 @@ impl TableGroupKeyCodec {
         if cursor.take(MAGIC.len())? != MAGIC {
             return Err(Error::MagicMismatch);
         }
-        if cursor.take_u8()? != FORMAT_VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
+        let version = cursor.take_u8()?;
         let table_group_id = cursor.take_u64()?;
         if table_group_id == 0 {
             return Err(Error::ZeroTableGroupId);
         }
-        if table_group_id != self.table_group_id {
+        if table_group_id != self.table_group_id() {
             return Err(Error::TableGroupMismatch);
         }
 
+        let fragment_id = match (version, self.keyspace.layout()) {
+            (FORMAT_VERSION, TableGroupKeyLayout::Legacy) => 0,
+            (
+                FRAGMENTED_FORMAT_VERSION,
+                TableGroupKeyLayout::Fragmented {
+                    fragment_id: expected,
+                },
+            ) => {
+                let actual = cursor.take_u32()?;
+                if actual != expected {
+                    return Err(Error::FragmentMismatch);
+                }
+                actual
+            }
+            (FORMAT_VERSION | FRAGMENTED_FORMAT_VERSION, _) => {
+                return Err(Error::KeyLayoutMismatch);
+            }
+            _ => return Err(Error::UnsupportedVersion),
+        };
+
         let kind = match cursor.take_u8()? {
-            FAMILY_CATALOG => decode_catalog(&mut cursor)?,
+            FAMILY_CATALOG => {
+                if fragment_id != 0 {
+                    return Err(Error::CatalogFragmentMismatch);
+                }
+                decode_catalog(&mut cursor)?
+            }
             FAMILY_ROW => decode_row(&mut cursor)?,
             FAMILY_SECONDARY_INDEX => decode_secondary_index(&mut cursor)?,
             _ => return Err(Error::UnknownFamily),
         };
-        Ok(KeyOwner::new(keyspace_id, table_group_id, kind))
+        Ok(KeyOwner::new(
+            keyspace_id,
+            table_group_id,
+            fragment_id,
+            kind,
+        ))
     }
 
     fn common_prefix(self) -> Vec<u8> {
-        let mut raw = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-        raw.reserve(COMMON_PREFIX_LEN - KEYSPACE_PREFIX_LEN);
-        raw.extend_from_slice(MAGIC);
-        raw.push(FORMAT_VERSION);
-        raw.extend_from_slice(&self.table_group_id.to_be_bytes());
-        raw
+        self.keyspace.fragment_prefix()
     }
 
     fn family_prefix(self, family: u8) -> Vec<u8> {
@@ -328,6 +397,13 @@ impl TableGroupKeyCodec {
         raw.extend_from_slice(&partition_id.to_be_bytes());
         raw.extend_from_slice(&index_id.to_be_bytes());
         Ok(raw)
+    }
+
+    fn ensure_catalog_fragment(self) -> Result<()> {
+        if self.fragment_id() != 0 {
+            return Err(Error::CatalogFragmentMismatch);
+        }
+        Ok(())
     }
 }
 
@@ -450,6 +526,15 @@ fn extend_checked(target: &mut Vec<u8>, suffix: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn map_layout_error(error: TableGroupKeyLayoutError) -> Error {
+    match error {
+        TableGroupKeyLayoutError::InvalidKeyspaceId => Error::InvalidKeyspaceId,
+        TableGroupKeyLayoutError::InvalidTableGroupId => Error::InvalidTableGroupId,
+        TableGroupKeyLayoutError::InvalidFragmentCount
+        | TableGroupKeyLayoutError::FragmentOutOfRange => Error::InvalidFragmentCount,
+    }
+}
+
 struct Cursor<'a> {
     remaining: &'a [u8],
 }
@@ -476,6 +561,12 @@ impl<'a> Cursor<'a> {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(self.take(8)?);
         Ok(u64::from_be_bytes(bytes))
+    }
+
+    fn take_u32(&mut self) -> Result<u32> {
+        let mut bytes = [0; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_be_bytes(bytes))
     }
 
     fn take_remaining(&mut self) -> Vec<u8> {

@@ -1319,12 +1319,19 @@ impl TestPdClient {
     /// Inserts or replaces one in-memory Table Group authority fixture.
     pub fn put_table_group(&self, table_group: TableGroup) {
         let identity = table_group.get_identity();
-        let binding = table_group.get_region_binding();
-        self.put_table_group_for_region(
-            identity.get_keyspace_id(),
-            binding.get_region_id(),
-            table_group,
-        );
+        let keyspace_id = identity.get_keyspace_id();
+        let region_ids = if table_group.has_partitioning() {
+            table_group
+                .get_fragment_bindings()
+                .iter()
+                .map(|fragment| fragment.get_region_binding().get_region_id())
+                .collect::<Vec<_>>()
+        } else {
+            vec![table_group.get_region_binding().get_region_id()]
+        };
+        for region_id in region_ids {
+            self.put_table_group_for_region(keyspace_id, region_id, table_group.clone());
+        }
     }
 
     /// Associates an authority fixture with an explicit Region lookup. The
@@ -1405,12 +1412,37 @@ impl TestPdClient {
         let Some(group) = groups.get_mut(&identity_key) else {
             return;
         };
-        let binding = group.get_region_binding();
         let applied_metadata_version = mirror.get_applied_metadata_version();
-        if binding.get_region_id() != region.get_id()
-            || binding.get_shard_id() != region.get_id()
-            || binding.get_region_epoch() != region.get_region_epoch()
-            || applied_metadata_version <= binding.get_applied_metadata_version()
+        let fragment_id = mirror.get_fragment_id();
+        let current_applied = if group.has_partitioning() {
+            let Some(fragment) = group.get_fragment_bindings().get(fragment_id as usize) else {
+                return;
+            };
+            if fragment.get_fragment_id() != fragment_id {
+                return;
+            }
+            let binding = fragment.get_region_binding();
+            if binding.get_region_id() != region.get_id()
+                || binding.get_shard_id() != region.get_id()
+                || binding.get_region_epoch() != region.get_region_epoch()
+            {
+                return;
+            }
+            binding.get_applied_metadata_version()
+        } else {
+            if fragment_id != 0 {
+                return;
+            }
+            let binding = group.get_region_binding();
+            if binding.get_region_id() != region.get_id()
+                || binding.get_shard_id() != region.get_id()
+                || binding.get_region_epoch() != region.get_region_epoch()
+            {
+                return;
+            }
+            binding.get_applied_metadata_version()
+        };
+        if applied_metadata_version <= current_applied
             || applied_metadata_version > group.get_metadata_version()
         {
             return;
@@ -1419,9 +1451,15 @@ impl TestPdClient {
             return;
         };
         group.set_status_version(status_version);
-        group
-            .mut_region_binding()
-            .set_applied_metadata_version(applied_metadata_version);
+        if group.has_partitioning() {
+            group.mut_fragment_bindings()[fragment_id as usize]
+                .mut_region_binding()
+                .set_applied_metadata_version(applied_metadata_version);
+        } else {
+            group
+                .mut_region_binding()
+                .set_applied_metadata_version(applied_metadata_version);
+        }
     }
 
     fn prepare_membership_fixture(
@@ -3164,6 +3202,11 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use kvproto::table_grouppb::{
+        TableGroupFragmentBinding, TableGroupHashAlgorithm, TableGroupPartitionMethod,
+        TableGroupPartitioning, TableGroupRegionBinding,
+    };
+
     use super::*;
 
     fn active_table_group_fixture() -> TableGroup {
@@ -3201,6 +3244,32 @@ mod tests {
         membership
     }
 
+    fn partitioned_table_group_fixture() -> TableGroup {
+        let mut group = active_table_group_fixture();
+        group.set_metadata_version(4);
+        group.clear_region_binding();
+        let mut partitioning = TableGroupPartitioning::default();
+        partitioning.set_method(TableGroupPartitionMethod::TableGroupPartitionMethodHash);
+        partitioning.set_partition_count(9);
+        partitioning
+            .set_hash_algorithm(TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1);
+        group.set_partitioning(partitioning);
+        let fragments = (0..9)
+            .map(|fragment_id| {
+                let mut binding = TableGroupRegionBinding::default();
+                binding.set_region_id(99 + u64::from(fragment_id));
+                binding.set_shard_id(99 + u64::from(fragment_id));
+                binding.set_applied_metadata_version(2);
+                let mut fragment = TableGroupFragmentBinding::default();
+                fragment.set_fragment_id(fragment_id);
+                fragment.set_region_binding(binding);
+                fragment
+            })
+            .collect::<Vec<_>>();
+        group.set_fragment_bindings(fragments.into());
+        group
+    }
+
     #[test]
     fn test_table_group_region_heartbeat_acknowledges_applied_metadata() {
         let client = TestPdClient::new(1, false);
@@ -3224,6 +3293,38 @@ mod tests {
             4
         );
         assert_eq!(observed.get_status_version(), 2);
+    }
+
+    #[test]
+    fn test_table_group_heartbeat_updates_only_matching_fragment_binding() {
+        let client = TestPdClient::new(1, false);
+        let active = partitioned_table_group_fixture();
+        let identity = active.get_identity().clone();
+        client.put_table_group(active);
+
+        let mut region = metapb::Region::default();
+        region.set_id(103);
+        let mut mirror = metapb::TableGroupRegionMeta::default();
+        mirror.set_keyspace_id(7);
+        mirror.set_table_group_id(11);
+        mirror.set_fragment_id(4);
+        mirror.set_applied_metadata_version(4);
+        region.set_table_group(mirror);
+
+        client.acknowledge_table_group_apply(&region);
+        let observed = block_on(client.get_table_group(identity)).unwrap().unwrap();
+        assert_eq!(observed.get_status_version(), 2);
+        for fragment in observed.get_fragment_bindings() {
+            let expected = if fragment.get_fragment_id() == 4 {
+                4
+            } else {
+                2
+            };
+            assert_eq!(
+                fragment.get_region_binding().get_applied_metadata_version(),
+                expected
+            );
+        }
     }
 
     #[test]

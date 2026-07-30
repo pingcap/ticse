@@ -84,6 +84,8 @@ impl Debug for CatalogMember {
 pub(crate) struct CatalogAuthority {
     keyspace_id: u32,
     table_group_id: u64,
+    fragment_id: u32,
+    fragmented_key_layout: bool,
     metadata_version: u64,
     membership_version: u64,
     region_id: u64,
@@ -96,7 +98,12 @@ pub(crate) struct CatalogAuthority {
 
 impl CatalogAuthority {
     fn codec(&self) -> Result<TableGroupKeyCodec> {
-        TableGroupKeyCodec::new(self.keyspace_id, self.table_group_id).map_err(map_codec_error)
+        catalog_codec(
+            self.keyspace_id,
+            self.table_group_id,
+            self.fragment_id,
+            self.fragmented_key_layout,
+        )
     }
 
     fn matches_group(&self, group: &PinnedTableGroup) -> bool {
@@ -105,6 +112,8 @@ impl CatalogAuthority {
         // transaction runtime revalidates its live generation independently.
         self.keyspace_id == group.keyspace_id()
             && self.table_group_id == group.table_group_id()
+            && self.fragment_id == group.fragment_id()
+            && self.fragmented_key_layout == group.uses_fragmented_key_layout()
             && self.metadata_version == group.metadata_version()
             && self.region_id == group.region_id()
             && self.region_epoch == *group.region_epoch()
@@ -119,6 +128,8 @@ impl CatalogAuthority {
             || snapshot.metadata_version() != binding.applied_metadata_version()
             || identity.keyspace_id() != pin.keyspace_id
             || identity.table_group_id() != pin.table_group_id
+            || pin.fragment_id != 0
+            || pin.fragmented_key_layout != snapshot.partitioning().uses_fragmented_key_layout()
             || snapshot.metadata_version() != pin.metadata_version
             || binding.region_id() != pin.region_id
             || binding.region_epoch_version() != pin.region_epoch.get_version()
@@ -141,6 +152,8 @@ impl CatalogAuthority {
         Ok(Self {
             keyspace_id: identity.keyspace_id(),
             table_group_id: identity.table_group_id(),
+            fragment_id: 0,
+            fragmented_key_layout: snapshot.partitioning().uses_fragmented_key_layout(),
             metadata_version: snapshot.metadata_version(),
             membership_version: snapshot.active_membership().version(),
             region_id: binding.region_id(),
@@ -168,6 +181,8 @@ impl Debug for CatalogAuthority {
 pub(crate) struct CatalogIdentity {
     keyspace_id: u32,
     table_group_id: u64,
+    fragment_id: u32,
+    fragmented_key_layout: bool,
     versions: CatalogVersions,
     public_manifest: [u8; 32],
     database_id: u64,
@@ -187,6 +202,8 @@ impl Debug for CatalogIdentity {
 struct CatalogPin {
     keyspace_id: u32,
     table_group_id: u64,
+    fragment_id: u32,
+    fragmented_key_layout: bool,
     metadata_version: u64,
     region_id: u64,
     region_epoch: RegionEpoch,
@@ -201,6 +218,8 @@ impl CatalogPin {
         Self {
             keyspace_id: group.keyspace_id(),
             table_group_id: group.table_group_id(),
+            fragment_id: group.fragment_id(),
+            fragmented_key_layout: group.uses_fragmented_key_layout(),
             metadata_version: group.metadata_version(),
             region_id: group.region_id(),
             region_epoch: group.region_epoch().clone(),
@@ -214,6 +233,8 @@ impl CatalogPin {
     fn matches(&self, authority: &CatalogAuthority) -> bool {
         self.keyspace_id == authority.keyspace_id
             && self.table_group_id == authority.table_group_id
+            && self.fragment_id == authority.fragment_id
+            && self.fragmented_key_layout == authority.fragmented_key_layout
             && self.metadata_version == authority.metadata_version
             && self.region_id == authority.region_id
             && self.region_epoch == authority.region_epoch
@@ -427,6 +448,8 @@ impl CatalogSnapshot {
         CatalogIdentity {
             keyspace_id: self.authority.keyspace_id,
             table_group_id: self.authority.table_group_id,
+            fragment_id: self.authority.fragment_id,
+            fragmented_key_layout: self.authority.fragmented_key_layout,
             versions: self.versions(),
             public_manifest: self.root.public_manifest(),
             database_id: self.database.object_id(),
@@ -571,6 +594,8 @@ impl CatalogSnapshot {
             authority: CatalogAuthority {
                 keyspace_id: 1,
                 table_group_id: 1,
+                fragment_id: 0,
+                fragmented_key_layout: false,
                 metadata_version: root_versions.metadata,
                 membership_version: root_versions.membership,
                 region_id: 1,
@@ -800,6 +825,23 @@ fn replace_once<T>(slot: &mut Option<T>, value: T) -> Result<()> {
     Ok(())
 }
 
+fn catalog_codec(
+    keyspace_id: u32,
+    table_group_id: u64,
+    fragment_id: u32,
+    fragmented_key_layout: bool,
+) -> Result<TableGroupKeyCodec> {
+    if fragment_id != 0 {
+        return Err(catalog_error(CatalogErrorKind::VersionConflict));
+    }
+    let codec = if fragmented_key_layout {
+        TableGroupKeyCodec::for_fragment(keyspace_id, table_group_id, fragment_id)
+    } else {
+        TableGroupKeyCodec::new(keyspace_id, table_group_id)
+    };
+    codec.map_err(map_codec_error)
+}
+
 pub(super) fn map_codec_error(error: CodecError) -> Error {
     let kind = match error {
         CodecError::ValueTooLong | CodecError::KeyTooLong | CodecError::EncodedLengthOverflow => {
@@ -934,6 +976,8 @@ mod tests {
         CatalogAuthority {
             keyspace_id: KEYSPACE_ID,
             table_group_id: TABLE_GROUP_ID,
+            fragment_id: 0,
+            fragmented_key_layout: false,
             metadata_version: version,
             membership_version: version,
             region_id: REGION_ID,
@@ -956,6 +1000,8 @@ mod tests {
         CatalogPin {
             keyspace_id: authority.keyspace_id,
             table_group_id: authority.table_group_id,
+            fragment_id: authority.fragment_id,
+            fragmented_key_layout: authority.fragmented_key_layout,
             metadata_version: authority.metadata_version,
             region_id: authority.region_id,
             region_epoch: authority.region_epoch.clone(),

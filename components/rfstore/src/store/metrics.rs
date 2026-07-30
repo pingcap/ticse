@@ -118,6 +118,7 @@ make_static_metric! {
         invalid_authority,
         identity_mismatch,
         region_mismatch,
+        fragment_mismatch,
         epoch_mismatch,
         shard_mismatch,
         range_mismatch,

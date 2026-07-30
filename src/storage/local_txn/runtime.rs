@@ -693,8 +693,13 @@ where
                 phase: status.phase,
             },
         })?;
-        LocalTableGroupIdentity::new(mirror.keyspace_id(), mirror.table_group_id(), region_id)
-            .ok_or(Error::RegionUnavailable)
+        LocalTableGroupIdentity::new(
+            mirror.keyspace_id(),
+            mirror.table_group_id(),
+            mirror.fragment_id(),
+            region_id,
+        )
+        .ok_or(Error::RegionUnavailable)
     }
 
     /// Pins one Ready Table Group Region to exact current local Leader facts.
@@ -4136,6 +4141,7 @@ mod tests {
             let identity = runtime.table_group_identity(REGION_ID).unwrap();
             assert_eq!(identity.keyspace_id(), KEYSPACE_ID);
             assert_eq!(identity.table_group_id(), TABLE_GROUP_ID);
+            assert_eq!(identity.fragment_id(), 0);
             assert_eq!(identity.region_id(), REGION_ID);
             assert!(!format!("{identity:?}").contains(&TABLE_GROUP_ID.to_string()));
         }

@@ -196,6 +196,57 @@ fn golden_layouts_and_ranges_cover_every_family() {
 }
 
 #[test]
+fn fragment_first_layout_is_contiguous_and_keeps_catalog_on_fragment_zero() {
+    let codecs = (0..9)
+        .map(|fragment_id| TableGroupKeyCodec::for_fragment(7, 11, fragment_id).unwrap())
+        .collect::<Vec<_>>();
+    let region_ranges = codecs
+        .iter()
+        .map(|codec| codec.fragment_region_range(9).unwrap())
+        .collect::<Vec<_>>();
+
+    for pair in region_ranges.windows(2) {
+        assert_eq!(raw(pair[0].end()), raw(pair[1].start()));
+    }
+    for (fragment_id, codec) in codecs.iter().copied().enumerate() {
+        let row = codec.row_key(17, 99, b"row").unwrap();
+        let index = codec.secondary_index_key(17, 99, 19, b"index").unwrap();
+        let range = &region_ranges[fragment_id];
+        assert_in_range(&row, range);
+        assert_in_range(&index, range);
+        assert_eq!(
+            codec.decode_owner(&row).unwrap().fragment_id(),
+            fragment_id as u32
+        );
+        assert_eq!(
+            codec.decode_owner(&index).unwrap().fragment_id(),
+            fragment_id as u32
+        );
+        if fragment_id == 0 {
+            assert_in_range(&codec.catalog_root_key().unwrap(), range);
+        } else {
+            assert_eq!(
+                codec.catalog_root_key(),
+                Err(Error::CatalogFragmentMismatch)
+            );
+            assert_eq!(codec.catalog_range(), Err(Error::CatalogFragmentMismatch));
+        }
+    }
+
+    let fragment_zero = codecs[0].row_key(17, 99, b"row").unwrap();
+    assert_eq!(
+        codecs[1].decode_owner(&fragment_zero),
+        Err(Error::FragmentMismatch)
+    );
+    assert_eq!(
+        TableGroupKeyCodec::new(7, 11)
+            .unwrap()
+            .decode_owner(&fragment_zero),
+        Err(Error::KeyLayoutMismatch)
+    );
+}
+
+#[test]
 fn malformed_and_cross_owner_keys_fail_closed() {
     let codec = TableGroupKeyCodec::new(1, 2).unwrap();
     let row = codec.row_key(3, 4, b"handle").unwrap();
@@ -219,7 +270,7 @@ fn malformed_and_cross_owner_keys_fail_closed() {
         Err(Error::MagicMismatch)
     );
     let mut wrong_version = row_raw.clone();
-    wrong_version[KEYSPACE_PREFIX_LEN + MAGIC.len()] = FORMAT_VERSION + 1;
+    wrong_version[KEYSPACE_PREFIX_LEN + MAGIC.len()] = FRAGMENTED_FORMAT_VERSION + 1;
     assert_eq!(
         codec.decode_owner(&Key::from_raw(&wrong_version)),
         Err(Error::UnsupportedVersion)
@@ -377,13 +428,17 @@ fn assert_in_range(key: &Key, range: &KeyRange) {
     assert!(contains(range, key));
 }
 
-fn all_errors() -> [Error; 36] {
+fn all_errors() -> [Error; 40] {
     [
         Error::InvalidKeyspaceId,
         Error::InvalidTableGroupId,
+        Error::InvalidFragmentCount,
         Error::InvalidEncodedKey,
         Error::KeyspaceMismatch,
         Error::TableGroupMismatch,
+        Error::FragmentMismatch,
+        Error::CatalogFragmentMismatch,
+        Error::KeyLayoutMismatch,
         Error::MagicMismatch,
         Error::UnsupportedVersion,
         Error::UnknownFamily,

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use kvproto::table_grouppb::{
     self, CapacityDimension, CapacityLimitAction, CapacityState, PlacementConstraintOperator,
-    SplitPolicyMode, TableGroup, TableGroupErrorCode, TableGroupOperationKind, TableGroupState,
+    SplitPolicyMode, TableGroup, TableGroupErrorCode, TableGroupHashAlgorithm,
+    TableGroupOperationKind, TableGroupPartitionMethod, TableGroupState,
 };
 use pd_client::{Error as PdError, PdClient};
 use tikv::embedded_sql::{
@@ -16,10 +17,11 @@ use tikv::embedded_sql::{
     MembershipApi, MembershipCallCounts, MembershipCallMetrics, MembershipCallOperation,
     MembershipCallOutcome, MembershipCapacity, MembershipCapacityAction,
     MembershipCapacityDimension, MembershipCapacityState, MembershipError, MembershipErrorKind,
-    MembershipIdentity, MembershipMember, MembershipOperationToken, MembershipPlacement,
-    MembershipPlacementConstraint, MembershipPlacementOperator, MembershipPolicy,
-    MembershipRegionBinding, MembershipResult, MembershipSnapshot, MembershipState,
-    PendingMembershipOperation, PrepareMembershipRequest, PrepareMembershipResponse,
+    MembershipFragmentBinding, MembershipIdentity, MembershipMember, MembershipOperationToken,
+    MembershipPartitioning, MembershipPlacement, MembershipPlacementConstraint,
+    MembershipPlacementOperator, MembershipPolicy, MembershipRegionBinding, MembershipResult,
+    MembershipSnapshot, MembershipState, PendingMembershipOperation, PrepareMembershipRequest,
+    PrepareMembershipResponse,
 };
 
 /// Concrete adapter around the process-owned PD client.
@@ -185,8 +187,6 @@ fn project_optional_group(
 fn project_group(group: TableGroup) -> MembershipResult<MembershipSnapshot> {
     if !group.has_identity()
         || !group.has_active_membership()
-        || !group.has_region_binding()
-        || !group.get_region_binding().has_region_epoch()
         || !group.has_split_policy()
         || !group.has_capacity_budget()
         || !group.has_capacity_status()
@@ -216,14 +216,6 @@ fn project_group(group: TableGroup) -> MembershipResult<MembershipSnapshot> {
         .has_pending_operation()
         .then(|| project_operation(group.get_pending_operation()))
         .transpose()?;
-    let binding = group.get_region_binding();
-    let region_binding = response_value(MembershipRegionBinding::new(
-        binding.get_region_id(),
-        binding.get_region_epoch().get_version(),
-        binding.get_region_epoch().get_conf_ver(),
-        binding.get_shard_id(),
-        binding.get_applied_metadata_version(),
-    ))?;
     let split_forbidden =
         group.get_split_policy().get_mode() == SplitPolicyMode::SplitPolicyModeForbid;
     let policy = response_value(MembershipPolicy::new(
@@ -232,7 +224,41 @@ fn project_group(group: TableGroup) -> MembershipResult<MembershipSnapshot> {
         project_placement(&group)?,
     ))?;
 
-    response_value(MembershipSnapshot::new(
+    if !group.has_partitioning() {
+        if !group.has_region_binding() || !group.get_fragment_bindings().is_empty() {
+            return invalid_response();
+        }
+        let region_binding = project_region_binding(group.get_region_binding())?;
+        return response_value(MembershipSnapshot::new(
+            identity,
+            group.get_metadata_version(),
+            group.get_status_version(),
+            state,
+            active_membership,
+            prepared_membership,
+            pending_operation,
+            region_binding,
+            policy,
+        ));
+    }
+    if group.has_region_binding() || group.get_fragment_bindings().is_empty() {
+        return invalid_response();
+    }
+    let partitioning = project_partitioning(group.get_partitioning())?;
+    let fragment_bindings = group
+        .get_fragment_bindings()
+        .iter()
+        .map(|fragment| {
+            if !fragment.has_region_binding() {
+                return invalid_response();
+            }
+            Ok(MembershipFragmentBinding::new(
+                fragment.get_fragment_id(),
+                project_region_binding(fragment.get_region_binding())?,
+            ))
+        })
+        .collect::<MembershipResult<Vec<_>>>()?;
+    response_value(MembershipSnapshot::new_partitioned(
         identity,
         group.get_metadata_version(),
         group.get_status_version(),
@@ -240,9 +266,47 @@ fn project_group(group: TableGroup) -> MembershipResult<MembershipSnapshot> {
         active_membership,
         prepared_membership,
         pending_operation,
-        region_binding,
+        partitioning,
+        fragment_bindings,
         policy,
     ))
+}
+
+fn project_region_binding(
+    binding: &table_grouppb::TableGroupRegionBinding,
+) -> MembershipResult<MembershipRegionBinding> {
+    if !binding.has_region_epoch() {
+        return invalid_response();
+    }
+    response_value(MembershipRegionBinding::new(
+        binding.get_region_id(),
+        binding.get_region_epoch().get_version(),
+        binding.get_region_epoch().get_conf_ver(),
+        binding.get_shard_id(),
+        binding.get_applied_metadata_version(),
+    ))
+}
+
+fn project_partitioning(
+    partitioning: &table_grouppb::TableGroupPartitioning,
+) -> MembershipResult<MembershipPartitioning> {
+    match (
+        partitioning.get_method(),
+        partitioning.get_partition_count(),
+        partitioning.get_hash_algorithm(),
+    ) {
+        (
+            TableGroupPartitionMethod::TableGroupPartitionMethodSingle,
+            1,
+            TableGroupHashAlgorithm::TableGroupHashAlgorithmUnspecified,
+        ) => Ok(MembershipPartitioning::fragmented_single()),
+        (
+            TableGroupPartitionMethod::TableGroupPartitionMethodHash,
+            fragment_count,
+            TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1,
+        ) => response_value(MembershipPartitioning::hash_modulo_u64_v1(fragment_count)),
+        _ => invalid_response(),
+    }
 }
 
 fn project_membership(
@@ -591,6 +655,37 @@ mod tests {
         group
     }
 
+    fn partitioned_active_group() -> TableGroup {
+        let mut group = active_group(2, encoded_membership(1, 100));
+        group.clear_region_binding();
+
+        let mut partitioning = table_grouppb::TableGroupPartitioning::default();
+        partitioning.set_method(TableGroupPartitionMethod::TableGroupPartitionMethodHash);
+        partitioning.set_partition_count(9);
+        partitioning
+            .set_hash_algorithm(TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1);
+        group.set_partitioning(partitioning);
+
+        let fragments = (0..9)
+            .map(|fragment_id| {
+                let mut epoch = RegionEpoch::default();
+                epoch.set_version(1);
+                epoch.set_conf_ver(1);
+                let mut binding = table_grouppb::TableGroupRegionBinding::default();
+                binding.set_region_id(99 + u64::from(fragment_id));
+                binding.set_region_epoch(epoch);
+                binding.set_shard_id(99 + u64::from(fragment_id));
+                binding.set_applied_metadata_version(2);
+                let mut fragment = table_grouppb::TableGroupFragmentBinding::default();
+                fragment.set_fragment_id(fragment_id);
+                fragment.set_region_binding(binding);
+                fragment
+            })
+            .collect::<Vec<_>>();
+        group.set_fragment_bindings(fragments.into());
+        group
+    }
+
     fn prepare_request(token: MembershipOperationToken) -> PrepareMembershipRequest {
         PrepareMembershipRequest::new(identity(), 2, membership(1, 100), membership(2, 101), token)
             .unwrap()
@@ -673,6 +768,29 @@ mod tests {
                 success: 4,
                 ..MembershipCallCounts::default()
             }
+        );
+    }
+
+    #[test]
+    fn adapter_projects_one_group_with_nine_canonical_fragments() {
+        let snapshot = project_group(partitioned_active_group()).unwrap();
+        assert_eq!(
+            snapshot.partitioning().method(),
+            tikv::embedded_sql::MembershipPartitionMethod::HashModuloU64V1
+        );
+        assert_eq!(snapshot.partitioning().fragment_count(), 9);
+        assert!(snapshot.partitioning().uses_fragmented_key_layout());
+        assert_eq!(snapshot.fragment_bindings().len(), 9);
+        assert_eq!(snapshot.region_binding().region_id(), 99);
+        let (fragment_id, binding) = snapshot.route_binding(13);
+        assert_eq!(fragment_id, 4);
+        assert_eq!(binding.region_id(), 103);
+
+        let mut duplicate = partitioned_active_group();
+        duplicate.mut_fragment_bindings()[8].set_fragment_id(7);
+        assert_eq!(
+            project_group(duplicate).unwrap_err().kind(),
+            MembershipErrorKind::InvalidResponse
         );
     }
 

@@ -17,14 +17,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
+use api_version::{
+    ApiV2,
+    table_group::{TableGroupKeyLayout, TableGroupKeyspace},
+};
 use kvengine::{Engine, Shard, ShardMeta};
 use kvproto::{
     metapb::{Region, RegionEpoch, TableGroupRegionMeta},
     table_grouppb::{
         CapacityBudget, CapacityDimension, CapacityLimitAction, CapacityState, CapacityUsage,
         PlacementConstraint, PlacementConstraintOperator, SplitPolicyMode, SplitRejectionReason,
-        SplitSource, TableGroup, TableGroupMembership, TableGroupOperationKind, TableGroupState,
+        SplitSource, TableGroup, TableGroupHashAlgorithm, TableGroupMembership,
+        TableGroupOperationKind, TableGroupPartitionMethod, TableGroupRegionBinding,
+        TableGroupState,
     },
 };
 use parking_lot::Mutex;
@@ -46,6 +51,7 @@ use super::{
 const MAX_OPERATION_TOKEN_BYTES: usize = 64;
 const MAX_MEMBERSHIP_MEMBERS: usize = 1024;
 const MAX_MEMBERSHIP_INDEXES: usize = 4096;
+const MAX_TABLE_GROUP_FRAGMENTS: usize = 1024;
 const MAX_LOCATION_LABELS: usize = 64;
 const MAX_PLACEMENT_CONSTRAINTS: usize = 64;
 const MAX_CONSTRAINT_VALUES: usize = 16;
@@ -74,6 +80,8 @@ pub enum QuarantineReason {
     IdentityMismatch,
     /// The authority binds a different Region.
     RegionMismatch,
+    /// The Region mirror or binding names another fragment.
+    FragmentMismatch,
     /// The authority binds a different Region epoch.
     EpochMismatch,
     /// The authority binds a different kvengine Shard.
@@ -150,6 +158,7 @@ pub struct TableGroupMirror {
     keyspace_id: u32,
     table_group_id: u64,
     applied_metadata_version: u64,
+    fragment_id: u32,
 }
 
 impl TableGroupMirror {
@@ -158,6 +167,7 @@ impl TableGroupMirror {
             keyspace_id: meta.get_keyspace_id(),
             table_group_id: meta.get_table_group_id(),
             applied_metadata_version: meta.get_applied_metadata_version(),
+            fragment_id: meta.get_fragment_id(),
         }
     }
 
@@ -175,6 +185,11 @@ impl TableGroupMirror {
     pub fn applied_metadata_version(&self) -> u64 {
         self.applied_metadata_version
     }
+
+    /// Returns the zero-based fragment durably owned by this Region.
+    pub fn fragment_id(&self) -> u32 {
+        self.fragment_id
+    }
 }
 
 /// A complete validated authority snapshot shared by registry readers.
@@ -186,6 +201,9 @@ pub struct TableGroupSnapshot {
     metadata_version: u64,
     status_version: u64,
     state: TableGroupState,
+    key_layout: TableGroupKeyLayout,
+    fragment_count: u32,
+    fragment_id: u32,
     region_id: u64,
     region_epoch: RegionEpoch,
     region_start_key: Vec<u8>,
@@ -228,6 +246,21 @@ impl TableGroupSnapshot {
     /// Returns the validated Table Group lifecycle state.
     pub fn state(&self) -> TableGroupState {
         self.state
+    }
+
+    /// Returns whether keys use the version-two fragment-first layout.
+    pub fn is_fragmented(&self) -> bool {
+        matches!(self.key_layout, TableGroupKeyLayout::Fragmented { .. })
+    }
+
+    /// Returns the number of canonical fragments in the logical group.
+    pub fn fragment_count(&self) -> u32 {
+        self.fragment_count
+    }
+
+    /// Returns the zero-based fragment owned by this Region.
+    pub fn fragment_id(&self) -> u32 {
+        self.fragment_id
     }
 
     /// Returns the bound Region and Raft Group identifier.
@@ -466,6 +499,22 @@ impl CatalogTransitionProof {
     /// Returns the stable Table Group identifier.
     pub fn table_group_id(&self) -> u64 {
         self.snapshot.table_group_id
+    }
+
+    /// Returns the catalog-owning fragment. Catalog transitions are valid only
+    /// for fragment zero.
+    pub fn fragment_id(&self) -> u32 {
+        self.snapshot.fragment_id
+    }
+
+    /// Returns whether the catalog uses the version-two fragment-first layout.
+    pub fn is_fragmented(&self) -> bool {
+        self.snapshot.is_fragmented()
+    }
+
+    /// Returns the immutable fragment count of the logical group.
+    pub fn fragment_count(&self) -> u32 {
+        self.snapshot.fragment_count
     }
 
     /// Returns the bound Region and Raft Group identifier.
@@ -751,9 +800,12 @@ impl TableGroupRegistry {
                 return self.quarantine_locked(region.get_id(), Some(mirror), reason);
             }
         }
-        if let Some(alias) =
-            self.find_identity_alias(region.get_id(), mirror.keyspace_id, mirror.table_group_id)
-        {
+        if let Some(alias) = self.find_identity_alias(
+            region.get_id(),
+            mirror.keyspace_id,
+            mirror.table_group_id,
+            mirror.fragment_id,
+        ) {
             self.quarantine_existing_locked(&alias, QuarantineReason::IdentityMismatch);
             return self.quarantine_locked(
                 region.get_id(),
@@ -1174,14 +1226,13 @@ impl TableGroupRegistry {
             if let Err(reason) = validate_mirror(region, shard, mirror) {
                 return self.quarantine(region_id, Some(mirror), reason);
             }
-            if mirror.keyspace_id != snapshot.keyspace_id
-                || mirror.table_group_id != snapshot.table_group_id
-            {
-                return self.quarantine(
-                    region_id,
-                    Some(mirror),
-                    QuarantineReason::IdentityMismatch,
-                );
+            if let Err(reason) = validate_mirror_identity(
+                mirror,
+                snapshot.keyspace_id,
+                snapshot.table_group_id,
+                snapshot.fragment_id,
+            ) {
+                return self.quarantine(region_id, Some(mirror), reason);
             }
             if require_applied && mirror.applied_metadata_version != snapshot.metadata_version {
                 let reason = if snapshot.metadata_version < mirror.applied_metadata_version {
@@ -1237,9 +1288,12 @@ impl TableGroupRegistry {
                 (_, observed) => observed,
             }
         };
-        if let Some(alias) =
-            self.find_identity_alias(region_id, snapshot.keyspace_id, snapshot.table_group_id)
-        {
+        if let Some(alias) = self.find_identity_alias(
+            region_id,
+            snapshot.keyspace_id,
+            snapshot.table_group_id,
+            snapshot.fragment_id,
+        ) {
             self.quarantine_existing_locked(&alias, QuarantineReason::IdentityMismatch);
             return self.quarantine_locked(region_id, mirror, QuarantineReason::IdentityMismatch);
         }
@@ -1362,6 +1416,7 @@ impl TableGroupRegistry {
         region_id: u64,
         keyspace_id: u32,
         table_group_id: u64,
+        fragment_id: u32,
     ) -> Option<Arc<TableGroupEntry>> {
         self.entries.pin().iter().find_map(|(candidate_id, entry)| {
             if *candidate_id == region_id {
@@ -1369,14 +1424,23 @@ impl TableGroupRegistry {
             }
             let identity = entry
                 .mirror
-                .map(|mirror| (mirror.keyspace_id, mirror.table_group_id))
+                .map(|mirror| {
+                    (
+                        mirror.keyspace_id,
+                        mirror.table_group_id,
+                        mirror.fragment_id,
+                    )
+                })
                 .or_else(|| {
-                    entry
-                        .snapshot
-                        .as_ref()
-                        .map(|snapshot| (snapshot.keyspace_id, snapshot.table_group_id))
+                    entry.snapshot.as_ref().map(|snapshot| {
+                        (
+                            snapshot.keyspace_id,
+                            snapshot.table_group_id,
+                            snapshot.fragment_id,
+                        )
+                    })
                 });
-            (identity == Some((keyspace_id, table_group_id))).then(|| entry.clone())
+            (identity == Some((keyspace_id, table_group_id, fragment_id))).then(|| entry.clone())
         })
     }
 }
@@ -1453,6 +1517,7 @@ fn quarantine_reason_metric(reason: QuarantineReason) -> TableGroupQuarantineRea
         QuarantineReason::InvalidAuthority => TableGroupQuarantineReasonMetric::invalid_authority,
         QuarantineReason::IdentityMismatch => TableGroupQuarantineReasonMetric::identity_mismatch,
         QuarantineReason::RegionMismatch => TableGroupQuarantineReasonMetric::region_mismatch,
+        QuarantineReason::FragmentMismatch => TableGroupQuarantineReasonMetric::fragment_mismatch,
         QuarantineReason::EpochMismatch => TableGroupQuarantineReasonMetric::epoch_mismatch,
         QuarantineReason::ShardMismatch => TableGroupQuarantineReasonMetric::shard_mismatch,
         QuarantineReason::RangeMismatch => TableGroupQuarantineReasonMetric::range_mismatch,
@@ -1533,7 +1598,18 @@ pub(crate) fn prepare_table_group_update_for_apply(
     record: TableGroup,
 ) -> Result<PreparedTableGroupUpdate, RegistryError> {
     let keyspace_id = record.get_identity().get_keyspace_id();
-    let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let start_key = decode_region_bound(region.get_start_key(), false).map_err(|reason| {
+        RegistryError::Validation {
+            region_id: region.get_id(),
+            reason,
+        }
+    })?;
+    let end_key = decode_region_bound(region.get_end_key(), true).map_err(|reason| {
+        RegistryError::Validation {
+            region_id: region.get_id(),
+            reason,
+        }
+    })?;
     let shard = ShardFacts {
         id: region.get_id(),
         version: region.get_region_epoch().get_version(),
@@ -1562,18 +1638,19 @@ fn prepare_table_group_update_with_facts(
         keyspace_id: snapshot.keyspace_id,
         table_group_id: snapshot.table_group_id,
         applied_metadata_version: snapshot.metadata_version,
+        fragment_id: snapshot.fragment_id,
     };
     let kind = if region.has_table_group() {
         let current = TableGroupMirror::from_meta(region.get_table_group());
         validate_mirror(region, shard, current)
             .map_err(|reason| RegistryError::Validation { region_id, reason })?;
-        if current.keyspace_id != next_mirror.keyspace_id
-            || current.table_group_id != next_mirror.table_group_id
-        {
-            return Err(RegistryError::Validation {
-                region_id,
-                reason: QuarantineReason::IdentityMismatch,
-            });
+        if let Err(reason) = validate_mirror_identity(
+            current,
+            next_mirror.keyspace_id,
+            next_mirror.table_group_id,
+            next_mirror.fragment_id,
+        ) {
+            return Err(RegistryError::Validation { region_id, reason });
         }
         match next_mirror
             .applied_metadata_version
@@ -1598,6 +1675,7 @@ fn prepare_table_group_update_with_facts(
         mirror.set_keyspace_id(next_mirror.keyspace_id);
         mirror.set_table_group_id(next_mirror.table_group_id);
         mirror.set_applied_metadata_version(next_mirror.applied_metadata_version);
+        mirror.set_fragment_id(next_mirror.fragment_id);
         next_region.set_table_group(mirror);
     }
     Ok(PreparedTableGroupUpdate { next_region, kind })
@@ -1636,12 +1714,163 @@ impl<'a> From<&'a ShardMeta> for ShardFacts<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FragmentBindingFacts<'a> {
+    fragment_id: u32,
+    fragment_count: u32,
+    key_layout: TableGroupKeyLayout,
+    binding: &'a TableGroupRegionBinding,
+}
+
+fn validate_fragment_layout(record: &TableGroup) -> Result<(), QuarantineReason> {
+    if !record.has_partitioning() {
+        if !record.has_region_binding() || !record.get_fragment_bindings().is_empty() {
+            return Err(QuarantineReason::InvalidAuthority);
+        }
+        return validate_region_binding(record.get_region_binding(), record.get_metadata_version());
+    }
+    if record.has_region_binding() {
+        return Err(QuarantineReason::InvalidAuthority);
+    }
+    let partitioning = record.get_partitioning();
+    let fragment_count = partitioning.get_partition_count();
+    if fragment_count == 0
+        || fragment_count as usize > MAX_TABLE_GROUP_FRAGMENTS
+        || record.get_fragment_bindings().len() != fragment_count as usize
+    {
+        return Err(QuarantineReason::InvalidAuthority);
+    }
+    match partitioning.get_method() {
+        TableGroupPartitionMethod::TableGroupPartitionMethodSingle
+            if fragment_count == 1
+                && partitioning.get_hash_algorithm()
+                    == TableGroupHashAlgorithm::TableGroupHashAlgorithmUnspecified => {}
+        TableGroupPartitionMethod::TableGroupPartitionMethodHash
+            if fragment_count >= 2
+                && partitioning.get_hash_algorithm()
+                    == TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1 => {}
+        _ => return Err(QuarantineReason::InvalidAuthority),
+    }
+
+    let mut region_ids = HashSet::with_capacity(fragment_count as usize);
+    let mut shard_ids = HashSet::with_capacity(fragment_count as usize);
+    for (index, fragment) in record.get_fragment_bindings().iter().enumerate() {
+        if fragment.get_fragment_id() != index as u32 || !fragment.has_region_binding() {
+            return Err(QuarantineReason::InvalidAuthority);
+        }
+        let binding = fragment.get_region_binding();
+        validate_region_binding(binding, record.get_metadata_version())?;
+        if !region_ids.insert(binding.get_region_id()) || !shard_ids.insert(binding.get_shard_id())
+        {
+            return Err(QuarantineReason::InvalidAuthority);
+        }
+    }
+    Ok(())
+}
+
+fn validate_region_binding(
+    binding: &TableGroupRegionBinding,
+    metadata_version: u64,
+) -> Result<(), QuarantineReason> {
+    if binding.get_region_id() == 0
+        || binding.get_shard_id() == 0
+        || !binding.has_region_epoch()
+        || binding.get_region_epoch().get_version() == 0
+        || binding.get_region_epoch().get_conf_ver() == 0
+        || binding.get_applied_metadata_version() > metadata_version
+    {
+        return Err(QuarantineReason::InvalidAuthority);
+    }
+    Ok(())
+}
+
+fn fragment_binding_for_region<'a>(
+    record: &'a TableGroup,
+    region_id: u64,
+) -> Option<FragmentBindingFacts<'a>> {
+    if !record.has_partitioning() {
+        let binding = record.get_region_binding();
+        return (binding.get_region_id() == region_id).then_some(FragmentBindingFacts {
+            fragment_id: 0,
+            fragment_count: 1,
+            key_layout: TableGroupKeyLayout::Legacy,
+            binding,
+        });
+    }
+    let fragment_count = record.get_partitioning().get_partition_count();
+    record.get_fragment_bindings().iter().find_map(|fragment| {
+        let binding = fragment.get_region_binding();
+        (binding.get_region_id() == region_id).then_some(FragmentBindingFacts {
+            fragment_id: fragment.get_fragment_id(),
+            fragment_count,
+            key_layout: TableGroupKeyLayout::Fragmented {
+                fragment_id: fragment.get_fragment_id(),
+            },
+            binding,
+        })
+    })
+}
+
+fn fragment_binding(record: &TableGroup, fragment_id: u32) -> Option<FragmentBindingFacts<'_>> {
+    if !record.has_partitioning() {
+        return (fragment_id == 0).then_some(FragmentBindingFacts {
+            fragment_id: 0,
+            fragment_count: 1,
+            key_layout: TableGroupKeyLayout::Legacy,
+            binding: record.get_region_binding(),
+        });
+    }
+    let fragment_count = record.get_partitioning().get_partition_count();
+    record
+        .get_fragment_bindings()
+        .get(fragment_id as usize)
+        .filter(|fragment| fragment.get_fragment_id() == fragment_id)
+        .map(|fragment| FragmentBindingFacts {
+            fragment_id,
+            fragment_count,
+            key_layout: TableGroupKeyLayout::Fragmented { fragment_id },
+            binding: fragment.get_region_binding(),
+        })
+}
+
+fn validate_fragment_region_range(
+    region: &Region,
+    shard: ShardFacts<'_>,
+    keyspace_id: u32,
+    table_group_id: u64,
+    local: FragmentBindingFacts<'_>,
+) -> Result<(), QuarantineReason> {
+    let keyspace = match local.key_layout {
+        TableGroupKeyLayout::Legacy => TableGroupKeyspace::legacy(keyspace_id, table_group_id),
+        TableGroupKeyLayout::Fragmented { fragment_id } => {
+            TableGroupKeyspace::fragmented(keyspace_id, table_group_id, fragment_id)
+        }
+    }
+    .map_err(|_| QuarantineReason::InvalidAuthority)?;
+    let expected = keyspace
+        .fragment_region_range(local.fragment_count)
+        .map_err(|_| QuarantineReason::InvalidAuthority)?;
+    let region_start = decode_region_bound(region.get_start_key(), false)?;
+    let region_end = decode_region_bound(region.get_end_key(), true)?;
+    if region_start != expected.0
+        || region_end != expected.1
+        || shard.start_key != expected.0.as_slice()
+        || shard.end_key != expected.1.as_slice()
+    {
+        return Err(QuarantineReason::RangeMismatch);
+    }
+    Ok(())
+}
+
 fn validate_mirror(
     region: &Region,
     shard: ShardFacts<'_>,
     mirror: TableGroupMirror,
 ) -> Result<(), QuarantineReason> {
-    if mirror.table_group_id == 0 || mirror.applied_metadata_version == 0 {
+    if mirror.table_group_id == 0
+        || mirror.applied_metadata_version == 0
+        || mirror.fragment_id as usize >= MAX_TABLE_GROUP_FRAGMENTS
+    {
         return Err(QuarantineReason::MalformedMirror);
     }
     validate_region_and_shard(region, shard, mirror.keyspace_id)
@@ -1654,17 +1883,31 @@ fn validate_authority(
 ) -> Result<TableGroupSnapshot, QuarantineReason> {
     validate_authority_contents(&record)?;
     let identity = record.get_identity();
-    let binding = record.get_region_binding();
-    if binding.get_region_id() != region.get_id() {
-        return Err(QuarantineReason::RegionMismatch);
-    }
+    let local = fragment_binding_for_region(&record, region.get_id())
+        .ok_or(QuarantineReason::RegionMismatch)?;
+    let binding = local.binding;
     if binding.get_shard_id() != region.get_id() {
         return Err(QuarantineReason::ShardMismatch);
+    }
+    if record.has_partitioning()
+        && record.get_fragment_bindings().iter().any(|fragment| {
+            fragment.get_region_binding().get_region_id()
+                != fragment.get_region_binding().get_shard_id()
+        })
+    {
+        return Err(QuarantineReason::InvalidAuthority);
     }
     if binding.get_region_epoch() != region.get_region_epoch() {
         return Err(QuarantineReason::EpochMismatch);
     }
     validate_region_and_shard(region, shard, identity.get_keyspace_id())?;
+    validate_fragment_region_range(
+        region,
+        shard,
+        identity.get_keyspace_id(),
+        identity.get_table_group_id(),
+        local,
+    )?;
     if binding.get_shard_id() != shard.id {
         return Err(QuarantineReason::ShardMismatch);
     }
@@ -1676,6 +1919,9 @@ fn validate_authority(
         metadata_version: record.get_metadata_version(),
         status_version: record.get_status_version(),
         state: record.get_state(),
+        key_layout: local.key_layout,
+        fragment_count: local.fragment_count,
+        fragment_id: local.fragment_id,
         region_id: binding.get_region_id(),
         region_epoch: binding.get_region_epoch().clone(),
         region_start_key: region.get_start_key().to_vec(),
@@ -1706,10 +1952,14 @@ fn validate_catalog_transition(
     let operation = record.get_pending_operation();
     let active = record.get_active_membership();
     let prepared = record.get_prepared_membership();
-    let binding = record.get_region_binding();
+    let binding = fragment_binding(record, snapshot.fragment_id)
+        .ok_or(QuarantineReason::InvalidAuthority)?
+        .binding;
     if operation.get_kind() != TableGroupOperationKind::TableGroupOperationKindUpdateMembership
+        || snapshot.fragment_id != 0
         || mirror.keyspace_id != snapshot.keyspace_id
         || mirror.table_group_id != snapshot.table_group_id
+        || mirror.fragment_id != snapshot.fragment_id
         || mirror.applied_metadata_version != operation.get_base_metadata_version()
         || binding.get_applied_metadata_version() != mirror.applied_metadata_version
         || operation.get_target_metadata_version() != snapshot.metadata_version
@@ -1818,8 +2068,11 @@ fn validate_region_and_shard(
     }
     let region_start = decode_region_bound(region.get_start_key(), false)?;
     let region_end = decode_region_bound(region.get_end_key(), true)?;
-    let expected_range = ApiV2::get_txn_keyspace_range(keyspace_id);
-    if region_start != expected_range.0 || region_end != expected_range.1 {
+    let keyspace_range = ApiV2::get_txn_keyspace_range(keyspace_id);
+    if region_start >= region_end
+        || region_start < keyspace_range.0
+        || region_end > keyspace_range.1
+    {
         return Err(QuarantineReason::RangeMismatch);
     }
     if shard.start_key != region_start || shard.end_key != region_end {
@@ -1852,19 +2105,7 @@ fn validate_authority_contents(record: &TableGroup) -> Result<(), QuarantineReas
     {
         return Err(QuarantineReason::InvalidAuthority);
     }
-    if !record.has_region_binding() {
-        return Err(QuarantineReason::InvalidAuthority);
-    }
-    let binding = record.get_region_binding();
-    if binding.get_region_id() == 0
-        || binding.get_shard_id() == 0
-        || !binding.has_region_epoch()
-        || binding.get_region_epoch().get_version() == 0
-        || binding.get_region_epoch().get_conf_ver() == 0
-        || binding.get_applied_metadata_version() > record.get_metadata_version()
-    {
-        return Err(QuarantineReason::InvalidAuthority);
-    }
+    validate_fragment_layout(record)?;
     if !record.has_split_policy()
         || record.get_split_policy().get_mode() != SplitPolicyMode::SplitPolicyModeForbid
     {
@@ -2075,13 +2316,29 @@ fn reconcile_mirror(
     let Some(current) = existing.mirror else {
         return Ok(());
     };
-    if current.keyspace_id != incoming.keyspace_id
-        || current.table_group_id != incoming.table_group_id
-    {
-        return Err(QuarantineReason::IdentityMismatch);
-    }
+    validate_mirror_identity(
+        current,
+        incoming.keyspace_id,
+        incoming.table_group_id,
+        incoming.fragment_id,
+    )?;
     if incoming.applied_metadata_version < current.applied_metadata_version {
         return Err(QuarantineReason::StaleMetadataVersion);
+    }
+    Ok(())
+}
+
+fn validate_mirror_identity(
+    mirror: TableGroupMirror,
+    keyspace_id: u32,
+    table_group_id: u64,
+    fragment_id: u32,
+) -> Result<(), QuarantineReason> {
+    if mirror.keyspace_id != keyspace_id || mirror.table_group_id != table_group_id {
+        return Err(QuarantineReason::IdentityMismatch);
+    }
+    if mirror.fragment_id != fragment_id {
+        return Err(QuarantineReason::FragmentMismatch);
     }
     Ok(())
 }
@@ -2099,6 +2356,9 @@ fn reconcile_snapshot(
         || current.shard_id != incoming.shard_id
     {
         return Err(QuarantineReason::IdentityMismatch);
+    }
+    if current.fragment_id != incoming.fragment_id {
+        return Err(QuarantineReason::FragmentMismatch);
     }
     if incoming.metadata_version < current.metadata_version {
         return Err(QuarantineReason::StaleMetadataVersion);
@@ -2135,8 +2395,33 @@ fn same_metadata_fields(left: &TableGroup, right: &TableGroup) -> bool {
 }
 
 fn same_binding_spec(left: &TableGroup, right: &TableGroup) -> bool {
-    let left = left.get_region_binding();
-    let right = right.get_region_binding();
+    if left.has_partitioning() != right.has_partitioning()
+        || left.get_partitioning() != right.get_partitioning()
+        || left.has_region_binding() != right.has_region_binding()
+    {
+        return false;
+    }
+    if !left.has_partitioning() {
+        return same_region_binding_spec(left.get_region_binding(), right.get_region_binding());
+    }
+    left.get_fragment_bindings().len() == right.get_fragment_bindings().len()
+        && left
+            .get_fragment_bindings()
+            .iter()
+            .zip(right.get_fragment_bindings())
+            .all(|(left, right)| {
+                left.get_fragment_id() == right.get_fragment_id()
+                    && same_region_binding_spec(
+                        left.get_region_binding(),
+                        right.get_region_binding(),
+                    )
+            })
+}
+
+fn same_region_binding_spec(
+    left: &TableGroupRegionBinding,
+    right: &TableGroupRegionBinding,
+) -> bool {
     left.get_region_id() == right.get_region_id()
         && left.get_region_epoch() == right.get_region_epoch()
         && left.get_shard_id() == right.get_shard_id()
@@ -2144,9 +2429,28 @@ fn same_binding_spec(left: &TableGroup, right: &TableGroup) -> bool {
 
 fn same_status_fields(left: &TableGroup, right: &TableGroup) -> bool {
     left.get_status_version() == right.get_status_version()
-        && left.get_region_binding().get_applied_metadata_version()
-            == right.get_region_binding().get_applied_metadata_version()
+        && same_applied_metadata_versions(left, right)
         && left.get_capacity_status() == right.get_capacity_status()
+}
+
+fn same_applied_metadata_versions(left: &TableGroup, right: &TableGroup) -> bool {
+    if left.has_partitioning() != right.has_partitioning() {
+        return false;
+    }
+    if !left.has_partitioning() {
+        return left.get_region_binding().get_applied_metadata_version()
+            == right.get_region_binding().get_applied_metadata_version();
+    }
+    left.get_fragment_bindings().len() == right.get_fragment_bindings().len()
+        && left
+            .get_fragment_bindings()
+            .iter()
+            .zip(right.get_fragment_bindings())
+            .all(|(left, right)| {
+                left.get_fragment_id() == right.get_fragment_id()
+                    && left.get_region_binding().get_applied_metadata_version()
+                        == right.get_region_binding().get_applied_metadata_version()
+            })
 }
 
 fn capacity_budget_values(budget: &CapacityBudget) -> [u64; MAX_CAPACITY_DIMENSIONS] {
@@ -2177,8 +2481,9 @@ mod tests {
 
     use kvengine::ShardRange;
     use kvproto::table_grouppb::{
-        CapacityStatus, PlacementIntent, SplitPolicy, TableGroupIdentity, TableGroupMember,
-        TableGroupOperation, TableGroupRegionBinding,
+        CapacityStatus, PlacementIntent, SplitPolicy, TableGroupFragmentBinding,
+        TableGroupIdentity, TableGroupMember, TableGroupOperation, TableGroupPartitioning,
+        TableGroupRegionBinding,
     };
     use tikv_util::codec::bytes::encode_bytes;
 
@@ -2213,11 +2518,39 @@ mod tests {
     }
 
     fn set_mirror(region: &mut Region, metadata_version: u64) {
+        set_fragment_mirror(region, metadata_version, 0);
+    }
+
+    fn set_fragment_mirror(region: &mut Region, metadata_version: u64, fragment_id: u32) {
         let mut mirror = TableGroupRegionMeta::default();
         mirror.set_keyspace_id(KEYSPACE_ID);
         mirror.set_table_group_id(TABLE_GROUP_ID);
         mirror.set_applied_metadata_version(metadata_version);
+        mirror.set_fragment_id(fragment_id);
         region.set_table_group(mirror);
+    }
+
+    fn fragment_region_and_shard(fragment_id: u32) -> (Region, ShardMeta) {
+        let (start, end) = TableGroupKeyspace::fragmented(KEYSPACE_ID, TABLE_GROUP_ID, fragment_id)
+            .unwrap()
+            .fragment_region_range(9)
+            .unwrap();
+        let mut epoch = RegionEpoch::default();
+        epoch.set_version(REGION_VERSION);
+        epoch.set_conf_ver(3);
+        let region_id = REGION_ID + u64::from(fragment_id);
+
+        let mut region = Region::default();
+        region.set_id(region_id);
+        region.set_start_key(encode_bytes(&start));
+        region.set_end_key(encode_bytes(&end));
+        region.set_region_epoch(epoch);
+
+        let mut shard = ShardMeta::default();
+        shard.id = region_id;
+        shard.ver = REGION_VERSION;
+        shard.range = ShardRange::new(&start, &end);
+        (region, shard)
     }
 
     fn table_group(
@@ -2238,7 +2571,11 @@ mod tests {
         binding.set_region_id(region.get_id());
         binding.set_region_epoch(region.get_region_epoch().clone());
         binding.set_shard_id(region.get_id());
-        binding.set_applied_metadata_version(metadata_version.saturating_sub(1));
+        binding.set_applied_metadata_version(if state == TableGroupState::TableGroupStateActive {
+            metadata_version
+        } else {
+            metadata_version.saturating_sub(1)
+        });
 
         let mut split_policy = SplitPolicy::default();
         split_policy.set_mode(SplitPolicyMode::SplitPolicyModeForbid);
@@ -2296,6 +2633,50 @@ mod tests {
         group
     }
 
+    fn partitioned_table_group(
+        metadata_version: u64,
+        status_version: u64,
+        state: TableGroupState,
+    ) -> TableGroup {
+        let (region, _) = fragment_region_and_shard(0);
+        let mut group = table_group(
+            &region,
+            metadata_version,
+            status_version,
+            state,
+            CapacityLimitAction::CapacityLimitActionReject,
+        );
+        group.clear_region_binding();
+
+        let mut partitioning = TableGroupPartitioning::default();
+        partitioning.set_method(TableGroupPartitionMethod::TableGroupPartitionMethodHash);
+        partitioning.set_partition_count(9);
+        partitioning
+            .set_hash_algorithm(TableGroupHashAlgorithm::TableGroupHashAlgorithmModuloU64V1);
+        group.set_partitioning(partitioning);
+        let applied_metadata_version = if state == TableGroupState::TableGroupStateActive {
+            metadata_version
+        } else {
+            metadata_version.saturating_sub(1)
+        };
+        let fragments = (0..9)
+            .map(|fragment_id| {
+                let (region, _) = fragment_region_and_shard(fragment_id);
+                let mut binding = TableGroupRegionBinding::default();
+                binding.set_region_id(region.get_id());
+                binding.set_region_epoch(region.get_region_epoch().clone());
+                binding.set_shard_id(region.get_id());
+                binding.set_applied_metadata_version(applied_metadata_version);
+                let mut fragment = TableGroupFragmentBinding::default();
+                fragment.set_fragment_id(fragment_id);
+                fragment.set_region_binding(binding);
+                fragment
+            })
+            .collect::<Vec<_>>();
+        group.set_fragment_bindings(fragments.into());
+        group
+    }
+
     fn ready_registry(
         action: CapacityLimitAction,
     ) -> (TableGroupRegistry, Region, ShardMeta, TableGroup) {
@@ -2314,6 +2695,87 @@ mod tests {
             .unwrap();
         assert_eq!(status.phase, TableGroupPhase::Ready);
         (registry, region, shard, group)
+    }
+
+    #[test]
+    fn one_group_owns_nine_fragment_regions_and_restart_mirrors() {
+        let registry = TableGroupRegistry::new();
+        let group = partitioned_table_group(2, 2, TableGroupState::TableGroupStateActive);
+        let mut regions = Vec::new();
+
+        for fragment_id in 0..9 {
+            let (mut region, shard) = fragment_region_and_shard(fragment_id);
+            set_fragment_mirror(&mut region, 2, fragment_id);
+            let recovered = registry
+                .publish_recovered_from_meta(&region, &shard)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.phase, TableGroupPhase::MirrorOnly);
+            assert_eq!(recovered.mirror.unwrap().fragment_id(), fragment_id);
+            regions.push((region, shard));
+        }
+
+        for (fragment_id, (region, shard)) in regions.iter().enumerate() {
+            let status = registry
+                .publish_applied_from_meta(region, shard, group.clone())
+                .unwrap();
+            assert_eq!(status.phase, TableGroupPhase::Ready);
+            let snapshot = registry.snapshot(region.get_id()).unwrap();
+            assert_eq!(snapshot.fragment_id(), fragment_id as u32);
+            assert_eq!(snapshot.fragment_count(), 9);
+            assert!(snapshot.is_fragmented());
+            assert_eq!(snapshot.region_id(), region.get_id());
+        }
+    }
+
+    #[test]
+    fn partitioned_authority_rejects_missing_duplicate_and_wrong_fragment() {
+        let (mut region, shard) = fragment_region_and_shard(4);
+        set_fragment_mirror(&mut region, 2, 4);
+
+        let mut missing = partitioned_table_group(2, 2, TableGroupState::TableGroupStateActive);
+        missing.mut_fragment_bindings().pop();
+        assert!(matches!(
+            TableGroupRegistry::new().publish_applied_from_meta(&region, &shard, missing),
+            Err(RegistryError::Validation {
+                reason: QuarantineReason::InvalidAuthority,
+                ..
+            })
+        ));
+
+        let mut duplicate = partitioned_table_group(2, 2, TableGroupState::TableGroupStateActive);
+        duplicate.mut_fragment_bindings()[8].set_fragment_id(7);
+        assert!(matches!(
+            TableGroupRegistry::new().publish_applied_from_meta(&region, &shard, duplicate),
+            Err(RegistryError::Validation {
+                reason: QuarantineReason::InvalidAuthority,
+                ..
+            })
+        ));
+
+        let group = partitioned_table_group(2, 2, TableGroupState::TableGroupStateActive);
+        region.mut_table_group().set_fragment_id(5);
+        assert!(matches!(
+            TableGroupRegistry::new().publish_applied_from_meta(&region, &shard, group),
+            Err(RegistryError::Validation {
+                reason: QuarantineReason::FragmentMismatch,
+                ..
+            })
+        ));
+
+        let (mut region, shard) = fragment_region_and_shard(4);
+        set_fragment_mirror(&mut region, 2, 4);
+        region
+            .mut_table_group()
+            .set_table_group_id(TABLE_GROUP_ID + 1);
+        let group = partitioned_table_group(2, 2, TableGroupState::TableGroupStateActive);
+        assert!(matches!(
+            TableGroupRegistry::new().publish_applied_from_meta(&region, &shard, group),
+            Err(RegistryError::Validation {
+                reason: QuarantineReason::IdentityMismatch,
+                ..
+            })
+        ));
     }
 
     fn full_usage(value: u64) -> CapacityUsage {

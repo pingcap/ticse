@@ -584,14 +584,21 @@ impl fmt::Debug for ScanRequest {
 pub struct LocalTableGroupIdentity {
     keyspace_id: u32,
     table_group_id: u64,
+    fragment_id: u32,
     region_id: u64,
 }
 
 impl LocalTableGroupIdentity {
-    pub(crate) fn new(keyspace_id: u32, table_group_id: u64, region_id: u64) -> Option<Self> {
+    pub(crate) fn new(
+        keyspace_id: u32,
+        table_group_id: u64,
+        fragment_id: u32,
+        region_id: u64,
+    ) -> Option<Self> {
         (table_group_id != 0 && region_id != 0).then_some(Self {
             keyspace_id,
             table_group_id,
+            fragment_id,
             region_id,
         })
     }
@@ -604,6 +611,11 @@ impl LocalTableGroupIdentity {
     /// Returns the stable Table Group identifier.
     pub fn table_group_id(self) -> u64 {
         self.table_group_id
+    }
+
+    /// Returns the zero-based fragment owned by the Region.
+    pub fn fragment_id(self) -> u32 {
+        self.fragment_id
     }
 
     /// Returns the bound Region and Raft Group identifier.
@@ -623,6 +635,8 @@ impl fmt::Debug for LocalTableGroupIdentity {
 pub struct PinnedTableGroup {
     pub(super) keyspace_id: u32,
     pub(super) table_group_id: u64,
+    pub(super) fragment_id: u32,
+    pub(super) fragmented_key_layout: bool,
     pub(super) metadata_version: u64,
     pub(super) region_id: u64,
     pub(super) region_epoch: RegionEpoch,
@@ -636,6 +650,8 @@ impl PinnedTableGroup {
         Self {
             keyspace_id: snapshot.keyspace_id(),
             table_group_id: snapshot.table_group_id(),
+            fragment_id: snapshot.fragment_id(),
+            fragmented_key_layout: snapshot.is_fragmented(),
             metadata_version: snapshot.metadata_version(),
             region_id: snapshot.region_id(),
             region_epoch: snapshot.region_epoch().clone(),
@@ -650,6 +666,8 @@ impl PinnedTableGroup {
         Self {
             keyspace_id: proof.keyspace_id(),
             table_group_id: proof.table_group_id(),
+            fragment_id: proof.fragment_id(),
+            fragmented_key_layout: proof.is_fragmented(),
             metadata_version: proof.base_metadata_version(),
             region_id: proof.region_id(),
             region_epoch: proof.region_epoch().clone(),
@@ -672,6 +690,8 @@ impl PinnedTableGroup {
         Self {
             keyspace_id,
             table_group_id,
+            fragment_id: 0,
+            fragmented_key_layout: false,
             metadata_version,
             region_id,
             region_epoch,
@@ -687,6 +707,16 @@ impl PinnedTableGroup {
 
     pub fn table_group_id(&self) -> u64 {
         self.table_group_id
+    }
+
+    /// Returns the zero-based fragment pinned to this transaction.
+    pub fn fragment_id(&self) -> u32 {
+        self.fragment_id
+    }
+
+    /// Returns whether keys use the version-two fragment-first layout.
+    pub fn uses_fragmented_key_layout(&self) -> bool {
+        self.fragmented_key_layout
     }
 
     pub fn metadata_version(&self) -> u64 {

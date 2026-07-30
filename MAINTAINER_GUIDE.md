@@ -127,9 +127,13 @@ Key interactions:
 - When the nested TPCC catalog path is enabled, also owns one protocol adapter
   around the existing process `PdClient`. The adapter projects complete Table
   Group get/prepare/commit/abort results into the object-safe embedded SQL
-  Membership API, validates every typed response, classifies read retry versus
-  mutating ambiguity, and records only fixed-dimension call metrics. Protobuf,
-  grpcio, and the raw PD client remain inside cloud_server.
+  Membership API, validates every typed response, and preserves the complete
+  canonical fragment ordering and Region/Shard bindings. Legacy groups remain
+  version-one fragment zero; partitioned groups use version-two fragment-first
+  keys and the catalog remains exclusively on fragment zero. The adapter also
+  classifies read retry versus mutating ambiguity and records only
+  fixed-dimension call metrics. Protobuf, grpcio, and the raw PD client remain
+  inside cloud_server.
 
 ### rfstore
 
@@ -151,6 +155,10 @@ Key interactions:
 - Interacts with PD for heartbeats, splits, and statistics.
 - Validates Table Group Region/Shard identity, persists the mirror before
   publication, and blocks every split source while a mirror is present.
+- For a partitioned group, each Region mirror includes its zero-based fragment
+  ID. The Registry permits the same logical group on multiple Regions only when
+  `(keyspace, group, fragment)` remains unique, and validates each Region and
+  Shard against that fragment's exact contiguous physical range.
 - The leader heartbeat producer publishes one atomic, freshness-bounded
   six-dimension capacity observation to the shared Registry. Role changes,
   peer destruction, producer errors, and stale samples invalidate admission;
@@ -1476,6 +1484,10 @@ Raft and apply invariants:
 Table Group local transaction invariants:
 - PD is the authority, the persisted `RegionLocalState` mirror is durable
   protection, and the Registry is only the bounded applied consumer snapshot.
+- A legacy group normalizes to fragment zero and retains version-one keys. A
+  partitioned group encodes the fragment before every catalog, row, and index
+  family in version two. Each immutable transaction pin owns exactly one
+  fragment Region; catalog transitions additionally require fragment zero.
 - Capacity admission is independent from split protection. One leader
   heartbeat produces data, retained-log, request-rate, write-rate, snapshot,
   and recovery-time dimensions together. Rate normalization uses the monotonic

@@ -201,6 +201,7 @@ fn validate_transition_request(
     if proof.region_id() != request.region_id()
         || proof.keyspace_id() == 0
         || proof.table_group_id() == 0
+        || proof.fragment_id() != 0
     {
         return Err(Error::StalePin {
             mismatch: PinMismatch::Authority,
@@ -250,6 +251,9 @@ fn validate_transition_region<'a>(
     }
     let mirror = current.region.get_table_group();
     if !current.region.has_table_group() || mirror.get_table_group_id() != proof.table_group_id() {
+        return Err(PinMismatch::Authority);
+    }
+    if mirror.get_fragment_id() != proof.fragment_id() {
         return Err(PinMismatch::Authority);
     }
     if mirror.get_keyspace_id() != proof.keyspace_id() {
@@ -312,6 +316,8 @@ fn compare_catalog_transition_proof(
     proof: &CatalogTransitionProof,
 ) -> std::result::Result<(), PinMismatch> {
     if proof.table_group_id() != pin.group.table_group_id
+        || proof.fragment_id() != pin.group.fragment_id
+        || proof.is_fragmented() != pin.group.fragmented_key_layout
         || proof.region_id() != pin.group.region_id
         || proof.shard_identity().0 != pin.group.shard_id
     {
@@ -415,8 +421,7 @@ impl RegionPin {
 
 impl CatalogTransitionPin {
     fn validate_catalog_key(&self, key: &Key) -> Result<()> {
-        let codec = TableGroupKeyCodec::new(self.group.keyspace_id, self.group.table_group_id)
-            .map_err(|_| Error::CatalogKeyRequired)?;
+        let codec = catalog_codec(&self.group)?;
         if !key_in_bounds(&self.start_key, &self.end_key, key) {
             return Err(Error::KeyOutsideRegion);
         }
@@ -430,8 +435,7 @@ impl CatalogTransitionPin {
     }
 
     fn validate_catalog_scan(&self, request: &ScanRequest) -> Result<()> {
-        let codec = TableGroupKeyCodec::new(self.group.keyspace_id, self.group.table_group_id)
-            .map_err(|_| Error::CatalogKeyRequired)?;
+        let codec = catalog_codec(&self.group)?;
         let range = codec
             .catalog_range()
             .map_err(|_| Error::CatalogKeyRequired)?;
@@ -474,6 +478,8 @@ fn compare_snapshot(
     current: &TableGroupSnapshot,
 ) -> std::result::Result<(), PinMismatch> {
     if current.table_group_id() != pin.snapshot.table_group_id()
+        || current.fragment_id() != pin.snapshot.fragment_id()
+        || current.is_fragmented() != pin.snapshot.is_fragmented()
         || current.region_id() != pin.snapshot.region_id()
         || current.shard_id() != pin.snapshot.shard_id()
     {
@@ -520,6 +526,9 @@ fn validate_region_identity(
         return Err(PinMismatch::Authority);
     }
     let mirror = region.get_table_group();
+    if mirror.get_fragment_id() != snapshot.fragment_id() {
+        return Err(PinMismatch::Authority);
+    }
     if mirror.get_keyspace_id() != snapshot.keyspace_id() {
         return Err(PinMismatch::Keyspace);
     }
@@ -537,13 +546,24 @@ fn validate_region_keyspace_range(
     snapshot: &TableGroupSnapshot,
     region: &Region,
 ) -> std::result::Result<(), PinMismatch> {
-    let (start, end) = ApiV2::get_txn_keyspace_range(snapshot.keyspace_id());
-    if region.get_start_key() != Key::from_raw(&start).as_encoded()
-        || region.get_end_key() != Key::from_raw(&end).as_encoded()
+    if region.get_start_key() != snapshot.region_start_key()
+        || region.get_end_key() != snapshot.region_end_key()
     {
         return Err(PinMismatch::RegionRange);
     }
     Ok(())
+}
+
+fn catalog_codec(group: &PinnedTableGroup) -> Result<TableGroupKeyCodec> {
+    if group.fragment_id != 0 {
+        return Err(Error::CatalogKeyRequired);
+    }
+    let codec = if group.fragmented_key_layout {
+        TableGroupKeyCodec::for_fragment(group.keyspace_id, group.table_group_id, group.fragment_id)
+    } else {
+        TableGroupKeyCodec::new(group.keyspace_id, group.table_group_id)
+    };
+    codec.map_err(|_| Error::CatalogKeyRequired)
 }
 
 fn key_in_pin(pin: &RegionPin, key: &Key) -> bool {
@@ -954,10 +974,12 @@ mod tests {
     #[test]
     fn catalog_transition_pin_accepts_only_catalog_family_and_range() {
         let (_, _, region, shard) = fixture();
-        let pin = CatalogTransitionPin {
+        let mut pin = CatalogTransitionPin {
             group: PinnedTableGroup {
                 keyspace_id: KEYSPACE_ID,
                 table_group_id: TABLE_GROUP_ID,
+                fragment_id: 0,
+                fragmented_key_layout: false,
                 metadata_version: 2,
                 region_id: REGION_ID,
                 region_epoch: region.get_region_epoch().clone(),
@@ -1004,6 +1026,19 @@ mod tests {
                 limit: 4,
                 reverse: false,
             }),
+            Err(Error::CatalogKeyRequired)
+        ));
+
+        pin.group.fragmented_key_layout = true;
+        let fragmented_codec =
+            TableGroupKeyCodec::for_fragment(KEYSPACE_ID, TABLE_GROUP_ID, 0).unwrap();
+        let fragmented_region = fragmented_codec.fragment_region_range(9).unwrap();
+        pin.start_key = fragmented_region.start().as_encoded().to_vec();
+        pin.end_key = fragmented_region.end().as_encoded().to_vec();
+        pin.validate_catalog_key(&fragmented_codec.catalog_root_key().unwrap())
+            .unwrap();
+        assert!(matches!(
+            pin.validate_catalog_key(&catalog),
             Err(Error::CatalogKeyRequired)
         ));
     }

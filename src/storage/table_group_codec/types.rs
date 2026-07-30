@@ -166,14 +166,21 @@ impl fmt::Debug for KeyOwnerKind {
 pub struct KeyOwner {
     keyspace_id: u32,
     table_group_id: u64,
+    fragment_id: u32,
     kind: KeyOwnerKind,
 }
 
 impl KeyOwner {
-    pub(super) fn new(keyspace_id: u32, table_group_id: u64, kind: KeyOwnerKind) -> Self {
+    pub(super) fn new(
+        keyspace_id: u32,
+        table_group_id: u64,
+        fragment_id: u32,
+        kind: KeyOwnerKind,
+    ) -> Self {
         Self {
             keyspace_id,
             table_group_id,
+            fragment_id,
             kind,
         }
     }
@@ -186,6 +193,13 @@ impl KeyOwner {
     /// Returns the positive Table Group ID decoded from the key.
     pub fn table_group_id(&self) -> u64 {
         self.table_group_id
+    }
+
+    /// Returns the zero-based fragment decoded from the key.
+    ///
+    /// Legacy single-Region keys are normalized to fragment zero.
+    pub fn fragment_id(&self) -> u32 {
+        self.fragment_id
     }
 
     /// Returns the decoded durable key family.

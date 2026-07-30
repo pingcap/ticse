@@ -19,6 +19,7 @@ use super::metrics::record_membership_call;
 
 const MAX_MEMBERSHIP_MEMBERS: usize = 1024;
 const MAX_MEMBERSHIP_INDEXES: usize = 4096;
+const MAX_MEMBERSHIP_FRAGMENTS: usize = 1024;
 const MAX_LOCATION_LABELS: usize = 64;
 const MAX_PLACEMENT_CONSTRAINTS: usize = 64;
 const MAX_CONSTRAINT_VALUES: usize = 16;
@@ -415,6 +416,114 @@ impl Debug for MembershipRegionBinding {
     }
 }
 
+/// Protocol-neutral physical partition method and key-layout contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MembershipPartitionMethod {
+    /// One fragment with no routing hash.
+    Single,
+    /// Unsigned routing value modulo the fragment count.
+    HashModuloU64V1,
+}
+
+/// Immutable fragment count and physical key-layout selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MembershipPartitioning {
+    method: MembershipPartitionMethod,
+    fragment_count: u32,
+    fragmented_key_layout: bool,
+}
+
+impl MembershipPartitioning {
+    /// Normalizes an old one-Region authority to fragment zero while retaining
+    /// the version-one physical key format.
+    pub fn legacy_single() -> Self {
+        Self {
+            method: MembershipPartitionMethod::Single,
+            fragment_count: 1,
+            fragmented_key_layout: false,
+        }
+    }
+
+    /// Creates a new-format single-fragment authority using version-two keys.
+    pub fn fragmented_single() -> Self {
+        Self {
+            method: MembershipPartitionMethod::Single,
+            fragment_count: 1,
+            fragmented_key_layout: true,
+        }
+    }
+
+    /// Creates the frozen modulo-u64-v1 hash contract.
+    pub fn hash_modulo_u64_v1(fragment_count: u32) -> MembershipResult<Self> {
+        if fragment_count < 2 || fragment_count as usize > MAX_MEMBERSHIP_FRAGMENTS {
+            return invalid_request();
+        }
+        Ok(Self {
+            method: MembershipPartitionMethod::HashModuloU64V1,
+            fragment_count,
+            fragmented_key_layout: true,
+        })
+    }
+
+    /// Returns the immutable partition method.
+    pub fn method(self) -> MembershipPartitionMethod {
+        self.method
+    }
+
+    /// Returns the number of canonical zero-based fragments.
+    pub fn fragment_count(self) -> u32 {
+        self.fragment_count
+    }
+
+    /// Returns whether catalog and data keys use the fragment-first format.
+    pub fn uses_fragmented_key_layout(self) -> bool {
+        self.fragmented_key_layout
+    }
+
+    /// Maps one unsigned routing value to a canonical fragment.
+    pub fn route_fragment(self, routing_value: u64) -> u32 {
+        match self.method {
+            MembershipPartitionMethod::Single => 0,
+            MembershipPartitionMethod::HashModuloU64V1 => {
+                (routing_value % u64::from(self.fragment_count)) as u32
+            }
+        }
+    }
+}
+
+/// One canonical fragment and its exact Region/Raft/Shard binding.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MembershipFragmentBinding {
+    fragment_id: u32,
+    region_binding: MembershipRegionBinding,
+}
+
+impl MembershipFragmentBinding {
+    /// Creates one binding. Canonical ordering is validated by the snapshot.
+    pub fn new(fragment_id: u32, region_binding: MembershipRegionBinding) -> Self {
+        Self {
+            fragment_id,
+            region_binding,
+        }
+    }
+
+    /// Returns the zero-based fragment ID.
+    pub fn fragment_id(self) -> u32 {
+        self.fragment_id
+    }
+
+    /// Returns the exact Region/Raft/Shard binding.
+    pub fn region_binding(self) -> MembershipRegionBinding {
+        self.region_binding
+    }
+}
+
+impl Debug for MembershipFragmentBinding {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MembershipFragmentBinding(<redacted>)")
+    }
+}
+
 /// Configured action when any capacity limit is reached.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MembershipCapacityAction {
@@ -739,7 +848,8 @@ pub struct MembershipSnapshot {
     active_membership: Membership,
     prepared_membership: Option<Membership>,
     pending_operation: Option<PendingMembershipOperation>,
-    region_binding: MembershipRegionBinding,
+    partitioning: MembershipPartitioning,
+    fragment_bindings: Vec<MembershipFragmentBinding>,
     policy: MembershipPolicy,
 }
 
@@ -757,11 +867,52 @@ impl MembershipSnapshot {
         region_binding: MembershipRegionBinding,
         policy: MembershipPolicy,
     ) -> MembershipResult<Self> {
+        Self::new_partitioned(
+            identity,
+            metadata_version,
+            status_version,
+            state,
+            active_membership,
+            prepared_membership,
+            pending_operation,
+            MembershipPartitioning::legacy_single(),
+            vec![MembershipFragmentBinding::new(0, region_binding)],
+            policy,
+        )
+    }
+
+    /// Validates and constructs a complete fragment-aware authority snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_partitioned(
+        identity: MembershipIdentity,
+        metadata_version: u64,
+        status_version: u64,
+        state: MembershipState,
+        active_membership: Membership,
+        prepared_membership: Option<Membership>,
+        pending_operation: Option<PendingMembershipOperation>,
+        partitioning: MembershipPartitioning,
+        fragment_bindings: Vec<MembershipFragmentBinding>,
+        policy: MembershipPolicy,
+    ) -> MembershipResult<Self> {
         if metadata_version == 0
             || status_version == 0
-            || region_binding.applied_metadata_version > metadata_version
+            || partitioning.fragment_count == 0
+            || partitioning.fragment_count as usize > MAX_MEMBERSHIP_FRAGMENTS
+            || fragment_bindings.len() != partitioning.fragment_count as usize
         {
             return invalid_request();
+        }
+        let mut region_ids = HashSet::with_capacity(fragment_bindings.len());
+        let mut shard_ids = HashSet::with_capacity(fragment_bindings.len());
+        for (index, fragment) in fragment_bindings.iter().enumerate() {
+            if fragment.fragment_id != index as u32
+                || fragment.region_binding.applied_metadata_version > metadata_version
+                || !region_ids.insert(fragment.region_binding.region_id)
+                || !shard_ids.insert(fragment.region_binding.shard_id)
+            {
+                return invalid_request();
+            }
         }
         match state {
             MembershipState::Active => {
@@ -790,7 +941,8 @@ impl MembershipSnapshot {
             active_membership,
             prepared_membership,
             pending_operation,
-            region_binding,
+            partitioning,
+            fragment_bindings,
             policy,
         })
     }
@@ -830,9 +982,39 @@ impl MembershipSnapshot {
         self.pending_operation.as_ref()
     }
 
-    /// Returns the complete Region/Raft/Shard binding.
+    /// Returns the catalog-owning fragment-zero Region/Raft/Shard binding.
+    ///
+    /// This preserves the old catalog API while making the ownership rule
+    /// explicit for a fragment-aware group.
     pub fn region_binding(&self) -> MembershipRegionBinding {
-        self.region_binding
+        self.fragment_bindings[0].region_binding
+    }
+
+    /// Returns the immutable partitioning and key-layout contract.
+    pub fn partitioning(&self) -> MembershipPartitioning {
+        self.partitioning
+    }
+
+    /// Returns every canonical binding ordered by fragment ID.
+    pub fn fragment_bindings(&self) -> &[MembershipFragmentBinding] {
+        &self.fragment_bindings
+    }
+
+    /// Returns one exact fragment binding.
+    pub fn fragment_binding(&self, fragment_id: u32) -> Option<MembershipRegionBinding> {
+        self.fragment_bindings
+            .get(fragment_id as usize)
+            .filter(|binding| binding.fragment_id == fragment_id)
+            .map(|binding| binding.region_binding)
+    }
+
+    /// Maps one routing value to its exact fragment binding.
+    pub fn route_binding(&self, routing_value: u64) -> (u32, MembershipRegionBinding) {
+        let fragment_id = self.partitioning.route_fragment(routing_value);
+        (
+            fragment_id,
+            self.fragment_bindings[fragment_id as usize].region_binding,
+        )
     }
 
     /// Returns the validated split, capacity, and placement policy facts.
@@ -1435,6 +1617,74 @@ mod tests {
             "zone".into(),
             MembershipPlacementOperator::Exists,
             vec!["a".into()],
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn partitioned_snapshot_requires_complete_unique_canonical_bindings() {
+        let partitioning = MembershipPartitioning::hash_modulo_u64_v1(9).unwrap();
+        let bindings = (0..9)
+            .map(|fragment_id| {
+                MembershipFragmentBinding::new(
+                    fragment_id,
+                    MembershipRegionBinding::new(
+                        100 + u64::from(fragment_id),
+                        1,
+                        1,
+                        100 + u64::from(fragment_id),
+                        2,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let snapshot = MembershipSnapshot::new_partitioned(
+            identity(),
+            2,
+            1,
+            MembershipState::Active,
+            membership(1, 100),
+            None,
+            None,
+            partitioning,
+            bindings.clone(),
+            policy(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.region_binding().region_id(), 100);
+        assert_eq!(snapshot.route_binding(13).0, 4);
+        assert_eq!(snapshot.route_binding(13).1.region_id(), 104);
+
+        let mut missing = bindings.clone();
+        missing.pop();
+        MembershipSnapshot::new_partitioned(
+            identity(),
+            2,
+            1,
+            MembershipState::Active,
+            membership(1, 100),
+            None,
+            None,
+            partitioning,
+            missing,
+            policy(),
+        )
+        .unwrap_err();
+
+        let mut duplicate = bindings;
+        duplicate[8] = MembershipFragmentBinding::new(8, duplicate[7].region_binding());
+        MembershipSnapshot::new_partitioned(
+            identity(),
+            2,
+            1,
+            MembershipState::Active,
+            membership(1, 100),
+            None,
+            None,
+            partitioning,
+            duplicate,
+            policy(),
         )
         .unwrap_err();
     }

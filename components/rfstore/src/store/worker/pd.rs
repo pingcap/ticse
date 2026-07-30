@@ -1762,11 +1762,12 @@ impl TableGroupDiscoveryController {
         }
         let raw_start = raw_start_key(region);
         let raw_end = raw_end_key(region);
-        if !is_whole_keyspace_range(&raw_start, &raw_end) {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start)?;
+        let keyspace_range = ApiV2::get_txn_keyspace_range(keyspace_id);
+        if raw_start >= raw_end || raw_start < keyspace_range.0 || raw_end > keyspace_range.1 {
             self.states.remove(&region.get_id());
             return None;
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start)?;
         Some(TableGroupLookup::Region {
             keyspace_id,
             region_id: region.get_id(),
@@ -5309,6 +5310,28 @@ mod tests {
             }
         );
         assert!(enabled.on_heartbeat(&region, &peer, now).is_none());
+
+        let (fragment_start, fragment_end) =
+            api_version::table_group::TableGroupKeyspace::fragmented(7, 11, 4)
+                .unwrap()
+                .fragment_region_range(9)
+                .unwrap();
+        let mut fragment = region.clone();
+        fragment.set_id(46);
+        fragment.set_start_key(tikv_util::codec::bytes::encode_bytes(&fragment_start));
+        fragment.set_end_key(tikv_util::codec::bytes::encode_bytes(&fragment_end));
+        let mut fragment_controller =
+            TableGroupDiscoveryController::new(enabled.config.clone(), TableGroupRegistry::new());
+        assert_eq!(
+            fragment_controller
+                .on_heartbeat(&fragment, &peer, now)
+                .unwrap()
+                .lookup,
+            TableGroupLookup::Region {
+                keyspace_id: 7,
+                region_id: 46,
+            }
+        );
 
         let mut partial = region.clone();
         partial.set_end_key(tikv_util::codec::bytes::encode_bytes(b"x"));

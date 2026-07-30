@@ -819,7 +819,7 @@ mod tests {
             if !self.catalog_enabled {
                 return Err(crate::storage::local_txn::Error::Disabled);
             }
-            LocalTableGroupIdentity::new(7, 9, region_id)
+            LocalTableGroupIdentity::new(7, 9, 0, region_id)
                 .ok_or(crate::storage::local_txn::Error::RegionUnavailable)
         }
 

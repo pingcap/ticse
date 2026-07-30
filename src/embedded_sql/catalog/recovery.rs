@@ -142,9 +142,20 @@ impl U4RecoveryBackend {
         Ok(transaction)
     }
 
-    fn codec(&self) -> RecoveryPhaseResult<TableGroupKeyCodec> {
-        TableGroupKeyCodec::new(self.identity.keyspace_id(), self.identity.table_group_id())
-            .map_err(|_| RecoveryPhaseError::CorruptCatalog)
+    fn codec(&self, membership: &MembershipSnapshot) -> RecoveryPhaseResult<TableGroupKeyCodec> {
+        if membership.identity() != self.identity {
+            return Err(RecoveryPhaseError::Conflict);
+        }
+        let codec = if membership.partitioning().uses_fragmented_key_layout() {
+            TableGroupKeyCodec::for_fragment(
+                self.identity.keyspace_id(),
+                self.identity.table_group_id(),
+                0,
+            )
+        } else {
+            TableGroupKeyCodec::new(self.identity.keyspace_id(), self.identity.table_group_id())
+        };
+        codec.map_err(|_| RecoveryPhaseError::CorruptCatalog)
     }
 }
 
@@ -156,7 +167,7 @@ impl RecoveryBackend for U4RecoveryBackend {
     ) -> BoxFuture<'a, RecoveryPhaseResult<CatalogRecords>> {
         Box::pin(async move {
             let mut transaction = self.begin(membership, transition).await?;
-            let codec = self.codec()?;
+            let codec = self.codec(membership)?;
             let range = codec
                 .catalog_range()
                 .map_err(|_| RecoveryPhaseError::CorruptCatalog)?;
@@ -211,7 +222,7 @@ impl RecoveryBackend for U4RecoveryBackend {
     ) -> BoxFuture<'a, RecoveryPhaseResult<()>> {
         Box::pin(async move {
             let transaction = self.begin(membership, transition).await?;
-            let codec = self.codec()?;
+            let codec = self.codec(membership)?;
             apply_recovery_mutations(transaction, codec, mutations).await
         })
     }
@@ -952,7 +963,8 @@ fn prepared_authority_matches(
     observed: &MembershipSnapshot,
     expected: &MembershipSnapshot,
 ) -> bool {
-    observed.identity() == expected.identity()
+    same_physical_layout(observed, expected)
+        && observed.identity() == expected.identity()
         && observed.state() == MembershipState::UpdatingMembership
         && observed.metadata_version() == expected.metadata_version()
         && observed.active_membership() == expected.active_membership()
@@ -972,12 +984,34 @@ fn active_pin_matches(transaction: &dyn LocalTransaction, membership: &Membershi
     let binding = membership.region_binding();
     group.keyspace_id() == identity.keyspace_id()
         && group.table_group_id() == identity.table_group_id()
+        && group.fragment_id() == 0
+        && group.uses_fragmented_key_layout()
+            == membership.partitioning().uses_fragmented_key_layout()
         && group.metadata_version() == membership.metadata_version()
         && group.region_id() == binding.region_id()
         && group.region_epoch().get_version() == binding.region_epoch_version()
         && group.region_epoch().get_conf_ver() == binding.region_epoch_conf_version()
         && group.shard_id() == binding.shard_id()
         && group.shard_version() == binding.region_epoch_version()
+}
+
+fn same_physical_layout(left: &MembershipSnapshot, right: &MembershipSnapshot) -> bool {
+    left.partitioning() == right.partitioning()
+        && left.fragment_bindings().len() == right.fragment_bindings().len()
+        && left
+            .fragment_bindings()
+            .iter()
+            .zip(right.fragment_bindings())
+            .all(|(left, right)| {
+                let left_binding = left.region_binding();
+                let right_binding = right.region_binding();
+                left.fragment_id() == right.fragment_id()
+                    && left_binding.region_id() == right_binding.region_id()
+                    && left_binding.region_epoch_version() == right_binding.region_epoch_version()
+                    && left_binding.region_epoch_conf_version()
+                        == right_binding.region_epoch_conf_version()
+                    && left_binding.shard_id() == right_binding.shard_id()
+            })
 }
 
 async fn apply_recovery_mutations(

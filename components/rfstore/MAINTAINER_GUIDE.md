@@ -121,10 +121,20 @@ Metadata invariants.
   durable CSE Table Group mirror. The complete Table Group authority remains
   in PD and must not be duplicated in rfengine or kvengine.
 - A Table Group mirror must exactly match the live Region ID/epoch/range,
-  keyspace, and one-to-one kvengine Shard ID/version/range before publication.
+  keyspace, fragment ID, and one-to-one kvengine Shard ID/version/range before
+  publication. Registry alias identity is `(keyspace, group, fragment)`, so one
+  logical group may own multiple distinct fragment Regions without being
+  misclassified as an identity alias.
+- Legacy authority has one implicit fragment zero and version-one keys.
+  Partitioned authority has a bounded, complete, zero-based canonical binding
+  list; each fragment's version-two prefix precedes all key families and must
+  equal that Region and Shard's exact contiguous physical range. Catalog keys
+  are valid only in fragment zero.
 - Table Group readiness requires a complete Active PD snapshot whose metadata
-  version exactly matches the applied mirror. A mirror without that snapshot is
-  protected but remains `MirrorOnly` and unavailable to local consumers.
+  version exactly matches the local applied mirror. PD heartbeat progress is
+  observed status, not a second local durability gate. A mirror without the
+  matching authority snapshot is protected but remains `MirrorOnly` and
+  unavailable to local consumers.
 - A validated `UPDATING_MEMBERSHIP` authority remains `UpdatePending` at the
   durable base mirror. Discovery never proposes its target metadata version;
   only a later Active target snapshot may advance the Region mirror.
@@ -1074,7 +1084,8 @@ PD tasks issued by rfstore.
 - Read and write flow statistics.
 - Role change notifications.
 - Safe ts updates and sync region queries.
-- Table Group pre-attachment discovery by `(keyspace_id, region_id)` and
+- Table Group pre-attachment discovery by `(keyspace_id, region_id)` for either
+  a legacy whole-keyspace Region or a valid fragment subrange, and
   post-attachment refresh by `(keyspace_id, table_group_id)`. Discovery is
   leader-only, single-flight, negative-cached, and retried with bounded
   deterministic backoff; PD is always the authority.
@@ -1433,6 +1444,9 @@ Tests and references to keep handy.
 - `cmd/cse-ctl` tools often exercise rfstore APIs for maintenance.
 - `tests/cloud_engine/rfstore/test_table_group.rs` covers the durable mirror,
   discovery, capacity, split denial, restart, and ordinary-Region behavior.
+- `components/rfstore/src/store/table_group.rs` unit coverage constructs all
+  nine canonical fragment Regions, restores their durable mirrors, hydrates one
+  shared authority, and rejects missing, duplicate, or wrong fragment facts.
 - `tests/cloud_engine_failpoints/cases/test_table_group.rs` and
   `test_embedded_sql_catalog.rs` cover Table Group and catalog interruption
   boundaries serially. Failpoints are global and must not share a test process
@@ -1456,6 +1470,13 @@ snapshot, Region/Shard identity, key range, epoch, and metadata version. A
 mirror forbids split before Registry hydration, and mirror persistence must
 precede apply publication and consumer readiness. Recovery may expose only a
 `MirrorOnly` state until the complete snapshot is installed.
+
+For a partitioned group, the preceding contract applies independently to every
+canonical fragment. One logical group may therefore have multiple Ready
+Registry entries, but each entry has a distinct fragment ID, Region/Raft Group,
+Shard, and exact version-two range. Catalog transition proofs are issued only
+for fragment zero; data transactions must pin their selected fragment and may
+not refresh or cross that pin.
 
 U7 TPCC plans and operators are consumers of this policy, not a new rfstore
 authority. They execute through the erased U4 local-transaction handle and
