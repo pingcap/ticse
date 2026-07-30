@@ -257,6 +257,7 @@ pub(crate) fn update_max_ts_from_check_txn_status(
 
 #[cfg(test)]
 pub mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{
         self, Context, LockInfo, PrewriteRequestPessimisticAction::*, WriteConflictReason,
@@ -300,15 +301,26 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        write(
-            engine,
-            &Context::default(),
-            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
+    }
+
+    fn must_lock_from_cloud(engine: &mut TestKvEngine, key: &[u8]) -> txn_types::Lock {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader =
+            crate::storage::mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+        match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
+            tikv_util::Either::Left(lock) => lock,
+            tikv_util::Either::Right(shared_locks) => {
+                panic!("expected non-shared lock, got {:?}", shared_locks)
+            }
+        }
     }
 
     pub fn must_success<E: Engine>(
@@ -1416,7 +1428,7 @@ pub mod tests {
 
     #[test]
     fn test_verify_is_primary() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let check_lock = |l: LockInfo, key: &'_ [u8], primary: &'_ [u8], lock_type| {
             assert_eq!(&l.key, key);
@@ -1446,7 +1458,7 @@ pub mod tests {
         must_acquire_pessimistic_lock(&mut engine, b"k1", b"k2", 1, 1);
         let e = must_err(&mut engine, b"k1", 1, 1, 0, true, false, true);
         check_error(e, b"k1", b"k2", kvrpcpb::Op::PessimisticLock);
-        let lock = must_pessimistic_locked(&mut engine, b"k1", 1, 1);
+        let lock = must_lock_from_cloud(&mut engine, b"k1");
         check_lock(
             lock.into_lock_info(b"k1".to_vec()),
             b"k1",
@@ -1457,7 +1469,7 @@ pub mod tests {
         must_pessimistic_prewrite_put(&mut engine, b"k1", b"v1", b"k2", 1, 1, DoPessimisticCheck);
         let e = must_err(&mut engine, b"k1", 1, 1, 0, true, false, true);
         check_error(e, b"k1", b"k2", kvrpcpb::Op::Put);
-        let lock = must_locked(&mut engine, b"k1", 1);
+        let lock = must_lock_from_cloud(&mut engine, b"k1");
         check_lock(
             lock.into_lock_info(b"k1".to_vec()),
             b"k1",

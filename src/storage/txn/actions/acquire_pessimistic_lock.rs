@@ -603,6 +603,8 @@ async fn handle_existing_shared_lock<S: Snapshot>(
 }
 
 pub mod tests {
+    #[cfg(test)]
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
@@ -1004,15 +1006,14 @@ pub mod tests {
         if shrink_only {
             shared_locks.set_shrink_only();
         }
-        write(
-            engine,
-            &Context::default(),
-            WriteData::from_modifies(vec![Modify::Put(
-                engine_traits::CF_LOCK,
-                Key::from_raw(key),
-                shared_locks.to_bytes(),
-            )]),
-        );
+        let mut data = WriteData::from_modifies(vec![Modify::Put(
+            engine_traits::CF_LOCK,
+            Key::from_raw(key),
+            shared_locks.to_bytes(),
+        )]);
+        data.extra.req_type = txn_types::ReqType::PessimisticLock;
+        data.set_shared_lock_lifecycle(true);
+        write(engine, &Context::default(), data);
     }
 
     #[test]
@@ -1978,7 +1979,7 @@ pub mod tests {
 
     #[test]
     fn test_repeated_shared_lock_returns_value_and_existence() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
         must_commit(&mut engine, b"k-value", 5, 20);
@@ -2099,7 +2100,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_acquire_action_rejects_primary_key() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let err = acquire_shared_pessimistic_lock_impl(
             &mut engine,
@@ -2345,7 +2346,7 @@ pub mod tests {
 
     #[test]
     fn test_exclusive_lock_acquire_on_non_shrink_only_shared_wrapper_returns_not_in_shrink_mode() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-exclusive-non-shrink-only";
         write_shared_locks(&engine, key, b"primary", &[(10, 15)], false);
 
@@ -2376,7 +2377,7 @@ pub mod tests {
 
     #[test]
     fn test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let key = b"k-shared-shrink-only";
         write_shared_locks(&engine, key, b"primary", &[(10, 15)], true);
 
