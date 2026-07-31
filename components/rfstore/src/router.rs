@@ -285,6 +285,12 @@ impl RaftRouter {
         self.try_send(id, msg);
     }
 
+    /// Sends a peer message directly for integration tests.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn send_peer_msg_for_test(&self, id: u64, msg: PeerMsg) {
+        self.send(id, msg);
+    }
+
     pub(crate) fn send_command_checked(
         &self,
         req: RaftCmdRequest,

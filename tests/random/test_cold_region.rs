@@ -43,7 +43,8 @@ const COLD_PEER_COUNT: usize = COLD_REGION_COUNT * 3;
 const STEADY_REGULAR_COUNT: usize = 9;
 const DEPLOYMENT_REGION_COUNT: usize = TRACKED_REGION_COUNT + 2;
 const DEPLOYMENT_PEER_COUNT: usize = DEPLOYMENT_REGION_COUNT * 3;
-const DEPLOYMENT_COLD_REGION_COUNT: usize = COLD_REGION_COUNT + 2;
+// Of the two untracked boundary regions, the bootstrap region stays active.
+const DEPLOYMENT_COLD_REGION_COUNT: usize = COLD_REGION_COUNT + 1;
 const DEPLOYMENT_COLD_PEER_COUNT: usize = DEPLOYMENT_COLD_REGION_COUNT * 3;
 const DEPLOYMENT_REGULAR_COUNT: usize = DEPLOYMENT_PEER_COUNT - DEPLOYMENT_COLD_PEER_COUNT;
 const FOLLOWER_ONLY_TEMP_REGULAR_COUNT: usize = DEPLOYMENT_COLD_REGION_COUNT * 2;
@@ -324,7 +325,7 @@ impl ColdRegionTest {
         node_id: u16,
         expected_cold_regions: usize,
         expected_campaign_events: Option<u64>,
-    ) {
+    ) -> ColdMetrics {
         let started_at = Instant::now();
         let mut last = None;
         while started_at.elapsed() < STATE_WAIT_TIMEOUT {
@@ -336,7 +337,7 @@ impl ColdRegionTest {
                 );
             }
             if metrics.cold_regions == expected_cold_regions {
-                return;
+                return metrics;
             }
             last = Some(metrics);
             thread::sleep(STATE_QUERY_INTERVAL);
@@ -803,14 +804,11 @@ fn test_random_cold_region() {
     let partial_keyspace = keyspace_ids[KEYSPACE_COUNT - 1];
     let partial_left = make_row_key(partial_keyspace, 1, b"a");
     let partial_split = make_row_key(partial_keyspace, 1, b"m");
-    let partial_right = make_row_key(partial_keyspace, 1, b"z");
-    for (key, value) in [
-        (&partial_left, b"partial-left".to_vec()),
-        (&partial_right, b"partial-right".to_vec()),
-    ] {
-        put(&mut client, key, &value);
-        expected_values.insert(key.clone(), value);
-    }
+    let partial_empty = make_row_key(partial_keyspace, 1, b"z");
+    // Keep the right half empty to cover ranges pre-split for restore or ingest.
+    let partial_value = b"partial-left".to_vec();
+    put(&mut client, &partial_left, &partial_value);
+    expected_values.insert(partial_left.clone(), partial_value);
     client.try_split(&partial_split, 30).unwrap();
     client.clear_region_cache();
 
@@ -831,7 +829,7 @@ fn test_random_cold_region() {
     let hot_region_id = client.get_region_id(&hot_key);
     let partial_region_ids = HashSet::from([
         client.get_region_id(&partial_left),
-        client.get_region_id(&partial_right),
+        client.get_region_id(&partial_empty),
     ]);
     assert_eq!(partial_region_ids.len(), 2);
     let tracked_region_ids = Arc::new(
@@ -985,10 +983,16 @@ fn test_random_cold_region() {
     // Downgrade online after the random workload and require every Cold peer to
     // drain. Healthy followers remain TempRegular under regular leader heartbeats.
     *current_action.write().unwrap() = format!("seed={seed} online downgrade");
-    test.wait_cold_metrics(&status_client, nodes[0], DEPLOYMENT_COLD_PEER_COUNT, None);
+    let before_downgrade =
+        test.wait_cold_metrics(&status_client, nodes[0], DEPLOYMENT_COLD_PEER_COUNT, None);
     status_client.update_cold_policy(&test.cluster, &nodes, ColdRegionPolicy::EnableFollower);
     test.wait_follower_only(deployment_region_ids);
-    test.wait_cold_metrics(&status_client, nodes[0], 0, None);
+    test.wait_cold_metrics(
+        &status_client,
+        nodes[0],
+        0,
+        Some(before_downgrade.campaign_events),
+    );
     test.set_restart_policy(&nodes, ColdRegionPolicy::EnableFollower);
     test.verify_data();
     info!("cold-region random test passed";
