@@ -178,7 +178,7 @@ impl ReadLimiter {
                 )),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
