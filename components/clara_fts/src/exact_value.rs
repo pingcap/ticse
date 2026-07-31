@@ -6,15 +6,8 @@ use tantivy::{
     Term,
     schema::{Field, OwnedValue},
 };
-use tidb_query_datatype::{
-    Collation, FieldTypeAccessor, FieldTypeTp,
-    codec::{
-        data_type::{Real, ScalarValue},
-        mysql::JsonDecoder,
-    },
-    expr::EvalContext,
-};
-use tipb::{ColumnInfo, FieldType};
+use tidb_query_datatype::{Collation, FieldTypeAccessor, FieldTypeTp, codec::data_type::Real};
+use tipb::ColumnInfo;
 
 use crate::PhysicalFieldType;
 
@@ -50,9 +43,7 @@ pub fn exact_value_from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result
             expect_raw_len(raw, 8, column)?;
             OwnedValue::F64(normalize_f64(f64::from_le_bytes(raw.try_into().unwrap()))?)
         }
-        PhysicalFieldType::Bytes => {
-            OwnedValue::Bytes(encode_bytes_scalar(column, scalar_from_bytes_column(raw)?)?)
-        }
+        PhysicalFieldType::Bytes => bail!("exact bytes fields do not have a ColumnBuffer encoding"),
         PhysicalFieldType::Text => bail!("exact text fields use the FTS text decoding path"),
     };
     Ok(value)
@@ -139,10 +130,10 @@ pub(crate) fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalF
             }
             PhysicalFieldType::Text
         }
-        FieldTypeTp::Json => PhysicalFieldType::Bytes,
         FieldTypeTp::Unspecified
         | FieldTypeTp::Null
         | FieldTypeTp::NewDecimal
+        | FieldTypeTp::Json
         | FieldTypeTp::Enum
         | FieldTypeTp::Set
         | FieldTypeTp::Geometry
@@ -150,34 +141,6 @@ pub(crate) fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalF
             bail!("exact FTS does not support column type {:?}", tp)
         }
     })
-}
-
-fn field_type_from_column_info(column: &ColumnInfo) -> FieldType {
-    let mut field_type = FieldType::new();
-    field_type.set_tp(column.get_tp());
-    field_type.set_flag(column.get_flag() as u32);
-    field_type.set_flen(column.get_column_len());
-    field_type.set_decimal(column.get_decimal());
-    field_type.set_collate(column.get_collation());
-    field_type
-}
-
-fn encode_bytes_scalar(column: &ColumnInfo, scalar: ScalarValue) -> Result<Vec<u8>> {
-    let field_type = field_type_from_column_info(column);
-    let mut ctx = EvalContext::default();
-    let mut output = Vec::new();
-    scalar
-        .as_scalar_value_ref()
-        .encode_sort_key(&field_type, &mut ctx, &mut output)
-        .map_err(|err| anyhow!(err.to_string()))?;
-    Ok(output)
-}
-
-fn scalar_from_bytes_column(mut raw: &[u8]) -> Result<ScalarValue> {
-    let value = raw
-        .read_json()
-        .map_err(|err| anyhow!("invalid exact JSON column value: {err}"))?;
-    Ok(ScalarValue::Json(Some(value)))
 }
 
 fn normalize_f64(value: f64) -> Result<f64> {
@@ -268,12 +231,14 @@ mod tests {
     }
 
     #[test]
-    fn decimal_exact_is_not_supported() {
-        let decimal_column = column(FieldTypeTp::NewDecimal, Collation::Binary);
-        let err = exact_physical_field_type(&decimal_column).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("exact FTS does not support column type NewDecimal")
-        );
+    fn decimal_and_json_exact_are_not_supported() {
+        for tp in [FieldTypeTp::NewDecimal, FieldTypeTp::Json] {
+            let column = column(tp, Collation::Binary);
+            let err = exact_physical_field_type(&column).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("exact FTS does not support column type {tp:?}"))
+            );
+        }
     }
 }
