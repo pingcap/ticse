@@ -15,7 +15,7 @@ use crate::table::{
     SnapVersion,
     fts::{
         IntPk, PackedFile, PkReader, lp_key,
-        test_util::{SchemaBuilder, new_columnar, new_schema_file},
+        test_util::{SchemaBuilder, make_exact_match_expr_query, new_columnar, new_schema_file},
     },
 };
 
@@ -614,11 +614,18 @@ async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
                 datum("/src/lib.rs");
                 datum(7i64);
             });
+            row(3, 970, false, |datum| {
+                datum("target");
+                datum("");
+                datum(11i64);
+            });
         })
         .finish_as_file();
 
-    let index_layouts =
-        ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema.columns);
+    let index_layouts = ordinal_index_layouts(
+        &[((table_id, index_id), index_fields.clone())],
+        &schema.columns,
+    );
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
@@ -651,6 +658,11 @@ async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
         searcher.doc_freq(&tantivy::Term::from_field_text(exact_field, "/src/"))?,
         0
     );
+    let query = make_exact_match_expr_query("", 8, index_id, &index_fields, &layout.index_layout)?;
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].doc_id, 3);
 
     let prefix_field = layout.index_layout.fields()[2].field();
     assert_eq!(
