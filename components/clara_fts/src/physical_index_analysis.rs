@@ -9,11 +9,44 @@ use tantivy::{
 
 use crate::{PhysicalFieldType, PhysicalIndexSchema};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolvedFieldKind {
+    Text,
+    NativeExact(PhysicalFieldType),
+}
+
+/// Classifies one analyzer/physical-type pair after schema resolution.
+///
+/// Keeping this matrix shared makes schema validation and query lowering
+/// enforce the same exact-versus-text invariant.
+pub(crate) fn resolve_field_kind(
+    analyzer_type: FullTextAnalyzerType,
+    field_type: PhysicalFieldType,
+) -> Result<ResolvedFieldKind> {
+    match (analyzer_type, field_type) {
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, PhysicalFieldType::Text) => {
+            Ok(ResolvedFieldKind::Text)
+        }
+        (FullTextAnalyzerType::FtsAnalyzerExactValueV1, field_type) => {
+            Ok(ResolvedFieldKind::NativeExact(field_type))
+        }
+        (_, PhysicalFieldType::Text) => Ok(ResolvedFieldKind::Text),
+        (analyzer_type, field_type) => {
+            bail!(
+                "FTS analyzer {:?} requires a text physical field, got {:?}",
+                analyzer_type,
+                field_type,
+            )
+        }
+    }
+}
+
 pub(crate) fn build_physical_index_analysis(
     index_fields: &[FullTextIndexFieldDef],
     layout: &crate::IndexLayout,
 ) -> Result<(PhysicalIndexSchema, TokenizerManager)> {
     validate_index_fields(index_fields, layout)?;
+    validate_resolved_field_types(index_fields, layout)?;
     let schema = PhysicalIndexSchema::build_validated(index_fields, layout)?;
     let tokenizers = index_tokenizers_from_index_fields(index_fields, schema.index_layout())?;
     Ok((schema, tokenizers))
@@ -39,6 +72,10 @@ fn legacy_tokenizer_name_to_analyzer_type(tokenizer_name: &str) -> Result<FullTe
     }
 }
 
+/// Returns the tokenizer bound to a text field.
+///
+/// Call this only after physical schema resolution. `EXACT_VALUE_V1` uses the
+/// raw tokenizer when its SQL column resolves to a text physical field.
 pub(crate) fn text_tokenizer_name(
     analyzer_type: FullTextAnalyzerType,
     field_idx: usize,
@@ -60,6 +97,7 @@ pub(crate) fn text_tokenizer_name(
     }
 }
 
+/// Validates tracked index fields against the physical layout.
 pub(crate) fn validate_index_fields(
     index_fields: &[FullTextIndexFieldDef],
     layout: &crate::IndexLayout,
@@ -82,21 +120,7 @@ pub(crate) fn validate_index_fields(
             );
         }
         let option = index_field.get_index_field_option();
-        let analyzer_type = option.get_analyzer_type();
-        if analyzer_type == FullTextAnalyzerType::FtsAnalyzerUnspecified {
-            bail!("missing analyzer type for fulltext index field");
-        }
-        if field_layout.field_type() != PhysicalFieldType::Text
-            && analyzer_type != FullTextAnalyzerType::FtsAnalyzerExactValueV1
-        {
-            bail!(
-                "FTS analyzer {:?} for column {} requires a text physical field, got {:?}",
-                analyzer_type,
-                index_field.get_col_id(),
-                field_layout.field_type(),
-            );
-        }
-        match analyzer_type {
+        match option.get_analyzer_type() {
             FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
                 ngram_spec(index_field, field_idx)?;
             }
@@ -110,6 +134,9 @@ pub(crate) fn validate_index_fields(
                     );
                 }
             }
+            FullTextAnalyzerType::FtsAnalyzerUnspecified => {
+                bail!("missing analyzer type for fulltext index field")
+            }
             _ => {}
         }
         if option.get_enable_bm25() != field_layout.enable_bm25() {
@@ -118,6 +145,22 @@ pub(crate) fn validate_index_fields(
                 index_field.get_col_id()
             );
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_resolved_field_types(
+    index_fields: &[FullTextIndexFieldDef],
+    layout: &crate::IndexLayout,
+) -> Result<()> {
+    for (field_layout, index_field) in layout.fields().iter().zip(index_fields) {
+        let analyzer_type = index_field.get_index_field_option().get_analyzer_type();
+        resolve_field_kind(analyzer_type, field_layout.field_type()).with_context(|| {
+            format!(
+                "invalid physical FTS field for column {}",
+                index_field.get_col_id()
+            )
+        })?;
     }
     Ok(())
 }
@@ -151,10 +194,15 @@ pub(crate) fn text_field_indexing(
     index_field_option: &FullTextIndexFieldOption,
     tokenizer_name: &str,
 ) -> TextFieldIndexing {
-    let index_option = if index_field_option.get_enable_bm25() {
-        IndexRecordOption::WithFreqsAndPositions
-    } else {
+    // Exact fields emit one whole-value token, so frequencies and positions
+    // carry no additional information even when the field contributes BM25.
+    let index_option = if index_field_option.get_analyzer_type()
+        == FullTextAnalyzerType::FtsAnalyzerExactValueV1
+        || !index_field_option.get_enable_bm25()
+    {
         IndexRecordOption::Basic
+    } else {
+        IndexRecordOption::WithFreqsAndPositions
     };
     TextFieldIndexing::default()
         .set_tokenizer(tokenizer_name)

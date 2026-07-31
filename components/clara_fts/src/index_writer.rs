@@ -16,38 +16,13 @@ use anyhow::{Result, bail};
 use kvenginepb::fts::FullTextIndexFieldDef;
 use tantivy::{
     directory::{Directory, RamDirectory},
-    schema::document::TantivyDocument,
+    schema::{OwnedValue, document::TantivyDocument},
 };
 
 use crate::{
     PhysicalFieldType, PhysicalIndexSchema, TrackedDirectory,
     physical_index_analysis::{build_physical_index_analysis, legacy_index_field},
 };
-
-/// A document value matching the type declared by `PhysicalIndexSchema`.
-#[derive(Clone, Debug)]
-pub enum PhysicalFieldValue<'a> {
-    /// Borrowed because Tantivy copies text into its document representation.
-    Text(&'a str),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-    /// Owned because exact-value adapters produce encoded bytes that can be
-    /// moved into `TantivyDocument` without an additional copy.
-    Bytes(Vec<u8>),
-}
-
-impl PhysicalFieldValue<'_> {
-    fn value_type(&self) -> PhysicalFieldType {
-        match self {
-            Self::Text(_) => PhysicalFieldType::Text,
-            Self::I64(_) => PhysicalFieldType::I64,
-            Self::U64(_) => PhysicalFieldType::U64,
-            Self::F64(_) => PhysicalFieldType::F64,
-            Self::Bytes(_) => PhysicalFieldType::Bytes,
-        }
-    }
-}
 
 pub struct TantivyIndexWriter<D: Directory> {
     index_writer: tantivy::SingleSegmentIndexWriter,
@@ -113,13 +88,13 @@ impl<D: Directory> TantivyIndexWriter<D> {
         self.add_document_values(
             fields
                 .into_iter()
-                .map(|(field, text)| (field, PhysicalFieldValue::Text(text))),
+                .map(|(field, text)| (field, OwnedValue::Str(text.to_owned()))),
         )
     }
 
-    pub fn add_document_values<'a, I>(&mut self, fields: I) -> Result<()>
+    pub fn add_document_values<I>(&mut self, fields: I) -> Result<()>
     where
-        I: IntoIterator<Item = (tantivy::schema::Field, PhysicalFieldValue<'a>)>,
+        I: IntoIterator<Item = (tantivy::schema::Field, OwnedValue)>,
     {
         let mut doc = TantivyDocument::new();
         let layout = self.physical_schema.index_layout();
@@ -134,7 +109,12 @@ impl<D: Directory> TantivyIndexWriter<D> {
                     )
                 })?;
             let expected = field_layout.field_type();
-            let actual = value.value_type();
+            let actual = physical_field_type_from_value(&value).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unsupported Tantivy value for physical FTS field {}",
+                    field.field_id()
+                )
+            })?;
             if actual != expected {
                 bail!(
                     "value type {:?} does not match physical field type {:?} for field {}",
@@ -143,13 +123,7 @@ impl<D: Directory> TantivyIndexWriter<D> {
                     field.field_id()
                 );
             }
-            match value {
-                PhysicalFieldValue::Text(value) => doc.add_text(field, value),
-                PhysicalFieldValue::I64(value) => doc.add_i64(field, value),
-                PhysicalFieldValue::U64(value) => doc.add_u64(field, value),
-                PhysicalFieldValue::F64(value) => doc.add_f64(field, value),
-                PhysicalFieldValue::Bytes(value) => doc.add_bytes(field, value),
-            }
+            doc.add_field_value(field, value);
         }
         self.index_writer.add_document(doc)?;
         Ok(())
@@ -167,6 +141,17 @@ impl<D: Directory> TantivyIndexWriter<D> {
     pub fn finalize_as_dir(self) -> Result<D> {
         self.index_writer.finalize()?;
         Ok(self.dir)
+    }
+}
+
+fn physical_field_type_from_value(value: &OwnedValue) -> Option<PhysicalFieldType> {
+    match value {
+        OwnedValue::Str(_) => Some(PhysicalFieldType::Text),
+        OwnedValue::I64(_) => Some(PhysicalFieldType::I64),
+        OwnedValue::U64(_) => Some(PhysicalFieldType::U64),
+        OwnedValue::F64(_) => Some(PhysicalFieldType::F64),
+        OwnedValue::Bytes(_) => Some(PhysicalFieldType::Bytes),
+        _ => None,
     }
 }
 
@@ -473,30 +458,47 @@ mod tests {
     }
 
     #[test]
-    fn test_build_schema_with_exact_and_path_text_fields() -> Result<()> {
+    fn test_build_text_schema_supports_exact_field() -> Result<()> {
         let layout = crate::IndexLayout::new(vec![
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
         ]);
         let exact_field = index_field(
             kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
             false,
             None,
         );
+
+        let schema =
+            build_schema_with_index_fields(&[standard_index_field(true), exact_field], &layout)?;
+        layout.validate_schema(&schema)?;
+        let FieldType::Str(options) = schema.get_field_entry(Field::from_field_id(1)).field_type()
+        else {
+            panic!("expected exact text field");
+        };
+        let indexing = options.get_indexing_options().unwrap();
+        assert_eq!(indexing.tokenizer(), "EXACT_VALUE_V1");
+        assert!(!indexing.fieldnorms());
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_schema_with_path_text_field() -> Result<()> {
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
+        ]);
         let path_field = index_field(
             kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
             false,
             Some("/"),
         );
 
-        let schema = build_schema_with_index_fields(
-            &[standard_index_field(true), exact_field, path_field],
-            &layout,
-        )?;
+        let schema =
+            build_schema_with_index_fields(&[standard_index_field(true), path_field], &layout)?;
 
         layout.validate_schema(&schema)?;
-        for field_id in 0..3 {
+        for field_id in 0..2 {
             assert!(matches!(
                 schema
                     .get_field_entry(Field::from_field_id(field_id))
@@ -504,42 +506,27 @@ mod tests {
                 FieldType::Str(_)
             ));
         }
-        let FieldType::Str(exact_options) =
+        let FieldType::Str(path_options) =
             schema.get_field_entry(Field::from_field_id(1)).field_type()
         else {
             unreachable!()
         };
         assert_eq!(
-            exact_options.get_indexing_options().unwrap().tokenizer(),
-            "EXACT_VALUE_V1"
-        );
-        let FieldType::Str(path_options) =
-            schema.get_field_entry(Field::from_field_id(2)).field_type()
-        else {
-            unreachable!()
-        };
-        assert_eq!(
             path_options.get_indexing_options().unwrap().tokenizer(),
-            "PATH_HIERARCHY_V1_FIELD_2"
+            "PATH_HIERARCHY_V1_FIELD_1"
         );
         Ok(())
     }
 
     #[test]
-    fn test_write_exact_and_path_hierarchy_terms() -> Result<()> {
+    fn test_write_path_hierarchy_terms() -> Result<()> {
         let layout = crate::IndexLayout::new(vec![
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(3), "3", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(2), "2", true),
         ]);
         let index_fields = [
             standard_index_field(true),
-            index_field(
-                kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerExactValueV1,
-                false,
-                None,
-            ),
             index_field(
                 kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
                 false,
@@ -556,13 +543,12 @@ mod tests {
         writer.add_document_fields([
             (Field::from_field_id(0), "target"),
             (Field::from_field_id(1), "/src/pkg/main.go"),
-            (Field::from_field_id(2), "/src/pkg/main.go"),
-            (Field::from_field_id(3), "database::table::column"),
+            (Field::from_field_id(2), "database::table::column"),
         ])?;
         let index = writer.finalize()?;
         let schema = index.schema();
         let FieldType::Str(scored_path_options) =
-            schema.get_field_entry(Field::from_field_id(3)).field_type()
+            schema.get_field_entry(Field::from_field_id(2)).field_type()
         else {
             unreachable!()
         };
@@ -577,27 +563,20 @@ mod tests {
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
                 Field::from_field_id(1),
-                "/src/pkg/main.go",
-            ))?,
-            1
-        );
-        assert_eq!(
-            searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(2),
                 "/src",
             ))?,
             1
         );
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(2),
+                Field::from_field_id(1),
                 "/src/pkg/main.go",
             ))?,
             1
         );
         assert_eq!(
             searcher.doc_freq(&tantivy::Term::from_field_text(
-                Field::from_field_id(3),
+                Field::from_field_id(2),
                 "database::table",
             ))?,
             1
@@ -640,12 +619,12 @@ mod tests {
         let mut writer =
             TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
         writer.add_document_values([
-            (Field::from_field_id(0), PhysicalFieldValue::I64(-7)),
-            (Field::from_field_id(1), PhysicalFieldValue::U64(7)),
-            (Field::from_field_id(2), PhysicalFieldValue::F64(7.5)),
+            (Field::from_field_id(0), OwnedValue::I64(-7)),
+            (Field::from_field_id(1), OwnedValue::U64(7)),
+            (Field::from_field_id(2), OwnedValue::F64(7.5)),
             (
                 Field::from_field_id(3),
-                PhysicalFieldValue::Bytes(b"seven".to_vec()),
+                OwnedValue::Bytes(b"seven".to_vec()),
             ),
         ])?;
 
@@ -694,9 +673,12 @@ mod tests {
             TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
 
         for (value, payload) in [
-            (PhysicalFieldValue::Text("sensitive-text"), "sensitive-text"),
             (
-                PhysicalFieldValue::Bytes(b"sensitive-bytes".to_vec()),
+                OwnedValue::Str("sensitive-text".to_owned()),
+                "sensitive-text",
+            ),
+            (
+                OwnedValue::Bytes(b"sensitive-bytes".to_vec()),
                 "sensitive-bytes",
             ),
         ] {
@@ -707,6 +689,13 @@ mod tests {
             assert!(error.contains("does not match physical field type"));
             assert!(!error.contains(payload));
         }
+
+        let error = writer
+            .add_document_values([(field, OwnedValue::Bool(true))])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported Tantivy value"));
+        assert!(!error.contains("true"));
         Ok(())
     }
 
