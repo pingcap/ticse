@@ -2,7 +2,10 @@
 
 use anyhow::{Result, anyhow, bail};
 use codec::prelude::NumberDecoder;
-use tantivy::{Term, schema::Field};
+use tantivy::{
+    Term,
+    schema::{Field, OwnedValue},
+};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
@@ -13,92 +16,72 @@ use tidb_query_datatype::{
 };
 use tipb::{ColumnInfo, FieldType};
 
-use crate::{PhysicalFieldType, PhysicalFieldValue};
+use crate::PhysicalFieldType;
 
-/// A non-tokenized SQL value decoded for an exact Tantivy field.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExactValue {
-    I64(i64),
-    U64(u64),
-    F64(f64),
-    Bytes(Vec<u8>),
+/// Decodes one non-null exact value from the index-side `ColumnBuffer` format.
+pub fn exact_value_from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result<OwnedValue> {
+    let expected = exact_physical_field_type(column)?;
+    let value = match expected {
+        PhysicalFieldType::I64 => {
+            expect_raw_len(raw, 8, column)?;
+            OwnedValue::I64(i64::from_le_bytes(raw.try_into().unwrap()))
+        }
+        PhysicalFieldType::U64 => {
+            expect_raw_len(raw, 8, column)?;
+            let value = match column.as_accessor().tp() {
+                FieldTypeTp::Year => {
+                    let value = i64::from_le_bytes(raw.try_into().unwrap());
+                    u64::try_from(value).map_err(|_| {
+                        anyhow!(
+                            "exact FTS year column {} contains negative value {}",
+                            column.get_column_id(),
+                            value
+                        )
+                    })?
+                }
+                _ => u64::from_le_bytes(raw.try_into().unwrap()),
+            };
+            OwnedValue::U64(value)
+        }
+        PhysicalFieldType::F64 => {
+            expect_raw_len(raw, 8, column)?;
+            OwnedValue::F64(normalize_f64(f64::from_le_bytes(raw.try_into().unwrap()))?)
+        }
+        PhysicalFieldType::Bytes => OwnedValue::Bytes(encode_bytes_scalar(
+            column,
+            scalar_from_bytes_column(column, raw)?,
+        )?),
+        PhysicalFieldType::Text => unreachable!("exact fields never resolve to text"),
+    };
+    Ok(value)
 }
 
-impl ExactValue {
-    /// Decodes one non-null value from the index-side `ColumnBuffer` format.
-    pub fn from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result<Self> {
-        let expected = exact_physical_field_type(column)?;
-        let value = match expected {
-            PhysicalFieldType::I64 => {
-                expect_raw_len(raw, 8, column)?;
-                Self::I64(i64::from_le_bytes(raw.try_into().unwrap()))
-            }
-            PhysicalFieldType::U64 => {
-                expect_raw_len(raw, 8, column)?;
-                let value = match column.as_accessor().tp() {
-                    FieldTypeTp::Year => {
-                        let value = i64::from_le_bytes(raw.try_into().unwrap());
-                        u64::try_from(value).map_err(|_| {
-                            anyhow!(
-                                "exact FTS year column {} contains negative value {}",
-                                column.get_column_id(),
-                                value
-                            )
-                        })?
-                    }
-                    _ => u64::from_le_bytes(raw.try_into().unwrap()),
-                };
-                Self::U64(value)
-            }
-            PhysicalFieldType::F64 => {
-                expect_raw_len(raw, 8, column)?;
-                Self::F64(normalize_f64(f64::from_le_bytes(raw.try_into().unwrap()))?)
-            }
-            PhysicalFieldType::Bytes => Self::Bytes(encode_bytes_scalar(
-                column,
-                scalar_from_bytes_column(column, raw)?,
-            )?),
-            PhysicalFieldType::Text => unreachable!("exact fields never resolve to text"),
-        };
-        Ok(value)
-    }
-
-    /// Decodes a Base64-decoded query payload produced by TiDB.
-    ///
-    /// Numeric payloads use the corresponding `codec::NumberEncoder`
-    /// representation. A bytes payload is already the final Tantivy term key.
-    pub(crate) fn from_query_payload(field_type: PhysicalFieldType, raw: Vec<u8>) -> Result<Self> {
-        Ok(match field_type {
-            PhysicalFieldType::I64 => Self::I64(read_i64(&raw, "i64")?),
-            PhysicalFieldType::U64 => Self::U64(read_u64(&raw, "u64")?),
-            PhysicalFieldType::F64 => Self::F64(normalize_f64(read_f64(&raw, "f64")?)?),
-            PhysicalFieldType::Bytes => Self::Bytes(raw),
-            PhysicalFieldType::Text => {
-                bail!("text fields do not accept exact query values")
-            }
-        })
-    }
-
-    /// Converts a canonical exact value into its native Tantivy term.
-    pub(crate) fn into_term(self, field: Field) -> Term {
-        match self {
-            Self::I64(value) => Term::from_field_i64(field, value),
-            Self::U64(value) => Term::from_field_u64(field, value),
-            Self::F64(value) => Term::from_field_f64(field, value),
-            Self::Bytes(value) => Term::from_field_bytes(field, &value),
-        }
-    }
+/// Decodes a Base64-decoded query payload produced by TiDB.
+///
+/// Numeric payloads use the corresponding `codec::NumberEncoder`
+/// representation. A bytes payload is already the final Tantivy term key.
+pub(crate) fn exact_value_from_query_payload(
+    field_type: PhysicalFieldType,
+    raw: Vec<u8>,
+) -> Result<OwnedValue> {
+    Ok(match field_type {
+        PhysicalFieldType::I64 => OwnedValue::I64(read_i64(&raw, "i64")?),
+        PhysicalFieldType::U64 => OwnedValue::U64(read_u64(&raw, "u64")?),
+        PhysicalFieldType::F64 => OwnedValue::F64(normalize_f64(read_f64(&raw, "f64")?)?),
+        PhysicalFieldType::Bytes => OwnedValue::Bytes(raw),
+        PhysicalFieldType::Text => bail!("text fields do not accept exact query values"),
+    })
 }
 
-impl From<ExactValue> for PhysicalFieldValue<'_> {
-    fn from(value: ExactValue) -> Self {
-        match value {
-            ExactValue::I64(value) => Self::I64(value),
-            ExactValue::U64(value) => Self::U64(value),
-            ExactValue::F64(value) => Self::F64(value),
-            ExactValue::Bytes(value) => Self::Bytes(value),
-        }
-    }
+/// Converts a canonical exact value into its native Tantivy term.
+pub(crate) fn exact_term_from_value(field: Field, value: OwnedValue) -> Result<Term> {
+    Ok(match value {
+        OwnedValue::I64(value) => Term::from_field_i64(field, value),
+        OwnedValue::U64(value) => Term::from_field_u64(field, value),
+        OwnedValue::F64(value) => Term::from_field_f64(field, value),
+        OwnedValue::Bytes(value) => Term::from_field_bytes(field, &value),
+        _ => bail!("non-exact Tantivy value cannot be converted into an exact term"),
+    })
 }
 
 /// Resolves the native Tantivy field type used by an `EXACT_VALUE_V1` field.
@@ -264,14 +247,14 @@ mod tests {
     fn index_side_string_sort_key_obeys_column_collation() -> Result<()> {
         let ci_column = column(FieldTypeTp::VarString, Collation::Utf8Mb4GeneralCi);
         assert_eq!(
-            ExactValue::from_column_buffer(&ci_column, b"TiDB")?,
-            ExactValue::from_column_buffer(&ci_column, b"tidb")?
+            exact_value_from_column_buffer(&ci_column, b"TiDB")?,
+            exact_value_from_column_buffer(&ci_column, b"tidb")?
         );
 
         let binary_column = column(FieldTypeTp::VarString, Collation::Binary);
         assert_ne!(
-            ExactValue::from_column_buffer(&binary_column, b"TiDB")?,
-            ExactValue::from_column_buffer(&binary_column, b"tidb")?
+            exact_value_from_column_buffer(&binary_column, b"TiDB")?,
+            exact_value_from_column_buffer(&binary_column, b"tidb")?
         );
         Ok(())
     }
@@ -283,8 +266,8 @@ mod tests {
         for tp in [FieldTypeTp::Float, FieldTypeTp::Double] {
             let column = column(tp, Collation::Binary);
             for value in [-0.0f64, 0.0] {
-                let ExactValue::F64(indexed) =
-                    ExactValue::from_column_buffer(&column, &value.to_le_bytes())?
+                let OwnedValue::F64(indexed) =
+                    exact_value_from_column_buffer(&column, &value.to_le_bytes())?
                 else {
                     panic!("expected f64 exact value");
                 };
@@ -293,8 +276,10 @@ mod tests {
                 let mut encoded = Vec::new();
                 encoded.write_f64(value)?;
                 assert_eq!(
-                    ExactValue::from_query_payload(PhysicalFieldType::F64, encoded)?
-                        .into_term(field),
+                    exact_term_from_value(
+                        field,
+                        exact_value_from_query_payload(PhysicalFieldType::F64, encoded)?,
+                    )?,
                     positive_zero_term,
                 );
             }

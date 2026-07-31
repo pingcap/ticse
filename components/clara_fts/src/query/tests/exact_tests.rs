@@ -1,6 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use codec::prelude::NumberEncoder;
+use tantivy::schema::OwnedValue;
 use tidb_query_datatype::{Collation, FieldTypeTp};
 
 use super::*;
@@ -81,20 +82,14 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
     for path in ["/src/pkg/main.go", "/tmp/file.txt"] {
-        let crate::ExactValue::Bytes(exact_key) =
-            crate::ExactValue::from_column_buffer(&columns[0], path.as_bytes())?
+        let OwnedValue::Bytes(exact_key) =
+            crate::exact_value_from_column_buffer(&columns[0], path.as_bytes())?
         else {
             panic!("expected exact bytes key");
         };
         writer.add_document_values([
-            (
-                Field::from_field_id(0),
-                crate::PhysicalFieldValue::Bytes(exact_key),
-            ),
-            (
-                Field::from_field_id(1),
-                crate::PhysicalFieldValue::Text(path),
-            ),
+            (Field::from_field_id(0), OwnedValue::Bytes(exact_key)),
+            (Field::from_field_id(1), OwnedValue::Str(path.to_owned())),
         ])?;
     }
     let physical_layout = writer.physical_schema().index_layout().clone();
@@ -183,9 +178,9 @@ fn test_final_exact_integer_values_use_native_terms() -> Result<()> {
     let index_fields = vec![exact_index_field(101, false)];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(7))])?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(-9))])?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(7))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(7))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(-9))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(7))])?;
     let physical_layout = writer.physical_schema().index_layout().clone();
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
@@ -220,9 +215,9 @@ fn test_scored_exact_integer_uses_native_bm25_term() -> Result<()> {
     let index_fields = vec![exact_index_field(101, true)];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(7))])?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(-9))])?;
-    writer.add_document_values([(Field::from_field_id(0), crate::PhysicalFieldValue::I64(7))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(7))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(-9))])?;
+    writer.add_document_values([(Field::from_field_id(0), OwnedValue::I64(7))])?;
     let physical_layout = writer.physical_schema().index_layout().clone();
     assert_eq!(
         physical_layout.fields()[0].field_type(),
@@ -391,15 +386,11 @@ fn test_final_exact_bytes_query_uses_producer_sort_key() -> Result<()> {
     let columns = [column];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-    let value = crate::ExactValue::from_column_buffer(&columns[0], b"TiDB")?;
-    writer.add_document_values([(
-        Field::from_field_id(0),
-        crate::PhysicalFieldValue::from(value),
-    )])?;
+    let value = crate::exact_value_from_column_buffer(&columns[0], b"TiDB")?;
+    writer.add_document_values([(Field::from_field_id(0), value)])?;
     let physical_layout = writer.physical_schema().index_layout().clone();
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
-    let crate::ExactValue::Bytes(query_key) =
-        crate::ExactValue::from_column_buffer(&columns[0], b"tidb")?
+    let OwnedValue::Bytes(query_key) = crate::exact_value_from_column_buffer(&columns[0], b"tidb")?
     else {
         panic!("expected bytes sort key");
     };

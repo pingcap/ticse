@@ -324,7 +324,8 @@ fn lower_native_exact_field_match(
         )
     })?;
     let field = resolved.field_layout.field();
-    let term = crate::ExactValue::from_query_payload(field_type, raw)?.into_term(field);
+    let value = crate::exact_value::exact_value_from_query_payload(field_type, raw)?;
+    let term = crate::exact_value::exact_term_from_value(field, value)?;
     if score_contributes {
         bm25_terms.push(term.clone());
     }
