@@ -191,12 +191,27 @@ task_local! {
     static TASK_CURRENT_REGION: std::cell::Cell<u64>;
 }
 
+#[inline]
+fn async_task_context_is_active() -> bool {
+    tokio::runtime::Handle::try_current().is_ok()
+        || yatp_pool::YatpDispatchContext::with_tls(|ctx| ctx.is_some())
+}
+
 pub fn set_current_region(region_id: u64) {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let try_ok = TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok();
-        debug_assert!(try_ok);
-    } else {
-        CURRENT_REGION.with(|c| c.set(region_id))
+    if TASK_CURRENT_REGION
+        .try_with(|current| current.set(region_id))
+        .is_ok()
+    {
+        return;
+    }
+
+    let in_async_task = async_task_context_is_active();
+    debug_assert!(
+        !in_async_task,
+        "current region task-local is not initialized"
+    );
+    if !in_async_task {
+        CURRENT_REGION.with(|current| current.set(region_id));
     }
 }
 
@@ -218,12 +233,14 @@ where
 }
 
 pub fn get_current_region() -> u64 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        TASK_CURRENT_REGION
-            .try_with(|c| c.get())
-            .unwrap_or_default()
+    if let Ok(region_id) = TASK_CURRENT_REGION.try_with(|current| current.get()) {
+        return region_id;
+    }
+
+    if async_task_context_is_active() {
+        0
     } else {
-        CURRENT_REGION.with(|c| c.get())
+        CURRENT_REGION.with(|current| current.get())
     }
 }
 
@@ -875,6 +892,7 @@ impl Drop for AsyncSafeRuntime {
 mod tests {
     use std::{
         io::Read,
+        process::Command,
         rc::Rc,
         sync::atomic::{AtomicBool, Ordering},
         *,
@@ -883,6 +901,61 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_current_region_task_local_without_tokio_runtime() {
+        const THREAD_REGION_ID: u64 = 11;
+        const TASK_REGION_ID: u64 = 42;
+
+        tokio::runtime::Handle::try_current().unwrap_err();
+        set_current_region_thread_local(THREAD_REGION_ID);
+
+        futures::executor::block_on(init_task_local(async {
+            assert_eq!(get_current_region(), 0);
+            set_current_region(TASK_REGION_ID);
+            assert_eq!(get_current_region(), TASK_REGION_ID);
+        }));
+
+        assert_eq!(get_current_region(), THREAD_REGION_ID);
+        set_current_region_thread_local(0);
+    }
+
+    #[test]
+    fn test_panic_hook_records_task_local_current_region_without_tokio_runtime() {
+        const CHILD_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_CHILD";
+        const DATA_DIR_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_DATA_DIR";
+        const REGION_ID: u64 = 42;
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let data_dir = std::env::var(DATA_DIR_ENV).unwrap();
+            set_panic_hook(false, &data_dir);
+            futures::executor::block_on(init_task_local(async {
+                set_current_region(REGION_ID);
+                panic!("panic with a task-local current region");
+            }));
+            unreachable!("panic hook should terminate the subprocess");
+        }
+
+        let dir = Builder::new()
+            .prefix("test_panic_hook_task_local_region")
+            .tempdir()
+            .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::test_panic_hook_records_task_local_current_region_without_tokio_runtime")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(DATA_DIR_ENV, dir.path())
+            .env("RUST_TEST_THREADS", "1")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(
+            get_panic_region_count(panic_region_file_path(dir.path(), REGION_ID)),
+            1
+        );
+    }
 
     #[test]
     fn test_panic_hook() {
