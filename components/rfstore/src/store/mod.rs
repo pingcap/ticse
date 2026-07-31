@@ -33,6 +33,9 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use apply::*;
 pub use bootstrap::*;
 pub use config::*;

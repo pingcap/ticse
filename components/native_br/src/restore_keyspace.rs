@@ -316,6 +316,29 @@ async fn patch_target_keyspace_encryption_from_exported_meta(
     Ok(true)
 }
 
+/// Republishes source encryption metadata under a newer file ID without
+/// changing its key lineage or key material.
+fn regenerate_encryption_meta(
+    source_meta: &pb::EncryptionMeta,
+    new_file_id: u64,
+) -> Result<pb::EncryptionMeta> {
+    let mut meta = source_meta.clone();
+    let current = meta.get_current();
+    if new_file_id <= current.get_file_id() {
+        return Err(Error::Other(box_err!(
+            "target PD allocated encryption meta file_id {} which is not newer than source file_id {}",
+            new_file_id,
+            current.get_file_id()
+        )));
+    }
+
+    // This republishes the same encryption epoch; it is not a key rotation.
+    // Keep the source keyspace ID and all key material unchanged so retries can
+    // safely publish another, newer copy without introducing a new data key.
+    meta.mut_current().set_file_id(new_file_id);
+    Ok(meta)
+}
+
 fn sync_target_keyspace_encryption_config(
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
@@ -323,7 +346,7 @@ fn sync_target_keyspace_encryption_config(
 ) -> Result<()> {
     // Keep the target keyspace's PD encryption config aligned with the restored
     // ENCRYPTION_META_KEY.
-    let exported_encryption_meta = cluster.get_keyspace_exported_encryption_meta();
+    let exported_encryption_meta = cluster.get_restore_encryption_meta();
     if runtime.block_on(patch_target_keyspace_encryption_from_exported_meta(
         pd_client,
         cluster.keyspace_id,
@@ -515,6 +538,8 @@ pub fn prepare_and_restore_cluster(
         truncate_ts_cnt,
         cluster.truncate_ts
     );
+
+    cluster.prepare_restore_encryption_meta(runtime)?;
 
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
@@ -948,6 +973,8 @@ pub struct BackupCluster {
     dfs: Arc<dyn Dfs>,
     security_conf: SecurityConfig,
     master_key: MasterKey,
+    // Physical cluster recorded in the source backup.
+    source_cluster_id: u64,
     keyspace_id: u32,
     target_keyspace_id: u32,
     keyspace_start: Vec<u8>,
@@ -984,6 +1011,9 @@ pub struct BackupCluster {
     // Derived metadata retention decided from source file IDs before truncate_ts
     // rewrites create new files.
     derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
+    // Source encryption meta republished with a target-PD file ID when the
+    // restore is not same-cluster in-place.
+    restore_encryption_meta: Option<Vec<u8>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -1072,6 +1102,7 @@ impl BackupCluster {
         self.shards_need_reset_columnar.clear();
         self.restored_schema = None;
         self.derived_metadata_retention = None;
+        self.restore_encryption_meta = None;
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
@@ -1158,6 +1189,7 @@ impl BackupCluster {
             dfs,
             security_conf,
             master_key,
+            source_cluster_id: cluster_meta.cluster_id,
             keyspace_id,
             target_keyspace_id,
             keyspace_start,
@@ -1177,6 +1209,7 @@ impl BackupCluster {
             shards_need_reset_columnar: Default::default(),
             restored_schema: None,
             derived_metadata_retention: None,
+            restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1360,6 +1393,7 @@ impl BackupCluster {
             dfs,
             security_conf,
             master_key,
+            source_cluster_id: packed_backup.cluster_id,
             keyspace_id: packed_backup.keyspace_id,
             target_keyspace_id,
             keyspace_start,
@@ -1379,6 +1413,7 @@ impl BackupCluster {
             shards_need_reset_columnar: Default::default(),
             restored_schema: None,
             derived_metadata_retention: None,
+            restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -3541,7 +3576,7 @@ impl BackupCluster {
                 );
             }
 
-            let encryption_meta = self.get_keyspace_exported_encryption_meta();
+            let encryption_meta = self.get_restore_encryption_meta();
             let encryption_key = self.get_keyspace_exported_encryption_key();
             if let Some(encryption_meta) = encryption_meta {
                 meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
@@ -3746,14 +3781,80 @@ impl BackupCluster {
         self.get_sorted_shard(0)
             .meta
             .get_property(ENCRYPTION_KEY)
-            .map(|x| x.to_vec())
+            .map(|bytes| bytes.to_vec())
     }
 
-    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
-        self.get_sorted_shard(0)
-            .meta
-            .get_property(ENCRYPTION_META_KEY)
-            .map(|x| x.to_vec())
+    fn get_restore_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.restore_encryption_meta.clone().or_else(|| {
+            self.get_sorted_shard(0)
+                .meta
+                .get_property(ENCRYPTION_META_KEY)
+                .map(|bytes| bytes.to_vec())
+        })
+    }
+
+    fn prepare_restore_encryption_meta(&mut self, runtime: &Runtime) -> Result<()> {
+        if self.restore_encryption_meta.is_some() {
+            return Ok(());
+        }
+
+        let target_cluster_id = self.pd_client.get_cluster_id()?;
+        if self.source_cluster_id == target_cluster_id && self.is_inplace_restore() {
+            return Ok(());
+        }
+
+        let source_meta = self
+            .get_restore_encryption_meta()
+            .map(|bytes| protobuf::parse_from_bytes(bytes.as_slice()))
+            .transpose()
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to parse exported ENCRYPTION_META_KEY: {}",
+                    err
+                ))
+            })?;
+        let Some(source_meta) = source_meta else {
+            return Ok(());
+        };
+        self.restore_encryption_meta = Some(self.generate_restore_encryption_meta(
+            runtime,
+            &source_meta,
+            target_cluster_id,
+        )?);
+        Ok(())
+    }
+
+    fn generate_restore_encryption_meta(
+        &self,
+        runtime: &Runtime,
+        source_meta: &pb::EncryptionMeta,
+        target_cluster_id: u64,
+    ) -> Result<Vec<u8>> {
+        let new_file_id = runtime
+            .block_on(self.pd_client.batch_get_tso(1))?
+            .into_inner();
+        let encryption_meta = regenerate_encryption_meta(source_meta, new_file_id)?;
+        let encryption_meta = encryption_meta.write_to_bytes().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to serialize regenerated ENCRYPTION_META_KEY: {}",
+                err
+            ))
+        })?;
+        let opts = dfs::Options::default().with_type(dfs::FileType::EncryptionDict);
+        runtime.block_on(self.dfs.create(
+            new_file_id,
+            Bytes::from(encryption_meta.clone()),
+            opts,
+        ))?;
+        info!(
+            "regenerated source encryption meta for restore";
+            "source_cluster_id" => self.source_cluster_id,
+            "target_cluster_id" => target_cluster_id,
+            "source_keyspace_id" => self.keyspace_id,
+            "target_keyspace_id" => self.target_keyspace_id,
+            "file_id" => new_file_id,
+        );
+        Ok(encryption_meta)
     }
 
     fn tolerated_err(&self) -> usize {
@@ -4553,6 +4654,60 @@ mod tests {
         packed.set_unpacked(true);
         packed.mut_shards().push(shard);
         packed
+    }
+
+    fn new_test_encryption_meta(
+        keyspace_id: u32,
+        file_id: u64,
+        data_key_id: u32,
+    ) -> pb::EncryptionMeta {
+        let mut current = pb::EncryptionEpoch::default();
+        current.set_file_id(file_id);
+        current.set_data_key_id(data_key_id);
+        current.set_created_at(123);
+
+        let mut master_key = pb::MasterKey::default();
+        master_key.set_vendor("test".to_owned());
+        master_key.set_cmek_id("cmek".to_owned());
+        master_key.set_ciphertext(vec![1, 2, 3]);
+
+        let mut data_key = pb::DataKey::default();
+        data_key.set_ciphertext(vec![cloud_encryption::KEY_TYPE_AES_256_CTR, 4, 5, 6]);
+
+        let mut meta = pb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.set_current(current);
+        meta.set_master_key(master_key);
+        meta.mut_data_keys().insert(data_key_id, data_key);
+        meta
+    }
+
+    #[test]
+    fn test_regenerate_encryption_meta_only_advances_file_id() {
+        let source = new_test_encryption_meta(1, 100, 7);
+        let encryption_meta = regenerate_encryption_meta(&source, 200).unwrap();
+
+        assert_eq!(encryption_meta.get_keyspace_id(), source.get_keyspace_id());
+        assert_eq!(encryption_meta.get_master_key(), source.get_master_key());
+        assert_eq!(encryption_meta.get_data_keys(), source.get_data_keys());
+        assert_eq!(encryption_meta.get_history(), source.get_history());
+        assert_eq!(encryption_meta.get_current().get_file_id(), 200);
+        assert_eq!(
+            encryption_meta.get_current().get_data_key_id(),
+            source.get_current().get_data_key_id()
+        );
+        assert_eq!(
+            encryption_meta.get_current().get_created_at(),
+            source.get_current().get_created_at()
+        );
+    }
+
+    #[test]
+    fn test_regenerate_encryption_meta_requires_newer_file_id() {
+        let source = new_test_encryption_meta(1, 100, 7);
+
+        regenerate_encryption_meta(&source, 100).unwrap_err();
+        regenerate_encryption_meta(&source, 99).unwrap_err();
     }
 
     #[test]
