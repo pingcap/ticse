@@ -1336,6 +1336,9 @@ Why:
   in-flight work, current waiters, wait duration, and memory-accounting
   bypasses. An oversized or size-unknown bypass preserves liveness and means
   the memory usage gauge is not a strict upper bound for that load.
+- S3 GET metrics expose bounded error classes and client-observed
+  request-to-response-header latency. The latter includes client and network
+  time and must not be interpreted as AWS S3 server-side FirstByteLatency.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

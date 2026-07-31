@@ -43,8 +43,10 @@ use tokio::runtime::Runtime;
 
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
-    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
-    KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options, ReservableWriter,
+    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER,
+    KVENGINE_DFS_S3_GET_ERROR_COUNTER_VEC, KVENGINE_DFS_S3_GET_RESPONSE_HEADER_LATENCY,
+    KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
+    ReservableWriter, S3GetErrorClass, S3GetErrorOutcome,
     config::{Config, ConnOptions},
     fingerprint64, get_file_type_from_key, retry_sleep_duration,
 };
@@ -587,6 +589,53 @@ impl S3FsCore {
         }
     }
 
+    fn s3_get_error_class(err: &RusotoError<GetObjectError>) -> S3GetErrorClass {
+        match err {
+            RusotoError::Service(GetObjectError::NoSuchKey(_)) => S3GetErrorClass::not_found,
+            RusotoError::Service(_) => S3GetErrorClass::service,
+            RusotoError::HttpDispatch(_) => S3GetErrorClass::client_or_transport,
+            RusotoError::Unknown(resp) => {
+                if Self::is_slow_down_response(resp) {
+                    S3GetErrorClass::slow_down
+                } else if resp.status == StatusCode::TOO_MANY_REQUESTS {
+                    S3GetErrorClass::http_429
+                } else if resp.status == StatusCode::SERVICE_UNAVAILABLE {
+                    S3GetErrorClass::http_503
+                } else if resp.status.is_server_error() {
+                    S3GetErrorClass::http_5xx
+                } else if resp.status == StatusCode::NOT_FOUND {
+                    S3GetErrorClass::not_found
+                } else {
+                    S3GetErrorClass::other
+                }
+            }
+            _ => S3GetErrorClass::other,
+        }
+    }
+
+    fn is_slow_down_response(resp: &BufferedHttpResponse) -> bool {
+        let Ok(body) = std::str::from_utf8(resp.body.as_ref()) else {
+            return false;
+        };
+        quick_xml::de::from_str::<S3ErrorResponse>(body)
+            .map(|error| error.code == "SlowDown")
+            .unwrap_or(false)
+    }
+
+    fn record_s3_get_error(
+        metrics_file_type: MetricsFileType,
+        err: &RusotoError<GetObjectError>,
+        outcome: S3GetErrorOutcome,
+    ) {
+        KVENGINE_DFS_S3_GET_ERROR_COUNTER_VEC
+            .with_label_values(&[
+                metrics_file_type.get_str(),
+                Self::s3_get_error_class(err).get_str(),
+                outcome.get_str(),
+            ])
+            .inc();
+    }
+
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_name: &str) -> bool {
         if *retry_cnt < self.opts.max_retry_count {
             *retry_cnt += 1;
@@ -1029,6 +1078,7 @@ impl S3FsCore {
     {
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(&key);
+        let metrics_file_type = MetricsFileType::from(file_type);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -1037,6 +1087,11 @@ impl S3FsCore {
                 req.add_header("Range", &format!("bytes={}", opts.range_string()));
             }
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
+            if result.is_ok() {
+                KVENGINE_DFS_S3_GET_RESPONSE_HEADER_LATENCY
+                    .get(metrics_file_type)
+                    .observe(start_time.saturating_elapsed_secs());
+            }
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
@@ -1057,11 +1112,11 @@ impl S3FsCore {
                         KVENGINE_DFS_THROUGHPUT
                             .s3
                             .get
-                            .get(MetricsFileType::from(file_type))
+                            .get(metrics_file_type)
                             .inc_by(object_len);
                         KVENGINE_DFS_LATENCY
                             .get
-                            .get(MetricsFileType::from(file_type))
+                            .get(metrics_file_type)
                             .observe(duration.as_secs_f64());
                         if !throttled.is_zero() {
                             KVENGINE_DFS_THROTTLED
@@ -1072,11 +1127,11 @@ impl S3FsCore {
                         let duration_with_retry = start_time_with_retry.saturating_elapsed();
                         KVENGINE_DFS_LATENCY_WITH_RETRY
                             .get
-                            .get(MetricsFileType::from(file_type))
+                            .get(metrics_file_type)
                             .observe(duration_with_retry.as_secs_f64());
                         KVENGINE_DFS_REQUEST_COUNTER
                             .get
-                            .get(MetricsFileType::from(file_type))
+                            .get(metrics_file_type)
                             .inc();
                         return Ok((writer, object_len));
                     }
@@ -1085,6 +1140,7 @@ impl S3FsCore {
             }
             let err = result.unwrap_err();
             if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
+                Self::record_s3_get_error(metrics_file_type, &err, S3GetErrorOutcome::failure);
                 error!("file {} not exist, err msg {}", &file_name, err_msg);
                 return Err(dfs::Error::NoSuchKey(format!(
                     "file {} not exist,",
@@ -1092,6 +1148,7 @@ impl S3FsCore {
                 )));
             }
             if self.is_err_not_found(&err) {
+                Self::record_s3_get_error(metrics_file_type, &err, S3GetErrorOutcome::failure);
                 error!("file {} not exist, err {}", &file_name, err.to_string());
                 return Err(dfs::Error::NoSuchKey(format!(
                     "file {} not exist,",
@@ -1100,13 +1157,12 @@ impl S3FsCore {
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
-                KVENGINE_DFS_RETRY_COUNTER
-                    .get
-                    .get(MetricsFileType::from(file_type))
-                    .inc();
+                Self::record_s3_get_error(metrics_file_type, &err, S3GetErrorOutcome::retry);
+                KVENGINE_DFS_RETRY_COUNTER.get.get(metrics_file_type).inc();
                 warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
             }
+            Self::record_s3_get_error(metrics_file_type, &err, S3GetErrorOutcome::failure);
             error!("read file {}, error {:?}", &file_name, err);
             return Err(err.into());
         }
@@ -2532,6 +2588,13 @@ struct Response {
     resp: HttpResponse,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct S3ErrorResponse {
+    code: String,
+}
+
 impl Deref for Response {
     type Target = HttpResponse;
 
@@ -3088,12 +3151,16 @@ mod tests {
         );
     }
 
-    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+    fn make_unknown_error_with_body<T>(status: StatusCode, body: &str) -> RusotoError<T> {
         RusotoError::Unknown(BufferedHttpResponse {
             status,
-            body: bytes::Bytes::new(),
+            body: bytes::Bytes::copy_from_slice(body.as_bytes()),
             headers: Default::default(),
         })
+    }
+
+    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+        make_unknown_error_with_body(status, "")
     }
 
     #[test]
@@ -3120,6 +3187,64 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_s3_get_error_classification_is_bounded() {
+        let slow_down = make_unknown_error_with_body::<GetObjectError>(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error><Code>SlowDown</Code><Message>reduce request rate</Message></Error>",
+        );
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&slow_down),
+            S3GetErrorClass::slow_down
+        );
+
+        let too_many_requests = make_unknown_error::<GetObjectError>(StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&too_many_requests),
+            S3GetErrorClass::http_429
+        );
+
+        let unavailable = make_unknown_error::<GetObjectError>(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&unavailable),
+            S3GetErrorClass::http_503
+        );
+
+        let internal_error =
+            make_unknown_error::<GetObjectError>(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&internal_error),
+            S3GetErrorClass::http_5xx
+        );
+
+        let not_found = make_unknown_error::<GetObjectError>(StatusCode::NOT_FOUND);
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&not_found),
+            S3GetErrorClass::not_found
+        );
+
+        let no_such_key = RusotoError::Service(GetObjectError::NoSuchKey("missing".to_string()));
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&no_such_key),
+            S3GetErrorClass::not_found
+        );
+
+        let client_or_transport =
+            RusotoError::HttpDispatch(HttpDispatchError::new("timeout".to_string()));
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&client_or_transport),
+            S3GetErrorClass::client_or_transport
+        );
+
+        let service =
+            RusotoError::Service(GetObjectError::InvalidObjectState("archived".to_string()));
+        assert_eq!(
+            S3FsCore::s3_get_error_class(&service),
+            S3GetErrorClass::service
+        );
     }
 
     #[test]

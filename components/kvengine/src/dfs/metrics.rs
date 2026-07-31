@@ -39,6 +39,22 @@ make_auto_flush_static_metric! {
         unknown,
     }
 
+    pub label_enum S3GetErrorClass {
+        slow_down,
+        http_429,
+        http_503,
+        http_5xx,
+        not_found,
+        client_or_transport,
+        service,
+        other,
+    }
+
+    pub label_enum S3GetErrorOutcome {
+        retry,
+        failure,
+    }
+
     pub struct KvEngineDfsThroughput: LocalIntCounter {
         "dfs_type" => DfsType,
         "type" => S3ApiType,
@@ -68,6 +84,10 @@ make_auto_flush_static_metric! {
     pub struct KvEngineDfsThrottled: LocalHistogram {
         "dfs_type" => DfsType,
         "type" => S3ApiType,
+    }
+
+    pub struct KvEngineDfsS3GetResponseHeaderLatency: LocalHistogram {
+        "file_type" => MetricsFileType,
     }
 }
 
@@ -126,6 +146,21 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_S3_GET_RESPONSE_HEADER_LATENCY_VEC: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_dfs_s3_get_response_header_latency_seconds",
+            "Client-observed S3 GET latency from request start to successful response headers",
+            &["file_type"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref KVENGINE_DFS_S3_GET_ERROR_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_dfs_s3_get_error_total",
+            "Count of S3 GET errors by bounded class and whether the attempt was retried",
+            &["file_type", "error_class", "outcome"]
+        )
+        .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",
@@ -173,4 +208,8 @@ lazy_static! {
         auto_flush_from!(KVENGINE_DFS_RETRY_COUNTER_VEC, KvEngineDfsRetryCounter);
     pub static ref KVENGINE_DFS_THROTTLED: KvEngineDfsThrottled =
         auto_flush_from!(KVENGINE_DFS_THROTTLED_VEC, KvEngineDfsThrottled);
+    pub static ref KVENGINE_DFS_S3_GET_RESPONSE_HEADER_LATENCY: KvEngineDfsS3GetResponseHeaderLatency = auto_flush_from!(
+        KVENGINE_DFS_S3_GET_RESPONSE_HEADER_LATENCY_VEC,
+        KvEngineDfsS3GetResponseHeaderLatency
+    );
 }

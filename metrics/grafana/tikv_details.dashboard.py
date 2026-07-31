@@ -6188,6 +6188,33 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel(
+                title="S3 GET Error Rate",
+                description="S3 GET failures by bounded error class and whether the failed attempt was retried or terminal",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_s3_get_error_total",
+                            by_labels=["file_type", "error_class", "outcome"],
+                        ),
+                        legend_format="{{file_type}}-{{error_class}}-{{outcome}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="S3 GET Response Header Latency",
+                description="Client-observed latency from request start to successful response headers; excludes body download and is not AWS S3 server-side FirstByteLatency",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_s3_get_response_header_latency_seconds",
+                by_labels=["file_type"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel_histogram_quantiles(
                 title="DFS Load Memory Wait Duration",
                 description="Wait duration when acquiring DFS load memory (only recorded when memory is not immediately available)",
