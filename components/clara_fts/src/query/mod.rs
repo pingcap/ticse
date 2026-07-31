@@ -79,6 +79,22 @@ struct QueryCore {
     prepared_bm25: OnceLock<PreparedBm25Stats>,
 }
 
+/// Legacy `query_text` queries always build text terms from the query
+/// tokenizer, so they can only address a text field. A field resolved to a
+/// native physical type must fail here instead of silently matching nothing:
+/// such a field is only reachable through a match expression.
+fn ensure_text_field_layout(layout: &crate::SingleFieldLayout) -> Result<()> {
+    if layout.field_type() != crate::PhysicalFieldType::Text {
+        bail!(
+            "FTS field {:?} has physical type {:?} and cannot be queried by legacy query text; \
+             it requires a match expression",
+            layout.field_name(),
+            layout.field_type(),
+        );
+    }
+    Ok(())
+}
+
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
         if !info.get_match_expr().is_empty() {
@@ -96,6 +112,7 @@ impl Query {
         if !info.get_match_expr().is_empty() {
             bail!("match_expr queries require index-layout resolution");
         }
+        ensure_text_field_layout(layout)?;
         Self::new_with_field(info, layout.field())
     }
 
@@ -178,7 +195,9 @@ impl Query {
                     index_layout.fields().len()
                 );
             }
-            return Self::new_with_field(info, index_layout.first_field().field());
+            let field_layout = index_layout.first_field();
+            ensure_text_field_layout(field_layout)?;
+            return Self::new_with_field(info, field_layout.field());
         }
 
         let match_expr = parse_match_exprs(info.get_match_expr())?;
@@ -480,13 +499,13 @@ mod tests {
 
     fn match_expr_metadata(
         score_mode: &str,
-        query_text: &str,
+        query: &str,
         fields: Vec<serde_json::Value>,
     ) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "version": FTS_MATCH_EXPR_METADATA_VERSION,
             "score_mode": score_mode,
-            "query_text": query_text,
+            "query": query,
             "fields": fields,
         }))
         .unwrap()
@@ -495,36 +514,14 @@ mod tests {
     fn match_leaf(
         sig: tipb::ScalarFuncSig,
         score_mode: &str,
-        query_text: &str,
+        query: &str,
         fields: Vec<serde_json::Value>,
     ) -> tipb::Expr {
         let mut expr = tipb::Expr::new();
         expr.set_tp(tipb::ExprType::ScalarFunc);
         expr.set_sig(sig);
-        expr.set_val(match_expr_metadata(score_mode, query_text, fields));
+        expr.set_val(match_expr_metadata(score_mode, query, fields));
         expr
-    }
-
-    fn path_index_field(col_id: i64, delimiter: &str, enable_bm25: bool) -> FullTextIndexFieldDef {
-        let mut field = FullTextIndexFieldDef::new();
-        field.set_col_id(col_id);
-        let option = field.mut_index_field_option();
-        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1);
-        option.set_enable_bm25(enable_bm25);
-        option
-            .mut_path_hierarchy()
-            .set_delimiter(delimiter.to_string());
-        field
-    }
-
-    fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
-        let mut field = FullTextIndexFieldDef::new();
-        field.set_col_id(col_id);
-        let mut option = FullTextIndexFieldOption::new();
-        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
-        option.set_enable_bm25(enable_bm25);
-        field.set_index_field_option(option);
-        field
     }
 
     fn standard_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
@@ -584,43 +581,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
-        let layout = crate::IndexLayout::new(vec![
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),
-            crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
-        ]);
-        let index_fields = vec![
-            exact_index_field(202, false),
-            path_index_field(202, "/", false),
-        ];
-        let mut writer =
-            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-        writer.add_document_fields([
-            (Field::from_field_id(0), "/src/pkg/main.go"),
-            (Field::from_field_id(1), "/src/pkg/main.go"),
-        ])?;
-        writer.add_document_fields([
-            (Field::from_field_id(0), "/tmp/file.txt"),
-            (Field::from_field_id(1), "/tmp/file.txt"),
-        ])?;
-        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
-
-        let mut info = PlainFtsQueryInfo::default().as_query_info();
-        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        info.mut_match_expr().push(match_leaf(
-            tipb::ScalarFuncSig::FtsMatchWord,
-            "inherit",
-            "/src/",
-            vec![field_ref(202, "PATH_HIERARCHY_V1")],
-        ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
-
-        let mut results = Vec::new();
-        reader.search(&query, &mut results)?;
-        assert_eq!(doc_ids(&results), vec![0]);
-        Ok(())
-    }
+    mod exact_tests;
 
     #[test]
     fn test_match_expr_ngram_terms_use_and() -> Result<()> {
