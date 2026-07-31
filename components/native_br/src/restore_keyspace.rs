@@ -880,7 +880,9 @@ impl schema::KvGetter for BackupSchemaReader {
             return Ok(None);
         };
         let snapshot = self.snapshot(shard)?;
-        let item = snapshot.get(WRITE_CF, key, start_ts.into_inner());
+        let item = snapshot
+            .get_async(WRITE_CF, key, start_ts.into_inner())
+            .await;
         if item.version == 0 || item.is_deleted() {
             Ok(None)
         } else {
@@ -919,16 +921,17 @@ impl schema::KvScanner for BackupSchemaReader {
                 break;
             }
             let snapshot = self.snapshot(shard)?;
-            let mut iterator =
-                snapshot.new_iterator(WRITE_CF, false, false, Some(start_ts.into_inner()), true);
+            let mut iterator = snapshot
+                .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
+                .await;
             let scan_start = cmp::max(start, shard.start_key.as_ref());
-            iterator.seek(scan_start);
+            iterator.seek_async(scan_start).await;
             while iterator.valid() && iterator.key() < end {
                 pairs.push((iterator.key().to_vec(), iterator.val().to_vec()));
                 if pairs.len() == schema::DEFAULT_SCAN_BATCH_SIZE as usize {
                     return Ok(pairs);
                 }
-                iterator.next();
+                iterator.next_async().await;
             }
         }
         Ok(pairs)
