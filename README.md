@@ -14,31 +14,38 @@ This repository contains the storage engine, the Raft integration layer, the
 server runtime, worker services, operational tools, tests, and design notes
 for that architecture.
 
-## EPIC: Table Group M1 delivers 3.64x TPCC throughput
+## EPIC: Table Group M1 proves local OLTP on one and three stores
 
-> **EPIC OPTIMIZATION MILESTONE:** the formal 16-thread Gate U7 run reached
-> **90,826.7 tpmC**, or **3.64x** the frozen TiUP nightly baseline of
-> **24,949.1 tpmC**. This clears the milestone's 3x throughput gate.
+> **EPIC OPTIMIZATION MILESTONE:** Table Group M1 reached **90,826.7 tpmC**
+> in the sealed single-store Gate U7 run and then sustained **58,101.6 tpmC**
+> in a clean three-store, nine-fragment run through TiProxy. Both runs used
+> exactly 16 TPCC threads and completed with zero workload errors.
 
-| Result | TiUP nightly baseline | Table Group M1 | Improvement |
-| --- | ---: | ---: | ---: |
-| TPCC throughput | 24,949.1 tpmC | **90,826.7 tpmC** | **3.64x (+264%)** |
-| New Order P99 | 37.7 ms | **8.9 ms** | **76% lower** |
+| Result | Topology | Dataset | Throughput | New Order P99 |
+| --- | --- | ---: | ---: | ---: |
+| Formal Gate U7 | 1 PD + 1 CSE, direct SQL | 100 warehouses | **90,826.7 tpmC** | **8.9 ms** |
+| Distributed clean6 | 1 PD + 3 CSE + TiProxy | 9 warehouses / 9 fragments | **58,101.6 tpmC** | **14.7 ms** |
+| Frozen TiUP nightly baseline | 1 PD + 1 TiKV + 1 TiDB | 100 warehouses | 24,949.1 tpmC | 37.7 ms |
 
-The candidate used one PD and one CSE process, with no TiDB or TiProxy. Its
-embedded MySQL, planner, executor, and local one-participant 1PC path served
-100 TPCC warehouses at exactly 16 client threads. The sealed formal run passed
-all transaction P99 gates, zero-error and zero-2PC checks, full dataset checks,
-an in-place CSE restart, and independent fail-closed evidence validation.
+The formal 100-warehouse result is **3.64x (+264%)** over its like-for-like
+frozen TiUP nightly baseline and clears the milestone's 3x gate. The newer
+distributed result proves the next architectural step: TiProxy routed every
+transaction to the owning CSE leader, all nine Table Group fragments stayed
+complete and unsplit, and the embedded planner/executor committed locally.
 
-This is an epic single-node OLTP optimization result and the first Table Group
-milestone. It is deliberately scoped to the formal Gate U7 topology and should
-not be read as a claim for every production topology or workload.
+The three-store measurement ran for 300 seconds after a 60-second warm-up.
+All 16 workers drained at the deadline, the standard post-run TPCC check passed
+99/99 cases, and an ownership scan decoded 13,240,593 keys with zero decode
+rejections or keys outside their Region. These are epic milestone results, but
+the two candidate datasets differ in size; the distributed number is therefore
+an architecture and throughput result, not a new ratio against the
+100-warehouse baseline.
 
-See the [benchmark procedure](scripts/table-group-m1/README.md) and the
-[machine-readable result summary](scripts/table-group-m1/results/gate-u7-formal-07fa82e007-a.json)
-for the exact profile, source pins, latency results, restart evidence, and
-reproduction commands.
+See the [benchmark procedure](scripts/table-group-m1/README.md), the
+[formal single-store result](scripts/table-group-m1/results/gate-u7-formal-07fa82e007-a.json),
+and the [distributed result](scripts/table-group-m1/results/distributed-3-store-clean6.json)
+for the exact profiles, source and binary identities, latency results,
+ownership evidence, and reproduction commands.
 
 > For the product-level overview of the managed architecture, see
 > [TiDB X Architecture](https://docs.pingcap.com/tidbcloud/tidb-x-architecture/).

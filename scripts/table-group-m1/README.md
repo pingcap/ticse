@@ -83,6 +83,128 @@ as final TPCC or formal Gate F1 evidence. Formal runs remain capped at exactly
 16 clients to protect the EC2 host and run only after remote format, clippy,
 targeted tests, failpoint regressions, and source/hash checks are clean.
 
+## Distributed Three-Store Result: An Epic Architecture Milestone
+
+The clean distributed run on 2026-07-31 sustained **58,101.6 tpmC** for 300
+seconds after a **58,184.0 tpmC** 60-second warm-up. It used one PD, three CSE
+stores, one TiProxy, nine Table Group hash fragments, nine warehouses, and
+exactly 16 TPCC threads. This is an epic Table Group milestone because the SQL
+entry point, ownership routing, local execution, and strict one-participant 1PC
+path all ran together across three storage nodes without TiDB.
+
+| Metric | Distributed clean6 result |
+| --- | ---: |
+| Measurement throughput | **58,101.6 tpmC** |
+| Delivery P99 | 50.3 ms |
+| New Order P99 | 14.7 ms |
+| Order Status P99 | 4.2 ms |
+| Payment P99 | 10.0 ms |
+| Stock Level P99 | 5.8 ms |
+| Post-run standard checks | 99/99 |
+| Decoded ownership keys | 13,240,593 |
+| Fragment splits / decode rejects / outside-Region keys | 0 / 0 / 0 |
+
+The three-store dataset has nine warehouses while the frozen formal baseline
+has 100. Do not calculate a formal speedup ratio between them. The comparable
+100-warehouse Gate U7 result remains the 90,826.7 tpmC, 3.64x result documented
+below.
+
+### Distributed topology and identities
+
+- `i4i-test-1`: CSE Store 4
+- `i4i-test-2`: CSE Store 1
+- `i4i-test-3`: CSE Store 5
+- `i4i-test-4`: PD, TiProxy, go-tpc, and evidence collection
+- PD endpoint: `172.31.36.41:2379`
+- TiProxy SQL endpoint: `127.0.0.1:6000`
+- Table Group identity: keyspace 6, group 50000006, nine hash fragments
+- CSE binary SHA-256: `fa938a5779aec2a5f596ce29040777aa12d8afd7d44d4e3eadbb5341f442804b`
+
+All inter-node service ports are private security-group self-ingress. None of
+PD, CSE SQL, Raft, or status traffic is exposed to the public Internet.
+
+### Distributed preparation and benchmark procedure
+
+Build and quality-check CSE serially on the build host, then verify the exact
+binary hash on all three stores. Do not run concurrent Cargo commands:
+
+```bash
+CARGO_TARGET_DIR=/mnt/nvme/src/table-group-m1-cloud-storage-engine/target \
+  make -C /mnt/nvme/src/table-group-m1-cse-build format
+CARGO_TARGET_DIR=/mnt/nvme/src/table-group-m1-cloud-storage-engine/target \
+  make -C /mnt/nvme/src/table-group-m1-cse-build clippy
+CARGO_TARGET_DIR=/mnt/nvme/src/table-group-m1-cloud-storage-engine/target \
+  make -C /mnt/nvme/src/table-group-m1-cse-build release
+```
+
+Start PD, the three CSE stores, and TiProxy with the topology above. Create the
+nine-fragment Table Group, verify approximately three fragment leaders per
+store, then use the catalog restart sequence required by process-local catalog
+snapshots. Every go-tpc invocation deliberately contains literal
+`--threads 16`:
+
+```bash
+GO_TPC=/mnt/nvme/src/table-group-m1-go-tpc/bin/go-tpc
+
+# When the database is absent, this creates it and exits before loading rows.
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 tpcc --warehouses 9 --table-group-partitions 9 prepare
+
+# Restart all three CSE stores, preserving their data directories and binary.
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 tpcc --warehouses 9 --table-group-partitions 9 \
+  prepare --table-group-ddl-only
+
+# Restart all three CSE stores again so every listener recovers the catalog.
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 tpcc --warehouses 9 --table-group-partitions 9 prepare
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 --check-all tpcc --warehouses 9 \
+  --table-group-partitions 9 check
+```
+
+Capture all three stores' Prometheus endpoints immediately before and after
+each workload phase. Run a fixed warm-up followed by the measurement through
+TiProxy; deadline-drain semantics allow an in-flight transaction to finish and
+then stop each worker without reporting timeout as a workload error:
+
+```bash
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 --time 60s tpcc --warehouses 9 \
+  --table-group-partitions 9 run \
+  | tee tpcc-warmup-60s-w9-t16.raw
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 --time 300s tpcc --warehouses 9 \
+  --table-group-partitions 9 run \
+  | tee tpcc-measurement-300s-w9-t16.raw
+
+# The standard post-run profile excludes condition 11 because Delivery removes
+# NEW_ORDER rows. Nine warehouses times eleven conditions equals 99 checks.
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 16 tpcc --warehouses 9 --table-group-partitions 9 check \
+  | tee tpcc-postcheck-standard-w9-t16.raw
+```
+
+Finally, prove physical ownership independently through PD and scan every key:
+
+```bash
+/mnt/nvme/table-group-m1-step8/bin/cse-ctl table-group inspect \
+  --pd http://127.0.0.1:2379 \
+  --keyspace-id 6 \
+  --table-group-id 50000006 \
+  > table-group-inspect-after-measurement.raw
+```
+
+Reject the run if any worker is missing, a workload error is present, a
+capacity admission is not `admit`, any fragment is incomplete or split, any
+key fails decoding or lies outside its Region, or the post-run checks are not
+99/99. The exact clean6 summary and remote evidence filenames are recorded in
+[`results/distributed-3-store-clean6.json`](results/distributed-3-store-clean6.json).
+
 ## Gate U7 TPCC Query And Transaction Gate
 
 Gate U7 is the source-current direct CSE gate for the embedded SQL TPCC path.

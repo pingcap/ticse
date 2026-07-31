@@ -1,0 +1,103 @@
+{
+  "benchmark": {
+    "errors": 0,
+    "measurement": {
+      "duration_seconds": 300,
+      "p99_ms": {
+        "delivery": 50.3,
+        "new_order": 14.7,
+        "order_status": 4.2,
+        "payment": 10.0,
+        "stock_level": 5.8
+      },
+      "transaction_counts": {
+        "delivery": 25775,
+        "new_order": 290504,
+        "order_status": 25687,
+        "payment": 278647,
+        "stock_level": 25945
+      },
+      "tpmc": 58101.6
+    },
+    "threads": 16,
+    "warmup": {
+      "duration_seconds": 60,
+      "tpmc": 58184.0
+    },
+    "warehouses": 9,
+    "workers_drained_at_deadline": 16
+  },
+  "binaries": {
+    "cse_sha256": "fa938a5779aec2a5f596ce29040777aa12d8afd7d44d4e3eadbb5341f442804b",
+    "go_tpc_sha256": "1795e8e658d3052a25ca7b6ff340f05f5b9c710092544ef69fffa337ca53e9e5",
+    "pd_sha256": "eb7e7d2da1275cd073565edd90c1b46ae1572f6eaefd57aaf9c9bceedd393487",
+    "tiproxy_sha256": "e0344aa3f3f0e48325b679d147905ec4b0cd34d6efab4ed5cdfa6bdb47284975"
+  },
+  "correctness": {
+    "post_run_standard": {
+      "checked": 99,
+      "failed": 0
+    },
+    "workload_failure_counts": {
+      "execute_run_failed": 0,
+      "local_transaction_failure": 0,
+      "non_admit_capacity_decision": 0,
+      "sql_error": 0
+    }
+  },
+  "evidence": {
+    "remote_root": "/mnt/nvme/table-group-m1-step8/evidence",
+    "files": {
+      "inspection": "table-group-inspect.clean6.after-table-group-idle-fix-measurement.raw",
+      "measurement": "tpcc-clean6-measurement-table-group-idle-fix-300s-w9-t16.raw",
+      "postcheck": "tpcc-clean6-postcheck-table-group-idle-fix-standard-w9-t16.raw",
+      "warmup": "tpcc-clean6-warmup-table-group-idle-fix-60s-w9-t16.raw"
+    }
+  },
+  "kind": "distributed-table-group-result-summary",
+  "ownership": {
+    "decode_rejections": 0,
+    "decoded_keys": 13240593,
+    "fragments_complete": 9,
+    "fragments_expected": 9,
+    "outside_region_keys": 0,
+    "region_ids": [
+      39437231,
+      39437233,
+      39437235,
+      39437237,
+      39437239,
+      39437241,
+      39437243,
+      39437245,
+      39437229
+    ],
+    "splits": 0
+  },
+  "run_id": "clean6-table-group-idle-fix",
+  "schema_version": "1.0",
+  "source": {
+    "cse": {
+      "diff_sha256": "15b53e9523b04e07c564c6448b75158337e1b28e40055e69ff279422da60d74b",
+      "head": "5de123241fe647115e49dff35ae1354f0ac22264"
+    },
+    "go_tpc": {
+      "diff_sha256": "74b9ac06d781669a5875d0a8c262a7e23e653e93a1acdfcf48bd06b4e14c5cc1",
+      "head": "a9ca4818625deef91ff80f6c395a575ccae22b7c"
+    },
+    "tiproxy": {
+      "diff_sha256": "5acaa02ede4f3068dc1522c6b089bbbf5db7963bf82e091908059d6c65bcea33",
+      "head": "dd4b39c2103944c8f3b4f805e26fa0249f05508b"
+    }
+  },
+  "topology": {
+    "cse_stores": 3,
+    "keyspace_id": 6,
+    "pd_count": 1,
+    "replicas": 3,
+    "table_group_fragments": 9,
+    "table_group_id": 50000006,
+    "tidb_count": 0,
+    "tiproxy_count": 1
+  }
+}
