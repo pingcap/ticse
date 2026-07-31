@@ -694,6 +694,19 @@ Row store and columnar store:
 - Row store is the default MVCC path.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
+- The disabled late-materialization foundation catalogs every snapshot source
+  deterministically and identifies physical records by
+  `(SourceId, source-local ordinal)`.
+- A source-local ordinal counts all physical versions and deletes and remains
+  stable across pack boundaries and scan subranges. Each Region/bucket owns its
+  own snapshot- and range-bound RowSet.
+- Late-materialization visibility globally orders records by handle ascending,
+  version descending, and stable source priority ascending. Predicate
+  rough-checking is forbidden before this MVCC decision because a rejected
+  newer version must still shadow older versions.
+- Stage 1 is not connected to production reads; unsupported row sources and
+  RowSet budget rejection are typed pre-output path decisions, and the eager
+  reader remains unchanged.
 
 Vector index and FTS:
 - Vector and FTS features are built as pipeline stages in kvengine.

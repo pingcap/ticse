@@ -4,6 +4,7 @@
 use core::panic;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
@@ -59,7 +60,9 @@ use crate::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
-            RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
+            RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
+            filter::TableScanCtx,
+            late_materialization::{SnapshotIdentity, SourceCatalog, SourceDescriptor},
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -1138,6 +1141,91 @@ impl SnapAccessCore {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// Builds the deterministic physical-source catalog used by the
+    /// late-materialization foundation.
+    ///
+    /// The order mirrors the current analytical read precedence: memtables
+    /// newest-to-oldest, unconverted L0 by descending snapshot version, then
+    /// columnar L0/L1 by descending snapshot version and L2 by key order.
+    /// File ID is the immutable final tie-breaker. Empty memtables and
+    /// columnar files that do not contain `physical_table_id` are omitted.
+    #[allow(dead_code)] // Stage 1 is intentionally not wired to production reads.
+    pub(crate) fn new_late_materialization_source_catalog(
+        &self,
+        physical_table_id: i64,
+    ) -> table::Result<SourceCatalog> {
+        let snapshot_identity = SnapshotIdentity {
+            engine_id: self.tag.engine_id,
+            shard_id: self.tag.id_ver.id,
+            shard_version: self.tag.id_ver.ver,
+            meta_sequence: self.meta_seq,
+            write_sequence: self.write_sequence,
+            data_update_counter: self.data.update_counter,
+        };
+        let mut sources = Vec::new();
+
+        for (snapshot_position, mem_table) in self.data.mem_tbls.iter().enumerate() {
+            if mem_table.get_cf(WRITE_CF).is_empty() {
+                continue;
+            }
+            sources.push(SourceDescriptor::mem_table(
+                u32::try_from(snapshot_position)
+                    .expect("too many memtables in late-materialization catalog"),
+                mem_table.clone(),
+                physical_table_id,
+            ));
+        }
+
+        let mut unconverted_l0s = self.data.col_levels.unconverted_l0s.clone();
+        unconverted_l0s.sort_by(|left, right| {
+            right
+                .snap_version()
+                .cmp(&left.snap_version())
+                .then_with(|| left.id().cmp(&right.id()))
+        });
+        sources.extend(
+            unconverted_l0s
+                .into_iter()
+                .map(|file| SourceDescriptor::unconverted_l0(file, physical_table_id)),
+        );
+
+        for columnar_level in &self.data.col_levels.levels {
+            let mut files = columnar_level
+                .files
+                .iter()
+                .filter(|file| file.has_table(physical_table_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if columnar_level.level < 2 {
+                files.sort_by(|left, right| {
+                    right
+                        .get_snap_version()
+                        .cmp(&left.get_snap_version())
+                        .then_with(|| left.id().cmp(&right.id()))
+                });
+            } else {
+                files.sort_by(|left, right| {
+                    left.get_smallest()
+                        .cmp(&right.get_smallest())
+                        .then_with(|| left.id().cmp(&right.id()))
+                });
+            }
+            for file in files {
+                sources.push(SourceDescriptor::columnar(
+                    columnar_level.level as u32,
+                    file,
+                    physical_table_id,
+                )?);
+            }
+        }
+
+        Ok(SourceCatalog::new(
+            snapshot_identity,
+            physical_table_id,
+            sources,
+        ))
     }
 
     // Sync only.

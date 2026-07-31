@@ -871,11 +871,32 @@ Why:
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
   scan progress must disable pack clean read.
+- The late-materialization foundation assigns one snapshot-local `SourceId` to
+  every non-empty memtable, unconverted L0, and relevant columnar file. Catalog
+  order follows analytical read precedence: memtables newest-to-oldest,
+  unconverted L0 by descending snapshot version, columnar L0/L1 by descending
+  snapshot version, and columnar L2 by key order; immutable file ID is the final
+  tie-breaker.
+- A columnar `RowLocator` is `(SourceId, table-local physical row ordinal)`.
+  The ordinal counts every MVCC version and delete across packs. Seeking to a
+  subrange changes a source mask's base ordinal but never renumbers physical
+  rows.
+- Pure-columnar visibility reads only handle and nullable version columns.
+  They globally merge by `(handle ASC, version DESC, stable source priority
+  ASC)` and must not apply predicate rough-checking before choosing the MVCC
+  winner. A newer visible version shadows older versions even when its pack is
+  later rejected by a predicate rough check.
+- Each Region/bucket scan unit owns an independent dense, source-local RowSet.
+  RowSets and GatherPlans are valid only for the snapshot identity and scan
+  range that created them. Stage-1 RowSet construction is internal and does
+  not select a production query path.
 
 Why:
 
 - Columnar layout allows efficient scans and predicate pushdown;
 - Packs enable vectorized processing and compression efficiency.
+- Stable physical identity allows later stages to return to file/pack order
+  after global MVCC without weakening snapshot semantics.
 
 ### 17.3 Unconverted L0 Tracking
 

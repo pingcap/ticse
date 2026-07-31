@@ -30,6 +30,7 @@ use crate::{
         columnar::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
             ColumnarReader, ColumnarRowTableReader, MinMaxIndex,
+            late_materialization::{PhysicalSourceIdentity, SourceKind},
             tests::{
                 build_table, i_to_common_handle, merge_refs, new_schema, new_schema_with_nullable,
                 verify_with_ref_rows,
@@ -63,6 +64,70 @@ fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -
         },
         COLUMNAR_COMPACTION_IDLE_WAIT_TIME,
     )
+}
+
+#[test]
+fn test_late_materialization_source_catalog_is_deterministic() {
+    let keyspace_id = 1;
+    let table_id = 30;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let (older, _) = build_table(10, &schema, 0, 4, 100);
+    let (newer, _) = build_table(11, &schema, 0, 4, 200);
+    let meta_cache = ColumnarMetaCache::default();
+    let mut levels = ColumnarLevels::new();
+    // Deliberately insert in reverse precedence order. Catalog construction
+    // must use storage precedence rather than insertion or task order.
+    levels.add_file(
+        0,
+        ColumnarFile::open(older, None, meta_cache.clone()).unwrap(),
+    );
+    levels.add_file(0, ColumnarFile::open(newer, None, meta_cache).unwrap());
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(levels);
+    shard.set_data(builder.build());
+
+    let snapshot = SnapAccess::new(&shard);
+    let first = snapshot
+        .new_late_materialization_source_catalog(table_id)
+        .unwrap();
+    let second = snapshot
+        .new_late_materialization_source_catalog(table_id)
+        .unwrap();
+    let identities = |catalog: &crate::table::columnar::late_materialization::SourceCatalog| {
+        catalog
+            .sources()
+            .iter()
+            .map(|source| {
+                assert_eq!(source.kind(), SourceKind::ColumnarFile);
+                (
+                    source.id(),
+                    source.stable_priority(),
+                    source.identity().clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(identities(&first), identities(&second));
+    assert_eq!(
+        identities(&first)
+            .into_iter()
+            .map(|(_, _, identity)| identity)
+            .collect::<Vec<_>>(),
+        vec![
+            PhysicalSourceIdentity::ColumnarFile {
+                level: 0,
+                file_id: 11,
+            },
+            PhysicalSourceIdentity::ColumnarFile {
+                level: 0,
+                file_id: 10,
+            },
+        ]
+    );
 }
 
 #[test]

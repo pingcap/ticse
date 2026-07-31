@@ -266,6 +266,14 @@ impl ColumnarTableReader {
             .length()
             .saturating_sub(self.version_reader.row_idx_in_pack)
     }
+
+    /// Returns the physical row ordinal that the next read will consume.
+    ///
+    /// The ordinal is table-local within this columnar file and counts every
+    /// physical MVCC version, including deletes and invisible versions.
+    pub(crate) fn current_row_ordinal(&self) -> usize {
+        self.version_reader.pack_row_start + self.version_reader.row_idx_in_pack
+    }
 }
 
 #[async_trait]

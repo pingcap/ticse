@@ -5,6 +5,8 @@ mod cache;
 mod columnar;
 mod columnar_meta_cache;
 pub mod filter;
+#[allow(dead_code)]
+pub(crate) mod late_materialization;
 mod reader;
 
 pub use builder::*;
