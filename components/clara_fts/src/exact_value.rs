@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{Result, anyhow, bail};
-use codec::prelude::NumberDecoder;
+use serde_json::Number;
 use tantivy::{
     Term,
     schema::{Field, OwnedValue},
@@ -56,19 +56,29 @@ pub fn exact_value_from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result
     Ok(value)
 }
 
-/// Decodes a Base64-decoded query payload produced by TiDB.
-///
-/// Numeric payloads use the corresponding `codec::NumberEncoder`
-/// representation. A bytes payload is already the final Tantivy term key.
-pub(crate) fn exact_value_from_query_payload(
+/// Converts a JSON number into the native exact value selected by the physical
+/// field type.
+pub(crate) fn exact_value_from_query_number(
     field_type: PhysicalFieldType,
-    raw: Vec<u8>,
+    number: &Number,
 ) -> Result<OwnedValue> {
     Ok(match field_type {
-        PhysicalFieldType::I64 => OwnedValue::I64(read_i64(&raw, "i64")?),
-        PhysicalFieldType::U64 => OwnedValue::U64(read_u64(&raw, "u64")?),
-        PhysicalFieldType::F64 => OwnedValue::F64(normalize_f64(read_f64(&raw, "f64")?)?),
-        PhysicalFieldType::Bytes => OwnedValue::Bytes(raw),
+        PhysicalFieldType::I64 => OwnedValue::I64(
+            number
+                .as_i64()
+                .ok_or_else(|| anyhow!("invalid exact i64 query number"))?,
+        ),
+        PhysicalFieldType::U64 => OwnedValue::U64(
+            number
+                .as_u64()
+                .ok_or_else(|| anyhow!("invalid exact u64 query number"))?,
+        ),
+        PhysicalFieldType::F64 => OwnedValue::F64(normalize_f64(
+            number
+                .as_f64()
+                .ok_or_else(|| anyhow!("invalid exact f64 query number"))?,
+        )?),
+        PhysicalFieldType::Bytes => bail!("exact bytes fields require a string query payload"),
         PhysicalFieldType::Text => bail!("text fields do not accept exact query values"),
     })
 }
@@ -173,40 +183,6 @@ fn scalar_from_bytes_column(column: &ColumnInfo, mut raw: &[u8]) -> Result<Scala
     })
 }
 
-fn read_i64(mut raw: &[u8], name: &str) -> Result<i64> {
-    let value = raw
-        .read_i64()
-        .map_err(|err| anyhow!("invalid exact {name} literal: {err}"))?;
-    ensure_consumed(raw, name)?;
-    Ok(value)
-}
-
-fn read_u64(mut raw: &[u8], name: &str) -> Result<u64> {
-    let value = raw
-        .read_u64()
-        .map_err(|err| anyhow!("invalid exact {name} literal: {err}"))?;
-    ensure_consumed(raw, name)?;
-    Ok(value)
-}
-
-fn read_f64(mut raw: &[u8], name: &str) -> Result<f64> {
-    let value = raw
-        .read_f64()
-        .map_err(|err| anyhow!("invalid exact {name} literal: {err}"))?;
-    ensure_consumed(raw, name)?;
-    Ok(value)
-}
-
-fn ensure_consumed(raw: &[u8], name: &str) -> Result<()> {
-    if !raw.is_empty() {
-        bail!(
-            "exact {name} literal has {} trailing encoded bytes",
-            raw.len()
-        );
-    }
-    Ok(())
-}
-
 fn normalize_f64(value: f64) -> Result<f64> {
     Real::new(value).map_err(|_| anyhow!("exact FTS does not support NaN"))?;
     if value == 0.0 {
@@ -230,7 +206,6 @@ fn expect_raw_len(raw: &[u8], expected: usize, column: &ColumnInfo) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use codec::prelude::NumberEncoder;
     use tidb_query_datatype::Collation;
 
     use super::*;
@@ -273,12 +248,11 @@ mod tests {
                 };
                 assert_eq!(indexed.to_bits(), 0.0f64.to_bits());
 
-                let mut encoded = Vec::new();
-                encoded.write_f64(value)?;
+                let number = Number::from_f64(value).unwrap();
                 assert_eq!(
                     exact_term_from_value(
                         field,
-                        exact_value_from_query_payload(PhysicalFieldType::F64, encoded)?,
+                        exact_value_from_query_number(PhysicalFieldType::F64, &number)?,
                     )?,
                     positive_zero_term,
                 );

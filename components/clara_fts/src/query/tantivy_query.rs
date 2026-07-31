@@ -237,10 +237,10 @@ fn lower_field_match(
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
     let analyzer_type = analyzer_type(&resolved.index_field)?;
-    // The analyzer decides how the single wire `query` payload is interpreted.
-    // EXACT_VALUE_V1 always means one Base64-encoded typed value on a native
-    // field; every other analyzer analyzes text and requires a text field. Both
-    // are independent of enable_bm25, which only controls scoring capability.
+    // Analyzer and physical type jointly determine how the wire `query` scalar
+    // is interpreted. EXACT_VALUE_V1 accepts a JSON number for native numeric
+    // fields and Base64 text for bytes; every other analyzer requires literal
+    // text. This is independent of enable_bm25, which only controls scoring.
     let field_kind = resolve_field_kind(analyzer_type, resolved.field_layout.field_type())
         .map_err(|err| {
             anyhow!(
@@ -268,6 +268,12 @@ fn lower_field_match(
         );
     }
 
+    let query_text = predicate.query.as_str().ok_or_else(|| {
+        anyhow!(
+            "text FTS field for column {} requires a string query payload",
+            resolved.index_field.get_col_id()
+        )
+    })?;
     let record_option = if resolved.field_layout.enable_bm25() && score_contributes {
         IndexRecordOption::WithFreqsAndPositions
     } else {
@@ -275,7 +281,7 @@ fn lower_field_match(
     };
     match analyzer_type {
         FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-            match path_hierarchy_query_term(&resolved.index_field, &predicate.query)? {
+            match path_hierarchy_query_term(&resolved.index_field, query_text)? {
                 PathHierarchyQueryTerm::MatchAll => Ok(LoweredQuery::Query(Box::new(AllQuery))),
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
@@ -290,6 +296,7 @@ fn lower_field_match(
         }
         _ => lower_non_path_field_match(
             predicate,
+            query_text,
             resolved.field_layout.field(),
             &resolved.index_field,
             analyzer_type,
@@ -316,15 +323,32 @@ fn lower_native_exact_field_match(
     if predicate.match_type != FtsMatchType::Word {
         bail!("native exact fields only support exact word matching");
     }
-    let raw = base64::decode(&predicate.query).map_err(|err| {
-        anyhow!(
-            "invalid exact query base64 for column {}: {}",
-            resolved.index_field.get_col_id(),
-            err
-        )
-    })?;
+    let value = if field_type == crate::PhysicalFieldType::Bytes {
+        let encoded = predicate.query.as_str().ok_or_else(|| {
+            anyhow!(
+                "exact bytes field for column {} requires a Base64 string query payload",
+                resolved.index_field.get_col_id()
+            )
+        })?;
+        let raw = base64::decode(encoded).map_err(|err| {
+            anyhow!(
+                "invalid exact query base64 for column {}: {}",
+                resolved.index_field.get_col_id(),
+                err
+            )
+        })?;
+        tantivy::schema::OwnedValue::Bytes(raw)
+    } else {
+        let number = predicate.query.as_number().ok_or_else(|| {
+            anyhow!(
+                "exact {:?} field for column {} requires a JSON number query payload",
+                field_type,
+                resolved.index_field.get_col_id()
+            )
+        })?;
+        crate::exact_value::exact_value_from_query_number(field_type, number)?
+    };
     let field = resolved.field_layout.field();
-    let value = crate::exact_value::exact_value_from_query_payload(field_type, raw)?;
     let term = crate::exact_value::exact_term_from_value(field, value)?;
     if score_contributes {
         bm25_terms.push(term.clone());
@@ -397,6 +421,7 @@ fn lower_not(child: LoweredQuery) -> LoweredQuery {
 
 fn lower_non_path_field_match(
     predicate: &FtsMatchPredicate,
+    query_text: &str,
     field: tantivy::schema::Field,
     index_field: &FullTextIndexFieldDef,
     analyzer_type: FullTextAnalyzerType,
@@ -404,7 +429,7 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     bm25_terms: &mut Vec<Term>,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_terms(index_field, &predicate.query)?;
+    let analyzed_terms = analyzed_terms(index_field, query_text)?;
     if analyzed_terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }

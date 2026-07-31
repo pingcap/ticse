@@ -54,7 +54,7 @@ struct FtsExprMetadataV1 {
     version: u32,
     #[serde(default)]
     score_mode: FtsScoreMode,
-    query: Option<String>,
+    query: Option<FtsQueryPayload>,
     fields: Option<Vec<FtsMatchFieldRef>>,
 }
 
@@ -65,6 +65,33 @@ pub enum FtsMatchType {
     Word,
     /// Match one analyzer-specific query-term prefix.
     Prefix,
+}
+
+/// A query scalar whose meaning is determined after physical field resolution.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FtsQueryPayload {
+    /// Literal analyzer input for text fields, or Base64 for exact bytes
+    /// fields.
+    String(String),
+    /// A native numeric exact value.
+    Number(serde_json::Number),
+}
+
+impl FtsQueryPayload {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            Self::Number(_) => None,
+        }
+    }
+
+    pub(crate) fn as_number(&self) -> Option<&serde_json::Number> {
+        match self {
+            Self::String(_) => None,
+            Self::Number(value) => Some(value),
+        }
+    }
 }
 
 /// One logical query target identified by a column ID and index field name.
@@ -84,9 +111,10 @@ pub struct FtsMatchPredicate {
     pub match_type: FtsMatchType,
     /// Query payload supplied to the matching operation.
     ///
-    /// Text fields interpret this as literal UTF-8 analyzer input. Native
-    /// exact fields interpret it as one base64-encoded physical value.
-    pub query: String,
+    /// Text fields interpret a string as literal UTF-8 analyzer input. Native
+    /// numeric exact fields require a JSON number; exact bytes fields require
+    /// a Base64 string containing the final term key.
+    pub query: FtsQueryPayload,
     /// Logical fields, in producer order and without duplicate
     /// `(col_id, index_field)` pairs.
     pub fields: Vec<FtsMatchFieldRef>,
@@ -449,7 +477,7 @@ mod tests {
     fn predicate(match_type: FtsMatchType, query: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
-            query: query.to_owned(),
+            query: FtsQueryPayload::String(query.to_owned()),
             fields: column_ids
                 .into_iter()
                 .map(|column_id| field_ref(column_id, default_index_field(column_id)))
@@ -558,12 +586,12 @@ mod tests {
             node(FtsMatchExprKind::And(vec![
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
-                    query: "README.md".to_owned(),
+                    query: FtsQueryPayload::String("README.md".to_owned()),
                     fields: vec![field_ref(TITLE_COL_ID, "EXACT_VALUE_V1")],
                 })),
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
-                    query: "/src".to_owned(),
+                    query: FtsQueryPayload::String("/src".to_owned()),
                     fields: vec![field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1")],
                 })),
             ]))
@@ -585,7 +613,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query: "database systems".to_owned(),
+                query: FtsQueryPayload::String("database systems".to_owned()),
                 fields: vec![field_ref(BODY_COL_ID, "NGRAM_V1")],
             }))
         );
@@ -606,7 +634,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query: "/src".to_owned(),
+                query: FtsQueryPayload::String("/src".to_owned()),
                 fields: vec![
                     field_ref(BODY_COL_ID, "EXACT_VALUE_V1"),
                     field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1"),
@@ -630,7 +658,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query: "rust".to_owned(),
+                query: FtsQueryPayload::String("rust".to_owned()),
                 fields: vec![field_ref(TITLE_COL_ID, "STANDARD_V1")],
             }))
         );
@@ -772,7 +800,30 @@ mod tests {
         let FtsMatchExprKind::Match(predicate) = parsed.kind else {
             panic!("expected match predicate");
         };
-        assert_eq!(predicate.query, encoded_query);
+        assert_eq!(predicate.query, FtsQueryPayload::String(encoded_query));
+    }
+
+    #[test]
+    fn preserves_u64_query_payload_until_field_resolution() {
+        let expression = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "", &[TITLE_COL_ID]),
+            &serde_json::json!({
+                "version": 1,
+                "score_mode": "filter",
+                "query": u64::MAX,
+                "fields": [{"col_id": TITLE_COL_ID, "index_field": "EXACT_VALUE_V1"}],
+            })
+            .to_string(),
+        );
+
+        let parsed = parse_match_exprs(&[expression]).unwrap();
+        let FtsMatchExprKind::Match(predicate) = parsed.kind else {
+            panic!("expected match predicate");
+        };
+        assert_eq!(
+            predicate.query,
+            FtsQueryPayload::Number(serde_json::Number::from(u64::MAX))
+        );
     }
 
     #[test]
@@ -791,7 +842,10 @@ mod tests {
             panic!("expected match predicate");
         };
         assert_eq!(predicate.match_type, FtsMatchType::Prefix);
-        assert_eq!(predicate.query, "not-base64");
+        assert_eq!(
+            predicate.query,
+            FtsQueryPayload::String("not-base64".to_owned())
+        );
         assert_eq!(predicate.fields.len(), 2);
     }
 

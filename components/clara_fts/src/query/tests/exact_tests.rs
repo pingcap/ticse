@@ -1,20 +1,24 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use codec::prelude::NumberEncoder;
 use tantivy::schema::OwnedValue;
 use tidb_query_datatype::{Collation, FieldTypeTp};
 
 use super::*;
 
-fn exact_match_leaf(score_mode: &str, value: &[u8], fields: Vec<serde_json::Value>) -> tipb::Expr {
+fn exact_match_leaf(
+    score_mode: &str,
+    query: impl Into<serde_json::Value>,
+    fields: Vec<serde_json::Value>,
+) -> tipb::Expr {
     let mut expr = tipb::Expr::new();
     expr.set_tp(tipb::ExprType::ScalarFunc);
     expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+    let query = query.into();
     expr.set_val(
         serde_json::to_vec(&serde_json::json!({
             "version": FTS_MATCH_EXPR_METADATA_VERSION,
             "score_mode": score_mode,
-            "query": base64::encode(value),
+            "query": query,
             "fields": fields,
         }))
         .unwrap(),
@@ -184,21 +188,50 @@ fn test_final_exact_integer_values_use_native_terms() -> Result<()> {
     let physical_layout = writer.physical_schema().index_layout().clone();
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
-    let mut seven = Vec::new();
-    seven.write_i64(7)?;
-    let mut absent = Vec::new();
-    absent.write_i64(11)?;
     let mut info = PlainFtsQueryInfo::default().as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     info.mut_match_expr().push(logical_or(
-        exact_match_leaf("filter", &seven, vec![field_ref(101, "EXACT_VALUE_V1")]),
-        exact_match_leaf("filter", &absent, vec![field_ref(101, "EXACT_VALUE_V1")]),
+        exact_match_leaf("filter", 7i64, vec![field_ref(101, "EXACT_VALUE_V1")]),
+        exact_match_leaf("filter", 11i64, vec![field_ref(101, "EXACT_VALUE_V1")]),
     ));
     let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
     assert_eq!(doc_ids(&results), vec![0, 2]);
+    Ok(())
+}
+
+#[test]
+fn test_exact_u64_query_preserves_full_range() -> Result<()> {
+    let field = Field::from_field_id(0);
+    let layout = crate::IndexLayout::new(vec![
+        crate::SingleFieldLayout::new_with_field_type_and_bm25(
+            field,
+            "0",
+            crate::PhysicalFieldType::U64,
+            false,
+        ),
+    ]);
+    let index_fields = vec![exact_index_field(101, false)];
+    let mut writer =
+        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+    writer.add_document_values([(field, OwnedValue::U64(u64::MAX))])?;
+    let physical_layout = writer.physical_schema().index_layout().clone();
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+    let mut info = PlainFtsQueryInfo::default().as_query_info();
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    info.mut_match_expr().push(exact_match_leaf(
+        "filter",
+        u64::MAX,
+        vec![field_ref(101, "EXACT_VALUE_V1")],
+    ));
+    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(doc_ids(&results), vec![0]);
     Ok(())
 }
 
@@ -226,13 +259,11 @@ fn test_scored_exact_integer_uses_native_bm25_term() -> Result<()> {
     assert!(physical_layout.fields()[0].enable_bm25());
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
-    let mut seven = Vec::new();
-    seven.write_i64(7)?;
     let mut info = PlainFtsQueryInfo::default().as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
     info.mut_match_expr().push(exact_match_leaf(
         "inherit",
-        &seven,
+        7i64,
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
     let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
@@ -263,32 +294,30 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
     ]);
     let one_index_field = vec![exact_index_field(101, false)];
 
-    let mut invalid_base64 = PlainFtsQueryInfo::default().as_query_info();
-    invalid_base64.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-    invalid_base64.mut_match_expr().push(match_leaf(
+    let mut invalid_number = PlainFtsQueryInfo::default().as_query_info();
+    invalid_number.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    invalid_number.mut_match_expr().push(match_leaf(
         tipb::ScalarFuncSig::FtsMatchWord,
         "filter",
-        "not-base64",
+        "not-a-number",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let err = match Query::new(invalid_base64)?
+    let err = match Query::new(invalid_number)?
         .resolve_with_index_layout(&one_index_field, &one_field_layout)
     {
-        Ok(_) => panic!("expected invalid exact query base64"),
+        Ok(_) => panic!("expected invalid exact numeric query"),
         Err(err) => err,
     };
-    assert!(err.to_string().contains("invalid exact query base64"));
+    assert!(
+        err.to_string()
+            .contains("requires a JSON number query payload")
+    );
 
-    let mut encoded = Vec::new();
-    encoded.write_i64(7)?;
     let mut prefix = PlainFtsQueryInfo::default().as_query_info();
     prefix.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-    prefix.mut_match_expr().push(match_leaf(
-        tipb::ScalarFuncSig::FtsMatchPrefix,
-        "filter",
-        &base64::encode(&encoded),
-        vec![field_ref(101, "EXACT_VALUE_V1")],
-    ));
+    let mut prefix_leaf = exact_match_leaf("filter", 7i64, vec![field_ref(101, "EXACT_VALUE_V1")]);
+    prefix_leaf.set_sig(tipb::ScalarFuncSig::FtsMatchPrefix);
+    prefix.mut_match_expr().push(prefix_leaf);
     let err =
         match Query::new(prefix)?.resolve_with_index_layout(&one_index_field, &one_field_layout) {
             Ok(_) => panic!("expected native exact prefix rejection"),
@@ -318,7 +347,7 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
     multiple_fields.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     multiple_fields.mut_match_expr().push(exact_match_leaf(
         "filter",
-        &encoded,
+        7i64,
         vec![
             field_ref(101, "EXACT_VALUE_V1"),
             field_ref(202, "EXACT_VALUE_V1"),
@@ -334,6 +363,29 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
         err.to_string()
             .contains("native exact field for column 101 requires exactly one field")
     );
+
+    let bytes_layout = crate::IndexLayout::new(vec![
+        crate::SingleFieldLayout::new_with_field_type_and_bm25(
+            Field::from_field_id(0),
+            "0",
+            crate::PhysicalFieldType::Bytes,
+            false,
+        ),
+    ]);
+    let mut invalid_base64 = PlainFtsQueryInfo::default().as_query_info();
+    invalid_base64.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    invalid_base64.mut_match_expr().push(exact_match_leaf(
+        "filter",
+        "not-base64",
+        vec![field_ref(101, "EXACT_VALUE_V1")],
+    ));
+    let err = match Query::new(invalid_base64)?
+        .resolve_with_index_layout(&one_index_field, &bytes_layout)
+    {
+        Ok(_) => panic!("expected invalid exact query base64"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("invalid exact query base64"));
     Ok(())
 }
 
@@ -369,6 +421,26 @@ fn test_non_exact_analyzer_rejects_native_field() -> Result<()> {
 }
 
 #[test]
+fn test_text_field_rejects_numeric_query_payload() -> Result<()> {
+    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let index_fields = vec![standard_index_field(101, false)];
+    let mut info = PlainFtsQueryInfo::default().as_query_info();
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    info.mut_match_expr().push(exact_match_leaf(
+        "filter",
+        7u64,
+        vec![field_ref(101, "STANDARD_V1")],
+    ));
+
+    let err = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+        Ok(_) => panic!("expected numeric text query rejection"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("requires a string query payload"));
+    Ok(())
+}
+
+#[test]
 fn test_final_exact_bytes_query_uses_producer_sort_key() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_type_and_bm25(
@@ -399,7 +471,7 @@ fn test_final_exact_bytes_query_uses_producer_sort_key() -> Result<()> {
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     info.mut_match_expr().push(exact_match_leaf(
         "filter",
-        &query_key,
+        base64::encode(&query_key),
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
     let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;

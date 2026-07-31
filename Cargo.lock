@@ -2136,7 +2136,6 @@ dependencies = [
  "anyhow",
  "base64 0.13.0",
  "charabia",
- "codec",
  "fastrand 2.3.0",
  "flate2",
  "kvenginepb",
