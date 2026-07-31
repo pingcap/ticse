@@ -719,6 +719,82 @@ Why use a conservative safe_ts?
 - Using `backup_ts - 8min` (and the recorded safe_ts if larger)
   reduces the risk of replaying data that has been GC'ed.
 
+## Batch pack
+
+Batch pack uses a composite selector with optional regular expressions for the
+keyspace name and the `serverless_tenant_id`, `serverless_project_id`, and
+`serverless_cluster_id` config values. The `cluster-id-in` selector reads exact
+`serverless_cluster_id` values from a local file or from a DFS object specified
+as `dfs:<object-key>`, one per line, and builds a hash set once during selector
+initialization. The DFS object key is relative to the configured bucket and is
+used as given, without prepending the configured DFS prefix. Empty lines are
+ignored and surrounding whitespace is trimmed. It can also select one shard with
+`keyspace_id % shard_total == shard_number`. Every configured filter is ANDed,
+at least one filter is required, and the two shard fields must be specified
+together with `0 <= shard_number < shard_total`. Selection resolves to one
+ID-ordered list before execution.
+
+Each config-driven pack gets one lexically sortable ID composed of a fixed-width
+UTC timestamp and a random suffix. All objects created by that pack share the
+prefix `<dfs-prefix>/packed_backup/native/<backup-name>/<pack-id>/`: manifests
+are placed below `meta/` as
+`<serverless-cluster-id>_<keyspace-name>.meta`, while newly flushed engine
+files are placed below `new_tables/`. The cluster ID is copied directly from
+the string-valued `serverless_cluster_id` config field without parsing; a
+missing field uses an empty string. Consumers can list the backup prefix to
+enumerate packs in creation-time order, then list `meta/` to enumerate the
+independently restorable keyspaces in one pack.
+
+`cse-ctl pack-backup --use-id <pack-id>` resumes that batch. Initialization
+lists only the reused batch's `meta/` prefix, follows list pagination, and
+compares object keys without downloading manifest bodies. Selected keyspaces
+with an exact manifest object are filtered before the shared RfEngine baseline
+is built. If all selected keyspaces are complete, packing returns a successful
+no-op.
+
+Online selection accepts legacy encrypted keyspaces when the process security
+configuration can resolve their global master key. Metadata/CMEK encryption
+remains rejected on this entry point. Offline selection has no live PD config
+to classify and relies on the same configured master key while loading shards.
+All selector forms admit only `ENABLED` keyspaces. Offline selection decodes
+the protobuf values under `keyspaces/meta/`; backups without the state-bearing
+metadata have no eligible offline keyspaces.
+
+The selected keyspaces share the restored RfEngine baseline:
+- Stores are selected by the union of their keyspace-size metadata.
+- Each store restores snapshot rlogs for all selected keyspaces. WAL replay is
+  not keyspace-filtered, but runs only once for the shared store baseline.
+- Keyspaces, including the first one, are then processed serially with
+  `BackupCluster::reset_keyspace`.
+
+Reset closes and rebuilds KVEngine and all per-keyspace derived state. Lock
+resolution, flush, and manifest creation therefore remain independent for each
+keyspace. Batch execution resets through the same ordered keyspace list used to
+construct the shared RfEngine baseline.
+
+Before publishing a manifest, batch pack verifies that its keyspace ID and name
+match the selected `KeyspaceMeta`, and that every top-level and parent snapshot
+range is non-empty and contained in that keyspace's API v2 range. A mismatch
+fails the batch before the manifest object is written.
+
+If the restored RfEngine baseline contains no shard for a selected keyspace,
+batch execution records it in `empty_keyspaces` and continues without publishing
+a manifest. Other reset and packing errors remain fail-fast. A baseline-only
+cluster permits the same reset path to handle the first keyspace, later
+keyspaces, and the keyspace following an empty one.
+
+Batch publication is fail-fast and is not atomic across keyspaces. A failure
+stops later items, while manifests uploaded for earlier keyspaces remain valid.
+
+Batch pack emits structured lifecycle logs from the execution layer. One
+`pack_id` correlates selector resolution, shared-baseline construction, every
+keyspace and phase, and the final result. Phase completion logs contain
+`elapsed_ms`; keyspace and final logs contain progress counts and total elapsed
+time. Keep configuration logging field-based because `DFSConfig` contains
+credentials and must not be logged through its `Debug` representation.
+The `cse-ctl pack-backup` entrypoint unconditionally enables process-wide log
+redaction before validating arguments or loading its configuration.
+
 ## Throughput limiter and store file cache
 
 Throttling is optional but useful for large restores.

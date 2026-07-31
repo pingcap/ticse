@@ -69,8 +69,14 @@ uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+criterion = "0.3"
 proptest = { workspace = true }
 rand = { workspace = true }
 test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }
+
+[[bench]]
+name = "batch_pack"
+path = "benches/batch_pack.rs"
+harness = false

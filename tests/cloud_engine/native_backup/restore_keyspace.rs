@@ -1,6 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
@@ -14,14 +15,17 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use fail::FailScenario;
 use kvengine::{
-    KvEnginePerKeyspaceConfig, WRITE_CF,
+    ENCRYPTION_KEY, KvEnginePerKeyspaceConfig, WRITE_CF,
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     table::{
         columnar::{new_int_handle_column_info, new_version_column_info},
         schema_file::{SchemaBuf, build_schema_file},
     },
 };
-use kvproto::metapb;
+use kvproto::{
+    keyspacepb::{KeyspaceMeta as ProtoKeyspaceMeta, KeyspaceState},
+    metapb,
+};
 use native_br::{
     archive,
     backup::{self, BackupType},
@@ -31,15 +35,17 @@ use native_br::{
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     },
     packing::{
-        CopyPackedRun, MigratePackEnv, NoopReporter, PackContext, PackEnv, UnpackRun,
-        offline_pd::OfflinePd,
+        CopyPackedRun, MigratePackEnv, NoopReporter, PackConfig, PackContext, PackEnv,
+        PackKeyspaceSelectorConfig, UnpackRun, offline_pd::OfflinePd, pack_backups_with_cfg,
     },
+    pd_meta::{PdMetaProvider, PdMetaSnapshot},
     restore::RestoreConfig,
     restore_keyspace,
     rfengine_cache::RfEngineCache,
     step,
 };
 use pd_client::{PdClient, pd_control::KeyspaceMeta};
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::{fixture, rstest};
 use schema::schema::StorageClassSpec;
@@ -48,7 +54,7 @@ use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{
-        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt,
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RefStore,
         RequestOptions, TxnMutations, TxnWriteMethod,
     },
     keyspace::CreateKeyspaceOptions,
@@ -98,6 +104,48 @@ const PRE_PITR_DATA_LEN: usize = 88;
 const FINAL_DATA_LEN: usize = 90;
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
+
+struct BatchPackPdMetaProvider {
+    cluster_id: u64,
+    keyspaces: Vec<(u32, KeyspaceState, HashMap<String, String>)>,
+}
+
+impl PdMetaProvider for BatchPackPdMetaProvider {
+    fn snapshot(&self, _: Duration) -> native_br::Result<PdMetaSnapshot> {
+        let mut kvs = HashMap::new();
+        for (keyspace_id, state, config) in &self.keyspaces {
+            kvs.insert(
+                format!("/pd/{}/keyspaces/id/ks{}", self.cluster_id, keyspace_id).into_bytes(),
+                keyspace_id.to_string().into_bytes(),
+            );
+            let mut meta = ProtoKeyspaceMeta::default();
+            meta.set_id(*keyspace_id);
+            meta.set_name(format!("ks{keyspace_id}"));
+            meta.set_state(*state);
+            meta.set_config(config.clone());
+            kvs.insert(
+                format!("/pd/{}/keyspaces/meta/{:08}", self.cluster_id, keyspace_id).into_bytes(),
+                meta.write_to_bytes().unwrap(),
+            );
+        }
+        Ok(PdMetaSnapshot { revision: 1, kvs })
+    }
+}
+
+fn batch_pack_keyspace_config(
+    tenant_id: &str,
+    project_id: &str,
+    cluster_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut config = HashMap::from([
+        ("serverless_tenant_id".to_owned(), tenant_id.to_owned()),
+        ("serverless_project_id".to_owned(), project_id.to_owned()),
+    ]);
+    if let Some(cluster_id) = cluster_id {
+        config.insert("serverless_cluster_id".to_owned(), cluster_id.to_owned());
+    }
+    config
+}
 
 fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
     pd_client
@@ -2782,6 +2830,16 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
     client.put_kv(8120..8192, &i_to_key, i_to_val(BASIC_DATA_LEN));
 }
 
+fn write_batch_keyspace_data(cluster: &ServerCluster, keyspace: u32, value_len: usize) {
+    let mut client = cluster.new_client();
+    let i_to_key = gen_keyspace_key(keyspace);
+    client.put_kv(0..16, &i_to_key, i_to_val(value_len));
+    let region = cluster.get_pd_client().get_region(&i_to_key(0)).unwrap();
+    cluster.flush_memtable(region.id).unwrap();
+    cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(10));
+    client.put_kv(16..32, &i_to_key, i_to_val(value_len));
+}
+
 #[fixture]
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -2843,6 +2901,338 @@ fn test_restore_packed_backup(
         runtime,
         dfs,
     );
+}
+
+#[rstest]
+fn test_batch_pack_backup_with_legacy_encryption_e2e(runtime: Runtime, mut dfs: TestDfs) {
+    const SELECTED_KEYSPACES: [u32; 2] = [1, 4];
+    const EMPTY_KEYSPACE: u32 = 2;
+    const TOMBSTONE_KEYSPACE: u32 = 6;
+    const UNSELECTED_KEYSPACE: u32 = 5;
+    const PACK_ID: &str = "20260718T123045.123456789Z-000000000000002a";
+
+    let runtime_guard = runtime.enter();
+    let security_config = new_security_config();
+    let pd = PdWrapper::new_test(1, &security_config, None);
+    let mut source_cluster =
+        ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
+            conf.dfs = dfs.cfg.clone();
+            conf.rfengine.target_file_size = ReadableSize::mb(512);
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
+            conf.rfengine.lightweight_backup = true;
+            conf.raft_store.enable_inner_key_offset = true;
+            conf.security = security_config.clone();
+        })
+        .pd(pd)
+        .build();
+    let mut worker_options = TikvWorkerOptions::default();
+    worker_options.kv_target_file_size = ReadableSize::mb(1);
+    source_cluster.start_tikv_workers(alloc_node_id_vec(1), worker_options);
+    source_cluster.wait_region_replicated(&[], 3);
+
+    for keyspace_id in SELECTED_KEYSPACES
+        .iter()
+        .copied()
+        .chain(std::iter::once(EMPTY_KEYSPACE))
+        .chain(std::iter::once(TOMBSTONE_KEYSPACE))
+        .chain(std::iter::once(UNSELECTED_KEYSPACE))
+    {
+        create_keyspace_meta(&source_cluster, keyspace_id, &runtime);
+        source_cluster
+            .get_pd_client()
+            .set_keyspace_encryption(
+                keyspace_id,
+                TestEncryptionMode::Legacy.keyspace_encryption_config(),
+            )
+            .unwrap();
+    }
+    let mut source_client = source_cluster.new_client();
+    for keyspace_id in SELECTED_KEYSPACES
+        .iter()
+        .copied()
+        .chain(std::iter::once(TOMBSTONE_KEYSPACE))
+        .chain(std::iter::once(UNSELECTED_KEYSPACE))
+    {
+        source_client.split_keyspace(keyspace_id);
+    }
+    write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[0], BASIC_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, SELECTED_KEYSPACES[1], IMPORT_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, TOMBSTONE_KEYSPACE, LONG_DATA_LEN);
+    write_batch_keyspace_data(&source_cluster, UNSELECTED_KEYSPACE, PRE_BACKUP_DATA_LEN);
+    let expected_data = source_client.dump_ref_store();
+
+    // Produce the input through the real backup path, including PD keyspace
+    // metadata used by offline regexp selection.
+    let backup_name = generate_backup_name();
+    let pd_meta_provider = BatchPackPdMetaProvider {
+        cluster_id: source_cluster.get_pd_client().get_cluster_id().unwrap(),
+        keyspaces: vec![
+            (
+                1,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4660")),
+            ),
+            (
+                EMPTY_KEYSPACE,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4661")),
+            ),
+            (
+                TOMBSTONE_KEYSPACE,
+                KeyspaceState::Tombstone,
+                batch_pack_keyspace_config("tenant-a", "project-a", Some("4662")),
+            ),
+            (
+                4,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-a", "project-a", None),
+            ),
+            (
+                UNSELECTED_KEYSPACE,
+                KeyspaceState::Enabled,
+                batch_pack_keyspace_config("tenant-b", "project-a", Some("4663")),
+            ),
+        ],
+    };
+    let backup_config = backup::BackupConfig {
+        dfs: dfs.cfg.clone(),
+        ..Default::default()
+    };
+    backup::backup_cluster_with_ts_and_pd_meta_provider(
+        backup_config,
+        BackupType::Lightweight,
+        backup_name.clone(),
+        source_cluster.get_pd_client().as_ref(),
+        source_client.get_ts().into_inner(),
+        None,
+        Some(&pd_meta_provider),
+    )
+    .expect("backup batch-pack source cluster");
+    source_cluster.stop();
+    drop(runtime_guard);
+
+    // Exercise the same config-driven regexp entrypoint used by cse-ctl.
+    let pack_work_dir = TempDir::new().unwrap();
+    let pack_config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        data_dir: Some(pack_work_dir.path().to_owned()),
+        backup_name: backup_name.clone(),
+        keyspace_select: PackKeyspaceSelectorConfig {
+            tenant_id_like: Some("^tenant-a$".to_owned()),
+            project_id_like: Some("^project-a$".to_owned()),
+            name_like: Some(r"^ks[12456]$".to_owned()),
+            ..Default::default()
+        },
+        offline: true,
+        security: security_config.clone(),
+        use_id: Some(PACK_ID.to_owned()),
+        ..Default::default()
+    };
+    let packed = pack_backups_with_cfg(Arc::new(NoopReporter), pack_config.clone())
+        .expect("batch pack selected keyspaces");
+    assert!(packed.skipped_keyspaces.is_empty());
+    assert_eq!(packed.empty_keyspaces, vec!["ks2"]);
+    let batch_prefix = packed.batch_prefix;
+    let mut packed = packed.keyspaces;
+    assert_eq!(
+        packed
+            .iter()
+            .map(|meta| (
+                meta.packed_content.get_keyspace_id(),
+                meta.packed_content.get_keyspace_name()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(1, "ks1"), (4, "ks4")]
+    );
+    assert!(batch_prefix.ends_with('/'));
+    let batch_meta_prefix = format!("{batch_prefix}meta/");
+    assert_eq!(
+        packed
+            .iter()
+            .map(|meta| meta.copyable_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{batch_meta_prefix}4660_ks1.meta"),
+            format!("{batch_meta_prefix}_ks4.meta"),
+        ]
+    );
+    let storage_prefix = format!("{}/", dfs.cfg.s3_bucket);
+    let batch_object_prefix = batch_prefix.strip_prefix(&storage_prefix).unwrap();
+    let dfs_prefix = format!("{}/", dfs.cfg.prefix.trim_matches('/'));
+    let batch_relative_prefix = batch_object_prefix.strip_prefix(&dfs_prefix).unwrap();
+
+    // Remove one real manifest and add a similarly named object outside
+    // `meta/`. Resume must skip ks1, ignore the decoy, and repack only ks4.
+    let s3fs = dfs.s3fs();
+    let missing_meta_key = packed[1]
+        .copyable_path
+        .strip_prefix(&storage_prefix)
+        .unwrap()
+        .to_owned();
+    s3fs.get_runtime()
+        .block_on(s3fs.delete_object(missing_meta_key.clone(), missing_meta_key))
+        .unwrap();
+    let decoy_key = format!("{batch_object_prefix}new_tables/_ks4.meta");
+    s3fs.get_runtime()
+        .block_on(s3fs.put_object(decoy_key.clone(), Bytes::new(), decoy_key))
+        .unwrap();
+
+    let resume_work_dir = TempDir::new().unwrap();
+    let mut resume_config = pack_config.clone();
+    resume_config.data_dir = Some(resume_work_dir.path().to_owned());
+    let resumed = pack_backups_with_cfg(Arc::new(NoopReporter), resume_config.clone())
+        .expect("resume partially completed batch pack");
+    assert_eq!(resumed.batch_prefix, batch_prefix);
+    assert_eq!(resumed.skipped_keyspaces, vec!["ks1"]);
+    assert_eq!(resumed.empty_keyspaces, vec!["ks2"]);
+    assert_eq!(resumed.keyspaces.len(), 1);
+    assert_eq!(resumed.keyspaces[0].packed_content.get_keyspace_id(), 4);
+    assert_eq!(resumed.keyspaces[0].copyable_path, packed[1].copyable_path);
+    packed[1] = resumed.keyspaces.into_iter().next().unwrap();
+
+    let completed = pack_backups_with_cfg(Arc::new(NoopReporter), resume_config)
+        .expect("resume fully completed batch pack");
+    assert_eq!(completed.batch_prefix, batch_prefix);
+    assert!(completed.keyspaces.is_empty());
+    assert_eq!(completed.skipped_keyspaces, vec!["ks1", "ks4"]);
+    assert_eq!(completed.empty_keyspaces, vec!["ks2"]);
+
+    let batch_objects = Dfs::list_objects(&dfs.s3fs(), "", Some(batch_relative_prefix), None)
+        .unwrap()
+        .0;
+    let batch_meta_object_prefix = format!("{batch_object_prefix}meta/");
+    assert_eq!(
+        batch_objects
+            .iter()
+            .filter(|object| object.key.starts_with(&batch_meta_object_prefix))
+            .count(),
+        SELECTED_KEYSPACES.len()
+    );
+    let batch_new_tables_object_prefix = format!("{batch_object_prefix}new_tables/");
+    assert!(
+        batch_objects
+            .iter()
+            .any(|object| object.key.starts_with(&batch_new_tables_object_prefix))
+    );
+    for meta in &packed {
+        assert!(meta.packed_content.get_shards().iter().any(|shard| {
+            shard.has_snapshot()
+                && shard
+                    .get_snapshot()
+                    .get_properties()
+                    .get_keys()
+                    .iter()
+                    .any(|key| key == ENCRYPTION_KEY)
+        }));
+    }
+
+    // Restore each manifest in an independent cluster and DFS prefix so neither
+    // manifest can rely on files or state left by the other one.
+    let runtime_guard = runtime.enter();
+    for packed_meta in &packed {
+        let keyspace_id = packed_meta.packed_content.get_keyspace_id();
+        let restore_prefix = format!("/batch-pack-restore-{keyspace_id}");
+        let restore_dfs = Arc::new(dfs.prefixed_s3fs(&restore_prefix));
+        let restore_pd = PdWrapper::new_test(1, &security_config, None);
+        let mut restore_cluster =
+            ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
+                conf.dfs = dfs.cfg.clone();
+                conf.dfs.prefix = format!("{}{}", conf.dfs.prefix, restore_prefix);
+                conf.rfengine.target_file_size = ReadableSize::mb(512);
+                conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
+                conf.rfengine.lightweight_backup = true;
+                conf.raft_store.enable_inner_key_offset = true;
+                conf.security = security_config.clone();
+            })
+            .pd(restore_pd)
+            .build();
+        restore_cluster.wait_region_replicated(&[], 3);
+        for candidate_id in SELECTED_KEYSPACES
+            .iter()
+            .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
+            .chain(std::iter::once(UNSELECTED_KEYSPACE))
+        {
+            create_keyspace_meta(&restore_cluster, candidate_id, &runtime);
+        }
+        let mut restore_client = restore_cluster.new_client();
+        for candidate_id in SELECTED_KEYSPACES
+            .iter()
+            .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
+            .chain(std::iter::once(UNSELECTED_KEYSPACE))
+        {
+            restore_client.split_keyspace(candidate_id);
+        }
+
+        let env = runtime
+            .block_on(MigratePackEnv::load_exotic(
+                restore_dfs.clone(),
+                &packed_meta.copyable_path,
+            ))
+            .unwrap();
+        assert_eq!(env.get_packed_backup().get_keyspace_id(), keyspace_id);
+        let unpacked_path = runtime
+            .block_on(
+                UnpackRun::new(
+                    env,
+                    restore_cluster.get_pure_pd_client(),
+                    Arc::new(NoopReporter),
+                )
+                .execute(),
+            )
+            .unwrap();
+        restore_keyspace::restore_keyspace(
+            keyspace_id,
+            keyspace_id,
+            &unpacked_path,
+            None,
+            restore_dfs.clone(),
+            RestoreConfig {
+                tolerate_err: 0,
+                timeout_restore_snapshot: ReadableDuration::secs(20),
+                restore_packed_backup: true,
+                security: security_config.clone(),
+                ..Default::default()
+            },
+            restore_cluster.get_pd_client(),
+            None,
+            &runtime,
+            None,
+            None,
+            Arc::new(DummyStepReporter::default()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut txn_client = runtime.block_on(restore_cluster.new_txn_client());
+        let empty_data = RefStore::default();
+        for candidate_id in SELECTED_KEYSPACES
+            .iter()
+            .copied()
+            .chain(std::iter::once(TOMBSTONE_KEYSPACE))
+            .chain(std::iter::once(UNSELECTED_KEYSPACE))
+        {
+            let (start, end) = ApiV2::get_keyspace_range_by_id(candidate_id);
+            let expected = if candidate_id == keyspace_id {
+                &expected_data
+            } else {
+                &empty_data
+            };
+            let count = runtime
+                .block_on(
+                    txn_client
+                        .verify_data_by_scan(expected, Some((start.as_slice(), end.as_slice()))),
+                )
+                .unwrap();
+            assert_eq!(count, usize::from(candidate_id == keyspace_id) * 32);
+        }
+        restore_cluster.stop();
+    }
+    drop(runtime_guard);
+    dfs.oss.shutdown();
 }
 
 #[rstest]
@@ -2916,6 +3306,10 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(target_keyspace);
 
     write_simple_data(&cluster, KEYSPACE_ID);
+    let mut ref_store = client.dump_ref_store();
+    if target_keyspace != KEYSPACE_ID {
+        write_batch_keyspace_data(&cluster, target_keyspace, BASIC_DATA_LEN);
+    }
 
     let backup_ts = client.get_ts().into_inner();
     let backup_config = backup::BackupConfig {
@@ -2932,7 +3326,6 @@ fn run_test_restore_packed_backup(
         None,
     )
     .expect("backup::backup_cluster");
-    let mut ref_store = client.dump_ref_store();
     client.del_kv(0..8192, i_to_key);
 
     let work_dir = TempDir::new().unwrap();
@@ -2953,7 +3346,15 @@ fn run_test_restore_packed_backup(
     let mut keyspace_meta = KeyspaceMeta::default();
     keyspace_meta.id = KEYSPACE_ID;
     keyspace_meta.name = format!("ks{}", KEYSPACE_ID);
-    let mut ctx = PackContext::create_from_env(
+    let mut keyspace_metas = vec![keyspace_meta];
+    if target_keyspace != KEYSPACE_ID {
+        let mut target_meta = KeyspaceMeta::default();
+        target_meta.id = target_keyspace;
+        target_meta.name = format!("ks{target_keyspace}");
+        keyspace_metas.push(target_meta);
+    }
+    let expected_packed_keyspaces = keyspace_metas.len();
+    let mut ctx = PackContext::create_from_env_for_keyspaces(
         PackEnv {
             pd_client,
             offline: offline_pack,
@@ -2966,10 +3367,36 @@ fn run_test_restore_packed_backup(
         },
         backup_meta,
         None,
-        keyspace_meta,
+        keyspace_metas,
     )
     .unwrap();
-    let (mut packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
+    let mut packed = runtime.block_on(ctx.execute_batch(&path)).unwrap();
+    assert_eq!(packed.len(), expected_packed_keyspaces);
+    let source_index = packed
+        .iter()
+        .position(|(_, meta)| meta.keyspace_id == KEYSPACE_ID)
+        .unwrap();
+    let (mut packed_path, _) = packed.swap_remove(source_index);
+    if target_keyspace != KEYSPACE_ID {
+        // Verify that the second manifest was built from the reset keyspace
+        // state instead of relabeling the first keyspace's shards.
+        let target_meta = &packed[0].1;
+        assert_eq!(target_meta.keyspace_id, target_keyspace);
+        assert!(!target_meta.get_shards().is_empty());
+        assert!(target_meta.get_shards().iter().any(|shard| {
+            let snapshot = shard.get_snapshot();
+            !snapshot.get_l0_creates().is_empty()
+                || !snapshot.get_table_creates().is_empty()
+                || !snapshot.get_blob_creates().is_empty()
+        }));
+        let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target_keyspace);
+        for shard in target_meta.get_shards() {
+            assert!(shard.has_snapshot());
+            let snapshot = shard.get_snapshot();
+            assert!(target_start.as_slice() <= snapshot.get_outer_start());
+            assert!(snapshot.get_outer_end() <= target_end.as_slice());
+        }
+    }
     // flush all shards
     for node in cluster.get_nodes() {
         futures::executor::block_on(cluster.get_rfengine(node).upload_wal_chunk());

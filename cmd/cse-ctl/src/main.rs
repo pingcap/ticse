@@ -320,9 +320,11 @@ fn execute_show(args: ShowArgs) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::Parser;
 
-    use super::{Cli, Commands};
+    use super::{Cli, Commands, pack_backup::PackKeyspaceSelectArgs};
 
     #[test]
     fn test_cli_parses_global_tls_args() {
@@ -384,5 +386,51 @@ mod tests {
         assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
         assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
         assert!(matches!(cli.command, Commands::Encryption(_)));
+    }
+
+    #[test]
+    fn test_pack_backup_keyspace_selector_args() {
+        let cli = Cli::try_parse_from([
+            "cse-ctl",
+            "pack-backup",
+            "--backup-name",
+            "backup.meta",
+            "--keyspace-select.tenant-id-like",
+            "^tenant-[0-9]+$",
+            "--keyspace-select.project-id-like",
+            "^project-[0-9]+$",
+            "--keyspace-select.cluster-id-like",
+            "^cluster-[0-9]+$",
+            "--keyspace-select.cluster-id-in",
+            "dfs:selectors/cluster-ids",
+            "--keyspace-select.name-like",
+            "^keyspace-[0-9]+$",
+            "--keyspace-select.shard-number",
+            "3",
+            "--keyspace-select.shard-total",
+            "16",
+            "--use-id",
+            "20260718T123045.123456789Z-000000000000002a",
+        ])
+        .unwrap();
+        let Commands::PackBackup(args) = cli.command else {
+            panic!("expected pack-backup command");
+        };
+        assert_eq!(
+            args.keyspace_select,
+            PackKeyspaceSelectArgs {
+                tenant_id_like: Some("^tenant-[0-9]+$".to_owned()),
+                project_id_like: Some("^project-[0-9]+$".to_owned()),
+                cluster_id_like: Some("^cluster-[0-9]+$".to_owned()),
+                cluster_id_in: Some(PathBuf::from("dfs:selectors/cluster-ids")),
+                name_like: Some("^keyspace-[0-9]+$".to_owned()),
+                shard_number: Some(3),
+                shard_total: Some(16),
+            }
+        );
+        assert_eq!(
+            args.use_id.as_deref(),
+            Some("20260718T123045.123456789Z-000000000000002a")
+        );
     }
 }

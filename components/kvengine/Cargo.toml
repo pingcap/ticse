@@ -135,5 +135,10 @@ name = "free_mem"
 path = "benches/free_mem.rs"
 harness = false
 
+[[bench]]
+name = "rebuild"
+path = "benches/rebuild.rs"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }
