@@ -453,10 +453,94 @@ lazy_static! {
         "kv engine dfs load memory usage in bytes",
     )
     .unwrap();
+}
+
+lazy_static! {
+    pub static ref ENGINE_DFS_LOAD_MEMORY_CAPACITY: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_capacity_bytes",
+        "Configured capacity of the kvengine DFS load memory limiter in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting",
+        "Number of DFS file loads waiting for memory admission",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_BYPASS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_dfs_load_memory_bypass_total",
+        "Number of DFS file loads that bypassed memory accounting",
+        &["reason"],
+    )
+    .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
         "kv_engine_dfs_load_memory_wait_duration_seconds",
         "Histogram of wait duration when acquiring DFS load memory",
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_CONCURRENCY_LIMIT: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_concurrency_limit",
+        "Configured global concurrency limit for kvengine DFS file loads",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_CONCURRENCY_INFLIGHT: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_concurrency_inflight",
+        "Number of kvengine DFS file loads holding a global concurrency permit",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_CONCURRENCY_WAITING: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_concurrency_waiting",
+        "Number of kvengine DFS file loads waiting for a global concurrency permit",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_CONCURRENCY_WAIT_DURATION: Histogram = register_histogram!(
+        "kv_engine_dfs_load_concurrency_wait_duration_seconds",
+        "Histogram of wait duration when acquiring a global DFS load concurrency permit",
+        exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_prepare_change_set_inflight",
+        "Number of ChangeSets being prepared by effective file preparation type",
+        &["prepare_type"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_change_set_total",
+        "Number of completed ChangeSet prepare operations",
+        &["prepare_type", "result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_prepare_change_set_duration_seconds",
+        "Histogram of ChangeSet prepare duration",
+        &["prepare_type", "result"],
+        exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_REMOTE_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_remote_read_bytes_total",
+        "Bytes read from DFS while preparing engine files",
+        &["operation", "file_type"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_materialize_bytes_total",
+        "Bytes successfully materialized to local files while preparing engine files",
+        &["operation", "file_type"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_MATERIALIZE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_materialize_total",
+        "Number of local file materialization attempts while preparing engine files",
+        &["operation", "file_type", "result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_MATERIALIZE_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_prepare_materialize_duration_seconds",
+        "Histogram of local file materialization duration while preparing engine files",
+        &["operation", "file_type", "result"],
+        exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
     )
     .unwrap();
     pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
@@ -616,16 +700,6 @@ lazy_static! {
         "kv_engine_ingest_level",
         "Histogram of levels where tables are ingested",
         vec![0.0, 1.0, 2.0, 3.0]
-    ).unwrap();
-
-    pub static ref ENGINE_PREPARE_LOAD_REMOTE_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_load_remote_file",
-        "Total number of remote files loaded during preparing changeset"
-    ).unwrap();
-
-    pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_use_local_file",
-        "Total number local file hit during preparing changeset"
     ).unwrap();
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(

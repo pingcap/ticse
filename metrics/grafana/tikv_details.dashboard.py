@@ -6104,13 +6104,13 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_dfs_throughput_bytes",
-                            by_labels=["type"],
+                            by_labels=["type", "file_type"],
                             # Currently, only S3 is supported.
                             # LocalFs is unnecessary since it is only used for testing,
                             # and other types are not supported yet.
                             label_selectors=['dfs_type="s3"'],
                         ),
-                        legend_format="{{type}}",
+                        legend_format="{{type}}-{{file_type}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6142,9 +6142,9 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_dfs_request_counter",
-                            by_labels=["type"],
+                            by_labels=["type", "file_type"],
                         ),
-                        legend_format="{{type}}",
+                        legend_format="{{type}}-{{file_type}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6157,9 +6157,9 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_dfs_retry_counter",
-                            by_labels=["type"],
+                            by_labels=["type", "file_type"],
                         ),
-                        legend_format="{{type}}",
+                        legend_format="{{type}}-{{file_type}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6173,6 +6173,7 @@ def KvEngine() -> RowPanel:
                 description="The duration of DFS operations in ms",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_dfs_latency_seconds",
+                by_labels=["type", "file_type"],
                 hide_count=True,
             ),
             graph_panel_histogram_quantiles(
@@ -6180,6 +6181,7 @@ def KvEngine() -> RowPanel:
                 description="The duration of DFS operations including retry times in ms",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_dfs_latency_with_retry_seconds",
+                by_labels=["type", "file_type"],
                 hide_count=True,
             ),
         ]
@@ -6200,18 +6202,234 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="local_files"'],
                             by_labels=[],
                         ),
-                        legend_format="s3",
+                        legend_format="local",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="local_ia_files"'],
                             by_labels=[],
                         ),
-                        legend_format="local",
+                        legend_format="local-ia",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="local_auto_ia_files"'],
+                            by_labels=[],
+                        ),
+                        legend_format="local-auto-ia",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="remote_files"'],
+                            by_labels=[],
+                        ),
+                        legend_format="remote",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="remote_ia_files"'],
+                            by_labels=[],
+                        ),
+                        legend_format="remote-ia",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_counter",
+                            label_selectors=['metric="remote_auto_ia_files"'],
+                            by_labels=[],
+                        ),
+                        legend_format="remote-auto-ia",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Prepare ChangeSet Rate",
+                description="Completed ChangeSet prepare operations by effective file preparation type and result",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_change_set_total",
+                            by_labels=["prepare_type", "result"],
+                        ),
+                        legend_format="{{prepare_type}}-{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Prepare ChangeSet In-flight",
+                description="ChangeSets currently being prepared",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_prepare_change_set_inflight",
+                            by_labels=["prepare_type"],
+                        ),
+                        legend_format="{{prepare_type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare ChangeSet Duration",
+                description="End-to-end duration of preparing a ChangeSet",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_duration_seconds",
+                by_labels=["prepare_type", "result"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Prepare ChangeSet Data Throughput",
+                description="DFS bytes read and local bytes materialized specifically by ChangeSet preparation",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_remote_read_bytes_total",
+                            label_selectors=['operation="change_set"'],
+                            by_labels=["file_type"],
+                        ),
+                        legend_format="remote-read-{{file_type}}",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_prepare_materialize_bytes_total",
+                            label_selectors=['operation="change_set"'],
+                            by_labels=["file_type"],
+                        ),
+                        legend_format="local-write-{{file_type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare ChangeSet Materialize Duration",
+                description="Duration of writing a remotely loaded ChangeSet file to local storage",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_materialize_duration_seconds",
+                label_selectors=['operation="change_set"'],
+                by_labels=["file_type", "result"],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS Load Concurrency Admission",
+                description="Global DFS load concurrency limit, in-flight loads, and waiters",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_concurrency_limit",
+                            by_labels=[],
+                        ),
+                        legend_format="limit",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_concurrency_inflight",
+                            by_labels=[],
+                        ),
+                        legend_format="inflight",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_concurrency_waiting",
+                            by_labels=[],
+                        ),
+                        legend_format="waiting",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="DFS Load Concurrency Wait Duration",
+                description="Wait duration when the global DFS load concurrency limit is saturated",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_load_concurrency_wait_duration_seconds",
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS Load Memory Admission",
+                description="DFS load memory capacity and currently accounted usage",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_memory_capacity_bytes",
+                            by_labels=[],
+                        ),
+                        legend_format="capacity",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_memory_usage_bytes",
+                            by_labels=[],
+                        ),
+                        legend_format="usage",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS Load Memory Bypass Rate",
+                description="File loads bypassing memory accounting because the file is oversized or its size is unknown",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_load_memory_bypass_total",
+                            by_labels=["reason"],
+                        ),
+                        legend_format="{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS Load Memory Waiting",
+                description="File loads currently waiting for DFS load memory admission",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_dfs_load_memory_waiting",
+                            by_labels=[],
+                        ),
+                        legend_format="waiting",
                         additional_groupby=True,
                     ),
                 ],
@@ -6253,29 +6471,6 @@ def KvEngine() -> RowPanel:
                             ),
                         ),
                         legend_format="rate-{{instance}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Prepare ChangeSet File Load Source",
-                description="The file load statistic when preparing changeset",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
-                            by_labels=[],
-                        ),
-                        legend_format="s3",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
-                            by_labels=[],
-                        ),
-                        legend_format="local",
                         additional_groupby=True,
                     ),
                 ],

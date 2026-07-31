@@ -1323,6 +1323,14 @@ Why:
   `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- ChangeSet preparation exposes end-to-end duration, result, and in-flight
+  operations by effective file preparation type (`local`, `ia`, or `auto_ia`).
+  Prepare-specific remote-read and local-materialization bytes separate
+  scale-out/recovery traffic from the DFS metrics shared by all callers.
+- DFS load admission exposes configured concurrency and memory capacity,
+  in-flight work, current waiters, wait duration, and memory-accounting
+  bypasses. An oversized or size-unknown bypass preserves liveness and means
+  the memory usage gauge is not a strict upper bound for that load.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

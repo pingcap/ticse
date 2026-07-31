@@ -39,7 +39,12 @@ use crate::{
     },
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
     meta::FileMeta,
-    metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC, ENGINE_PREPARE_CHANGE_SET_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_TOTAL,
+        ENGINE_PREPARE_MATERIALIZE_BYTES, ENGINE_PREPARE_MATERIALIZE_DURATION,
+        ENGINE_PREPARE_MATERIALIZE_TOTAL, ENGINE_PREPARE_REMOTE_READ_BYTES, PREPARE_COUNTER_VEC,
+    },
     table::{
         BoundedDataSet, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
@@ -63,6 +68,58 @@ pub struct PrepareOpts<'a> {
     // encryption_state will be ignored if cs is snapshot or restore_shard.
     pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
+}
+
+struct PrepareChangeSetMetrics {
+    started_at: Instant,
+    prepare_type: &'static str,
+    result: &'static str,
+}
+
+impl PrepareChangeSetMetrics {
+    fn new(started_at: Instant, prepare_type: &'static str) -> Self {
+        ENGINE_PREPARE_CHANGE_SET_INFLIGHT
+            .with_label_values(&[prepare_type])
+            .inc();
+        Self {
+            started_at,
+            prepare_type,
+            result: "error",
+        }
+    }
+
+    fn succeed(&mut self) {
+        self.result = "success";
+    }
+}
+
+impl Drop for PrepareChangeSetMetrics {
+    fn drop(&mut self) {
+        ENGINE_PREPARE_CHANGE_SET_INFLIGHT
+            .with_label_values(&[self.prepare_type])
+            .dec();
+        ENGINE_PREPARE_CHANGE_SET_TOTAL
+            .with_label_values(&[self.prepare_type, self.result])
+            .inc();
+        ENGINE_PREPARE_CHANGE_SET_DURATION
+            .with_label_values(&[self.prepare_type, self.result])
+            .observe(self.started_at.saturating_elapsed_secs());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrepareFileOperation {
+    ChangeSet,
+    UnloadedTables,
+}
+
+impl PrepareFileOperation {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::ChangeSet => "change_set",
+            Self::UnloadedTables => "unloaded_tables",
+        }
+    }
 }
 
 impl EngineCore {
@@ -201,6 +258,7 @@ impl EngineCore {
         cs: kvenginepb::ChangeSet,
         opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
+        let prepare_started_at = Instant::now_coarse();
         let PrepareOpts {
             use_direct_io,
             prepare_type,
@@ -346,6 +404,8 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
+        let mut prepare_metrics =
+            PrepareChangeSetMetrics::new(prepare_started_at, prepare_type.metric_label());
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id != 0 {
@@ -403,6 +463,7 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
+            PrepareFileOperation::ChangeSet,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -423,6 +484,7 @@ impl EngineCore {
             fail_point!("after_load_local_files", cs.flush.is_some(), |_| {});
         })();
 
+        prepare_metrics.succeed();
         Ok(cs)
     }
 
@@ -469,6 +531,7 @@ impl EngineCore {
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
+        operation: PrepareFileOperation,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -580,6 +643,7 @@ impl EngineCore {
                     table_meta_file,
                     current_ts,
                     self.transition_limiter(),
+                    operation,
                     tx,
                 ),
                 runtime,
@@ -587,11 +651,23 @@ impl EngineCore {
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
+                self.recv_file_data(
+                    cs,
+                    use_direct_io,
+                    &result_rx,
+                    encryption_state.clone(),
+                    operation,
+                )?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
+            self.recv_file_data(
+                cs,
+                use_direct_io,
+                &result_rx,
+                encryption_state.clone(),
+                operation,
+            )?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
@@ -610,6 +686,7 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
         transition_limiter: crate::ia::transition::TransitionLimiter,
+        operation: PrepareFileOperation,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
@@ -639,6 +716,9 @@ impl EngineCore {
                     None => match fs.size(id, opts.with_type(fm.file_type)).await {
                         Ok(total) => Some(total),
                         Err(err) => {
+                            ENGINE_DFS_LOAD_MEMORY_BYPASS
+                                .with_label_values(&["size_unknown"])
+                                .inc();
                             warn!(
                                 "failed to get dfs file size, fallback to unbounded loading";
                                 "file_id" => id,
@@ -657,12 +737,12 @@ impl EngineCore {
             };
             let res = match prepare_type {
                 FilePrepareType::Local { .. } => {
-                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref())
+                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref(), operation)
                         .await
                         .map(|local_data| PreparedFileResult::Local { local_data })
                 }
                 FilePrepareType::Ia => {
-                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref())
+                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref(), operation)
                         .await
                         .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
                 }
@@ -676,6 +756,7 @@ impl EngineCore {
                         table_meta_file,
                         current_ts.unwrap(),
                         spec,
+                        operation,
                     )
                     .await
                 }
@@ -703,6 +784,7 @@ impl EngineCore {
         use_direct_io: bool,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
         encryption_state: EncryptionState,
+        operation: PrepareFileOperation,
     ) -> Result<()> {
         let LoadRemoteResult {
             id,
@@ -715,19 +797,26 @@ impl EngineCore {
         fail_point!("return_recv_file_data", |_| { Ok(()) });
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local { local_data } => self
-                .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
+                .save_and_open_table(id, &fm, local_data, permit, use_direct_io, operation)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_files.inc();
                     Arc::new(f) as _
                 })?,
             PreparedFileResult::Ia { table_meta_data } => self
-                .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
+                .save_and_open_ia_file(
+                    id,
+                    &fm,
+                    table_meta_data,
+                    Some(permit),
+                    use_direct_io,
+                    operation,
+                )
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_ia_files.inc();
                     Arc::new(f) as _
                 })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
-                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
+                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io, operation)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_auto_ia_files.inc();
                     Arc::new(f) as _
@@ -787,6 +876,7 @@ impl EngineCore {
             },
             shard.get_encryption_state(),
             None,
+            PrepareFileOperation::UnloadedTables,
         )?;
 
         // level 0
@@ -1088,10 +1178,16 @@ impl EngineCore {
         ftype: FileType,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+        operation: PrepareFileOperation,
     ) -> Result<Bytes> {
-        fs.read_file(id, opts.with_type(ftype))
+        let data = fs
+            .read_file(id, opts.with_type(ftype))
             .await
-            .map_err(Into::into)
+            .map_err(Error::from)?;
+        ENGINE_PREPARE_REMOTE_READ_BYTES
+            .with_label_values(&[operation.metric_label(), ftype.suffix()])
+            .inc_by(data.len() as u64);
+        Ok(data)
     }
 
     fn save_and_open_table(
@@ -1101,9 +1197,13 @@ impl EngineCore {
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
+        operation: PrepareFileOperation,
     ) -> Result<LocalFile> {
         let data_len = data.len() as u64;
-        self.write_local_file(id, data, use_direct_io, fm.file_type)?;
+        let started_at = Instant::now_coarse();
+        let write_result = self.write_local_file(id, data, use_direct_io, fm.file_type);
+        Self::observe_materialize(operation, fm.file_type, data_len, started_at, &write_result);
+        write_result?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
@@ -1120,14 +1220,16 @@ impl EngineCore {
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+        operation: PrepareFileOperation,
     ) -> Result<Bytes> {
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        fs.read_file(id, opts)
-            .await
-            .map_err(Into::into)
-            .and_then(|data| validate_table_meta_off(tag, id, fm, data))
+        let data = fs.read_file(id, opts).await.map_err(Error::from)?;
+        ENGINE_PREPARE_REMOTE_READ_BYTES
+            .with_label_values(&[operation.metric_label(), fm.file_type.suffix()])
+            .inc_by(data.len() as u64);
+        validate_table_meta_off(tag, id, fm, data)
     }
 
     fn save_and_open_ia_file(
@@ -1137,6 +1239,7 @@ impl EngineCore {
         table_meta_data: Bytes,
         permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
+        operation: PrepareFileOperation,
     ) -> Result<IaFile> {
         let IaCtx::Enabled(ia_mgr, data_dirs) = &self.ia_ctx else {
             unreachable!("ia_ctx should be enabled");
@@ -1145,7 +1248,15 @@ impl EngineCore {
         let data_len = table_meta_data.len() as u64;
         let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
-        self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
+        let started_at = Instant::now_coarse();
+        let write_result = self.write_local_file_with_file_path(
+            id,
+            table_meta_data,
+            use_direct_io,
+            &meta_file_path,
+        );
+        Self::observe_materialize(operation, fm.file_type, data_len, started_at, &write_result);
+        write_result?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
@@ -1160,6 +1271,27 @@ impl EngineCore {
         )?;
         let table_meta_file = Arc::new(meta_file);
         Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?)
+    }
+
+    fn observe_materialize(
+        operation: PrepareFileOperation,
+        file_type: FileType,
+        bytes: u64,
+        started_at: Instant,
+        result: &Result<()>,
+    ) {
+        let result_label = if result.is_ok() { "success" } else { "error" };
+        ENGINE_PREPARE_MATERIALIZE_TOTAL
+            .with_label_values(&[operation.metric_label(), file_type.suffix(), result_label])
+            .inc();
+        ENGINE_PREPARE_MATERIALIZE_DURATION
+            .with_label_values(&[operation.metric_label(), file_type.suffix(), result_label])
+            .observe(started_at.saturating_elapsed_secs());
+        if result.is_ok() {
+            ENGINE_PREPARE_MATERIALIZE_BYTES
+                .with_label_values(&[operation.metric_label(), file_type.suffix()])
+                .inc_by(bytes);
+        }
     }
 
     fn try_open_local_auto_ia_file(
@@ -1209,13 +1341,14 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
         spec: StorageClassSpec,
+        operation: PrepareFileOperation,
     ) -> Result<PreparedFileResult> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
-            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs).await?;
+            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs, operation).await?;
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
@@ -1228,7 +1361,7 @@ impl EngineCore {
         let table_data = if target_sc.is_ia() {
             None
         } else {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs, operation).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1245,6 +1378,7 @@ impl EngineCore {
         prepared: PreparedFileResult,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
+        operation: PrepareFileOperation,
     ) -> Result<IaAutoFile> {
         let PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1257,7 +1391,7 @@ impl EngineCore {
         };
         let ia_file = if table_meta_file.path().is_none() {
             let table_meta_data = table_meta_file.read_all()?;
-            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io)?
+            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io, operation)?
         } else {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
@@ -1266,7 +1400,8 @@ impl EngineCore {
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
-            let local_file = self.save_and_open_table(id, fm, local_data, permit, use_direct_io)?;
+            let local_file =
+                self.save_and_open_table(id, fm, local_data, permit, use_direct_io, operation)?;
             Some(Arc::new(local_file) as _)
         } else {
             drop(permit);
@@ -1469,6 +1604,14 @@ impl Default for FilePrepareType {
 }
 
 impl FilePrepareType {
+    fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Ia => "ia",
+            Self::AutoIa(_) => "auto_ia",
+        }
+    }
+
     fn from_storage_class_spec(sc_spec: StorageClassSpec) -> Self {
         if sc_spec.must_be_ia() {
             Self::Ia
@@ -1569,6 +1712,72 @@ mod tests {
     };
 
     #[test]
+    fn test_file_prepare_type_metric_label() {
+        assert_eq!(
+            FilePrepareType::Local {
+                transit_from_ia: false,
+            }
+            .metric_label(),
+            "local"
+        );
+        assert_eq!(FilePrepareType::Ia.metric_label(), "ia");
+        assert_eq!(
+            FilePrepareType::AutoIa(StorageClassSpec::default()).metric_label(),
+            "auto_ia"
+        );
+    }
+
+    #[test]
+    fn test_prepare_change_set_metrics_records_result() {
+        let success = ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["local", "success"]);
+        let error = ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["local", "error"]);
+        let success_before = success.get();
+        let error_before = error.get();
+
+        {
+            let mut metrics = PrepareChangeSetMetrics::new(Instant::now_coarse(), "local");
+            metrics.succeed();
+        }
+        {
+            let _metrics = PrepareChangeSetMetrics::new(Instant::now_coarse(), "local");
+        }
+
+        assert!(success.get() > success_before);
+        assert!(error.get() > error_before);
+    }
+
+    #[test]
+    fn test_observe_successful_materialize() {
+        let bytes_counter = ENGINE_PREPARE_MATERIALIZE_BYTES
+            .with_label_values(&["change_set", FileType::Sst.suffix()]);
+        let total_counter = ENGINE_PREPARE_MATERIALIZE_TOTAL.with_label_values(&[
+            "change_set",
+            FileType::Sst.suffix(),
+            "success",
+        ]);
+        let duration = ENGINE_PREPARE_MATERIALIZE_DURATION.with_label_values(&[
+            "change_set",
+            FileType::Sst.suffix(),
+            "success",
+        ]);
+        let bytes_before = bytes_counter.get();
+        let total_before = total_counter.get();
+        let duration_before = duration.get_sample_count();
+
+        EngineCore::observe_materialize(
+            PrepareFileOperation::ChangeSet,
+            FileType::Sst,
+            128,
+            Instant::now_coarse(),
+            &Ok(()),
+        );
+
+        assert!(bytes_counter.get() >= bytes_before + 128);
+        assert!(total_counter.get() > total_before);
+        assert!(duration.get_sample_count() > duration_before);
+    }
+
+    #[test]
     fn test_tmp_file_path() {
         for p in ["/var/lib/tikv/db/100.sst", "/var/lib/tikv/db/100"] {
             let file_path = PathBuf::from(p);
@@ -1665,6 +1874,7 @@ mod tests {
                             },
                             EncryptionState::Disabled,
                             None, // meta_pack_reader
+                            PrepareFileOperation::ChangeSet,
                         )
                     })
                 })

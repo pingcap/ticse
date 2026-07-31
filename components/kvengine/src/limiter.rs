@@ -11,12 +11,16 @@ use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
     time::{Instant, Limiter},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
     KvEngineConfig, Options, ShardTag,
     metrics::{
-        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
+        ENGINE_DFS_LOAD_CONCURRENCY_INFLIGHT, ENGINE_DFS_LOAD_CONCURRENCY_LIMIT,
+        ENGINE_DFS_LOAD_CONCURRENCY_WAIT_DURATION, ENGINE_DFS_LOAD_CONCURRENCY_WAITING,
+        ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_DFS_LOAD_MEMORY_CAPACITY,
+        ENGINE_DFS_LOAD_MEMORY_USAGE, ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION,
+        ENGINE_DFS_LOAD_MEMORY_WAITING, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
         ENGINE_LIMITER_THROTTLE_COUNTER,
     },
 };
@@ -477,7 +481,34 @@ pub(crate) struct DfsLoadLimiter {
     memory_limiter: MemoryLimiter,
 }
 
-pub(crate) type DfsLoadLimiterPermit = OwnedSemaphorePermit;
+pub(crate) struct DfsLoadLimiterPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for DfsLoadLimiterPermit {
+    fn drop(&mut self) {
+        ENGINE_DFS_LOAD_CONCURRENCY_INFLIGHT.dec();
+    }
+}
+
+struct MetricGaugeGuard {
+    gauge: IntGauge,
+}
+
+impl MetricGaugeGuard {
+    fn new(gauge: &IntGauge) -> Self {
+        gauge.inc();
+        Self {
+            gauge: gauge.clone(),
+        }
+    }
+}
+
+impl Drop for MetricGaugeGuard {
+    fn drop(&mut self) {
+        self.gauge.dec();
+    }
+}
 
 impl DfsLoadLimiter {
     pub(crate) fn new(cfg: &KvEngineConfig, opts: &Options) -> DfsLoadLimiter {
@@ -486,8 +517,10 @@ impl DfsLoadLimiter {
         let semaphore = Arc::new(Semaphore::new(global_concurrency));
         let memory_limiter = MemoryLimiter::new(
             opts.dfs_load_memory_limit,
-            Some(crate::metrics::ENGINE_DFS_LOAD_MEMORY_USAGE.clone()),
+            Some(ENGINE_DFS_LOAD_MEMORY_USAGE.clone()),
         );
+        ENGINE_DFS_LOAD_CONCURRENCY_LIMIT.set(global_concurrency as i64);
+        ENGINE_DFS_LOAD_MEMORY_CAPACITY.set(opts.dfs_load_memory_limit as i64);
         Self {
             semaphore,
             memory_limiter,
@@ -496,8 +529,22 @@ impl DfsLoadLimiter {
 
     pub(crate) async fn acquire_permit(&self) -> DfsLoadLimiterPermit {
         let global_semaphore = self.semaphore.clone();
-        // We never close the semaphore, so it is safe to unwrap.
-        global_semaphore.acquire_owned().await.unwrap()
+        let permit = match global_semaphore.try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let _waiting = MetricGaugeGuard::new(&ENGINE_DFS_LOAD_CONCURRENCY_WAITING);
+                let start = Instant::now();
+                // We never close the semaphore, so it is safe to unwrap.
+                let permit = self.semaphore.clone().acquire_owned().await.unwrap();
+                ENGINE_DFS_LOAD_CONCURRENCY_WAIT_DURATION.observe(start.saturating_elapsed_secs());
+                permit
+            }
+            Err(TryAcquireError::Closed) => {
+                unreachable!("DFS load semaphore is never closed")
+            }
+        };
+        ENGINE_DFS_LOAD_CONCURRENCY_INFLIGHT.inc();
+        DfsLoadLimiterPermit { _permit: permit }
     }
 
     pub(crate) fn available_permits(&self) -> usize {
@@ -513,6 +560,9 @@ impl DfsLoadLimiter {
     pub(crate) async fn acquire_memory_blocking(&self, file_size: u64) -> MemoryLimiterGuard {
         let capacity = self.memory_limiter.capacity();
         if file_size > capacity {
+            ENGINE_DFS_LOAD_MEMORY_BYPASS
+                .with_label_values(&["oversized"])
+                .inc();
             warn!(
                 "file size exceeds dfs load memory capacity, skipping memory limit for this file";
                 "file_size" => file_size,
@@ -528,6 +578,7 @@ impl DfsLoadLimiter {
 
         let start = Instant::now();
         let mut waited = false;
+        let mut waiting_guard = None;
         loop {
             match self.memory_limiter.acquire(file_size) {
                 Ok(guard) => {
@@ -539,6 +590,9 @@ impl DfsLoadLimiter {
                 }
                 Err(_) => {
                     waited = true;
+                    waiting_guard.get_or_insert_with(|| {
+                        MetricGaugeGuard::new(&ENGINE_DFS_LOAD_MEMORY_WAITING)
+                    });
                     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
             }
@@ -869,11 +923,15 @@ mod tests {
 
             // Try to acquire 2 MB (exceeds capacity)
             let file_size = 2 * 1024 * 1024;
+            let bypass_counter =
+                crate::metrics::ENGINE_DFS_LOAD_MEMORY_BYPASS.with_label_values(&["oversized"]);
+            let bypass_count = bypass_counter.get();
             let guard = limiter.acquire_memory_blocking(file_size).await;
 
             // Should succeed but not track the memory (returns 0-size guard)
             // Memory usage should be 0 because we skipped memory limiting
             assert_eq!(limiter.memory_limiter.used(), 0);
+            assert!(bypass_counter.get() > bypass_count);
 
             // Drop the guard - should still be 0
             drop(guard);
@@ -965,5 +1023,32 @@ mod tests {
             drop(guard2);
             assert_eq!(limiter.memory_limiter.used(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_dfs_load_concurrency_permit_waits_and_releases() {
+        let limiter = DfsLoadLimiter {
+            semaphore: Arc::new(Semaphore::new(1)),
+            memory_limiter: MemoryLimiter::new(1024, None),
+        };
+        let first_permit = limiter.acquire_permit().await;
+        assert_eq!(limiter.available_permits(), 0);
+
+        let wait_count = ENGINE_DFS_LOAD_CONCURRENCY_WAIT_DURATION.get_sample_count();
+        let waiter_limiter = limiter.clone();
+        let waiter = tokio::spawn(async move { waiter_limiter.acquire_permit().await });
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        drop(first_permit);
+        let second_permit = waiter.await.unwrap();
+        assert!(
+            ENGINE_DFS_LOAD_CONCURRENCY_WAIT_DURATION.get_sample_count() > wait_count,
+            "a saturated semaphore should record its wait duration"
+        );
+        assert_eq!(limiter.available_permits(), 0);
+
+        drop(second_permit);
+        assert_eq!(limiter.available_permits(), 1);
     }
 }
