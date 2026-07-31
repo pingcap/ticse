@@ -532,16 +532,16 @@ impl<E: Engine> Endpoint<E> {
         let is_low_priority_dag =
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
-            read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {
-            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
         };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
@@ -551,13 +551,13 @@ impl<E: Engine> Endpoint<E> {
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
@@ -674,9 +674,8 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let retry_at = read_limiter
-                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
-                        .unwrap_or(request_deadline)
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
                         .min(request_deadline);
                     let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
