@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+#
+# Raise PD per-store peer scheduling limits in a TCMS TiDB X data-plane cluster.
+#
+# Obtain the `tc` data-plane kubeconfig first:
+#   tcctl testbed get-kubeconfig <testbed-name> tc --rms aws
+#
+# The `all` target updates both currently registered stores and PD's
+# DefaultStoreLimit, so stores registered later inherit the same limit. This
+# script intentionally does not change region-schedule-limit.
+
+set -euo pipefail
+
+limit=150
+apply=false
+kubeconfig=
+namespace=
+pd_pod=
+pd_container=pd
+kubectl_bin=kubectl
+pdctl_path=/pd-ctl
+pd_url=https://127.0.0.1:2379
+ca_path=
+cert_path=
+key_path=
+tls=true
+
+usage() {
+  cat <<'EOF'
+Usage:
+  tidbx-pd-store-limit --kubeconfig PATH [options]
+
+Required:
+  --kubeconfig PATH  TCMS `tc` data-plane kubeconfig.
+
+Options:
+  --limit N          Set add-peer and remove-peer limits. Default: 150.
+  --namespace NAME   Kubernetes namespace. By default, discover it with PD.
+  --pod NAME         PD Pod. By default, discover a Running PD Pod by label.
+  --container NAME   PD container name. Default: pd.
+  --apply            Execute mutations. Without this flag, only print them.
+  --insecure         Use HTTP without TLS flags.
+  --pd-url URL       PD URL inside the PD Pod.
+  --pdctl-path PATH  pd-ctl path inside the PD container. Default: /pd-ctl.
+  --ca PATH          CA path inside the PD container.
+  --cert PATH        Client cert path inside the PD container.
+  --key PATH         Client key path inside the PD container.
+  --kubectl PATH     kubectl executable. Default: kubectl.
+  -h, --help         Show this help.
+
+Examples:
+  # Preview the two mutations after discovering a PD Pod.
+  scripts/tidbx-pd-store-limit --kubeconfig ./kubeconfig-tc.yml
+
+  # Apply the default limit 150 and read it back.
+  scripts/tidbx-pd-store-limit \
+    --kubeconfig ./kubeconfig-tc.yml \
+    --apply
+
+  # Restore the usual experiment baseline after testing.
+  scripts/tidbx-pd-store-limit \
+    --kubeconfig ./kubeconfig-tc.yml \
+    --limit 15 \
+    --apply
+EOF
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --kubeconfig | --limit | --namespace | --pod | --container | --pd-url | --pdctl-path | --ca | --cert | --key | --kubectl)
+      option=$1
+      if (($# < 2)) || [[ -z ${2-} ]]; then
+        echo "error: $option requires a value" >&2
+        exit 2
+      fi
+      case "$option" in
+        --kubeconfig) kubeconfig=$2 ;;
+        --limit) limit=$2 ;;
+        --namespace) namespace=$2 ;;
+        --pod) pd_pod=$2 ;;
+        --container) pd_container=$2 ;;
+        --pd-url) pd_url=$2 ;;
+        --pdctl-path) pdctl_path=$2 ;;
+        --ca) ca_path=$2 ;;
+        --cert) cert_path=$2 ;;
+        --key) key_path=$2 ;;
+        --kubectl) kubectl_bin=$2 ;;
+      esac
+      shift 2
+      ;;
+    --apply)
+      apply=true
+      shift
+      ;;
+    --insecure)
+      tls=false
+      pd_url=http://127.0.0.1:2379
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z $kubeconfig ]]; then
+  echo "error: --kubeconfig is required; use the TCMS tc data-plane kubeconfig" >&2
+  exit 2
+fi
+if [[ ! -f $kubeconfig ]]; then
+  echo "error: kubeconfig does not exist: $kubeconfig" >&2
+  exit 2
+fi
+if [[ ! $limit =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --limit must be a positive integer, got: $limit" >&2
+  exit 2
+fi
+if [[ -z $pd_container || -z $kubectl_bin || -z $pdctl_path || -z $pd_url ]]; then
+  echo "error: container, kubectl, pd-ctl path, and PD URL must not be empty" >&2
+  exit 2
+fi
+
+kubectl_base=("$kubectl_bin" --kubeconfig "$kubeconfig")
+
+discover_pd_target() {
+  local selector candidates candidate_namespace candidate_pod selected_namespace selected_pod
+  local -a scope
+  if [[ -n $namespace ]]; then
+    scope=(--namespace "$namespace")
+  else
+    scope=(--all-namespaces)
+  fi
+
+  for selector in \
+    app.kubernetes.io/component=pd \
+    app.kubernetes.io/name=pd; do
+    candidates=$(
+      "${kubectl_base[@]}" get pods \
+        "${scope[@]}" \
+        --selector "$selector" \
+        --field-selector status.phase=Running \
+        --output 'jsonpath={range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+    )
+    if [[ -z $candidates ]]; then
+      continue
+    fi
+
+    selected_namespace=
+    selected_pod=
+    while IFS=$'\t' read -r candidate_namespace candidate_pod; do
+      if [[ -z $candidate_namespace || -z $candidate_pod ]]; then
+        continue
+      fi
+      if [[ -n $selected_namespace && $candidate_namespace != "$selected_namespace" ]]; then
+        echo "error: Running PD Pods found in multiple namespaces; pass --namespace explicitly" >&2
+        exit 1
+      fi
+      selected_namespace=$candidate_namespace
+      if [[ -z $selected_pod ]]; then
+        selected_pod=$candidate_pod
+      fi
+    done <<<"$candidates"
+
+    if [[ -n $selected_pod ]]; then
+      namespace=$selected_namespace
+      pd_pod=$selected_pod
+      return
+    fi
+  done
+
+  echo "error: no Running PD Pod found; pass --pod explicitly" >&2
+  exit 1
+}
+
+if [[ -z $pd_pod ]]; then
+  discover_pd_target
+elif [[ -z $namespace ]]; then
+  echo "error: --namespace is required when --pod is specified" >&2
+  exit 2
+fi
+
+kubectl=("${kubectl_base[@]}" --namespace "$namespace")
+
+pd_phase=$(
+  "${kubectl[@]}" get pod "$pd_pod" \
+    --output 'jsonpath={.status.phase}' 2>/dev/null || true
+)
+if [[ $pd_phase != Running ]]; then
+  echo "error: target PD Pod is not Running: $namespace/$pd_pod" >&2
+  exit 1
+fi
+
+pd_containers=$(
+  "${kubectl[@]}" get pod "$pd_pod" \
+    --output 'jsonpath={.spec.containers[*].name}' 2>/dev/null || true
+)
+if [[ " $pd_containers " != *" $pd_container "* ]]; then
+  echo "error: container '$pd_container' not found in Pod $namespace/$pd_pod" >&2
+  exit 1
+fi
+
+if [[ $tls == true ]]; then
+  if [[ -n $ca_path || -n $cert_path || -n $key_path ]]; then
+    if [[ -z $ca_path || -z $cert_path || -z $key_path ]]; then
+      echo "error: --ca, --cert, and --key must be specified together" >&2
+      exit 2
+    fi
+  else
+    for tls_dir in /var/lib/pd-tls /var/lib/cluster-client-tls; do
+      if "${kubectl[@]}" exec "$pd_pod" \
+        --container "$pd_container" \
+        -- \
+        ls "$tls_dir/ca.crt" "$tls_dir/tls.crt" "$tls_dir/tls.key" >/dev/null 2>&1; then
+        ca_path=$tls_dir/ca.crt
+        cert_path=$tls_dir/tls.crt
+        key_path=$tls_dir/tls.key
+        break
+      fi
+    done
+    if [[ -z $ca_path ]]; then
+      echo "error: PD client TLS files not found; pass --ca, --cert, and --key explicitly" >&2
+      exit 1
+    fi
+  fi
+fi
+
+pdctl=(
+  "${kubectl[@]}"
+  exec "$pd_pod"
+  --container "$pd_container"
+  --
+  "$pdctl_path"
+  --pd "$pd_url"
+)
+if [[ $tls == true ]]; then
+  pdctl+=(
+    --cacert "$ca_path"
+    --cert "$cert_path"
+    --key "$key_path"
+  )
+fi
+
+print_command() {
+  printf '  '
+  printf '%q ' "$@"
+  printf '\n'
+}
+
+run() {
+  print_command "$@"
+  "$@"
+}
+
+echo "Target PD Pod: $namespace/$pd_pod (container: $pd_container)"
+echo "Requested add-peer/remove-peer limit: $limit"
+if [[ $tls == true ]]; then
+  echo "PD client TLS: $ca_path, $cert_path, $key_path"
+else
+  echo "PD client TLS: disabled"
+fi
+
+if [[ $apply == false ]]; then
+  echo "Dry run. Commands that would be executed:"
+  print_command "${pdctl[@]}" store limit all "$limit" add-peer
+  print_command "${pdctl[@]}" store limit all "$limit" remove-peer
+  echo "Re-run with --apply after verifying the target Pod and command."
+  exit 0
+fi
+
+echo "Current store limits:"
+run "${pdctl[@]}" store limit
+
+echo "Applying store limits:"
+run "${pdctl[@]}" store limit all "$limit" add-peer
+run "${pdctl[@]}" store limit all "$limit" remove-peer
+
+echo "Store limits after update:"
+run "${pdctl[@]}" store limit
