@@ -25,7 +25,7 @@ use crate::{
     common::{
         INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreWalRlog, TableFile,
         TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
-        get_all_incremental_backups,
+        get_all_incremental_backups, is_derived_file_type,
     },
     error::{Error, Result},
     limiter::ByteLimiter,
@@ -674,14 +674,15 @@ fn get_sorted_deleted_files(
     let mut deleted: Vec<_> = old
         .iter()
         .filter_map(|(&file_id, &(ftype, size))| {
-            (!file_types_blacklist.contains(&ftype) && !new.contains_key(&file_id)).then_some(
-                TableFile {
-                    id: file_id,
-                    ftype,
-                    shard_id: 0,
-                    size,
-                },
-            )
+            (!is_derived_file_type(ftype)
+                && !file_types_blacklist.contains(&ftype)
+                && !new.contains_key(&file_id))
+            .then_some(TableFile {
+                id: file_id,
+                ftype,
+                shard_id: 0,
+                size,
+            })
         })
         .collect();
     deleted.sort_by_key(|f| f.id);
@@ -736,6 +737,9 @@ pub(crate) fn get_cluster_backup_files(
         cluster
             .get_all_shard_files(skip_shards, skip_keyspace_ids)
             .into_iter()
+            // Archives trade restore latency for size. Derived files are
+            // rebuilt from retained row and schema data when they are absent.
+            .filter(|file| !is_derived_file_type(file.ftype))
             .map(|f| (f.id, (f.ftype, f.size))),
     );
     let shards_count = cluster.shards_count();
@@ -1930,6 +1934,23 @@ mod tests {
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+
+    #[test]
+    fn test_archive_deleted_files_exclude_derived_types() {
+        let old = HashMap::from_iter([
+            (1, (FileType::Sst, 10)),
+            (2, (FileType::Columnar, 20)),
+            (3, (FileType::VectorIndex, 30)),
+            (4, (FileType::FtsPackedFile, 40)),
+            (5, (FileType::FtsDedicatedFile, 50)),
+        ]);
+
+        let deleted = get_sorted_deleted_files(&old, &HashMap::default(), &[]);
+
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, 1);
+        assert_eq!(deleted[0].ftype, FileType::Sst);
+    }
 
     #[test]
     fn test_archive_writer() {

@@ -87,6 +87,22 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
                 }
             }
         }
+        for file in snap
+            .get_fts_l0_files()
+            .iter()
+            .chain(snap.get_fts_l1_files())
+        {
+            let size = (file.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(file.id, size);
+            }
+        }
+        for file in snap.get_fts_l2_files() {
+            let size = (file.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(file.id, size);
+            }
+        }
 
         // TODO: Schema and TxnChunk files are not in the size map, so they
         // fall back to DEFAULT_UNKNOWN_FILE_SIZE_BYTES (1 MiB) at rate-limit
@@ -1014,6 +1030,18 @@ impl UnpackRun {
                 remap(&mut vfile.id, "VectorIndexFile")?;
             }
         }
+        for file in snap.mut_fts_l0_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l1_files().iter_mut() {
+            remap(&mut file.id, "FtsPackedFile")?;
+        }
+        for file in snap.mut_fts_l2_files().iter_mut() {
+            remap(&mut file.id, "FtsDedicatedFile")?;
+        }
+        for pending_l0_id in snap.mut_fts_pending_l0_ids() {
+            remap(pending_l0_id, "FtsPendingColumnarL0")?;
+        }
 
         let properties = kvengine::shard::Properties::new().apply_pb(snap.get_properties());
         let mut helper =
@@ -1160,5 +1188,37 @@ pub mod offline_pd {
 
     fn keyspace_prefix_key(cluster_id: u64) -> Vec<u8> {
         format!("/pd/{}/keyspaces/id/", cluster_id).into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_file_size_map_includes_fts_files() {
+        let mut packed = PackedBackup::new();
+        let mut change_set = ChangeSet::new();
+        let snap = change_set.mut_snapshot();
+
+        let mut l0 = kvenginepb::FtsPackedFileInfo::new();
+        l0.set_id(10);
+        l0.set_meta_offset(100);
+        snap.mut_fts_l0_files().push(l0);
+        let mut l1 = kvenginepb::FtsPackedFileInfo::new();
+        l1.set_id(11);
+        l1.set_meta_offset(200);
+        snap.mut_fts_l1_files().push(l1);
+        let mut l2 = kvenginepb::FtsDedFileInfo::new();
+        l2.set_id(12);
+        l2.set_meta_offset(300);
+        snap.mut_fts_l2_files().push(l2);
+        packed.mut_shards().push(change_set);
+
+        let sizes = build_file_size_map(&packed);
+
+        assert_eq!(sizes[&10], (100.0 * TABLE_SIZE_MULTIPLIER) as u64);
+        assert_eq!(sizes[&11], (200.0 * TABLE_SIZE_MULTIPLIER) as u64);
+        assert_eq!(sizes[&12], (300.0 * TABLE_SIZE_MULTIPLIER) as u64);
     }
 }
