@@ -135,6 +135,10 @@ Metadata invariants.
   observed status, not a second local durability gate. A mirror without the
   matching authority snapshot is protected but remains `MirrorOnly` and
   unavailable to local consumers.
+- Region peer changes advance binding `conf_ver` as observed status without
+  changing Table Group metadata. A transient peer-configuration mismatch
+  fails closed but is refresh-recoverable once an exact newer PD snapshot
+  arrives; a Region `version` mismatch remains a structural quarantine.
 - A validated `UPDATING_MEMBERSHIP` authority remains `UpdatePending` at the
   durable base mirror. Discovery never proposes its target metadata version;
   only a later Active target snapshot may advance the Region mirror.

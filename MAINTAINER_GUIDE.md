@@ -1507,6 +1507,10 @@ Table Group local transaction invariants:
   revalidates authority, metadata version, epoch, range, Leader peer, and
   local store before each persistent submission. Pins are never refreshed in
   place and never route through a remote Region lookup.
+- Table Group binding `conf_ver` is observed status, not metadata. A transient
+  mismatch during peer movement revokes readiness but may recover only after
+  an exact newer PD snapshot matches the live Region; Region `version`
+  mismatches remain structural.
 - A PREPARED catalog-transition pin is a separate capability from the ordinary
   Ready pin. It must continue to match the exact operation digest, metadata and
   membership versions, durable base mirror, authority generation, capacity,

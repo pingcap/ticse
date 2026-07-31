@@ -120,6 +120,7 @@ make_static_metric! {
         region_mismatch,
         fragment_mismatch,
         epoch_mismatch,
+        peer_configuration_mismatch,
         shard_mismatch,
         range_mismatch,
         stale_metadata_version,

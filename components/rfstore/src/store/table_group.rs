@@ -84,6 +84,8 @@ pub enum QuarantineReason {
     FragmentMismatch,
     /// The authority binds a different Region epoch.
     EpochMismatch,
+    /// The authority has not caught up with the Region peer configuration.
+    PeerConfigurationMismatch,
     /// The authority binds a different kvengine Shard.
     ShardMismatch,
     /// Region and Shard key ranges do not agree.
@@ -102,7 +104,10 @@ pub enum QuarantineReason {
 
 impl QuarantineReason {
     fn is_refresh_recoverable(self) -> bool {
-        matches!(self, Self::AuthorityMissing)
+        matches!(
+            self,
+            Self::AuthorityMissing | Self::PeerConfigurationMismatch
+        )
     }
 }
 
@@ -1598,6 +1603,9 @@ fn quarantine_reason_metric(reason: QuarantineReason) -> TableGroupQuarantineRea
         QuarantineReason::RegionMismatch => TableGroupQuarantineReasonMetric::region_mismatch,
         QuarantineReason::FragmentMismatch => TableGroupQuarantineReasonMetric::fragment_mismatch,
         QuarantineReason::EpochMismatch => TableGroupQuarantineReasonMetric::epoch_mismatch,
+        QuarantineReason::PeerConfigurationMismatch => {
+            TableGroupQuarantineReasonMetric::peer_configuration_mismatch
+        }
         QuarantineReason::ShardMismatch => TableGroupQuarantineReasonMetric::shard_mismatch,
         QuarantineReason::RangeMismatch => TableGroupQuarantineReasonMetric::range_mismatch,
         QuarantineReason::StaleMetadataVersion => {
@@ -1976,8 +1984,13 @@ fn validate_authority(
     {
         return Err(QuarantineReason::InvalidAuthority);
     }
-    if binding.get_region_epoch() != region.get_region_epoch() {
+    let binding_epoch = binding.get_region_epoch();
+    let region_epoch = region.get_region_epoch();
+    if binding_epoch.get_version() != region_epoch.get_version() {
         return Err(QuarantineReason::EpochMismatch);
+    }
+    if binding_epoch.get_conf_ver() != region_epoch.get_conf_ver() {
+        return Err(QuarantineReason::PeerConfigurationMismatch);
     }
     validate_region_and_shard(region, shard, identity.get_keyspace_id())?;
     validate_fragment_region_range(
@@ -2467,13 +2480,13 @@ fn same_metadata_fields(left: &TableGroup, right: &TableGroup) -> bool {
         && left.get_prepared_membership() == right.get_prepared_membership()
         && left.has_pending_operation() == right.has_pending_operation()
         && left.get_pending_operation() == right.get_pending_operation()
-        && same_binding_spec(left, right)
+        && same_binding_metadata_fields(left, right)
         && left.get_split_policy() == right.get_split_policy()
         && left.get_capacity_budget() == right.get_capacity_budget()
         && left.get_placement_intent() == right.get_placement_intent()
 }
 
-fn same_binding_spec(left: &TableGroup, right: &TableGroup) -> bool {
+fn same_binding_metadata_fields(left: &TableGroup, right: &TableGroup) -> bool {
     if left.has_partitioning() != right.has_partitioning()
         || left.get_partitioning() != right.get_partitioning()
         || left.has_region_binding() != right.has_region_binding()
@@ -2481,7 +2494,10 @@ fn same_binding_spec(left: &TableGroup, right: &TableGroup) -> bool {
         return false;
     }
     if !left.has_partitioning() {
-        return same_region_binding_spec(left.get_region_binding(), right.get_region_binding());
+        return same_region_binding_metadata_fields(
+            left.get_region_binding(),
+            right.get_region_binding(),
+        );
     }
     left.get_fragment_bindings().len() == right.get_fragment_bindings().len()
         && left
@@ -2490,35 +2506,37 @@ fn same_binding_spec(left: &TableGroup, right: &TableGroup) -> bool {
             .zip(right.get_fragment_bindings())
             .all(|(left, right)| {
                 left.get_fragment_id() == right.get_fragment_id()
-                    && same_region_binding_spec(
+                    && same_region_binding_metadata_fields(
                         left.get_region_binding(),
                         right.get_region_binding(),
                     )
             })
 }
 
-fn same_region_binding_spec(
+fn same_region_binding_metadata_fields(
     left: &TableGroupRegionBinding,
     right: &TableGroupRegionBinding,
 ) -> bool {
     left.get_region_id() == right.get_region_id()
-        && left.get_region_epoch() == right.get_region_epoch()
+        && left.get_region_epoch().get_version() == right.get_region_epoch().get_version()
         && left.get_shard_id() == right.get_shard_id()
 }
 
 fn same_status_fields(left: &TableGroup, right: &TableGroup) -> bool {
     left.get_status_version() == right.get_status_version()
-        && same_applied_metadata_versions(left, right)
+        && same_binding_status_fields(left, right)
         && left.get_capacity_status() == right.get_capacity_status()
 }
 
-fn same_applied_metadata_versions(left: &TableGroup, right: &TableGroup) -> bool {
+fn same_binding_status_fields(left: &TableGroup, right: &TableGroup) -> bool {
     if left.has_partitioning() != right.has_partitioning() {
         return false;
     }
     if !left.has_partitioning() {
-        return left.get_region_binding().get_applied_metadata_version()
-            == right.get_region_binding().get_applied_metadata_version();
+        return same_region_binding_status_fields(
+            left.get_region_binding(),
+            right.get_region_binding(),
+        );
     }
     left.get_fragment_bindings().len() == right.get_fragment_bindings().len()
         && left
@@ -2527,9 +2545,19 @@ fn same_applied_metadata_versions(left: &TableGroup, right: &TableGroup) -> bool
             .zip(right.get_fragment_bindings())
             .all(|(left, right)| {
                 left.get_fragment_id() == right.get_fragment_id()
-                    && left.get_region_binding().get_applied_metadata_version()
-                        == right.get_region_binding().get_applied_metadata_version()
+                    && same_region_binding_status_fields(
+                        left.get_region_binding(),
+                        right.get_region_binding(),
+                    )
             })
+}
+
+fn same_region_binding_status_fields(
+    left: &TableGroupRegionBinding,
+    right: &TableGroupRegionBinding,
+) -> bool {
+    left.get_region_epoch().get_conf_ver() == right.get_region_epoch().get_conf_ver()
+        && left.get_applied_metadata_version() == right.get_applied_metadata_version()
 }
 
 fn capacity_budget_values(budget: &CapacityBudget) -> [u64; MAX_CAPACITY_DIMENSIONS] {
@@ -3204,6 +3232,65 @@ mod tests {
             &ready_snapshot,
             &registry.snapshot(REGION_ID).unwrap()
         ));
+    }
+
+    #[test]
+    fn creating_authority_recovers_after_peer_configuration_catches_up() {
+        let registry = TableGroupRegistry::new();
+        let (mut region, shard) = region_and_shard();
+        let creating = table_group(
+            &region,
+            1,
+            1,
+            TableGroupState::TableGroupStateCreating,
+            CapacityLimitAction::CapacityLimitActionReject,
+        );
+        let status = registry
+            .observe_authority_with_facts(
+                &region,
+                ShardFacts::from(&shard),
+                creating.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(status.phase, TableGroupPhase::AttachPending);
+
+        region.mut_region_epoch().set_conf_ver(5);
+        assert!(matches!(
+            registry.observe_authority_with_facts(
+                &region,
+                ShardFacts::from(&shard),
+                creating,
+                false,
+            ),
+            Err(RegistryError::Validation {
+                reason: QuarantineReason::PeerConfigurationMismatch,
+                ..
+            })
+        ));
+
+        let caught_up = table_group(
+            &region,
+            1,
+            2,
+            TableGroupState::TableGroupStateCreating,
+            CapacityLimitAction::CapacityLimitActionReject,
+        );
+        let status = registry
+            .observe_authority_with_facts(
+                &region,
+                ShardFacts::from(&shard),
+                caught_up.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(status.phase, TableGroupPhase::AttachPending);
+
+        set_mirror(&mut region, 1);
+        let status = registry
+            .publish_applied_from_meta(&region, &shard, caught_up)
+            .unwrap();
+        assert_eq!(status.phase, TableGroupPhase::MirrorOnly);
     }
 
     #[test]
