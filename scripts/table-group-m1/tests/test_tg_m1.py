@@ -174,6 +174,7 @@ class ConfigTest(unittest.TestCase):
             embedded_sql=True,
             region_id=91,
         ).decode()
+        self.assertIn("hibernate-regions = false", rendered)
         self.assertIn("timestamp-lease-windows = 64", rendered)
         self.assertIn("timestamp-lease-count = 262142", rendered)
 

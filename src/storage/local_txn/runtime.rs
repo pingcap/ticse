@@ -56,8 +56,8 @@ use crate::storage::{
     kv::Engine,
     lock_manager::{LockManager, WaitTimeout},
     txn::commands::{
-        AcquirePessimisticLock, PessimisticRollback, Prewrite, PrewritePessimistic, Rollback,
-        TypedCommand,
+        AcquirePessimisticLock, Command, PessimisticRollback, Prewrite, PrewritePessimistic,
+        Rollback, TypedCommand,
     },
 };
 
@@ -644,7 +644,11 @@ where
     }
 
     fn allocate_timestamp(&self) -> Result<LeaseGrant> {
-        self.inner.leases.allocate_timestamp()
+        if self.inner.prototype_local_lock_table.is_some() {
+            self.inner.leases.allocate_local_timestamp()
+        } else {
+            self.inner.leases.allocate_timestamp()
+        }
     }
 
     /// Allocates one object ID without a PD call.
@@ -1762,7 +1766,7 @@ where
 
         // A timestamp allocated after ownership observes the previous local
         // owner's applied commit and is the conflict boundary for external writers.
-        let local_grant = self.inner.leases.allocate_timestamp()?;
+        let local_grant = self.inner.leases.allocate_local_timestamp()?;
         let read_ts = cmp::max(request.for_update_ts, local_grant.start_ts());
         if read_ts >= self.max_commit_ts() {
             return Err(Error::InvalidPessimisticLock {
@@ -1964,7 +1968,12 @@ where
             .map_err(|_| Error::InvalidKeyEncoding)?;
         let transaction_size = u64::try_from(mutation_count).unwrap_or(u64::MAX);
         let context = self.pin.context();
-        let command: TypedCommand<PrewriteResult> = match frozen.mutations {
+        let local_commit_ts = if self.inner.prototype_local_lock_table.is_some() {
+            Some(self.inner.leases.allocate_local_timestamp()?.start_ts())
+        } else {
+            None
+        };
+        let mut command: TypedCommand<PrewriteResult> = match frozen.mutations {
             FrozenMutations::Optimistic(mutations) => Prewrite::new(
                 mutations,
                 primary,
@@ -2003,6 +2012,17 @@ where
                 )
             }
         };
+        if let Some(commit_ts) = local_commit_ts {
+            match &mut command.cmd {
+                Command::Prewrite(prewrite) => {
+                    prewrite.set_local_one_pc_commit_ts(commit_ts);
+                }
+                Command::PrewritePessimistic(prewrite) => {
+                    prewrite.set_local_one_pc_commit_ts(commit_ts);
+                }
+                _ => unreachable!("local transaction builds only prewrite commands"),
+            }
+        }
 
         let callback = self.inner.control.register_callback()?;
         LOCAL_TXN_CALLBACK_TOTAL.queued.success.inc();
@@ -5620,6 +5640,36 @@ mod tests {
         )
         .unwrap();
         block_on(replacement.rollback_transaction()).unwrap();
+    }
+
+    #[test]
+    fn prototype_local_timestamp_commit_ignores_store_max_ts_and_preserves_causality() {
+        let runtime = prototype_local_lock_runtime(2, Some(1));
+        block_on(runtime.prefetch_leases()).unwrap();
+        let mut transaction = block_on(runtime.begin_transaction(request())).unwrap();
+        let lease_ceiling = transaction.max_commit_ts();
+        let committed_key = key(b"prototype-local-timestamp");
+        transaction
+            .put(committed_key.clone(), b"value".to_vec())
+            .unwrap();
+
+        runtime
+            .inner
+            .storage
+            .get_concurrency_manager()
+            .update_max_ts(lease_ceiling, "prototype-local-timestamp-test")
+            .unwrap();
+        let commit = block_on(transaction.commit_transaction()).unwrap();
+        assert!(commit.used_one_pc());
+        let commit_ts = commit.commit_ts().unwrap();
+        assert!(commit_ts < lease_ceiling);
+
+        let mut reader = block_on(runtime.begin_transaction(request())).unwrap();
+        assert!(reader.start_ts() > commit_ts);
+        assert_eq!(
+            block_on(reader.get_value(committed_key)).unwrap(),
+            Some(b"value".to_vec())
+        );
     }
 
     #[test]

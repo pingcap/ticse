@@ -61,6 +61,14 @@ const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
 const STARTUP_PEER_STATE_ACTIVE: u8 = 2;
 const STARTUP_PEER_STATE_CONNECTED: u8 = 3;
 
+/// Table Group capacity admission depends on regular leader heartbeats.
+/// Keep mirrored Regions on the main worker so an idle-worker transfer cannot
+/// make their complete capacity sample stale between transaction admission
+/// and pessimistic-lock execution.
+fn should_move_peer_to_idle(region: &kvproto::metapb::Region) -> bool {
+    !region.has_table_group()
+}
+
 #[derive(Debug)]
 pub(crate) struct StartupPeerState {
     state: AtomicU8,
@@ -203,6 +211,7 @@ impl PeerInbox {
             && start.saturating_duration_since(peer_fsm.peer.last_active_time)
                 > ctx.cfg.peer_idle_duration.0
             && !peer_fsm.peer.pending_remove
+            && should_move_peer_to_idle(peer_fsm.peer.region())
         {
             let store = peer_fsm.peer.get_store();
             // The heartbeat message generate persist ready, if we send it to idle, we will
@@ -1363,6 +1372,16 @@ mod tests {
 
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
+    }
+
+    #[test]
+    fn test_table_group_peers_stay_on_main_worker() {
+        let ordinary_region = kvproto::metapb::Region::default();
+        assert!(should_move_peer_to_idle(&ordinary_region));
+
+        let mut table_group_region = kvproto::metapb::Region::default();
+        table_group_region.set_table_group(Default::default());
+        assert!(!should_move_peer_to_idle(&table_group_region));
     }
 
     #[test]

@@ -2470,6 +2470,7 @@ max-scan-bytes = "16MB"
 
 [raftstore]
 sync-log = true
+hibernate-regions = false
 pd-heartbeat-tick-interval = "1s"
 
 [raftstore.table-group]

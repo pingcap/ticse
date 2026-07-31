@@ -77,6 +77,9 @@ command! {
             assertion_level: AssertionLevel,
             /// Used in File based transaction.
             txn_file_chunks: Vec<u64>,
+        },
+        internal => {
+            local_one_pc_commit_ts: Option<TimeStamp> = None,
         }
 }
 
@@ -109,6 +112,11 @@ impl std::fmt::Debug for Prewrite {
 }
 
 impl Prewrite {
+    /// Selects the exact timestamp reserved by the local Table Group runtime.
+    pub(crate) fn set_local_one_pc_commit_ts(&mut self, commit_ts: TimeStamp) {
+        self.local_one_pc_commit_ts = Some(commit_ts);
+    }
+
     #[cfg(test)]
     pub fn with_defaults(
         mutations: Vec<Mutation>,
@@ -223,6 +231,7 @@ impl Prewrite {
 
             ctx: self.ctx,
             old_values: OldValues::default(),
+            local_one_pc_commit_ts: self.local_one_pc_commit_ts,
         }
     }
 }
@@ -312,6 +321,9 @@ command! {
             assertion_level: AssertionLevel,
             /// Used in file based transaction.
             txn_file_chunks: Vec<u64>,
+        },
+        internal => {
+            local_one_pc_commit_ts: Option<TimeStamp> = None,
         }
 }
 
@@ -342,6 +354,11 @@ impl std::fmt::Debug for PrewritePessimistic {
 }
 
 impl PrewritePessimistic {
+    /// Selects the exact timestamp reserved by the local Table Group runtime.
+    pub(crate) fn set_local_one_pc_commit_ts(&mut self, commit_ts: TimeStamp) {
+        self.local_one_pc_commit_ts = Some(commit_ts);
+    }
+
     #[cfg(test)]
     pub fn with_defaults(
         mutations: Vec<(Mutation, PrewriteRequestPessimisticAction)>,
@@ -411,6 +428,7 @@ impl PrewritePessimistic {
 
             ctx: self.ctx,
             old_values: OldValues::default(),
+            local_one_pc_commit_ts: self.local_one_pc_commit_ts,
         }
     }
 }
@@ -481,6 +499,7 @@ struct Prewriter<K: PrewriteKind> {
     old_values: OldValues,
     try_one_pc: bool,
     assertion_level: AssertionLevel,
+    local_one_pc_commit_ts: Option<TimeStamp>,
 
     ctx: Context,
 }
@@ -578,7 +597,9 @@ impl<K: PrewriteKind> Prewriter<K> {
     // merge, return an error. TODO: Fallback to non-async commit if not synced
     // instead of returning an error.
     fn check_max_ts_synced(&self, snapshot: &impl Snapshot) -> Result<()> {
-        if (self.secondary_keys.is_some() || self.try_one_pc) && !snapshot.ext().is_max_ts_synced()
+        if self.local_one_pc_commit_ts.is_none()
+            && (self.secondary_keys.is_some() || self.try_one_pc)
+            && !snapshot.ext().is_max_ts_synced()
         {
             Err(ErrorInner::MaxTimestampNotSynced {
                 region_id: self.ctx.get_region_id(),
@@ -601,10 +622,21 @@ impl<K: PrewriteKind> Prewriter<K> {
         reader: &mut SnapshotReader<impl Snapshot>,
         extra_op: ExtraOp,
     ) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
-        let commit_kind = match (&self.secondary_keys, self.try_one_pc) {
-            (_, true) => CommitKind::OnePc(self.max_commit_ts),
-            (&Some(_), false) => CommitKind::Async(self.max_commit_ts),
-            (&None, false) => CommitKind::TwoPc,
+        let commit_kind = match (
+            self.local_one_pc_commit_ts,
+            &self.secondary_keys,
+            self.try_one_pc,
+        ) {
+            (Some(commit_ts), &None, true) => CommitKind::LocalOnePc(commit_ts),
+            (Some(_), ..) => {
+                return Err(ErrorInner::Other(box_err!(
+                    "local one-phase commit requires one Region and no secondary keys"
+                ))
+                .into());
+            }
+            (None, _, true) => CommitKind::OnePc(self.max_commit_ts),
+            (None, &Some(_), false) => CommitKind::Async(self.max_commit_ts),
+            (None, &None, false) => CommitKind::TwoPc,
         };
 
         let mut props = TransactionProperties {

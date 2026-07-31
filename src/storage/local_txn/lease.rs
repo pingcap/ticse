@@ -6,10 +6,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use arc_swap::ArcSwapOption;
 use crossbeam::utils::CachePadded;
+use futures_timer::Delay;
 use pd_client::{IdRange, PdClient};
 use txn_types::{TSO_PHYSICAL_SHIFT_BITS, TimeStamp};
 
@@ -24,6 +26,8 @@ const MEASURING: u8 = 1 << 1;
 const STARTING_MEASUREMENT: u8 = 1 << 2;
 const STOPPING_MEASUREMENT: u8 = 1 << 3;
 const LEASE_STRIPE_COUNT: usize = 16;
+const TIMESTAMP_PREFETCH_MAX_ATTEMPTS: usize = 5;
+const TIMESTAMP_PREFETCH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 static NEXT_LEASE_SET_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Default)]
@@ -40,53 +44,52 @@ thread_local! {
 struct TimestampWindow {
     first: TimeStamp,
     last: TimeStamp,
-    grant_end: u64,
+    value_end: u64,
 }
 
 struct TimestampLeaseSet {
     windows: Box<[TimestampWindow]>,
     cursor: CachePadded<AtomicU64>,
     commit_ceiling: TimeStamp,
-    total_grants: u64,
+    total_values: u64,
 }
 
 impl TimestampLeaseSet {
-    fn allocate(&self, generation: u64) -> Result<LeaseGrant> {
-        // A single cursor is required for causality: after one grant returns,
-        // every later allocation must receive a greater start timestamp.
-        let grant = self.cursor.fetch_add(1, Ordering::Relaxed);
-        if grant >= self.total_grants {
-            self.cursor.fetch_min(self.total_grants, Ordering::Relaxed);
+    fn allocate(&self, value_count: u64) -> Result<TimeStamp> {
+        let value = self.cursor.fetch_add(value_count, Ordering::Relaxed);
+        if value
+            .checked_add(value_count)
+            .is_none_or(|end| end > self.total_values)
+        {
+            self.cursor.fetch_min(self.total_values, Ordering::Relaxed);
             return Err(Error::LeaseExhausted {
                 kind: LeaseKind::Timestamp,
             });
         }
         let window_index = self
             .windows
-            .partition_point(|window| grant >= window.grant_end);
+            .partition_point(|window| value >= window.value_end);
         let window = self
             .windows
             .get(window_index)
-            .expect("reserved timestamp grant has a containing window");
+            .expect("reserved timestamp value has a containing window");
         let previous_end = window_index
             .checked_sub(1)
-            .map_or(0, |index| self.windows[index].grant_end);
-        let pair_offset = (grant - previous_end) * 2;
-        let start = window
+            .map_or(0, |index| self.windows[index].value_end);
+        let timestamp = window
             .first
             .into_inner()
-            .checked_add(pair_offset)
+            .checked_add(value - previous_end)
             .map(TimeStamp::new)
-            .expect("validated timestamp window contains every reserved grant");
-        // Concurrent reads can advance the transaction engine's minimum commit
-        // timestamp beyond the adjacent reserved slot. Every grant in one
-        // atomically installed batch therefore shares the final PD-reserved
-        // timestamp as an upper bound; the 1PC path still chooses the smallest
-        // valid commit timestamp and never substitutes this ceiling directly.
-        let commit = self.commit_ceiling;
-        debug_assert!(start < commit);
+            .expect("validated timestamp window contains every reserved value");
         LOCAL_TXN_LEASE_TOTAL.timestamp.allocate.inc();
-        Ok(LeaseGrant::new(start, commit, generation))
+        Ok(timestamp)
+    }
+
+    fn allocate_grant(&self, generation: u64, value_count: u64) -> Result<LeaseGrant> {
+        let start_ts = self.allocate(value_count)?;
+        debug_assert!(start_ts < self.commit_ceiling);
+        Ok(LeaseGrant::new(start_ts, self.commit_ceiling, generation))
     }
 }
 
@@ -157,7 +160,7 @@ impl LeaseSet {
 
     fn budget(&self) -> LeaseBudget {
         LeaseBudget {
-            timestamp_values: self.timestamps.total_grants * 2,
+            timestamp_values: self.timestamps.total_values,
             object_ids: self.ids.total_values,
         }
     }
@@ -231,22 +234,18 @@ impl LeaseManager {
         drop(installed);
 
         let mut timestamp_windows = Vec::with_capacity(self.config.timestamp_lease_windows);
-        let mut timestamp_grants = 0;
+        let mut timestamp_values = 0;
         let mut last_timestamp = previous_timestamp;
         for _ in 0..self.config.timestamp_lease_windows {
             LOCAL_TXN_LEASE_TOTAL.timestamp.prefetch.inc();
-            let upper = self
-                .pd_client
-                .batch_get_tso(self.config.timestamp_lease_count)
-                .await
-                .map_err(Error::from)?;
+            let upper = self.prefetch_timestamp_window().await?;
             let window = timestamp_window(
                 upper,
                 self.config.timestamp_lease_count,
                 last_timestamp,
-                timestamp_grants,
+                timestamp_values,
             )?;
-            timestamp_grants = window.grant_end;
+            timestamp_values = window.value_end;
             last_timestamp = Some(window.last);
             timestamp_windows.push(window);
         }
@@ -293,7 +292,7 @@ impl LeaseManager {
                 windows: timestamp_windows.into_boxed_slice(),
                 cursor: CachePadded::new(AtomicU64::new(0)),
                 commit_ceiling,
-                total_grants: timestamp_grants,
+                total_values: timestamp_values,
             },
             ids: IdLeaseSet {
                 windows: id_windows.into_boxed_slice(),
@@ -303,6 +302,25 @@ impl LeaseManager {
             },
         });
         install(leases)
+    }
+
+    /// Retries only failures for which abandoning a possibly reserved TSO
+    /// range and requesting a new one is safe.
+    async fn prefetch_timestamp_window(&self) -> Result<TimeStamp> {
+        for attempt in 1..=TIMESTAMP_PREFETCH_MAX_ATTEMPTS {
+            match self
+                .pd_client
+                .batch_get_tso(self.config.timestamp_lease_count)
+                .await
+            {
+                Ok(timestamp) => return Ok(timestamp),
+                Err(error) if error.retryable() && attempt < TIMESTAMP_PREFETCH_MAX_ATTEMPTS => {
+                    Delay::new(TIMESTAMP_PREFETCH_RETRY_INTERVAL).await;
+                }
+                Err(error) => return Err(Error::from(error)),
+            }
+        }
+        unreachable!("timestamp prefetch attempts are non-empty")
     }
 
     pub(super) fn install(&self, leases: Arc<LeaseSet>) -> Result<LeaseBudget> {
@@ -325,7 +343,15 @@ impl LeaseManager {
         let leases = leases.as_ref().ok_or(Error::LeaseUnavailable {
             kind: LeaseKind::Timestamp,
         })?;
-        leases.timestamps.allocate(leases.generation)
+        leases.timestamps.allocate_grant(leases.generation, 2)
+    }
+
+    pub(super) fn allocate_local_timestamp(&self) -> Result<LeaseGrant> {
+        let leases = self.installed.load();
+        let leases = leases.as_ref().ok_or(Error::LeaseUnavailable {
+            kind: LeaseKind::Timestamp,
+        })?;
+        leases.timestamps.allocate_grant(leases.generation, 1)
     }
 
     pub(super) fn allocate_id(&self) -> Result<u64> {
@@ -456,7 +482,7 @@ fn timestamp_window(
     upper: TimeStamp,
     count: u32,
     previous_last: Option<TimeStamp>,
-    previous_grant_end: u64,
+    previous_value_end: u64,
 ) -> Result<TimestampWindow> {
     if count == 0 || !count.is_multiple_of(2) || u64::from(count) >= (1 << TSO_PHYSICAL_SHIFT_BITS)
     {
@@ -492,9 +518,9 @@ fn timestamp_window(
             reason: LeaseValidation::NonMonotonic,
         });
     }
-    let grant_end =
-        previous_grant_end
-            .checked_add(u64::from(count / 2))
+    let value_end =
+        previous_value_end
+            .checked_add(u64::from(count))
             .ok_or(Error::InvalidLease {
                 kind: LeaseKind::Timestamp,
                 reason: LeaseValidation::Overflow,
@@ -502,7 +528,7 @@ fn timestamp_window(
     Ok(TimestampWindow {
         first,
         last: upper,
-        grant_end,
+        value_end,
     })
 }
 
@@ -543,6 +569,7 @@ mod tests {
         next_id: AtomicU64,
         calls: AtomicU64,
         fail_on_call: AtomicU64,
+        fail_from_call: AtomicU64,
         call_kinds: Mutex<Vec<LeaseKind>>,
     }
 
@@ -553,6 +580,7 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 calls: AtomicU64::new(0),
                 fail_on_call: AtomicU64::new(0),
+                fail_from_call: AtomicU64::new(0),
                 call_kinds: Mutex::new(Vec::new()),
             }
         }
@@ -560,7 +588,10 @@ mod tests {
         fn begin_call(&self, kind: LeaseKind) -> pd_client::Result<()> {
             self.call_kinds.lock().unwrap().push(kind);
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            if self.fail_on_call.load(Ordering::SeqCst) == call {
+            let fail_from_call = self.fail_from_call.load(Ordering::SeqCst);
+            if self.fail_on_call.load(Ordering::SeqCst) == call
+                || (fail_from_call != 0 && call >= fail_from_call)
+            {
                 return Err(pd_client::Error::ChannelDrop);
             }
             Ok(())
@@ -643,6 +674,31 @@ mod tests {
     }
 
     #[test]
+    fn transient_timestamp_prefetch_failure_is_retried() {
+        let pd = Arc::new(MockPdClient::new());
+        pd.fail_on_call.store(1, Ordering::SeqCst);
+        let manager = LeaseManager::new(pd.clone(), config(4, 3));
+
+        assert_eq!(
+            block_on(manager.prefetch()).unwrap(),
+            LeaseBudget {
+                timestamp_values: 8,
+                object_ids: 6,
+            }
+        );
+        assert_eq!(
+            *pd.call_kinds.lock().unwrap(),
+            vec![
+                LeaseKind::Timestamp,
+                LeaseKind::Timestamp,
+                LeaseKind::Timestamp,
+                LeaseKind::ObjectId,
+                LeaseKind::ObjectId,
+            ]
+        );
+    }
+
+    #[test]
     fn failed_prefetch_does_not_replace_installed_budget() {
         let pd = Arc::new(MockPdClient::new());
         let manager = LeaseManager::new(pd.clone(), config(4, 3));
@@ -650,7 +706,7 @@ mod tests {
         let generation = manager.install_generation.load(Ordering::Acquire);
         let first = manager.allocate_timestamp().unwrap();
 
-        pd.fail_on_call
+        pd.fail_from_call
             .store(pd.calls.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
         let _ = block_on(manager.prefetch()).unwrap_err();
         assert_eq!(
@@ -688,10 +744,22 @@ mod tests {
     fn timestamp_validation_handles_underflow_overlap_and_physical_rollover() {
         let _ = timestamp_window(TimeStamp::compose(1, 2), 4, None, 0).unwrap_err();
         let first = timestamp_window(TimeStamp::compose(1, 3), 4, None, 0).unwrap();
-        let _ = timestamp_window(TimeStamp::compose(1, 5), 4, Some(first.last), 2).unwrap_err();
-        let rollover = timestamp_window(TimeStamp::compose(2, 3), 4, Some(first.last), 2).unwrap();
+        let _ = timestamp_window(
+            TimeStamp::compose(1, 5),
+            4,
+            Some(first.last),
+            first.value_end,
+        )
+        .unwrap_err();
+        let rollover = timestamp_window(
+            TimeStamp::compose(2, 3),
+            4,
+            Some(first.last),
+            first.value_end,
+        )
+        .unwrap();
         assert_eq!(rollover.first, TimeStamp::compose(2, 0));
-        assert_eq!(rollover.grant_end, 4);
+        assert_eq!(rollover.value_end, 8);
     }
 
     #[test]
@@ -701,7 +769,7 @@ mod tests {
         block_on(manager.prefetch()).unwrap();
         let epoch = manager.start_measurement().unwrap();
 
-        pd.fail_on_call
+        pd.fail_from_call
             .store(pd.calls.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         let _ = block_on(manager.prefetch()).unwrap_err();
         let (valid, refills) = manager.stop_measurement(epoch).unwrap();

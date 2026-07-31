@@ -396,8 +396,11 @@ lock manager, Raft router, gRPC client, or Region cache.
   visible only as one complete immutable lease set. Timestamp starts use one
   causal global cursor; all grants in the installed batch share its final
   reserved timestamp as the strict-1PC ceiling. Object IDs use 16 lossless
-  stripes. Lease exhaustion fails locally, and any refill during measurement
-  invalidates the evidence epoch.
+  stripes. Each timestamp window retries retryable PD failures up to five total
+  attempts with a 10 ms delay; an abandoned TSO range stays unused, while an
+  exhausted or non-retryable failure prevents the complete lease set from
+  being installed. Lease exhaustion fails locally, and any refill during
+  measurement invalidates the evidence epoch.
 - Point/range reads use the exact pinned ApiV2 context and start timestamp,
   then call the existing `Storage::get` and `Storage::scan` paths.
 - Read-only commit revalidates the immutable pin before reporting Current; it
@@ -1518,6 +1521,13 @@ Table Group local transaction invariants:
 - Strict 1PC success is accepted only after persistence and apply complete.
   Undetermined results are terminal and must not be retried or cleaned up by
   a caller that cannot know whether the entry applied.
+- Under the explicit process-local ownership prototype, transaction starts,
+  local-lock reads, and exact 1PC commits consume one shared monotonic cursor
+  over the prefetched PD timestamp values. The commit value is allocated only
+  after the mutation journal is frozen, so a later begin is always greater
+  than an applied commit. Only the crate-private local-1PC command marker may
+  ignore the store-global concurrency max-ts; ordinary 1PC and async-commit
+  requests retain the standard max-ts calculation and fallback behavior.
 
 rfengine invariants:
 - WAL epochs only overwrite after compaction has advanced.
@@ -1754,17 +1764,23 @@ The U7 resource contract is fixed: exactly 16 workload clients, eight dedicated
 embedded SQL runtime workers, bounded SQL session/parameter/mutation/check
 state, one Table Group Region and one kvengine Shard, and no split while the
 durable Table Group mirror is present.
+The Gate also disables Region hibernation. Capacity admission uses a one-second
+Region heartbeat and a two-second freshness window, so hibernating a protected
+Region could make a transaction cross from a fresh begin into an Unknown
+pessimistic-lock admission before the wake-up heartbeat refreshes the sample.
 Gate U7 also pins `TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1` on every owned CSE
 unit. The harness verifies the filtered process environment and seals it with
 each CSE process record, so results cannot silently mix the default persisted
 lock path with the prototype ownership path. This remains an experimental
 performance condition, not a production-safety claim for uncoordinated
-external writers.
+external readers, writers, or leader movement.
 The formal profile also pins 64 timestamp lease windows of 262,142 values each,
-or 8,388,544 causal start/commit grants. They are prefetched before workload
-admission; refilling during measurement remains forbidden. The default local
-transaction profile stays at 32 windows, while the configuration ceiling
-allows the larger U7 budget without changing its lease-allocation semantics.
+which are prefetched before workload admission; refilling during measurement
+remains forbidden. In the process-local ownership prototype, one monotonic
+cursor assigns those values to transaction starts, local-lock reads, and exact
+1PC commits in execution order. The default local-transaction profile stays at
+32 windows, while the configuration ceiling allows the larger U7 budget
+without changing ordinary 1PC lease-allocation semantics.
 Successful mutations require one participant and apply-complete strict 1PC;
 read-only transactions may commit with zero participants; 2PC, internal
 execution RPC, lease refill, OOM, and ownership drift invalidate evidence.

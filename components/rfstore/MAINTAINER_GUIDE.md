@@ -258,6 +258,11 @@ Idle peer offloading criteria.
 - It must not be pending removal and must be initialized.
 - It must not be applying a snapshot (`SnapState::Relax` only).
 - It must have applied to `last_index` and have no pending persist ready.
+- A Region with a durable `Table Group` mirror is never moved to the idle
+  worker. Its leader heartbeat is the producer for the complete, bounded-age
+  capacity sample required by local transaction admission; slowing or
+  suppressing those heartbeats can turn a fresh transaction start into a
+  fail-closed capacity decision before its first lock.
 - Idle peers are moved to the idle worker and woken only by non heartbeat messages.
 
 ## Batching, fairness, and backpressure

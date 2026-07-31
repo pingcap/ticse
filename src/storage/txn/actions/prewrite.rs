@@ -263,14 +263,6 @@ pub struct TransactionProperties<'a> {
 }
 
 impl TransactionProperties<'_> {
-    fn max_commit_ts(&self) -> TimeStamp {
-        match &self.commit_kind {
-            CommitKind::TwoPc => unreachable!(),
-            CommitKind::OnePc(ts) => *ts,
-            CommitKind::Async(ts) => *ts,
-        }
-    }
-
     fn is_pessimistic(&self) -> bool {
         match &self.kind {
             TransactionKind::Optimistic(_) => false,
@@ -291,6 +283,8 @@ pub enum CommitKind {
     TwoPc,
     /// max_commit_ts
     OnePc(TimeStamp),
+    /// Exact commit timestamp from the process-local Table Group lease.
+    LocalOnePc(TimeStamp),
     /// max_commit_ts
     Async(TimeStamp),
 }
@@ -694,7 +688,7 @@ impl<'a> PrewriteMutation<'a> {
                 &mut lock,
                 self.txn_props.start_ts,
                 self.txn_props.for_update_ts(),
-                self.txn_props.max_commit_ts(),
+                &self.txn_props.commit_kind,
                 txn,
             );
             fail_point!("after_calculate_min_commit_ts");
@@ -911,12 +905,15 @@ impl<'a> PrewriteMutation<'a> {
     fn need_min_commit_ts(&self) -> bool {
         matches!(
             &self.txn_props.commit_kind,
-            CommitKind::Async(_) | CommitKind::OnePc(_)
+            CommitKind::Async(_) | CommitKind::OnePc(_) | CommitKind::LocalOnePc(_)
         )
     }
 
     fn try_one_pc(&self) -> bool {
-        matches!(&self.txn_props.commit_kind, CommitKind::OnePc(_))
+        matches!(
+            &self.txn_props.commit_kind,
+            CommitKind::OnePc(_) | CommitKind::LocalOnePc(_)
+        )
     }
 }
 
@@ -927,7 +924,7 @@ fn async_commit_timestamps(
     lock: &mut Lock,
     start_ts: TimeStamp,
     for_update_ts: TimeStamp,
-    max_commit_ts: TimeStamp,
+    commit_kind: &CommitKind,
     txn: &mut MvccTxn,
 ) -> Result<TimeStamp> {
     // This operation should not block because the latch makes sure only one thread
@@ -956,9 +953,23 @@ fn async_commit_timestamps(
     };
 
     let final_min_commit_ts = key_guard.with_lock(|l| {
-        let max_ts = txn.concurrency_manager.max_ts();
+        let local_commit_ts = match commit_kind {
+            CommitKind::LocalOnePc(commit_ts) => Some(*commit_ts),
+            CommitKind::OnePc(_) | CommitKind::Async(_) => None,
+            CommitKind::TwoPc => unreachable!(),
+        };
+        let max_commit_ts = match commit_kind {
+            CommitKind::OnePc(max_commit_ts) | CommitKind::Async(max_commit_ts) => *max_commit_ts,
+            CommitKind::LocalOnePc(commit_ts) => *commit_ts,
+            CommitKind::TwoPc => unreachable!(),
+        };
+        let max_ts = local_commit_ts.unwrap_or_else(|| txn.concurrency_manager.max_ts());
         fail_point!("before-set-lock-in-memory");
-        let min_commit_ts = cmp::max(cmp::max(max_ts, start_ts), for_update_ts).next();
+        let min_commit_ts = if let Some(commit_ts) = local_commit_ts {
+            cmp::max(commit_ts, cmp::max(start_ts, for_update_ts).next())
+        } else {
+            cmp::max(cmp::max(max_ts, start_ts), for_update_ts).next()
+        };
         let mut min_commit_ts = cmp::max(lock.min_commit_ts, min_commit_ts);
         tikv_util::txn_debug!(
             trace_event::types::Category::WriteDetails,

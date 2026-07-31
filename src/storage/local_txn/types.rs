@@ -933,7 +933,11 @@ pub struct LeaseBudget {
     pub object_ids: u64,
 }
 
-/// One start timestamp and shared commit ceiling from an immutable PD batch.
+/// One start timestamp and the upper bound of its immutable PD batch.
+///
+/// The ordinary path uses the batch bound as its 1PC ceiling. The explicitly
+/// opted-in local-ownership prototype allocates its exact commit timestamp
+/// later from the same monotonic batch cursor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LeaseGrant {
     start_ts: TimeStamp,
