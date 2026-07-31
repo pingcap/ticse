@@ -71,6 +71,21 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref MVCC_CLOUD_POINT_GET_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_storage_mvcc_cloud_point_get_duration_seconds",
+        "Duration of CSE MVCC point gets",
+        &["operation", "result"],
+        exponential_buckets(0.000001, 2.0, 24).unwrap()
+    )
+    .unwrap();
+    pub static ref MVCC_CLOUD_POINT_GET_ACCESS_PATH_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_storage_mvcc_cloud_point_get_access_path",
+            "Number of CSE engine structures probed by an MVCC point get",
+            &["operation", "level", "result"],
+            exponential_buckets(1.0, 2.0, 9).unwrap()
+        )
+        .unwrap();
     pub static ref MVCC_VERSIONS_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_storage_mvcc_versions",
         "Histogram of versions for each key",

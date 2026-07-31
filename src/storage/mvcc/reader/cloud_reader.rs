@@ -1,10 +1,17 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::time::Instant;
+
 use bytes::Bytes;
-use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
+use kvengine::{EXTRA_CF, Item, LOCK_CF, UserMeta, WRITE_CF};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord};
+use crate::storage::mvcc::{
+    Result, TxnCommitRecord,
+    metrics::{
+        MVCC_CLOUD_POINT_GET_ACCESS_PATH_HISTOGRAM, MVCC_CLOUD_POINT_GET_DURATION_HISTOGRAM,
+    },
+};
 
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
@@ -18,6 +25,26 @@ impl CloudReader {
             snapshot,
             fill_cache,
             statistics: tikv_kv::Statistics::default(),
+        }
+    }
+
+    fn observe_point_get(operation: &'static str, item: &Item<'_>, started: Instant) {
+        let result = if item.user_meta_len() > 0 {
+            "hit"
+        } else {
+            "miss"
+        };
+        MVCC_CLOUD_POINT_GET_DURATION_HISTOGRAM
+            .with_label_values(&[operation, result])
+            .observe(started.elapsed().as_secs_f64());
+        for (level, probes) in [
+            ("memtable", item.path.mem_table),
+            ("l0", item.path.l0),
+            ("ln", item.path.ln),
+        ] {
+            MVCC_CLOUD_POINT_GET_ACCESS_PATH_HISTOGRAM
+                .with_label_values(&[operation, level, result])
+                .observe(probes.into());
         }
     }
 
@@ -220,7 +247,9 @@ impl CloudReader {
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
+        let started = Instant::now();
         let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
+        Self::observe_point_get("seek_write", &item, started);
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();

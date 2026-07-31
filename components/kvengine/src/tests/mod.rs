@@ -1062,6 +1062,59 @@ fn test_l0table_write_cf_only() {
     assert!(l0table_write_cf_only.is_none());
 }
 
+#[test]
+fn test_tcoc_5666_point_get_l0_probe_amplification() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let mut l0_tables = Vec::new();
+
+    for i in 0..32 {
+        let file = new_l0table_file(
+            &engine,
+            10_000 + i,
+            [0, 0, 0],
+            [0, 64, 0],
+            100 + i,
+            [false, false, false],
+        );
+        l0_tables.push(
+            L0Table::new(file, BlockCache::None, false, None)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    let hit_key = engine.key_builder.i_to_outer_key(32);
+    let mut miss_key = hit_key.clone();
+    miss_key.push(0);
+
+    for count in [1, 8, 32] {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_l0_tbls(l0_tables[..count].to_vec());
+        shard.set_data(builder.build());
+        let snap = SnapAccess::new(&shard);
+
+        let hit = snap.get(WRITE_CF, &hit_key, u64::MAX);
+        assert!(hit.is_valid());
+        assert_eq!(hit.path.l0, 1);
+
+        let miss = snap.get(WRITE_CF, &miss_key, u64::MAX);
+        assert!(!miss.is_valid());
+        assert_eq!(miss.path.l0 as usize, count);
+
+        let started = std::time::Instant::now();
+        for _ in 0..20_000 {
+            let item = snap.get(WRITE_CF, &miss_key, u64::MAX);
+            std::hint::black_box(item.path);
+        }
+        println!(
+            "tcoc-5666 l0_count={count} missing_gets=20000 elapsed={:?}",
+            started.elapsed()
+        );
+    }
+}
+
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
     let mut it = snap.new_iterator(LOCK_CF, false, all_versions, read_ts, false);
     it.rewind();
