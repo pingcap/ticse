@@ -716,6 +716,10 @@ impl ObjectStorageWorker {
         self.healthy.set_unhealthy();
         self.buf.clear();
         self.async_wal_file = None;
+        // Runtime disable is not an upload barrier. Immediate re-enable may overlap
+        // with old uploads, causing redundant I/O and conservative health/retry state.
+        // Restore correctness is unaffected; runtime toggles are rare, so this is
+        // accepted instead of waiting for object storage.
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
@@ -1072,6 +1076,13 @@ impl ObjectStorageWorker {
         if start_off > 0 {
             fd.seek(SeekFrom::Start(start_off))?;
         }
+        // Known issue: WAL files are preallocated to `target_file_size`, so
+        // `read_to_end` reads and compresses the whole slot before the upload
+        // memory limiter is acquired. Rebuilding several delayed epochs can
+        // retain multiple large buffers until DFS uploads drain, causing a high
+        // memory peak. A logical-EOF-aware, chunked rebuild is deferred because
+        // production keeps WAL target sizes bounded and DFS normally drains
+        // these uploads quickly.
         let mut wal_data = Vec::new();
         let sync_len = fd
             .read_to_end(&mut wal_data)
