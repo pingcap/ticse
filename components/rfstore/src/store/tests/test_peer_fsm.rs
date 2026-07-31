@@ -2795,6 +2795,60 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
 }
 
 #[test]
+fn test_prepare_merge_rejects_table_group_mirror() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
+
+    let base_region = fsm.peer.region().clone();
+    for source_has_mirror in [true, false] {
+        let mut source = base_region.clone();
+        source.set_start_key(encode_bytes(b"k00000"));
+        source.set_end_key(encode_bytes(b"k00001"));
+        if source_has_mirror {
+            set_table_group_mirror(&mut source);
+        }
+        fsm.peer.mut_store().set_region(source.clone());
+
+        let mut target = source.clone();
+        target.set_id(2);
+        target.set_start_key(encode_bytes(b"k00001"));
+        target.set_end_key(encode_bytes(b"k00002"));
+        if source_has_mirror {
+            target.clear_table_group();
+        } else {
+            set_table_group_mirror(&mut target);
+        }
+
+        let mut store_meta = StoreMeta::new(0);
+        store_meta.cop_host = Some(CoprocessorHost::default());
+        store_meta.region_map.put(target.clone());
+
+        let mut prepare_merge = PrepareMergeRequest::default();
+        prepare_merge.set_target(target);
+        let mut admin_request = AdminRequest::default();
+        admin_request.set_cmd_type(AdminCmdType::PrepareMerge);
+        admin_request.set_prepare_merge(prepare_merge);
+        let mut request = RaftCmdRequest::default();
+        request.set_admin_request(admin_request);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let error = handler
+            .check_merge_proposal(&request, Some(&mut store_meta))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Table Group Region mirror forbids merge"),
+            "unexpected error: {:?}",
+            error
+        );
+    }
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());

@@ -1247,6 +1247,13 @@ impl<'a> PeerMsgHandler<'a> {
                 ));
             }
             let target_region = admin_req.get_prepare_merge().get_target();
+            if region.has_table_group() || target_region.has_table_group() {
+                return Err(box_err!(
+                    "Table Group Region mirror forbids merge: source {}, target {}",
+                    region.get_id(),
+                    target_region.get_id()
+                ));
+            }
             {
                 match store_meta.region_map.get(target_region.get_id()) {
                     Some(r) => {

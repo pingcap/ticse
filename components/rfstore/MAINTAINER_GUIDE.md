@@ -152,9 +152,10 @@ Safety invariants.
 - A peer cannot be destroyed while dependents exist.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
-- Any durable Table Group mirror forbids split independently of Registry
-  hydration or feature enablement. Proposal, PD allocation, preprocess,
-  apply/replay, and recovery all enforce this invariant.
+- Any durable Table Group mirror forbids split or starting a merge independently
+  of Registry hydration or feature enablement. Split proposal, PD allocation,
+  preprocess, apply/replay, and recovery enforce the split invariant;
+  `PrepareMerge` proposal validation checks both source and target mirrors.
 - Table Group mirror persistence precedes apply publication and Registry
   readiness. Failure or restart may leave `MirrorOnly`, but must never publish
   Ready ahead of the persisted mirror.
@@ -865,6 +866,8 @@ Why split checks are strict.
 Merge flow (high level).
 - `PrepareMerge` and `CommitMerge` are separate admin commands.
 - `pre_propose_prepare_merge` enforces log gap checks.
+- `PrepareMerge` is rejected before kvengine validation when either the
+  preprocessed source Region or target Region has a durable Table Group mirror.
 - Merge requires sibling regions and identical peer sets.
 - `kvengine::Engine::check_merge` validates shard compatibility.
 - Overbound data triggers trim operations instead of merging.
