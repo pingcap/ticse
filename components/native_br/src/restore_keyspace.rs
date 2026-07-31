@@ -76,8 +76,8 @@ use crate::{
     },
     common::{
         RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
-        collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
-        retain_sst_files, send_request_to_store,
+        collect_snapshot_meta_rlog_files, is_derived_file_type, load_peer_raft_state, now,
+        replay_wal_logs, retain_sst_files, send_request_to_store,
     },
     error::{
         Error,
@@ -2185,24 +2185,13 @@ impl BackupCluster {
         files
     }
 
-    #[inline]
-    fn is_file_type_need_archive(ftype: FileType) -> bool {
-        !matches!(
-            ftype,
-            FileType::Columnar
-                | FileType::VectorIndex
-                | FileType::FtsPackedFile
-                | FileType::FtsDedicatedFile
-        )
-    }
-
     fn plan_archive_file_restore(
         not_found_files: Vec<TableFile>,
     ) -> (HashSet<u64>, Vec<TableFile>) {
         let mut shards_need_reset_columnar = HashSet::default();
         let mut files_to_restore = Vec::with_capacity(not_found_files.len());
         for file in not_found_files {
-            if Self::is_file_type_need_archive(file.ftype) {
+            if !is_derived_file_type(file.ftype) {
                 files_to_restore.push(file);
             } else {
                 shards_need_reset_columnar.insert(file.shard_id);

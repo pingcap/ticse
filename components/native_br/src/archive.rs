@@ -26,7 +26,7 @@ use crate::{
     common::{
         INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreWalRlog, TableFile,
         TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
-        get_all_incremental_backups,
+        get_all_incremental_backups, is_derived_file_type,
     },
     error::{Error, Result},
     limiter::ByteLimiter,
@@ -749,16 +749,6 @@ fn get_sorted_deleted_files(
         .collect();
     deleted.sort_by_key(|f| f.id);
     deleted
-}
-
-fn is_derived_file_type(ftype: FileType) -> bool {
-    matches!(
-        ftype,
-        FileType::Columnar
-            | FileType::VectorIndex
-            | FileType::FtsPackedFile
-            | FileType::FtsDedicatedFile
-    )
 }
 
 pub(crate) fn get_cluster_backup_files(
