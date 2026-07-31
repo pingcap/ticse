@@ -11,7 +11,7 @@ use tantivy::{
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
     schema::IndexRecordOption,
-    tokenizer::{TextAnalyzer, TokenStream},
+    tokenizer::{RawTokenizer, TextAnalyzer, TokenStream},
 };
 
 use super::{FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode};
@@ -238,9 +238,9 @@ fn lower_field_match(
 ) -> Result<LoweredQuery> {
     let analyzer_type = analyzer_type(&resolved.index_field)?;
     // Analyzer and physical type jointly determine how the wire `query` scalar
-    // is interpreted. EXACT_VALUE_V1 accepts a JSON number for native numeric
-    // fields and Base64 text for bytes; every other analyzer requires literal
-    // text. This is independent of enable_bm25, which only controls scoring.
+    // is interpreted. EXACT_VALUE_V1 uses literal text with a raw tokenizer on
+    // text fields, JSON numbers on native numeric fields, and Base64 on bytes
+    // fields. This is independent of enable_bm25, which only controls scoring.
     let field_kind = resolve_field_kind(analyzer_type, resolved.field_layout.field_type())
         .map_err(|err| {
             anyhow!(
@@ -520,10 +520,7 @@ fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
         })?;
     match option.get_analyzer_type() {
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-            bail!(
-                "EXACT_VALUE_V1 field with col_id {} has no text analyzer",
-                index_field.get_col_id()
-            )
+            Ok(TextAnalyzer::from(RawTokenizer::default()))
         }
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),

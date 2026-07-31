@@ -7,7 +7,7 @@ use tantivy::{
     schema::{Field, OwnedValue},
 };
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeTp,
+    Collation, FieldTypeAccessor, FieldTypeTp,
     codec::{
         data_type::{Real, ScalarValue},
         mysql::JsonDecoder,
@@ -18,7 +18,10 @@ use tipb::{ColumnInfo, FieldType};
 
 use crate::PhysicalFieldType;
 
-/// Decodes one non-null exact value from the index-side `ColumnBuffer` format.
+/// Decodes one non-null native exact value from the index-side `ColumnBuffer`
+/// format.
+///
+/// Text fields use the normal FTS text decoding path instead.
 pub fn exact_value_from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result<OwnedValue> {
     let expected = exact_physical_field_type(column)?;
     let value = match expected {
@@ -47,11 +50,10 @@ pub fn exact_value_from_column_buffer(column: &ColumnInfo, raw: &[u8]) -> Result
             expect_raw_len(raw, 8, column)?;
             OwnedValue::F64(normalize_f64(f64::from_le_bytes(raw.try_into().unwrap()))?)
         }
-        PhysicalFieldType::Bytes => OwnedValue::Bytes(encode_bytes_scalar(
-            column,
-            scalar_from_bytes_column(column, raw)?,
-        )?),
-        PhysicalFieldType::Text => unreachable!("exact fields never resolve to text"),
+        PhysicalFieldType::Bytes => {
+            OwnedValue::Bytes(encode_bytes_scalar(column, scalar_from_bytes_column(raw)?)?)
+        }
+        PhysicalFieldType::Text => bail!("exact text fields use the FTS text decoding path"),
     };
     Ok(value)
 }
@@ -94,7 +96,7 @@ pub(crate) fn exact_term_from_value(field: Field, value: OwnedValue) -> Result<T
     })
 }
 
-/// Resolves the native Tantivy field type used by an `EXACT_VALUE_V1` field.
+/// Resolves the Tantivy field type used by an `EXACT_VALUE_V1` field.
 /// This function is shared with both value adapters so schema and encoding
 /// cannot drift.
 pub(crate) fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalFieldType> {
@@ -125,8 +127,19 @@ pub(crate) fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalF
         | FieldTypeTp::LongBlob
         | FieldTypeTp::Blob
         | FieldTypeTp::VarString
-        | FieldTypeTp::String
-        | FieldTypeTp::Json => PhysicalFieldType::Bytes,
+        | FieldTypeTp::String => {
+            // ColumnInfo carries a collation id rather than a separate charset.
+            // Binary collation identifies BINARY/VARBINARY/BLOB values; every
+            // other supported collation represents character data.
+            let collation = accessor
+                .collation()
+                .map_err(|err| anyhow!(err.to_string()))?;
+            if collation == Collation::Binary {
+                bail!("exact FTS does not support binary string columns");
+            }
+            PhysicalFieldType::Text
+        }
+        FieldTypeTp::Json => PhysicalFieldType::Bytes,
         FieldTypeTp::Unspecified
         | FieldTypeTp::Null
         | FieldTypeTp::NewDecimal
@@ -160,27 +173,11 @@ fn encode_bytes_scalar(column: &ColumnInfo, scalar: ScalarValue) -> Result<Vec<u
     Ok(output)
 }
 
-fn scalar_from_bytes_column(column: &ColumnInfo, mut raw: &[u8]) -> Result<ScalarValue> {
-    let tp = column.as_accessor().tp();
-    Ok(match tp {
-        FieldTypeTp::VarChar
-        | FieldTypeTp::TinyBlob
-        | FieldTypeTp::MediumBlob
-        | FieldTypeTp::LongBlob
-        | FieldTypeTp::Blob
-        | FieldTypeTp::VarString
-        | FieldTypeTp::String => ScalarValue::Bytes(Some(raw.to_vec())),
-        FieldTypeTp::Json => {
-            let value = raw
-                .read_json()
-                .map_err(|err| anyhow!("invalid exact JSON column value: {err}"))?;
-            ScalarValue::Json(Some(value))
-        }
-        _ => bail!(
-            "column type {:?} does not use an exact bytes field",
-            column.as_accessor().tp()
-        ),
-    })
+fn scalar_from_bytes_column(mut raw: &[u8]) -> Result<ScalarValue> {
+    let value = raw
+        .read_json()
+        .map_err(|err| anyhow!("invalid exact JSON column value: {err}"))?;
+    Ok(ScalarValue::Json(Some(value)))
 }
 
 fn normalize_f64(value: f64) -> Result<f64> {
@@ -219,18 +216,27 @@ mod tests {
     }
 
     #[test]
-    fn index_side_string_sort_key_obeys_column_collation() -> Result<()> {
-        let ci_column = column(FieldTypeTp::VarString, Collation::Utf8Mb4GeneralCi);
-        assert_eq!(
-            exact_value_from_column_buffer(&ci_column, b"TiDB")?,
-            exact_value_from_column_buffer(&ci_column, b"tidb")?
-        );
+    fn character_strings_resolve_to_text_and_skip_native_adapter() -> Result<()> {
+        for tp in [
+            FieldTypeTp::String,
+            FieldTypeTp::VarChar,
+            FieldTypeTp::VarString,
+            FieldTypeTp::TinyBlob,
+            FieldTypeTp::Blob,
+            FieldTypeTp::MediumBlob,
+            FieldTypeTp::LongBlob,
+        ] {
+            let text_column = column(tp, Collation::Utf8Mb4GeneralCi);
+            assert_eq!(
+                exact_physical_field_type(&text_column)?,
+                PhysicalFieldType::Text
+            );
+            assert!(exact_value_from_column_buffer(&text_column, b"TiDB").is_err());
 
-        let binary_column = column(FieldTypeTp::VarString, Collation::Binary);
-        assert_ne!(
-            exact_value_from_column_buffer(&binary_column, b"TiDB")?,
-            exact_value_from_column_buffer(&binary_column, b"tidb")?
-        );
+            let binary_column = column(tp, Collation::Binary);
+            assert!(exact_physical_field_type(&binary_column).is_err());
+            assert!(exact_value_from_column_buffer(&binary_column, b"TiDB").is_err());
+        }
         Ok(())
     }
 

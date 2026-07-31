@@ -25,7 +25,7 @@ pub(crate) fn resolve_field_kind(
 ) -> Result<ResolvedFieldKind> {
     match (analyzer_type, field_type) {
         (FullTextAnalyzerType::FtsAnalyzerExactValueV1, PhysicalFieldType::Text) => {
-            bail!("EXACT_VALUE_V1 requires a native physical field")
+            Ok(ResolvedFieldKind::Text)
         }
         (FullTextAnalyzerType::FtsAnalyzerExactValueV1, field_type) => {
             Ok(ResolvedFieldKind::NativeExact(field_type))
@@ -63,8 +63,7 @@ pub(crate) fn legacy_index_field(tokenizer_name: &str) -> Result<FullTextIndexFi
 
 fn legacy_tokenizer_name_to_analyzer_type(tokenizer_name: &str) -> Result<FullTextAnalyzerType> {
     match tokenizer_name {
-        // EXACT_VALUE_V1 is intentionally absent: it is not a tokenizer and a
-        // legacy text-only index can never carry a typed exact field.
+        "EXACT_VALUE_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerExactValueV1),
         "STANDARD_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerStandardV1),
         "MULTILINGUAL_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerMultilingualV1),
         "NGRAM_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerNgramV1),
@@ -75,16 +74,14 @@ fn legacy_tokenizer_name_to_analyzer_type(tokenizer_name: &str) -> Result<FullTe
 
 /// Returns the tokenizer bound to a text field.
 ///
-/// Call this only after physical schema resolution. `EXACT_VALUE_V1` is a
-/// typed native value encoding and therefore fails if it reaches a text field.
+/// Call this only after physical schema resolution. `EXACT_VALUE_V1` uses the
+/// raw tokenizer when its SQL column resolves to a text physical field.
 pub(crate) fn text_tokenizer_name(
     analyzer_type: FullTextAnalyzerType,
     field_idx: usize,
 ) -> Result<String> {
     match analyzer_type {
-        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-            bail!("EXACT_VALUE_V1 cannot be bound to a text field")
-        }
+        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok(format!("NGRAM_V1_FIELD_{field_idx}")),

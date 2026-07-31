@@ -296,7 +296,7 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
     };
     let index_fields = vec![
         tracked_field_with_analyzer(7, FullTextAnalyzerType::FtsAnalyzerStandardV1),
-        tracked_field_with_analyzer(8, FullTextAnalyzerType::FtsAnalyzerMultilingualV1),
+        tracked_field_with_analyzer(8, FullTextAnalyzerType::FtsAnalyzerExactValueV1),
     ];
     for index_field in &index_fields {
         index_def.mut_index_fields().push(index_field.clone());
@@ -363,10 +363,10 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
     assert_eq!(results.len(), 1);
 
     let query = make_unscored_query(&PlainFtsQueryInfo {
-        query: "hello".to_string(),
+        query: "hello world".to_string(),
         column_id: 8,
         index_id: 3,
-        tokenizer: "MULTILINGUAL_V1".to_string(),
+        tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
     let selected_field_layout = index_layouts
@@ -382,10 +382,10 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
     assert_eq!(results.len(), 1);
 
     let query = make_unscored_query(&PlainFtsQueryInfo {
-        query: "missing".to_string(),
+        query: "hello".to_string(),
         column_id: 8,
         index_id: 3,
-        tokenizer: "MULTILINGUAL_V1".to_string(),
+        tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
     let selected_field_layout = index_layouts
@@ -565,11 +565,17 @@ async fn test_build_stable_fts_l0_with_char_lowercase_and_bm25() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_columnar_l0_to_fts_path_prefix_filter() -> Result<()> {
+async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
     let table_id = 33;
     let index_id = 4;
     let index_fields = vec![
         tracked_field_with_option(7, FullTextAnalyzerType::FtsAnalyzerStandardV1, true, None),
+        tracked_field_with_option(
+            8,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        ),
         tracked_field_with_option(
             8,
             FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
@@ -627,7 +633,20 @@ async fn test_columnar_l0_to_fts_path_prefix_filter() -> Result<()> {
     let searcher = reader.tantivy_reader().searcher();
     let layout = index_layouts.get(&(table_id, index_id)).unwrap();
 
-    let prefix_field = layout.index_layout.fields()[1].field();
+    let exact_field = layout.index_layout.fields()[1].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
+            exact_field,
+            "/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(exact_field, "/src/"))?,
+        0
+    );
+
+    let prefix_field = layout.index_layout.fields()[2].field();
     assert_eq!(
         searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src"))?,
         2

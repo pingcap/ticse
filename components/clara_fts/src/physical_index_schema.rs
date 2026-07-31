@@ -159,7 +159,7 @@ pub fn resolve_physical_index_layout(
 mod tests {
     use kvenginepb::fts::FullTextIndexFieldOption;
     use tantivy::schema::{Field, FieldType};
-    use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
+    use tidb_query_datatype::{Collation, FieldTypeFlag, FieldTypeTp};
 
     use super::*;
 
@@ -181,10 +181,16 @@ mod tests {
         field
     }
 
-    fn column(col_id: i64, field_type: FieldTypeTp, unsigned: bool) -> ColumnInfo {
+    fn column(
+        col_id: i64,
+        field_type: FieldTypeTp,
+        unsigned: bool,
+        collation: Collation,
+    ) -> ColumnInfo {
         let mut column = ColumnInfo::new();
         column.set_column_id(col_id);
         column.set_tp(field_type as i32);
+        column.set_collation(collation as i32);
         if unsigned {
             column.set_flag(FieldTypeFlag::UNSIGNED.bits() as i32);
         }
@@ -194,16 +200,36 @@ mod tests {
     #[test]
     fn test_exact_physical_type_and_bm25_are_independent() {
         let cases = [
-            (FieldTypeTp::LongLong, false, PhysicalFieldType::I64),
-            (FieldTypeTp::LongLong, true, PhysicalFieldType::U64),
-            (FieldTypeTp::Double, false, PhysicalFieldType::F64),
-            (FieldTypeTp::VarString, false, PhysicalFieldType::Bytes),
+            (
+                FieldTypeTp::LongLong,
+                false,
+                Collation::Binary,
+                PhysicalFieldType::I64,
+            ),
+            (
+                FieldTypeTp::LongLong,
+                true,
+                Collation::Binary,
+                PhysicalFieldType::U64,
+            ),
+            (
+                FieldTypeTp::Double,
+                false,
+                Collation::Binary,
+                PhysicalFieldType::F64,
+            ),
+            (
+                FieldTypeTp::VarString,
+                false,
+                Collation::Utf8Mb4GeneralCi,
+                PhysicalFieldType::Text,
+            ),
         ];
 
         for enable_bm25 in [false, true] {
-            for (field_type, unsigned, expected) in cases {
+            for (field_type, unsigned, collation, expected) in cases {
                 let fields = vec![exact_field(1, enable_bm25)];
-                let columns = vec![column(1, field_type, unsigned)];
+                let columns = vec![column(1, field_type, unsigned, collation)];
                 let layout = IndexLayout::new(vec![SingleFieldLayout::new_with_field_and_bm25(
                     Field::from_field_id(0),
                     "0",
@@ -223,6 +249,10 @@ mod tests {
                     .get_field_entry(Field::from_field_id(0))
                     .field_type();
                 let fieldnorms = match (expected, actual) {
+                    (PhysicalFieldType::Text, FieldType::Str(options)) => options
+                        .get_indexing_options()
+                        .expect("exact text field must be indexed")
+                        .fieldnorms(),
                     (PhysicalFieldType::I64, FieldType::I64(options))
                     | (PhysicalFieldType::U64, FieldType::U64(options))
                     | (PhysicalFieldType::F64, FieldType::F64(options)) => {
@@ -238,6 +268,15 @@ mod tests {
                 assert_eq!(fieldnorms, enable_bm25);
             }
         }
+    }
+
+    #[test]
+    fn test_exact_binary_string_is_rejected() {
+        let fields = vec![exact_field(1, false)];
+        let columns = vec![column(1, FieldTypeTp::VarString, false, Collation::Binary)];
+        let layout = IndexLayout::from_field_names(["0"]);
+
+        assert!(resolve_physical_index_layout(&fields, &columns, &layout).is_err());
     }
 
     #[test]

@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_text_schema_rejects_exact_field() {
+    fn test_build_text_schema_supports_exact_field() -> Result<()> {
         let layout = crate::IndexLayout::new(vec![
             crate::SingleFieldLayout::new_with_field(Field::from_field_id(0), "0"),
             crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
@@ -469,10 +469,17 @@ mod tests {
             None,
         );
 
-        // Exact fields are typed physical values, so a text-only schema built
-        // without ColumnInfo cannot describe them.
-        build_schema_with_index_fields(&[standard_index_field(true), exact_field], &layout)
-            .unwrap_err();
+        let schema =
+            build_schema_with_index_fields(&[standard_index_field(true), exact_field], &layout)?;
+        layout.validate_schema(&schema)?;
+        let FieldType::Str(options) = schema.get_field_entry(Field::from_field_id(1)).field_type()
+        else {
+            panic!("expected exact text field");
+        };
+        let indexing = options.get_indexing_options().unwrap();
+        assert_eq!(indexing.tokenizer(), "EXACT_VALUE_V1");
+        assert!(!indexing.fieldnorms());
+        Ok(())
     }
 
     #[test]

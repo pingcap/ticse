@@ -1,7 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use tantivy::schema::OwnedValue;
-use tidb_query_datatype::{Collation, FieldTypeTp};
 
 use super::*;
 
@@ -66,40 +65,26 @@ fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
 #[test]
 fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
-        crate::SingleFieldLayout::new_with_field_type_and_bm25(
-            Field::from_field_id(0),
-            "0",
-            crate::PhysicalFieldType::Bytes,
-            false,
-        ),
+        crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),
         crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(1), "1", false),
     ]);
     let index_fields = vec![
         exact_index_field(202, false),
         path_index_field(202, "/", false),
     ];
-    // The same column carries a native exact field and a text path field.
-    let mut column = tipb::ColumnInfo::new();
-    column.set_column_id(202);
-    column.set_tp(FieldTypeTp::VarString as i32);
-    let columns = [column];
+    // The same character column carries two text fields with different analyzers.
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
     for path in ["/src/pkg/main.go", "/tmp/file.txt"] {
-        let OwnedValue::Bytes(exact_key) =
-            crate::exact_value_from_column_buffer(&columns[0], path.as_bytes())?
-        else {
-            panic!("expected exact bytes key");
-        };
         writer.add_document_values([
-            (Field::from_field_id(0), OwnedValue::Bytes(exact_key)),
+            (Field::from_field_id(0), OwnedValue::Str(path.to_owned())),
             (Field::from_field_id(1), OwnedValue::Str(path.to_owned())),
         ])?;
     }
     let physical_layout = writer.physical_schema().index_layout().clone();
     assert_eq!(
         physical_layout.fields()[0].field_type(),
-        crate::PhysicalFieldType::Bytes
+        crate::PhysicalFieldType::Text
     );
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
@@ -120,30 +105,28 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
 }
 
 #[test]
-fn test_exact_analyzer_is_rejected_on_text_field() -> Result<()> {
+fn test_exact_analyzer_uses_raw_tokenizer_on_text_field() -> Result<()> {
     let layout = crate::IndexLayout::from_field_names(["0"]);
     let index_fields = vec![exact_index_field(101, true)];
-    // A text-only schema cannot describe an exact field: its physical type
-    // is only known from ColumnInfo.
-    assert!(
-        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout).is_err()
-    );
+    let mut writer =
+        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+    writer.add_document("hello world")?;
+    writer.add_document("hello")?;
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
-    // Lowering fails closed too, instead of building a UTF-8 term that no
-    // native exact index can ever contain.
     let mut info = PlainFtsQueryInfo::default().as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     info.mut_match_expr().push(match_leaf(
         tipb::ScalarFuncSig::FtsMatchWord,
         "filter",
-        "TiDB",
+        "hello world",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    assert!(
-        Query::new(info)?
-            .resolve_with_index_layout(&index_fields, &layout)
-            .is_err()
-    );
+    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(doc_ids(&results), vec![0]);
     Ok(())
 }
 
@@ -441,7 +424,7 @@ fn test_text_field_rejects_numeric_query_payload() -> Result<()> {
 }
 
 #[test]
-fn test_final_exact_bytes_query_uses_producer_sort_key() -> Result<()> {
+fn test_final_exact_bytes_query_uses_base64_payload() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_type_and_bm25(
             Field::from_field_id(0),
@@ -451,27 +434,21 @@ fn test_final_exact_bytes_query_uses_producer_sort_key() -> Result<()> {
         ),
     ]);
     let index_fields = vec![exact_index_field(101, false)];
-    let mut column = tipb::ColumnInfo::new();
-    column.set_column_id(101);
-    column.set_tp(FieldTypeTp::VarString as i32);
-    column.set_collation(Collation::Utf8Mb4GeneralCi as i32);
-    let columns = [column];
+    let exact_bytes = vec![0, 1, 2, 0xff];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-    let value = crate::exact_value_from_column_buffer(&columns[0], b"TiDB")?;
-    writer.add_document_values([(Field::from_field_id(0), value)])?;
+    writer.add_document_values([(
+        Field::from_field_id(0),
+        OwnedValue::Bytes(exact_bytes.clone()),
+    )])?;
     let physical_layout = writer.physical_schema().index_layout().clone();
     let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
-    let OwnedValue::Bytes(query_key) = crate::exact_value_from_column_buffer(&columns[0], b"tidb")?
-    else {
-        panic!("expected bytes sort key");
-    };
 
     let mut info = PlainFtsQueryInfo::default().as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     info.mut_match_expr().push(exact_match_leaf(
         "filter",
-        base64::encode(&query_key),
+        base64::encode(&exact_bytes),
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
     let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
