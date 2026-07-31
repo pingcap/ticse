@@ -501,20 +501,20 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_PREPARE_CHANGE_SET_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_prepare_change_set_inflight",
-        "Number of ChangeSets being prepared by effective file preparation type",
-        &["prepare_type"],
+        "Number of ChangeSets being prepared by kind and ChangeSet-level preparation mode",
+        &["change_set_kind", "prepare_mode"],
     )
     .unwrap();
     pub static ref ENGINE_PREPARE_CHANGE_SET_TOTAL: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_change_set_total",
         "Number of completed ChangeSet prepare operations",
-        &["prepare_type", "result"],
+        &["change_set_kind", "prepare_mode", "result"],
     )
     .unwrap();
     pub static ref ENGINE_PREPARE_CHANGE_SET_DURATION: HistogramVec = register_histogram_vec!(
         "kv_engine_prepare_change_set_duration_seconds",
         "Histogram of ChangeSet prepare duration",
-        &["prepare_type", "result"],
+        &["change_set_kind", "prepare_mode", "result"],
         exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
     )
     .unwrap();

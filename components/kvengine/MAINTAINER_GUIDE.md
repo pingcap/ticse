@@ -1324,9 +1324,14 @@ Why:
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - ChangeSet preparation exposes end-to-end duration, result, and in-flight
-  operations by effective file preparation type (`local`, `ia`, or `auto_ia`).
-  Prepare-specific remote-read and local-materialization bytes separate
-  scale-out/recovery traffic from the DFS metrics shared by all callers.
+  operations by ChangeSet kind (`snapshot`, `restore`, or `other`) and requested
+  storage preparation mode (`local`, `ia`, or `auto_ia`). The mode is
+  ChangeSet-level; individual files may use a different path after file-type
+  conversion or when IA is disabled.
+- Prepare-specific remote-read and local-materialization bytes distinguish
+  snapshot, restore, other ChangeSet, and unloaded-table traffic. The snapshot
+  series isolates scale-out/recovery file traffic from the DFS metrics shared
+  by all callers.
 - DFS load admission exposes configured concurrency and memory capacity,
   in-flight work, current waiters, wait duration, and memory-accounting
   bypasses. An oversized or size-unknown bypass preserves liveness and means

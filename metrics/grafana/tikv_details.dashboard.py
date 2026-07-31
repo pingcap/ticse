@@ -6262,15 +6262,15 @@ def KvEngine() -> RowPanel:
         [
             graph_panel(
                 title="Prepare ChangeSet Rate",
-                description="Completed ChangeSet prepare operations by effective file preparation type and result",
+                description="Completed ChangeSet prepare operations by ChangeSet kind, requested storage preparation mode, and result",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_prepare_change_set_total",
-                            by_labels=["prepare_type", "result"],
+                            by_labels=["change_set_kind", "prepare_mode", "result"],
                         ),
-                        legend_format="{{prepare_type}}-{{result}}",
+                        legend_format="{{change_set_kind}}-{{prepare_mode}}-{{result}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6283,9 +6283,9 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "kv_engine_prepare_change_set_inflight",
-                            by_labels=["prepare_type"],
+                            by_labels=["change_set_kind", "prepare_mode"],
                         ),
-                        legend_format="{{prepare_type}}",
+                        legend_format="{{change_set_kind}}-{{prepare_mode}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -6295,7 +6295,7 @@ def KvEngine() -> RowPanel:
                 description="End-to-end duration of preparing a ChangeSet",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_prepare_change_set_duration_seconds",
-                by_labels=["prepare_type", "result"],
+                by_labels=["change_set_kind", "prepare_mode", "result"],
                 hide_count=True,
             ),
         ]
@@ -6303,14 +6303,14 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Prepare ChangeSet Data Throughput",
-                description="DFS bytes read and local bytes materialized specifically by ChangeSet preparation",
+                title="Prepare Snapshot Data Throughput",
+                description="DFS bytes read and local bytes materialized specifically by snapshot ChangeSet preparation",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_prepare_remote_read_bytes_total",
-                            label_selectors=['operation="change_set"'],
+                            label_selectors=['operation="snapshot"'],
                             by_labels=["file_type"],
                         ),
                         legend_format="remote-read-{{file_type}}",
@@ -6319,7 +6319,7 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_prepare_materialize_bytes_total",
-                            label_selectors=['operation="change_set"'],
+                            label_selectors=['operation="snapshot"'],
                             by_labels=["file_type"],
                         ),
                         legend_format="local-write-{{file_type}}",
@@ -6328,11 +6328,11 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel_histogram_quantiles(
-                title="Prepare ChangeSet Materialize Duration",
-                description="Duration of writing a remotely loaded ChangeSet file to local storage",
+                title="Prepare Snapshot Materialize Duration",
+                description="Duration of writing a remotely loaded snapshot ChangeSet file to local storage",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_prepare_materialize_duration_seconds",
-                label_selectors=['operation="change_set"'],
+                label_selectors=['operation="snapshot"'],
                 by_labels=["file_type", "result"],
             ),
         ]

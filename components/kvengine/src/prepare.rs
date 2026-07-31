@@ -72,18 +72,25 @@ pub struct PrepareOpts<'a> {
 
 struct PrepareChangeSetMetrics {
     started_at: Instant,
-    prepare_type: &'static str,
+    change_set_kind: &'static str,
+    prepare_mode: &'static str,
     result: &'static str,
 }
 
 impl PrepareChangeSetMetrics {
-    fn new(started_at: Instant, prepare_type: &'static str) -> Self {
+    fn new(
+        started_at: Instant,
+        change_set_kind: ChangeSetPrepareKind,
+        prepare_mode: &'static str,
+    ) -> Self {
+        let change_set_kind = change_set_kind.metric_label();
         ENGINE_PREPARE_CHANGE_SET_INFLIGHT
-            .with_label_values(&[prepare_type])
+            .with_label_values(&[change_set_kind, prepare_mode])
             .inc();
         Self {
             started_at,
-            prepare_type,
+            change_set_kind,
+            prepare_mode,
             result: "error",
         }
     }
@@ -96,27 +103,54 @@ impl PrepareChangeSetMetrics {
 impl Drop for PrepareChangeSetMetrics {
     fn drop(&mut self) {
         ENGINE_PREPARE_CHANGE_SET_INFLIGHT
-            .with_label_values(&[self.prepare_type])
+            .with_label_values(&[self.change_set_kind, self.prepare_mode])
             .dec();
         ENGINE_PREPARE_CHANGE_SET_TOTAL
-            .with_label_values(&[self.prepare_type, self.result])
+            .with_label_values(&[self.change_set_kind, self.prepare_mode, self.result])
             .inc();
         ENGINE_PREPARE_CHANGE_SET_DURATION
-            .with_label_values(&[self.prepare_type, self.result])
+            .with_label_values(&[self.change_set_kind, self.prepare_mode, self.result])
             .observe(self.started_at.saturating_elapsed_secs());
     }
 }
 
 #[derive(Clone, Copy)]
+enum ChangeSetPrepareKind {
+    Snapshot,
+    Restore,
+    Other,
+}
+
+impl ChangeSetPrepareKind {
+    fn from_change_set(cs: &kvenginepb::ChangeSet) -> Self {
+        if cs.has_snapshot() {
+            Self::Snapshot
+        } else if cs.has_restore_shard() {
+            Self::Restore
+        } else {
+            Self::Other
+        }
+    }
+
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Restore => "restore",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum PrepareFileOperation {
-    ChangeSet,
+    ChangeSet(ChangeSetPrepareKind),
     UnloadedTables,
 }
 
 impl PrepareFileOperation {
     fn metric_label(self) -> &'static str {
         match self {
-            Self::ChangeSet => "change_set",
+            Self::ChangeSet(kind) => kind.metric_label(),
             Self::UnloadedTables => "unloaded_tables",
         }
     }
@@ -259,6 +293,8 @@ impl EngineCore {
         opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
         let prepare_started_at = Instant::now_coarse();
+        let change_set_kind = ChangeSetPrepareKind::from_change_set(&cs);
+        let operation = PrepareFileOperation::ChangeSet(change_set_kind);
         let PrepareOpts {
             use_direct_io,
             prepare_type,
@@ -404,8 +440,11 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
-        let mut prepare_metrics =
-            PrepareChangeSetMetrics::new(prepare_started_at, prepare_type.metric_label());
+        let mut prepare_metrics = PrepareChangeSetMetrics::new(
+            prepare_started_at,
+            change_set_kind,
+            prepare_type.prepare_mode_label(),
+        );
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id != 0 {
@@ -463,7 +502,7 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
-            PrepareFileOperation::ChangeSet,
+            operation,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -1604,7 +1643,7 @@ impl Default for FilePrepareType {
 }
 
 impl FilePrepareType {
-    fn metric_label(&self) -> &'static str {
+    fn prepare_mode_label(&self) -> &'static str {
         match self {
             Self::Local { .. } => "local",
             Self::Ia => "ia",
@@ -1712,34 +1751,66 @@ mod tests {
     };
 
     #[test]
-    fn test_file_prepare_type_metric_label() {
+    fn test_file_prepare_type_mode_label() {
         assert_eq!(
             FilePrepareType::Local {
                 transit_from_ia: false,
             }
-            .metric_label(),
+            .prepare_mode_label(),
             "local"
         );
-        assert_eq!(FilePrepareType::Ia.metric_label(), "ia");
+        assert_eq!(FilePrepareType::Ia.prepare_mode_label(), "ia");
         assert_eq!(
-            FilePrepareType::AutoIa(StorageClassSpec::default()).metric_label(),
+            FilePrepareType::AutoIa(StorageClassSpec::default()).prepare_mode_label(),
             "auto_ia"
         );
     }
 
     #[test]
+    fn test_change_set_prepare_kind_metric_label() {
+        let mut cs = kvenginepb::ChangeSet::default();
+        assert_eq!(
+            ChangeSetPrepareKind::from_change_set(&cs).metric_label(),
+            "other"
+        );
+
+        cs.set_snapshot(kvenginepb::Snapshot::default());
+        assert_eq!(
+            ChangeSetPrepareKind::from_change_set(&cs).metric_label(),
+            "snapshot"
+        );
+
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.mut_restore_shard();
+        assert_eq!(
+            ChangeSetPrepareKind::from_change_set(&cs).metric_label(),
+            "restore"
+        );
+    }
+
+    #[test]
     fn test_prepare_change_set_metrics_records_result() {
-        let success = ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["local", "success"]);
-        let error = ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["local", "error"]);
+        let success =
+            ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["snapshot", "local", "success"]);
+        let error =
+            ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["snapshot", "local", "error"]);
         let success_before = success.get();
         let error_before = error.get();
 
         {
-            let mut metrics = PrepareChangeSetMetrics::new(Instant::now_coarse(), "local");
+            let mut metrics = PrepareChangeSetMetrics::new(
+                Instant::now_coarse(),
+                ChangeSetPrepareKind::Snapshot,
+                "local",
+            );
             metrics.succeed();
         }
         {
-            let _metrics = PrepareChangeSetMetrics::new(Instant::now_coarse(), "local");
+            let _metrics = PrepareChangeSetMetrics::new(
+                Instant::now_coarse(),
+                ChangeSetPrepareKind::Snapshot,
+                "local",
+            );
         }
 
         assert!(success.get() > success_before);
@@ -1749,14 +1820,14 @@ mod tests {
     #[test]
     fn test_observe_successful_materialize() {
         let bytes_counter = ENGINE_PREPARE_MATERIALIZE_BYTES
-            .with_label_values(&["change_set", FileType::Sst.suffix()]);
+            .with_label_values(&["snapshot", FileType::Sst.suffix()]);
         let total_counter = ENGINE_PREPARE_MATERIALIZE_TOTAL.with_label_values(&[
-            "change_set",
+            "snapshot",
             FileType::Sst.suffix(),
             "success",
         ]);
         let duration = ENGINE_PREPARE_MATERIALIZE_DURATION.with_label_values(&[
-            "change_set",
+            "snapshot",
             FileType::Sst.suffix(),
             "success",
         ]);
@@ -1765,7 +1836,7 @@ mod tests {
         let duration_before = duration.get_sample_count();
 
         EngineCore::observe_materialize(
-            PrepareFileOperation::ChangeSet,
+            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
             FileType::Sst,
             128,
             Instant::now_coarse(),
@@ -1874,7 +1945,7 @@ mod tests {
                             },
                             EncryptionState::Disabled,
                             None, // meta_pack_reader
-                            PrepareFileOperation::ChangeSet,
+                            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Other),
                         )
                     })
                 })
