@@ -21,8 +21,9 @@ pub struct PackKeyspaceSelectArgs {
     #[clap(long = "keyspace-select.cluster-id-like", value_name = "REGEXP")]
     pub cluster_id_like: Option<String>,
 
-    /// File containing one exact serverless_cluster_id per line
-    #[clap(long = "keyspace-select.cluster-id-in", value_name = "FILE")]
+    /// Local file or dfs:<object-key> containing one exact
+    /// serverless_cluster_id per line
+    #[clap(long = "keyspace-select.cluster-id-in", value_name = "SOURCE")]
     pub cluster_id_in: Option<PathBuf>,
 
     /// Regular expression matched against the keyspace name

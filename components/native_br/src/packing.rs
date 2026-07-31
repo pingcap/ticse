@@ -68,6 +68,7 @@ const ENABLED_KEYSPACE_STATE: &str = "ENABLED";
 const SERVERLESS_TENANT_ID: &str = "serverless_tenant_id";
 const SERVERLESS_PROJECT_ID: &str = "serverless_project_id";
 const SERVERLESS_CLUSTER_ID: &str = "serverless_cluster_id";
+const DFS_CLUSTER_ID_FILE_PREFIX: &str = "dfs:";
 
 fn elapsed_ms(start: &Instant) -> u64 {
     start
@@ -472,7 +473,8 @@ pub struct PackKeyspaceSelectorConfig {
     pub project_id_like: Option<String>,
     /// Regular expression matched against `serverless_cluster_id`.
     pub cluster_id_like: Option<String>,
-    /// Path to a file containing one exact `serverless_cluster_id` per line.
+    /// Local path, or `dfs:<object-key>`, to a file containing one exact
+    /// `serverless_cluster_id` per line.
     pub cluster_id_in: Option<PathBuf>,
     /// Regular expression matched against the keyspace name.
     pub name_like: Option<String>,
@@ -504,7 +506,7 @@ struct PackKeyspaceSelector {
 }
 
 impl PackKeyspaceSelector {
-    fn from_config(config: &PackConfig) -> Result<Self> {
+    fn from_config(config: &PackConfig, dfs: &dyn Dfs) -> Result<Self> {
         let select = &config.keyspace_select;
         let tenant_id_like = compile_selector_regexp("tenant-id-like", &select.tenant_id_like)?;
         let project_id_like = compile_selector_regexp("project-id-like", &select.project_id_like)?;
@@ -512,7 +514,7 @@ impl PackKeyspaceSelector {
         let cluster_id_in = select
             .cluster_id_in
             .as_deref()
-            .map(load_cluster_ids)
+            .map(|path| load_cluster_ids(path, dfs))
             .transpose()?;
         let name_like = compile_selector_regexp("name-like", &select.name_like)?;
         let shard = match (select.shard_number, select.shard_total) {
@@ -584,7 +586,36 @@ impl PackKeyspaceSelector {
     }
 }
 
-fn load_cluster_ids(path: &Path) -> Result<HashSet<String>> {
+fn load_cluster_ids(path: &Path, dfs: &dyn Dfs) -> Result<HashSet<String>> {
+    if let Some(object_key) = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(DFS_CLUSTER_ID_FILE_PREFIX))
+    {
+        if object_key.is_empty() {
+            return Err(Error::Incompatible(
+                "keyspace-select.cluster-id-in DFS object key must not be empty".to_owned(),
+            ));
+        }
+        let data = dfs
+            .get_runtime()
+            .block_on(dfs.get_object(
+                object_key.to_owned(),
+                object_key.to_owned(),
+                Default::default(),
+            ))
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "read keyspace-select.cluster-id-in DFS object {:?} failed: {}",
+                    object_key,
+                    err
+                ))
+            })?;
+        return parse_cluster_ids(
+            BufReader::new(data.as_ref()),
+            &format!("DFS object {object_key:?}"),
+        );
+    }
+
     let file = File::open(path).map_err(|err| {
         Error::Other(box_err!(
             "open keyspace-select.cluster-id-in file {:?} failed: {}",
@@ -592,12 +623,16 @@ fn load_cluster_ids(path: &Path) -> Result<HashSet<String>> {
             err
         ))
     })?;
+    parse_cluster_ids(BufReader::new(file), &format!("file {path:?}"))
+}
+
+fn parse_cluster_ids(reader: impl BufRead, source: &str) -> Result<HashSet<String>> {
     let mut cluster_ids = HashSet::new();
-    for (line_index, line) in BufReader::new(file).lines().enumerate() {
+    for (line_index, line) in reader.lines().enumerate() {
         let line = line.map_err(|err| {
             Error::Other(box_err!(
-                "read keyspace-select.cluster-id-in file {:?} line {} failed: {}",
-                path,
+                "read keyspace-select.cluster-id-in {} line {} failed: {}",
+                source,
                 line_index + 1,
                 err
             ))
@@ -847,8 +882,8 @@ impl PackContext {
         let phase_log = log_context.phase(PHASE_SELECT_KEYSPACES);
         slog::info!(phase_log.logger, "pack backup phase started");
         let selection = (|| {
-            let selector = PackKeyspaceSelector::from_config(config)?;
             let dfs = new_dfs_from_config(config.dfs.clone());
+            let selector = PackKeyspaceSelector::from_config(config, dfs.as_ref())?;
             let hnd = dfs.get_runtime().handle();
             let completed_meta_paths = if use_checkpoint {
                 list_completed_meta_paths(dfs.as_ref(), log_context)?
@@ -2171,6 +2206,15 @@ mod tests {
     fn test_pack_keyspace_selector_validation_and_matching() {
         let cluster_ids_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(cluster_ids_file.path(), " 101 \n\n202\r\n").unwrap();
+        let dfs_object_key = "selectors/cluster-ids";
+        let dfs = kvengine::dfs::test_util::new_test_s3fs(b" 101 \n\n202\r\n");
+        dfs.get_runtime()
+            .block_on(dfs.put_object(
+                dfs_object_key.to_owned(),
+                bytes::Bytes::new(),
+                dfs_object_key.to_owned(),
+            ))
+            .unwrap();
         let candidates = vec![
             keyspace_with_config(
                 3,
@@ -2245,6 +2289,15 @@ mod tests {
             ),
             (
                 PackKeyspaceSelectorConfig {
+                    cluster_id_in: Some(PathBuf::from(format!(
+                        "{DFS_CLUSTER_ID_FILE_PREFIX}{dfs_object_key}"
+                    ))),
+                    ..Default::default()
+                },
+                vec![3, 4, 7],
+            ),
+            (
+                PackKeyspaceSelectorConfig {
                     name_like: Some(r"^tenant-\d+$".to_owned()),
                     ..Default::default()
                 },
@@ -2277,7 +2330,7 @@ mod tests {
                 keyspace_select,
                 ..Default::default()
             };
-            let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+            let selector = PackKeyspaceSelector::from_config(&config, &dfs).unwrap();
             let selected = select_keyspaces(&selector, candidates.clone()).unwrap();
             assert_eq!(
                 selected
@@ -2318,6 +2371,13 @@ mod tests {
                     ..Default::default()
                 },
                 "open keyspace-select.cluster-id-in file",
+            ),
+            (
+                PackKeyspaceSelectorConfig {
+                    cluster_id_in: Some(PathBuf::from(DFS_CLUSTER_ID_FILE_PREFIX)),
+                    ..Default::default()
+                },
+                "DFS object key must not be empty",
             ),
             (
                 PackKeyspaceSelectorConfig {
@@ -2362,7 +2422,7 @@ mod tests {
                 keyspace_select,
                 ..Default::default()
             };
-            let err = PackKeyspaceSelector::from_config(&config)
+            let err = PackKeyspaceSelector::from_config(&config, &dfs)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(expected), "{err:?}");
@@ -2375,7 +2435,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let selector = PackKeyspaceSelector::from_config(&config).unwrap();
+        let selector = PackKeyspaceSelector::from_config(&config, &dfs).unwrap();
         let err = select_keyspaces(&selector, candidates)
             .unwrap_err()
             .to_string();

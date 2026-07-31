@@ -698,9 +698,11 @@ Why use a conservative safe_ts?
 Batch pack uses a composite selector with optional regular expressions for the
 keyspace name and the `serverless_tenant_id`, `serverless_project_id`, and
 `serverless_cluster_id` config values. The `cluster-id-in` selector reads exact
-`serverless_cluster_id` values from a local file, one per line, and builds a
-hash set once during selector initialization. Empty lines are ignored and
-surrounding whitespace is trimmed. It can also select one shard with
+`serverless_cluster_id` values from a local file or from a DFS object specified
+as `dfs:<object-key>`, one per line, and builds a hash set once during selector
+initialization. The DFS object key is relative to the configured bucket and is
+used as given, without prepending the configured DFS prefix. Empty lines are
+ignored and surrounding whitespace is trimmed. It can also select one shard with
 `keyspace_id % shard_total == shard_number`. Every configured filter is ANDed,
 at least one filter is required, and the two shard fields must be specified
 together with `0 <= shard_number < shard_total`. Selection resolves to one
