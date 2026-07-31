@@ -199,6 +199,13 @@ impl ReadSubscriberData {
 
             if !old_cpu_throttle_enabled && new_cpu_throttle_enabled {
                 manager.update_enabled(true);
+                if manager.pd_service_limit_enabled() {
+                    // `reconfigure` wakes the resident fetcher before enable is
+                    // published. Wake it again after publication so even a
+                    // fetcher that consumed the first wake while dormant starts
+                    // the first eligible fetch promptly.
+                    self.read_limiter.wake_service_limit_fetcher();
+                }
             }
         }
         self.config = new_config.clone()
@@ -528,11 +535,24 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use pd_client::PdClient;
+    use security::{GetSecurityManager, SecurityManager};
+
     use super::*;
     use crate::{
-        CpuThrottleManager, ResourceValue,
+        CpuThrottleManager, ResourceValue, ServiceLimitFetcher,
         usage::{GlobalInstantUsages, InstantUsage, InstantUsages},
     };
+
+    struct NoopPdClient;
+
+    impl GetSecurityManager for NoopPdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            Arc::new(SecurityManager::default())
+        }
+    }
+
+    impl PdClient for NoopPdClient {}
 
     fn build_global_cpu_usages(
         cpu_type: CpuType,
@@ -647,6 +667,12 @@ mod tests {
             std::collections::HashMap::new(),
         ));
         read_limiter.set_cpu_throttle_manager(manager.clone());
+        let fetcher = ServiceLimitFetcher::new_for_test(
+            Arc::new(NoopPdClient),
+            manager.clone(),
+            old_config.to_cpu_throttle_config(),
+        );
+        read_limiter.set_service_limit_fetcher(fetcher.clone());
         let mut data = ReadSubscriberData::new(read_limiter.clone(), old_config.clone());
         data.set_cpu_throttle_manager(manager.clone());
 
@@ -663,6 +689,11 @@ mod tests {
         data.update_config(&cpu_enabled);
         assert!(manager.is_enabled());
         assert!(read_limiter.is_cpu_throttle_enabled());
+        assert_eq!(
+            fetcher.wake_generation_for_test(),
+            2,
+            "reconfigure wake must be followed by a post-enable wake"
+        );
 
         let mut ratio_updated = cpu_enabled;
         ratio_updated.max_read_cpu_ratio = 0.25;

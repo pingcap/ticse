@@ -78,7 +78,9 @@ pub struct ServiceLimitFetcher {
     apply_quota_log_at: DashMap<u32, Instant>,
     not_found_states: DashMap<u32, NotFoundState>,
     stopped: AtomicBool,
-    sleep_mutex: Mutex<()>,
+    /// Monotonic predicate for `sleep_cond`. A wake that arrives before the
+    /// fetcher starts waiting remains observable and cannot be lost.
+    wake_generation: Mutex<u64>,
     sleep_cond: Condvar,
     thread_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -116,7 +118,7 @@ impl ServiceLimitFetcher {
             apply_quota_log_at: DashMap::new(),
             not_found_states: DashMap::new(),
             stopped: AtomicBool::new(false),
-            sleep_mutex: Mutex::new(()),
+            wake_generation: Mutex::new(0),
             sleep_cond: Condvar::new(),
             thread_handle: Mutex::new(None),
         });
@@ -141,7 +143,7 @@ impl ServiceLimitFetcher {
     /// unit tests drive `apply_quotas` / `remove_keyspace` / `reconfigure`
     /// deterministically without a running fetch loop or a live PD client.
     #[cfg(test)]
-    fn new_for_test(
+    pub(crate) fn new_for_test(
         pd_client: Arc<dyn PdClient>,
         cpu_throttle_manager: Arc<CpuThrottleManager>,
         config: CpuThrottleConfig,
@@ -172,7 +174,7 @@ impl ServiceLimitFetcher {
             apply_quota_log_at: DashMap::new(),
             not_found_states: DashMap::new(),
             stopped: AtomicBool::new(false),
-            sleep_mutex: Mutex::new(()),
+            wake_generation: Mutex::new(0),
             sleep_cond: Condvar::new(),
             thread_handle: Mutex::new(None),
         });
@@ -197,7 +199,8 @@ impl ServiceLimitFetcher {
     /// later transition into PD service_limit mode does not require a restart.
     /// Callers must invoke this *before* enabling PD service_limit so the first
     /// fetch after the switch uses the new config rather than startup-time
-    /// values.
+    /// values, then invoke [`ServiceLimitFetcher::wake`] again after publishing
+    /// the enabled state.
     pub fn reconfigure(&self, config: &CpuThrottleConfig) {
         self.fetch_interval_ms.store(
             config.pd_service_limit_fetch_interval_ms.max(1),
@@ -233,7 +236,7 @@ impl ServiceLimitFetcher {
         // Wake the fetcher so a cap -> PD service_limit transition starts its
         // first fetch with the new config promptly, instead of sleeping out the
         // (possibly stale/long) old fetch interval first.
-        self.sleep_cond.notify_all();
+        self.wake();
         info!(
             "[ServiceLimitFetcher] reconfigured";
             "fetch_interval_ms" => config.pd_service_limit_fetch_interval_ms,
@@ -264,7 +267,7 @@ impl ServiceLimitFetcher {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.sleep_cond.notify_all();
+        self.wake();
     }
 
     pub fn stop_and_join(&self) {
@@ -272,6 +275,38 @@ impl ServiceLimitFetcher {
         if let Some(handle) = self.thread_handle.lock().unwrap().take() {
             let _ = handle.join();
         }
+    }
+
+    /// Wake the resident fetcher for an immediate eligibility check.
+    ///
+    /// The generation predicate makes this durable even when the notification
+    /// arrives immediately before the fetcher enters its timed wait.
+    pub fn wake(&self) {
+        {
+            let mut generation = self.wake_generation.lock().unwrap();
+            *generation = generation.wrapping_add(1);
+        }
+        self.sleep_cond.notify_all();
+    }
+
+    fn current_wake_generation(&self) -> u64 {
+        *self.wake_generation.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_generation_for_test(&self) -> u64 {
+        self.current_wake_generation()
+    }
+
+    fn wait_for_next_cycle(&self, observed_generation: u64, timeout: Duration) -> bool {
+        let generation = self.wake_generation.lock().unwrap();
+        let (generation, _) = self
+            .sleep_cond
+            .wait_timeout_while(generation, timeout, |generation| {
+                *generation == observed_generation && !self.stopped.load(Ordering::Acquire)
+            })
+            .unwrap();
+        *generation != observed_generation
     }
 
     fn run(self: Arc<Self>) {
@@ -284,13 +319,9 @@ impl ServiceLimitFetcher {
                 break;
             }
 
+            let wake_generation = self.current_wake_generation();
             self.run_fetch_cycle(&runtime);
-
-            let guard = self.sleep_mutex.lock().unwrap();
-            let _ = self
-                .sleep_cond
-                .wait_timeout(guard, self.fetch_interval())
-                .unwrap();
+            self.wait_for_next_cycle(wake_generation, self.fetch_interval());
         }
     }
 
@@ -848,6 +879,16 @@ mod tests {
 
         assert_eq!(success.get(), success_before);
         assert_eq!(SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.get(), timestamp_before);
+    }
+
+    #[test]
+    fn test_wake_before_wait_is_not_lost() {
+        let (_, fetcher) = build_fetcher();
+        let observed_generation = fetcher.current_wake_generation();
+
+        fetcher.wake();
+
+        assert!(fetcher.wait_for_next_cycle(observed_generation, Duration::from_secs(1)));
     }
 
     #[test]
