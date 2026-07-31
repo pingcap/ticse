@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
-use tantivy::schema::{Field, IndexRecordOption, Schema, Type};
+use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema, Type};
 
 pub const SINGLE_TEXT_FIELD: Field = Field::from_field_id(0);
 
@@ -133,10 +133,20 @@ impl SingleFieldLayout {
             );
         }
         if self.field_type == PhysicalFieldType::Text {
-            let expected_record = if self.enable_bm25 {
-                IndexRecordOption::WithFreqsAndPositions
-            } else {
+            let FieldType::Str(text_options) = actual else {
+                unreachable!("text physical type was checked above")
+            };
+            let Some(indexing_options) = text_options.get_indexing_options() else {
+                bail!("FTS text field {:?} is not indexed", self.field_name());
+            };
+            let tokenizer_name = indexing_options.tokenizer();
+            // The tokenizer name is part of the Tantivy schema. Exact text
+            // fields only emit one whole-value token, so Basic postings are
+            // sufficient even when field norms are enabled for BM25.
+            let expected_record = if tokenizer_name == "EXACT_VALUE_V1" || !self.enable_bm25 {
                 IndexRecordOption::Basic
+            } else {
+                IndexRecordOption::WithFreqsAndPositions
             };
             if actual.get_index_record_option() != Some(expected_record) {
                 bail!(

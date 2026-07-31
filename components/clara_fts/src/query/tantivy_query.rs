@@ -11,7 +11,7 @@ use tantivy::{
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
     schema::IndexRecordOption,
-    tokenizer::{RawTokenizer, TextAnalyzer, TokenStream},
+    tokenizer::{TextAnalyzer, TokenStream},
 };
 
 use super::{FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode};
@@ -238,9 +238,9 @@ fn lower_field_match(
 ) -> Result<LoweredQuery> {
     let analyzer_type = analyzer_type(&resolved.index_field)?;
     // Analyzer and physical type jointly determine how the wire `query` scalar
-    // is interpreted. EXACT_VALUE_V1 uses literal text with a raw tokenizer on
-    // text fields, JSON numbers on native numeric fields, and Base64 on bytes
-    // fields. This is independent of enable_bm25, which only controls scoring.
+    // is interpreted. EXACT_VALUE_V1 uses a literal text term on text fields,
+    // JSON numbers on native numeric fields, and Base64 on bytes fields. This
+    // is independent of enable_bm25, which only controls scoring.
     let field_kind = resolve_field_kind(analyzer_type, resolved.field_layout.field_type())
         .map_err(|err| {
             anyhow!(
@@ -258,8 +258,12 @@ fn lower_field_match(
         );
     }
 
-    if let ResolvedFieldKind::NativeExact(field_type) = field_kind {
-        return lower_native_exact_field_match(
+    if analyzer_type == FullTextAnalyzerType::FtsAnalyzerExactValueV1 {
+        let field_type = match field_kind {
+            ResolvedFieldKind::Text => crate::PhysicalFieldType::Text,
+            ResolvedFieldKind::NativeExact(field_type) => field_type,
+        };
+        return lower_exact_field_match(
             predicate,
             resolved,
             field_type,
@@ -267,6 +271,7 @@ fn lower_field_match(
             bm25_terms,
         );
     }
+    debug_assert_eq!(field_kind, ResolvedFieldKind::Text);
 
     let query_text = predicate.query.as_str().ok_or_else(|| {
         anyhow!(
@@ -307,7 +312,7 @@ fn lower_field_match(
     }
 }
 
-fn lower_native_exact_field_match(
+fn lower_exact_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
     field_type: crate::PhysicalFieldType,
@@ -316,13 +321,31 @@ fn lower_native_exact_field_match(
 ) -> Result<LoweredQuery> {
     if predicate.fields.len() != 1 {
         bail!(
-            "native exact field for column {} requires exactly one field",
+            "exact field for column {} requires exactly one field",
             resolved.index_field.get_col_id()
         );
     }
     if predicate.match_type != FtsMatchType::Word {
-        bail!("native exact fields only support exact word matching");
+        bail!("exact fields only support exact word matching");
     }
+    let field = resolved.field_layout.field();
+    if field_type == crate::PhysicalFieldType::Text {
+        let text = predicate.query.as_str().ok_or_else(|| {
+            anyhow!(
+                "exact text field for column {} requires a string query payload",
+                resolved.index_field.get_col_id()
+            )
+        })?;
+        let term = Term::from_field_text(field, text);
+        if score_contributes {
+            bm25_terms.push(term.clone());
+        }
+        return Ok(LoweredQuery::Query(Box::new(TermQuery::new(
+            term,
+            IndexRecordOption::Basic,
+        ))));
+    }
+
     let value = if field_type == crate::PhysicalFieldType::Bytes {
         let encoded = predicate.query.as_str().ok_or_else(|| {
             anyhow!(
@@ -348,7 +371,6 @@ fn lower_native_exact_field_match(
         })?;
         crate::exact_value::exact_value_from_query_number(field_type, number)?
     };
-    let field = resolved.field_layout.field();
     let term = crate::exact_value::exact_term_from_value(field, value)?;
     if score_contributes {
         bm25_terms.push(term.clone());
@@ -520,7 +542,7 @@ fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
         })?;
     match option.get_analyzer_type() {
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-            Ok(TextAnalyzer::from(RawTokenizer::default()))
+            bail!("EXACT_VALUE_V1 queries must use exact query lowering")
         }
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),

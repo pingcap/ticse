@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use tantivy::schema::OwnedValue;
+use tantivy::schema::{IndexRecordOption, OwnedValue};
 
 use super::*;
 
@@ -105,28 +105,46 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
 }
 
 #[test]
-fn test_exact_analyzer_uses_raw_tokenizer_on_text_field() -> Result<()> {
+fn test_scored_exact_text_uses_raw_tokenizer_and_basic_postings() -> Result<()> {
     let layout = crate::IndexLayout::from_field_names(["0"]);
     let index_fields = vec![exact_index_field(101, true)];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
     writer.add_document("hello world")?;
     writer.add_document("hello")?;
-    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+    writer.add_document("hello world")?;
+    let physical_layout = writer.physical_schema().index_layout().clone();
+    let index = writer.finalize()?;
+    let schema = index.schema();
+    assert_eq!(
+        schema
+            .get_field_entry(Field::from_field_id(0))
+            .field_type()
+            .get_index_record_option(),
+        Some(IndexRecordOption::Basic),
+    );
+    layout.validate_schema(&schema)?;
+    let reader = crate::IndexReader::from_tantivy_index(index)?;
 
     let mut info = PlainFtsQueryInfo::default().as_query_info();
-    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-    info.mut_match_expr().push(match_leaf(
-        tipb::ScalarFuncSig::FtsMatchWord,
-        "filter",
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+    info.mut_match_expr().push(exact_match_leaf(
+        "inherit",
         "hello world",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    assert_eq!(query.bm25_terms().len(), 1);
+
+    let mut stats = Bm25Stats::empty(&query);
+    reader.accumulate_bm25_stats(&query, &mut stats)?;
+    assert!(query.prepare_bm25_once(stats)?);
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
-    assert_eq!(doc_ids(&results), vec![0]);
+    assert_eq!(doc_ids(&results), vec![0, 2]);
+    assert!(results[0].score > 0.0);
+    assert!((results[0].score - results[1].score).abs() < 1e-6);
     Ok(())
 }
 
@@ -308,7 +326,7 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
         };
     assert!(
         err.to_string()
-            .contains("native exact fields only support exact word matching")
+            .contains("exact fields only support exact word matching")
     );
 
     let two_field_layout = crate::IndexLayout::new(vec![
@@ -344,7 +362,7 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
     };
     assert!(
         err.to_string()
-            .contains("native exact field for column 101 requires exactly one field")
+            .contains("exact field for column 101 requires exactly one field")
     );
 
     let bytes_layout = crate::IndexLayout::new(vec![

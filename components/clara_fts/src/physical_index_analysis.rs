@@ -194,10 +194,15 @@ pub(crate) fn text_field_indexing(
     index_field_option: &FullTextIndexFieldOption,
     tokenizer_name: &str,
 ) -> TextFieldIndexing {
-    let index_option = if index_field_option.get_enable_bm25() {
-        IndexRecordOption::WithFreqsAndPositions
-    } else {
+    // Exact fields emit one whole-value token, so frequencies and positions
+    // carry no additional information even when the field contributes BM25.
+    let index_option = if index_field_option.get_analyzer_type()
+        == FullTextAnalyzerType::FtsAnalyzerExactValueV1
+        || !index_field_option.get_enable_bm25()
+    {
         IndexRecordOption::Basic
+    } else {
+        IndexRecordOption::WithFreqsAndPositions
     };
     TextFieldIndexing::default()
         .set_tokenizer(tokenizer_name)
