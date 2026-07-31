@@ -26,6 +26,9 @@ use super::{
 };
 use crate::{
     embedded_sql::{
+        bootstrap::{
+            CatalogBootstrapErrorKind, CatalogBootstrapReaderHandle, CatalogBootstrapRequest,
+        },
         error::{Error, Result},
         membership::{
             AbortMembershipRequest, GetMembershipRequest, Membership, MembershipApiHandle,
@@ -37,8 +40,9 @@ use crate::{
     },
     storage::{
         local_txn::{
-            BeginRequest, CatalogTransitionRequest, CommitKind, LocalTransaction,
-            LocalTransactionHandle, PostApplyPinStatus, ScanRequest, TransactionMode,
+            BeginRequest, CatalogTransitionRequest, CommitKind, LocalTableGroupIdentity,
+            LocalTransaction, LocalTransactionHandle, PostApplyPinStatus, ScanRequest,
+            TransactionMode,
         },
         table_group_codec::{TableGroupKeyCodec, encode_catalog_record},
     },
@@ -254,29 +258,57 @@ pub(crate) struct CatalogRecovery {
     identity: MembershipIdentity,
     membership: MembershipApiHandle,
     backend: Arc<dyn RecoveryBackend>,
+    remote: Option<RemoteCatalogBootstrap>,
     timeout: Duration,
+}
+
+struct RemoteCatalogBootstrap {
+    reader: CatalogBootstrapReaderHandle,
+    holder: Arc<CatalogSnapshotHolder>,
+    fragment_id: u32,
+    region_id: u64,
 }
 
 impl CatalogRecovery {
     pub(crate) fn new(
         identity: MembershipIdentity,
+        local_identity: LocalTableGroupIdentity,
         membership: MembershipApiHandle,
         local_transactions: LocalTransactionHandle,
+        bootstrap_reader: Option<CatalogBootstrapReaderHandle>,
         holder: Arc<CatalogSnapshotHolder>,
         timeout: Duration,
-    ) -> Self {
+    ) -> Result<Self> {
+        if identity.keyspace_id() != local_identity.keyspace_id()
+            || identity.table_group_id() != local_identity.table_group_id()
+        {
+            return Err(recovery_error(RecoveryErrorKind::Conflict));
+        }
+        let remote = if local_identity.fragment_id() == 0 {
+            None
+        } else {
+            Some(RemoteCatalogBootstrap {
+                reader: bootstrap_reader.ok_or_else(|| Error::Catalog {
+                    kind: CatalogErrorKind::NotReady,
+                })?,
+                holder: Arc::clone(&holder),
+                fragment_id: local_identity.fragment_id(),
+                region_id: local_identity.region_id(),
+            })
+        };
         let backend = Arc::new(U4RecoveryBackend {
             identity,
             snapshot_builder: CatalogSnapshotBuilder::new(Arc::clone(&local_transactions)),
             local_transactions,
             holder,
         });
-        Self {
+        Ok(Self {
             identity,
             membership,
             backend,
+            remote,
             timeout,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -290,6 +322,7 @@ impl CatalogRecovery {
             identity,
             membership,
             backend,
+            remote: None,
             timeout,
         }
     }
@@ -302,12 +335,108 @@ impl CatalogRecovery {
     }
 
     async fn recover_until(&self, deadline: Instant) -> Result<()> {
+        if let Some(remote) = self.remote.as_ref() {
+            return self.recover_remote(remote, deadline).await;
+        }
         let membership = self.get_membership(deadline).await?;
         match membership.state() {
             MembershipState::UpdatingMembership => {
                 self.recover_prepared(membership, deadline).await
             }
             MembershipState::Active => self.recover_active(membership, deadline).await,
+        }
+    }
+
+    async fn recover_remote(
+        &self,
+        remote: &RemoteCatalogBootstrap,
+        deadline: Instant,
+    ) -> Result<()> {
+        loop {
+            let membership = self.get_membership(deadline).await?;
+            if membership.identity() != self.identity {
+                return Err(recovery_error(RecoveryErrorKind::Conflict));
+            }
+            let local_binding = membership
+                .fragment_binding(remote.fragment_id)
+                .ok_or_else(|| recovery_error(RecoveryErrorKind::Conflict))?;
+            if local_binding.region_id() != remote.region_id {
+                return Err(recovery_error(RecoveryErrorKind::Conflict));
+            }
+            if membership.state() == MembershipState::UpdatingMembership
+                || membership.region_binding().applied_metadata_version()
+                    != membership.metadata_version()
+                || local_binding.applied_metadata_version() != membership.metadata_version()
+            {
+                sleep_for_retry(deadline).await?;
+                continue;
+            }
+
+            let codec = if membership.partitioning().uses_fragmented_key_layout() {
+                TableGroupKeyCodec::for_fragment(
+                    self.identity.keyspace_id(),
+                    self.identity.table_group_id(),
+                    0,
+                )
+            } else {
+                TableGroupKeyCodec::new(self.identity.keyspace_id(), self.identity.table_group_id())
+            }
+            .map_err(|_| recovery_error(RecoveryErrorKind::CorruptCatalog))?;
+            let range = codec
+                .catalog_range()
+                .map_err(|_| recovery_error(RecoveryErrorKind::CorruptCatalog))?;
+            let request = CatalogBootstrapRequest::new(
+                range
+                    .start()
+                    .to_raw()
+                    .map_err(|_| recovery_error(RecoveryErrorKind::CorruptCatalog))?,
+                range
+                    .end()
+                    .to_raw()
+                    .map_err(|_| recovery_error(RecoveryErrorKind::CorruptCatalog))?,
+                u32::try_from(CATALOG_SCAN_LIMIT)
+                    .map_err(|_| recovery_error(RecoveryErrorKind::CorruptCatalog))?,
+            )
+            .ok_or_else(|| recovery_error(RecoveryErrorKind::CorruptCatalog))?;
+            let rows = match timeout_at(deadline, remote.reader.read(request))
+                .await
+                .map_err(|_| recovery_error(RecoveryErrorKind::DeadlineExceeded))?
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| row.into_parts())
+                    .collect::<Vec<_>>(),
+                Err(error) if error.kind() == CatalogBootstrapErrorKind::Retryable => {
+                    sleep_for_retry(deadline).await?;
+                    continue;
+                }
+                Err(_) => return Err(recovery_error(RecoveryErrorKind::CorruptCatalog)),
+            };
+            let snapshot = match CatalogSnapshotBuilder::build_from_bootstrap(&membership, rows) {
+                Ok(snapshot) => snapshot,
+                Err(Error::Catalog {
+                    kind: CatalogErrorKind::MissingRecord | CatalogErrorKind::VersionConflict,
+                }) => {
+                    sleep_for_retry(deadline).await?;
+                    continue;
+                }
+                Err(error) => return Err(map_phase_error(classify_embedded_error(error))),
+            };
+
+            let observed = self.get_membership(deadline).await?;
+            if !same_active_catalog_authority(&membership, &observed) {
+                sleep_for_retry(deadline).await?;
+                continue;
+            }
+            match snapshot {
+                Some(snapshot) => remote
+                    .holder
+                    .publish(snapshot)
+                    .map_err(classify_embedded_error)
+                    .map_err(map_phase_error)?,
+                None => remote.holder.clear(),
+            }
+            return Ok(());
         }
     }
 
@@ -1014,6 +1143,23 @@ fn same_physical_layout(left: &MembershipSnapshot, right: &MembershipSnapshot) -
             })
 }
 
+fn same_active_catalog_authority(left: &MembershipSnapshot, right: &MembershipSnapshot) -> bool {
+    same_physical_layout(left, right)
+        && left.identity() == right.identity()
+        && left.state() == MembershipState::Active
+        && right.state() == MembershipState::Active
+        && left.metadata_version() == right.metadata_version()
+        && left.active_membership() == right.active_membership()
+        && left
+            .fragment_bindings()
+            .iter()
+            .zip(right.fragment_bindings())
+            .all(|(left, right)| {
+                left.region_binding().applied_metadata_version()
+                    == right.region_binding().applied_metadata_version()
+            })
+}
+
 async fn apply_recovery_mutations(
     mut transaction: Box<dyn LocalTransaction>,
     codec: TableGroupKeyCodec,
@@ -1216,11 +1362,13 @@ mod tests {
 
     use super::*;
     use crate::embedded_sql::{
+        CatalogBootstrapError, CatalogBootstrapReader, CatalogBootstrapRow,
         membership::{
             AbortMembershipResponse, CommitMembershipRequest, CommitMembershipResponse,
             GetMembershipResponse, MembershipApi, MembershipCallCounts, MembershipCapacity,
-            MembershipCapacityAction, MembershipCapacityState, MembershipOperationToken,
-            MembershipPlacement, MembershipPolicy, MembershipRegionBinding, MembershipResult,
+            MembershipCapacityAction, MembershipCapacityState, MembershipFragmentBinding,
+            MembershipOperationToken, MembershipPartitioning, MembershipPlacement,
+            MembershipPolicy, MembershipRegionBinding, MembershipResult,
             PendingMembershipOperation, PrepareMembershipRequest, PrepareMembershipResponse,
         },
         tpcc::schema::table_schema,
@@ -1360,6 +1508,157 @@ mod tests {
             None,
             None,
         )
+    }
+
+    fn partitioned_snapshot(
+        metadata: u64,
+        applied: u64,
+        state: MembershipState,
+        active: Membership,
+        prepared: Option<Membership>,
+        pending: Option<PendingMembershipOperation>,
+    ) -> MembershipSnapshot {
+        MembershipSnapshot::new_partitioned(
+            identity(),
+            metadata,
+            metadata,
+            state,
+            active,
+            prepared,
+            pending,
+            MembershipPartitioning::hash_modulo_u64_v1(2).unwrap(),
+            vec![
+                MembershipFragmentBinding::new(
+                    0,
+                    MembershipRegionBinding::new(REGION_ID, 2, 3, REGION_ID, applied).unwrap(),
+                ),
+                MembershipFragmentBinding::new(
+                    1,
+                    MembershipRegionBinding::new(REGION_ID + 1, 2, 3, REGION_ID + 1, applied)
+                        .unwrap(),
+                ),
+            ],
+            policy(),
+        )
+        .unwrap()
+    }
+
+    fn bootstrap_rows(records: &CatalogRecords) -> Vec<CatalogBootstrapRow> {
+        let codec = TableGroupKeyCodec::for_fragment(KEYSPACE_ID, TABLE_GROUP_ID, 0).unwrap();
+        let mut rows = Vec::new();
+        if let Some(root) = records.root.as_ref() {
+            rows.push(CatalogBootstrapRow::new(
+                codec.catalog_root_key().unwrap().into_raw().unwrap(),
+                encode_catalog_record(root).unwrap(),
+            ));
+        }
+        if let Some(database) = records.database.as_ref() {
+            rows.push(CatalogBootstrapRow::new(
+                codec
+                    .catalog_database_key(database.object_id())
+                    .unwrap()
+                    .into_raw()
+                    .unwrap(),
+                encode_catalog_record(database).unwrap(),
+            ));
+        }
+        rows
+    }
+
+    struct FakeBootstrapReader {
+        reads: AtomicU64,
+        results: Mutex<VecDeque<Vec<CatalogBootstrapRow>>>,
+    }
+
+    impl FakeBootstrapReader {
+        fn new(results: Vec<Vec<CatalogBootstrapRow>>) -> Arc<Self> {
+            Arc::new(Self {
+                reads: AtomicU64::new(0),
+                results: Mutex::new(results.into()),
+            })
+        }
+    }
+
+    impl CatalogBootstrapReader for FakeBootstrapReader {
+        fn read(
+            &self,
+            _request: CatalogBootstrapRequest,
+        ) -> BoxFuture<'_, std::result::Result<Vec<CatalogBootstrapRow>, CatalogBootstrapError>>
+        {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Box::pin(future::ready(Ok(self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap())))
+        }
+    }
+
+    struct SequencedMembershipApi {
+        snapshots: Mutex<VecDeque<MembershipSnapshot>>,
+        current: Mutex<MembershipSnapshot>,
+        gets: AtomicU64,
+    }
+
+    impl SequencedMembershipApi {
+        fn new(snapshots: Vec<MembershipSnapshot>) -> Arc<Self> {
+            let current = snapshots.last().unwrap().clone();
+            Arc::new(Self {
+                snapshots: Mutex::new(snapshots.into()),
+                current: Mutex::new(current),
+                gets: AtomicU64::new(0),
+            })
+        }
+    }
+
+    impl MembershipApi for SequencedMembershipApi {
+        fn get(
+            &self,
+            request: GetMembershipRequest,
+        ) -> BoxFuture<'_, MembershipResult<GetMembershipResponse>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            let snapshot = self
+                .snapshots
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.current.lock().unwrap().clone());
+            *self.current.lock().unwrap() = snapshot.clone();
+            Box::pin(future::ready(GetMembershipResponse::validate(
+                &request,
+                Some(snapshot),
+            )))
+        }
+
+        fn prepare(
+            &self,
+            _request: PrepareMembershipRequest,
+        ) -> BoxFuture<'_, MembershipResult<PrepareMembershipResponse>> {
+            panic!("remote recovery must not prepare membership")
+        }
+
+        fn commit(
+            &self,
+            _request: CommitMembershipRequest,
+        ) -> BoxFuture<'_, MembershipResult<CommitMembershipResponse>> {
+            panic!("remote recovery must not commit membership")
+        }
+
+        fn abort(
+            &self,
+            _request: AbortMembershipRequest,
+        ) -> BoxFuture<'_, MembershipResult<AbortMembershipResponse>> {
+            panic!("remote recovery must not abort membership")
+        }
+
+        fn call_counts(&self) -> MembershipCallCounts {
+            MembershipCallCounts {
+                get: self.gets.load(Ordering::Relaxed),
+                success: self.gets.load(Ordering::Relaxed),
+                ..MembershipCallCounts::default()
+            }
+        }
     }
 
     struct FakeMembershipApi {
@@ -1552,6 +1851,145 @@ mod tests {
             *events.lock().unwrap(),
             vec!["membership.get", "catalog.load.active", "catalog.publish"]
         );
+    }
+
+    #[tokio::test]
+    async fn nonzero_fragment_bootstraps_public_catalog_without_mutation() {
+        let versions = CatalogVersions {
+            schema: 1,
+            membership: 1,
+            metadata: 1,
+        };
+        let snapshot = partitioned_snapshot(
+            1,
+            1,
+            MembershipState::Active,
+            empty_membership(1),
+            None,
+            None,
+        );
+        let membership = SequencedMembershipApi::new(vec![snapshot.clone(), snapshot]);
+        let reader = FakeBootstrapReader::new(vec![bootstrap_rows(&database_records(versions))]);
+        let holder = Arc::new(CatalogSnapshotHolder::default());
+        let backend =
+            FakeRecoveryBackend::new(CatalogRecords::default(), Arc::new(Mutex::new(Vec::new())));
+        let recovery = CatalogRecovery {
+            identity: identity(),
+            membership: membership.clone(),
+            backend,
+            remote: Some(RemoteCatalogBootstrap {
+                reader: reader.clone(),
+                holder: holder.clone(),
+                fragment_id: 1,
+                region_id: REGION_ID + 1,
+            }),
+            timeout: Duration::from_secs(1),
+        };
+
+        recovery.recover().await.unwrap();
+
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(membership.gets.load(Ordering::Relaxed), 2);
+        assert!(holder.load().is_some());
+        assert_eq!(holder.publication_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn nonzero_fragment_rescans_after_authority_changes() {
+        let version_one = CatalogVersions {
+            schema: 1,
+            membership: 1,
+            metadata: 1,
+        };
+        let version_two = CatalogVersions {
+            schema: 1,
+            membership: 1,
+            metadata: 2,
+        };
+        let first = partitioned_snapshot(
+            1,
+            1,
+            MembershipState::Active,
+            empty_membership(1),
+            None,
+            None,
+        );
+        let second = partitioned_snapshot(
+            2,
+            2,
+            MembershipState::Active,
+            empty_membership(1),
+            None,
+            None,
+        );
+        let membership =
+            SequencedMembershipApi::new(vec![first, second.clone(), second.clone(), second]);
+        let reader = FakeBootstrapReader::new(vec![
+            bootstrap_rows(&database_records(version_one)),
+            bootstrap_rows(&database_records(version_two)),
+        ]);
+        let holder = Arc::new(CatalogSnapshotHolder::default());
+        let backend =
+            FakeRecoveryBackend::new(CatalogRecords::default(), Arc::new(Mutex::new(Vec::new())));
+        let recovery = CatalogRecovery {
+            identity: identity(),
+            membership: membership.clone(),
+            backend,
+            remote: Some(RemoteCatalogBootstrap {
+                reader: reader.clone(),
+                holder: holder.clone(),
+                fragment_id: 1,
+                region_id: REGION_ID + 1,
+            }),
+            timeout: Duration::from_secs(1),
+        };
+
+        recovery.recover().await.unwrap();
+
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(membership.gets.load(Ordering::Relaxed), 4);
+        assert_eq!(holder.publication_count(), 1);
+        assert_eq!(holder.load().unwrap().versions(), version_two);
+    }
+
+    #[tokio::test]
+    async fn nonzero_fragment_waits_for_prepared_authority_without_mutation() {
+        let base = empty_membership(1);
+        let target = empty_membership(2);
+        let prepared = partitioned_snapshot(
+            2,
+            1,
+            MembershipState::UpdatingMembership,
+            base,
+            Some(target.clone()),
+            Some(
+                PendingMembershipOperation::new(MembershipOperationToken::new([7; 32]), 1, 2)
+                    .unwrap(),
+            ),
+        );
+        let active = partitioned_snapshot(2, 2, MembershipState::Active, target, None, None);
+        let membership = SequencedMembershipApi::new(vec![prepared, active.clone(), active]);
+        let reader = FakeBootstrapReader::new(vec![Vec::new()]);
+        let holder = Arc::new(CatalogSnapshotHolder::default());
+        let backend =
+            FakeRecoveryBackend::new(CatalogRecords::default(), Arc::new(Mutex::new(Vec::new())));
+        let recovery = CatalogRecovery {
+            identity: identity(),
+            membership: membership.clone(),
+            backend,
+            remote: Some(RemoteCatalogBootstrap {
+                reader: reader.clone(),
+                holder,
+                fragment_id: 1,
+                region_id: REGION_ID + 1,
+            }),
+            timeout: Duration::from_secs(1),
+        };
+
+        recovery.recover().await.unwrap();
+
+        assert_eq!(membership.gets.load(Ordering::Relaxed), 3);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

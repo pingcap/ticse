@@ -23,6 +23,7 @@ use tokio::{
 
 use super::{
     auth::{CredentialVerifier, random_salt},
+    bootstrap::CatalogBootstrapReaderHandle,
     catalog::{CatalogExecutionHandle, CatalogRuntime},
     config::Config,
     error::{Error, Result},
@@ -186,7 +187,17 @@ impl EmbeddedSqlServer {
         membership: Option<MembershipApiHandle>,
         config: &Config,
     ) -> Result<Self> {
-        let result = Self::start_inner(handle, membership, config);
+        Self::start_with_catalog_bootstrap(handle, membership, None, config)
+    }
+
+    /// Starts with membership and a startup-only fragment-zero catalog reader.
+    pub fn start_with_catalog_bootstrap(
+        handle: LocalTransactionHandle,
+        membership: Option<MembershipApiHandle>,
+        bootstrap_reader: Option<CatalogBootstrapReaderHandle>,
+        config: &Config,
+    ) -> Result<Self> {
+        let result = Self::start_inner(handle, membership, bootstrap_reader, config);
         match &result {
             Ok(_) => EMBEDDED_SQL_OPERATION_TOTAL.listener.success.inc(),
             Err(error) => record_listener_start_failure(error.class()),
@@ -197,6 +208,7 @@ impl EmbeddedSqlServer {
     fn start_inner(
         handle: LocalTransactionHandle,
         membership: Option<MembershipApiHandle>,
+        bootstrap_reader: Option<CatalogBootstrapReaderHandle>,
         config: &Config,
     ) -> Result<Self> {
         config.validate()?;
@@ -239,8 +251,10 @@ impl EmbeddedSqlServer {
             let catalog = runtime.block_on(tikv_util::init_task_local(
                 CatalogRuntime::recover_and_start(
                     identity,
+                    local_identity,
                     membership,
                     Arc::clone(&handle),
+                    bootstrap_reader,
                     &config.tpcc,
                 ),
             ))?;
@@ -697,11 +711,14 @@ mod tests {
     use super::*;
     use crate::{
         embedded_sql::{
+            CatalogBootstrapError, CatalogBootstrapReader, CatalogBootstrapRequest,
+            CatalogBootstrapRow,
             membership::{
                 AbortMembershipRequest, AbortMembershipResponse, CommitMembershipRequest,
                 CommitMembershipResponse, GetMembershipRequest, GetMembershipResponse, Membership,
                 MembershipApi, MembershipCallCounts, MembershipCapacity, MembershipCapacityAction,
-                MembershipCapacityState, MembershipError, MembershipErrorKind, MembershipPlacement,
+                MembershipCapacityState, MembershipError, MembershipErrorKind,
+                MembershipFragmentBinding, MembershipPartitioning, MembershipPlacement,
                 MembershipPolicy, MembershipRegionBinding, MembershipResult, MembershipSnapshot,
                 MembershipState, PrepareMembershipRequest, PrepareMembershipResponse,
             },
@@ -719,6 +736,7 @@ mod tests {
         prefetches: AtomicU64,
         fail_prefetch: bool,
         catalog_enabled: bool,
+        fragment_id: u32,
     }
 
     struct FakeCatalogTransaction {
@@ -827,7 +845,7 @@ mod tests {
             if !self.catalog_enabled {
                 return Err(crate::storage::local_txn::Error::Disabled);
             }
-            LocalTableGroupIdentity::new(7, 9, 0, region_id)
+            LocalTableGroupIdentity::new(7, 9, self.fragment_id, region_id)
                 .ok_or(crate::storage::local_txn::Error::RegionUnavailable)
         }
 
@@ -873,6 +891,7 @@ mod tests {
             prefetches: AtomicU64::new(0),
             fail_prefetch,
             catalog_enabled: false,
+            fragment_id: 0,
         });
         (Arc::clone(&api) as LocalTransactionHandle, api)
     }
@@ -882,12 +901,27 @@ mod tests {
             prefetches: AtomicU64::new(0),
             fail_prefetch: false,
             catalog_enabled: true,
+            fragment_id: 0,
+        });
+        (Arc::clone(&api) as LocalTransactionHandle, api)
+    }
+
+    fn fake_partitioned_catalog_handle() -> (LocalTransactionHandle, Arc<FakeLocalTransactionApi>) {
+        let api = Arc::new(FakeLocalTransactionApi {
+            prefetches: AtomicU64::new(0),
+            fail_prefetch: false,
+            catalog_enabled: true,
+            fragment_id: 1,
         });
         (Arc::clone(&api) as LocalTransactionHandle, api)
     }
 
     struct FakeMembershipApi {
         gets: AtomicU64,
+        prepares: AtomicU64,
+        commits: AtomicU64,
+        aborts: AtomicU64,
+        snapshot: MembershipSnapshot,
     }
 
     impl MembershipApi for FakeMembershipApi {
@@ -896,7 +930,7 @@ mod tests {
             request: GetMembershipRequest,
         ) -> BoxFuture<'_, MembershipResult<GetMembershipResponse>> {
             self.gets.fetch_add(1, Ordering::Relaxed);
-            let response = GetMembershipResponse::validate(&request, Some(empty_membership()))
+            let response = GetMembershipResponse::validate(&request, Some(self.snapshot.clone()))
                 .expect("test membership must be valid");
             Box::pin(futures::future::ready(Ok(response)))
         }
@@ -905,6 +939,7 @@ mod tests {
             &self,
             _request: PrepareMembershipRequest,
         ) -> BoxFuture<'_, MembershipResult<PrepareMembershipResponse>> {
+            self.prepares.fetch_add(1, Ordering::Relaxed);
             Box::pin(futures::future::ready(Err(MembershipError::new(
                 MembershipErrorKind::InvalidRequest,
             ))))
@@ -914,6 +949,7 @@ mod tests {
             &self,
             _request: CommitMembershipRequest,
         ) -> BoxFuture<'_, MembershipResult<CommitMembershipResponse>> {
+            self.commits.fetch_add(1, Ordering::Relaxed);
             Box::pin(futures::future::ready(Err(MembershipError::new(
                 MembershipErrorKind::InvalidRequest,
             ))))
@@ -923,13 +959,20 @@ mod tests {
             &self,
             _request: AbortMembershipRequest,
         ) -> BoxFuture<'_, MembershipResult<AbortMembershipResponse>> {
+            self.aborts.fetch_add(1, Ordering::Relaxed);
             Box::pin(futures::future::ready(Err(MembershipError::new(
                 MembershipErrorKind::InvalidRequest,
             ))))
         }
 
         fn call_counts(&self) -> MembershipCallCounts {
-            MembershipCallCounts::default()
+            MembershipCallCounts {
+                get: self.gets.load(Ordering::Relaxed),
+                prepare: self.prepares.load(Ordering::Relaxed),
+                commit: self.commits.load(Ordering::Relaxed),
+                abort: self.aborts.load(Ordering::Relaxed),
+                ..MembershipCallCounts::default()
+            }
         }
     }
 
@@ -962,10 +1005,73 @@ mod tests {
     }
 
     fn fake_membership_handle() -> (MembershipApiHandle, Arc<FakeMembershipApi>) {
+        fake_membership_handle_with_snapshot(empty_membership())
+    }
+
+    fn fake_membership_handle_with_snapshot(
+        snapshot: MembershipSnapshot,
+    ) -> (MembershipApiHandle, Arc<FakeMembershipApi>) {
         let api = Arc::new(FakeMembershipApi {
             gets: AtomicU64::new(0),
+            prepares: AtomicU64::new(0),
+            commits: AtomicU64::new(0),
+            aborts: AtomicU64::new(0),
+            snapshot,
         });
         (Arc::clone(&api) as MembershipApiHandle, api)
+    }
+
+    fn partitioned_empty_membership() -> MembershipSnapshot {
+        let identity = MembershipIdentity::new(7, 9).unwrap();
+        let active = Membership::new(1, Vec::new()).unwrap();
+        let capacity = MembershipCapacity::new(
+            [u64::MAX; 6],
+            MembershipCapacityAction::Reject,
+            MembershipCapacityState::Healthy,
+            [0; 6],
+            Vec::new(),
+            1,
+        )
+        .unwrap();
+        let placement = MembershipPlacement::new(1, Vec::new(), Vec::new(), Vec::new()).unwrap();
+        let policy = MembershipPolicy::new(true, capacity, placement).unwrap();
+        MembershipSnapshot::new_partitioned(
+            identity,
+            1,
+            1,
+            MembershipState::Active,
+            active,
+            None,
+            None,
+            MembershipPartitioning::hash_modulo_u64_v1(2).unwrap(),
+            vec![
+                MembershipFragmentBinding::new(
+                    0,
+                    MembershipRegionBinding::new(7, 1, 1, 7, 1).unwrap(),
+                ),
+                MembershipFragmentBinding::new(
+                    1,
+                    MembershipRegionBinding::new(8, 1, 1, 8, 1).unwrap(),
+                ),
+            ],
+            policy,
+        )
+        .unwrap()
+    }
+
+    struct FakeBootstrapReader {
+        reads: Arc<AtomicU64>,
+    }
+
+    impl CatalogBootstrapReader for FakeBootstrapReader {
+        fn read(
+            &self,
+            _request: CatalogBootstrapRequest,
+        ) -> BoxFuture<'_, std::result::Result<Vec<CatalogBootstrapRow>, CatalogBootstrapError>>
+        {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Box::pin(futures::future::ready(Ok(Vec::new())))
+        }
     }
 
     fn config() -> Config {
@@ -1210,6 +1316,88 @@ mod tests {
 
         let report = server.shutdown().unwrap();
         assert_eq!(report.active_connections, 0);
+    }
+
+    #[test]
+    fn nonzero_fragment_drops_bootstrap_reader_before_readiness() {
+        let mut config = config();
+        config.region_id = 8;
+        config.max_connections = super::super::config::TPCC_MAX_CONNECTIONS;
+        config.max_prepared_statements = super::super::config::TPCC_MAX_PREPARED_STATEMENTS;
+        config.max_sql_bytes = tikv_util::config::ReadableSize::mb(2);
+        config.max_parameters = super::super::config::TPCC_MAX_PARAMETERS;
+        config.max_parameter_bytes = tikv_util::config::ReadableSize::mb(1);
+        config.tpcc.enabled = true;
+        let (handle, _) = fake_partitioned_catalog_handle();
+        let (membership, membership_api) =
+            fake_membership_handle_with_snapshot(partitioned_empty_membership());
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader: CatalogBootstrapReaderHandle = Arc::new(FakeBootstrapReader {
+            reads: Arc::clone(&reads),
+        });
+        let weak_reader = Arc::downgrade(&reader);
+
+        let server = EmbeddedSqlServer::start_with_catalog_bootstrap(
+            handle,
+            Some(membership),
+            Some(reader),
+            &config,
+        )
+        .unwrap();
+
+        assert!(server.is_ready());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(membership_api.gets.load(Ordering::Relaxed) >= 2);
+        assert!(weak_reader.upgrade().is_none());
+        assert_eq!(server.shutdown().unwrap().active_connections, 0);
+    }
+
+    #[test]
+    fn nonzero_fragment_rejects_ddl_without_membership_mutation() {
+        let mut config = config();
+        config.region_id = 8;
+        config.max_connections = super::super::config::TPCC_MAX_CONNECTIONS;
+        config.max_prepared_statements = super::super::config::TPCC_MAX_PREPARED_STATEMENTS;
+        config.max_sql_bytes = tikv_util::config::ReadableSize::mb(2);
+        config.max_parameters = super::super::config::TPCC_MAX_PARAMETERS;
+        config.max_parameter_bytes = tikv_util::config::ReadableSize::mb(1);
+        config.tpcc.enabled = true;
+        let (handle, _) = fake_partitioned_catalog_handle();
+        let (membership, membership_api) =
+            fake_membership_handle_with_snapshot(partitioned_empty_membership());
+        let reader: CatalogBootstrapReaderHandle = Arc::new(FakeBootstrapReader {
+            reads: Arc::new(AtomicU64::new(0)),
+        });
+
+        let server = EmbeddedSqlServer::start_with_catalog_bootstrap(
+            handle,
+            Some(membership),
+            Some(reader),
+            &config,
+        )
+        .unwrap();
+        let catalog = Arc::clone(server.catalog.as_ref().unwrap());
+        let runtime = server.runtime.as_ref().unwrap();
+
+        for _ in 0..2 {
+            let error = runtime
+                .block_on(catalog.submit(crate::embedded_sql::tpcc::schema::ValidatedDdl::Database))
+                .unwrap_err();
+            assert_eq!(
+                error.class(),
+                super::super::types::ErrorClass::InvalidSessionState
+            );
+            assert_eq!(
+                catalog.evidence().catalog_state,
+                CatalogLifecycleState::Ready
+            );
+        }
+        let calls = membership_api.call_counts();
+        assert!(calls.get >= 2);
+        assert_eq!(calls.prepare, 0);
+        assert_eq!(calls.commit, 0);
+        assert_eq!(calls.abort, 0);
+        assert_eq!(server.shutdown().unwrap().active_connections, 0);
     }
 
     #[test]

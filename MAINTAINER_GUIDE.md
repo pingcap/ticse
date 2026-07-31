@@ -134,6 +134,15 @@ Key interactions:
   classifies read retry versus mutating ambiguity and records only
   fixed-dimension call metrics. Protobuf, grpcio, and the raw PD client remain
   inside cloud_server.
+- A listener for a non-zero fragment cannot read the fragment-zero catalog
+  through U4. During startup only, cloud_server therefore gives embedded SQL
+  one object-erased, read-only catalog scan capability backed by a lazy
+  API-v2-no-prefix `tikv_client`. The capability accepts only the exact raw
+  fragment-zero catalog range, at most 129 rows, and a 2-MiB decoded response;
+  its snapshot disables lock resolution so it cannot mutate remote state. It
+  is moved into recovery and dropped before listener readiness. It exposes no
+  transaction execution, catalog write, Membership mutation, PD, Storage,
+  Registry, Region cache, or lock-cleanup method.
 
 ### rfstore
 
@@ -1720,12 +1729,15 @@ Feature docs that explain relevant cross-cutting behavior:
 
 ## U7 Local TPCC And Gate U7 Contract
 
-The embedded SQL TPCC path is a closed, direct-CSE consumer of the U4 erased
-local-transaction handle and the immutable U6 catalog. It must keep execution
-local to the admitted Table Group Region: no TiDB compute process, TiProxy,
-gRPC loopback, TiKV client, remote operator, or cross-group fallback may be
-introduced. Plans and operators are catalog-bound and must fail closed on a
-descriptor, locality, ownership, or resource mismatch.
+The embedded SQL TPCC execution path is a closed, direct-CSE consumer of the U4
+erased local-transaction handle and the immutable U6 catalog. It must keep
+execution local to the admitted Table Group Region: no TiDB compute process,
+TiProxy, gRPC loopback, TiKV client, remote operator, or cross-group fallback
+may be introduced after listener readiness. The sole remote exception is the
+bounded fragment-zero catalog scan used by a non-zero fragment during startup;
+that capability is dropped before readiness and cannot execute or mutate.
+Plans and operators are catalog-bound and must fail closed on a descriptor,
+locality, ownership, or resource mismatch.
 
 `scan_values` retries only retryable snapshot MVCC locks. It reuses the same
 context, bounds, direction, limit, and timestamp until the absolute deadline

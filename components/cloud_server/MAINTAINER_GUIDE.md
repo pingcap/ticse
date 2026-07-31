@@ -367,6 +367,19 @@ by diagnostic text. Fixed operation/outcome metrics and bounded call counts
 contain no IDs, tokens, labels, or arbitrary names. The SQL/catalog modules
 never receive the underlying PD client.
 
+For a listener whose local Table Group identity is a non-zero fragment,
+fragment-zero catalog recovery cannot use the local U4 transaction handle.
+`TikvServer` therefore constructs one lazy startup-only adapter around
+`tikv_client::TransactionClient::new_with_config_api_v2_no_prefix`. Embedded
+SQL sees only an object-erased bounded scan: the exact raw fragment-zero
+catalog range, at most 129 rows, and a 2-MiB decoded response. The read-only
+snapshot disables lock resolution, so a foreign prewrite lock is retryable and
+never cleaned up by recovery. The adapter has no mutation, DDL reconciliation,
+transaction execution, PD, Storage, Registry, or Region-cache surface. It is
+moved into catalog recovery and dropped before the accept loop publishes
+readiness. Fragment-zero startup continues to use local U4 recovery and drops
+the unused lazy adapter without initializing a client.
+
 Runtime and protocol invariants.
 - Configuration validation requires API V2, local transactions, a non-zero
   Region ID, one authentication mode, loopback binding, and hard resource
@@ -375,6 +388,11 @@ Runtime and protocol invariants.
   TPCC enabled, deterministic catalog recovery and immutable publication also
   finish, and the sole bounded DDL worker starts, before the accept loop can
   publish readiness.
+- A non-zero fragment waits through PREPARED authority without calling
+  Membership prepare/commit/abort, revalidates the complete active authority
+  after its remote scan, and uses a read-only DDL executor. DDL rejection is a
+  continuing conflict: it does not clear the immutable snapshot or poison
+  statement readiness.
 - Incoming logical MySQL packets are rejected before buffering beyond the
   derived SQL/parameter ceiling. Continuation frames require a wrapping-aware
   next sequence byte, and framing/authentication errors discard raw input.
@@ -1346,7 +1364,11 @@ Integration suites.
   samples, a point-read P99 ceiling of 30ms, and a commit P99 ceiling of 37.7ms.
 - `src/embedded_sql/server.rs` covers the ordinary 16-permit and TPCC
   33-permit boundaries, malformed/panicking connection isolation, bind failure,
-  and bounded shutdown.
+  bounded shutdown, startup-reader release, and non-zero-fragment DDL rejection
+  without Membership mutation.
+- `components/cloud_server/src/embedded_sql_catalog_bootstrap.rs` covers exact
+  scan forwarding, redacted transport classification, and oversized row-count
+  or decoded-byte rejection for the startup-only adapter.
 - `scripts/table-group-m1/tg_m1.py gate-u6-run` is the standalone U6 gate. It
   owns one PD and one CSE, prohibits TiDB and TiProxy, renders every TPCC
   prepare/check command with the literal `--threads 16`, admits exactly 33 SQL
@@ -1432,10 +1454,12 @@ For restore.
 
 The embedded SQL listener is only the protocol boundary. U7 execution must
 consume the process-scoped erased U4 handle and immutable U6 catalog capability
-already owned by `TikvServer`; it must not widen server ownership or create a
-second membership adapter, transaction runtime, TiKV client, or remote
-execution path. Admission, locality, resource, and lifecycle checks happen
-before work is retained or submitted.
+already owned by `TikvServer`; after readiness it must not widen server
+ownership or create a second membership adapter, transaction runtime, TiKV
+client, or remote execution path. The startup-only, read-only fragment-zero
+catalog scan is the sole exception and is dropped before readiness. Admission,
+locality, resource, and lifecycle checks happen before work is retained or
+submitted.
 
 Snapshot scans that encounter a retryable foreign prewrite lock wait inside
 U4's bounded policy (`min(drain_timeout, 3s)`, 1 ms interval, lifecycle check).

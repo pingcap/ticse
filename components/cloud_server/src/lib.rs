@@ -26,6 +26,7 @@ pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
+mod embedded_sql_catalog_bootstrap;
 mod embedded_sql_membership;
 mod memory;
 #[cfg(feature = "testexport")]

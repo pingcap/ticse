@@ -309,8 +309,10 @@ impl CatalogRuntime {
     /// Recovers durable catalog state and starts DDL only after publication.
     pub(crate) async fn recover_and_start(
         identity: MembershipIdentity,
+        local_identity: crate::storage::local_txn::LocalTableGroupIdentity,
         membership: MembershipApiHandle,
         local_transactions: LocalTransactionHandle,
+        bootstrap_reader: Option<super::super::CatalogBootstrapReaderHandle>,
         config: &TpccConfig,
     ) -> Result<Self> {
         let holder = Arc::new(CatalogSnapshotHolder::default());
@@ -318,11 +320,13 @@ impl CatalogRuntime {
         evidence.transition(CatalogLifecycleState::Recovering)?;
         let recovery = CatalogRecovery::new(
             identity,
+            local_identity,
             Arc::clone(&membership),
             Arc::clone(&local_transactions),
+            bootstrap_reader,
             Arc::clone(&holder),
             config.recovery_timeout.0,
-        );
+        )?;
         let result = recovery.recover().await;
         DdlEvidence::increment(&evidence.recoveries, &evidence.invalid);
         if let Err(error) = result {
@@ -337,21 +341,25 @@ impl CatalogRuntime {
         }
         evidence.transition(CatalogLifecycleState::Ready)?;
 
-        let access = Arc::new(U4CatalogAccess {
-            builder: CatalogSnapshotBuilder::new(Arc::clone(&local_transactions)),
-            holder: Arc::clone(&holder),
-        });
-        let storage = Arc::new(U4CatalogStorage {
-            handle: local_transactions,
-        });
-        let executor = Arc::new(CatalogDdlExecutor {
-            identity,
-            membership,
-            storage,
-            catalog: access,
-            token_generator: Arc::new(OsTokenGenerator),
-            phase_timeout: config.ddl_phase_timeout.0,
-        });
+        let executor: Arc<dyn DdlJobExecutor> = if local_identity.fragment_id() == 0 {
+            let access = Arc::new(U4CatalogAccess {
+                builder: CatalogSnapshotBuilder::new(Arc::clone(&local_transactions)),
+                holder: Arc::clone(&holder),
+            });
+            let storage = Arc::new(U4CatalogStorage {
+                handle: local_transactions,
+            });
+            Arc::new(CatalogDdlExecutor {
+                identity,
+                membership,
+                storage,
+                catalog: access,
+                token_generator: Arc::new(OsTokenGenerator),
+                phase_timeout: config.ddl_phase_timeout.0,
+            })
+        } else {
+            Arc::new(ReadOnlyDdlExecutor)
+        };
         Ok(Self::start_with_executor_and_evidence(
             executor,
             holder,
@@ -457,6 +465,16 @@ impl CatalogRuntime {
             return Err(Error::RuntimeInvariant);
         }
         Ok(())
+    }
+}
+
+struct ReadOnlyDdlExecutor;
+
+impl DdlJobExecutor for ReadOnlyDdlExecutor {
+    fn execute(&self, _request: ValidatedDdl) -> BoxFuture<'_, DdlResult<()>> {
+        Box::pin(futures::future::ready(Err(DdlFailure::continuing(
+            ddl_error(DdlErrorKind::Conflict),
+        ))))
     }
 }
 

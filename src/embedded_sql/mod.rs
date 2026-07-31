@@ -7,6 +7,7 @@
 //! boundary.
 
 mod auth;
+mod bootstrap;
 mod catalog;
 mod config;
 mod error;
@@ -22,6 +23,10 @@ mod tpcc;
 mod types;
 
 pub use self::{
+    bootstrap::{
+        CatalogBootstrapError, CatalogBootstrapErrorKind, CatalogBootstrapReader,
+        CatalogBootstrapReaderHandle, CatalogBootstrapRequest, CatalogBootstrapRow,
+    },
     config::{Config, TpccConfig},
     error::{Error, Result},
     membership::{

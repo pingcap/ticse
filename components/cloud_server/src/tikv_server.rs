@@ -89,7 +89,7 @@ use tikv::embedded_sql::{
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
-    embedded_sql::{EmbeddedSqlServer, MembershipApiHandle},
+    embedded_sql::{CatalogBootstrapReaderHandle, EmbeddedSqlServer, MembershipApiHandle},
     read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
@@ -123,6 +123,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    embedded_sql_catalog_bootstrap::TikvCatalogBootstrapReader,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -1399,13 +1400,20 @@ impl TikvServer {
         } else {
             None
         };
+        let bootstrap_reader = self.config.embedded_sql.tpcc.enabled.then(|| {
+            Arc::new(TikvCatalogBootstrapReader::new(
+                self.config.pd.endpoints.clone(),
+                self.config.security.clone(),
+            )) as CatalogBootstrapReaderHandle
+        });
         let local_transaction = self
             .local_transaction
             .clone()
             .unwrap_or_else(|| fatal!("embedded SQL requires the local transaction runtime"));
-        let server = EmbeddedSqlServer::start_with_membership(
+        let server = EmbeddedSqlServer::start_with_catalog_bootstrap(
             local_transaction,
             membership,
+            bootstrap_reader,
             &self.config.embedded_sql,
         )
         .unwrap_or_else(|error| fatal!("failed to start embedded SQL server: {}", error));

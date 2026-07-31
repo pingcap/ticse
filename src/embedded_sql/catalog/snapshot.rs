@@ -172,6 +172,46 @@ impl CatalogAuthority {
             members,
         })
     }
+
+    fn from_bootstrap_membership(snapshot: &MembershipSnapshot) -> Result<Self> {
+        let identity = snapshot.identity();
+        let binding = snapshot.region_binding();
+        if snapshot.state() != MembershipState::Active
+            || snapshot.metadata_version() != binding.applied_metadata_version()
+        {
+            return Err(catalog_error(CatalogErrorKind::VersionConflict));
+        }
+        let mut region_epoch = RegionEpoch::default();
+        region_epoch.set_version(binding.region_epoch_version());
+        region_epoch.set_conf_ver(binding.region_epoch_conf_version());
+        let members = snapshot
+            .active_membership()
+            .members()
+            .iter()
+            .map(|member| CatalogMember {
+                table_id: member.table_id(),
+                partition_id: member.partition_id(),
+                secondary_index_ids: member.secondary_index_ids().to_vec(),
+            })
+            .collect();
+        Ok(Self {
+            keyspace_id: identity.keyspace_id(),
+            table_group_id: identity.table_group_id(),
+            fragment_id: 0,
+            fragmented_key_layout: snapshot.partitioning().uses_fragmented_key_layout(),
+            metadata_version: snapshot.metadata_version(),
+            membership_version: snapshot.active_membership().version(),
+            region_id: binding.region_id(),
+            region_epoch,
+            shard_id: binding.shard_id(),
+            shard_version: binding.region_epoch_version(),
+            // Remote bootstrap snapshots are compared to local execution pins
+            // only through matches_data_group, which deliberately excludes the
+            // Registry-local authority generation.
+            authority_generation: 0,
+            members,
+        })
+    }
 }
 
 impl Debug for CatalogAuthority {
@@ -375,6 +415,15 @@ impl CatalogSnapshotBuilder {
             }
         };
         self.build_with_transaction(authority, transaction).await
+    }
+
+    pub(crate) fn build_from_bootstrap(
+        membership: &MembershipSnapshot,
+        rows: Vec<KvPair>,
+    ) -> Result<Option<Arc<CatalogSnapshot>>> {
+        let authority = CatalogAuthority::from_bootstrap_membership(membership)?;
+        let codec = authority.codec()?;
+        decode_snapshot(codec, &authority, rows).map(|snapshot| snapshot.map(Arc::new))
     }
 
     async fn build_with_transaction(

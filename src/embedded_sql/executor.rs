@@ -434,7 +434,8 @@ impl Executor {
         &self,
         mode: TransactionMode,
     ) -> Result<Box<dyn ExecutionTransaction>> {
-        self.begin_with_route(mode, None, false).await
+        self.begin_request(BeginRequest::new(self.region_id, mode, IsolationLevel::Si))
+            .await
     }
 
     pub(crate) async fn begin_table_group(
@@ -442,32 +443,33 @@ impl Executor {
         mode: TransactionMode,
         routing_value: Option<u64>,
     ) -> Result<Box<dyn ExecutionTransaction>> {
-        self.begin_with_route(mode, routing_value, true).await
+        let snapshot = self.catalog_snapshot()?.ok_or_else(invalid_session_state)?;
+        self.begin_table_group_with_snapshot(mode, routing_value, &snapshot)
+            .await
     }
 
-    async fn begin_with_route(
+    async fn begin_table_group_with_snapshot(
         &self,
         mode: TransactionMode,
         routing_value: Option<u64>,
-        table_group_route: bool,
+        snapshot: &CatalogSnapshot,
     ) -> Result<Box<dyn ExecutionTransaction>> {
-        let request = if table_group_route {
-            let snapshot = self.catalog_snapshot()?.ok_or_else(invalid_session_state)?;
-            let (keyspace_id, table_group_id, fragmented) = snapshot.table_group_route();
-            if fragmented {
-                BeginRequest::routed(
-                    keyspace_id,
-                    table_group_id,
-                    routing_value.ok_or_else(invalid_session_state)?,
-                    mode,
-                    IsolationLevel::Si,
-                )
-            } else {
-                BeginRequest::new(self.region_id, mode, IsolationLevel::Si)
-            }
+        let (keyspace_id, table_group_id, fragmented) = snapshot.table_group_route();
+        let request = if fragmented {
+            BeginRequest::routed(
+                keyspace_id,
+                table_group_id,
+                routing_value.ok_or_else(invalid_session_state)?,
+                mode,
+                IsolationLevel::Si,
+            )
         } else {
             BeginRequest::new(self.region_id, mode, IsolationLevel::Si)
         };
+        self.begin_request(request).await
+    }
+
+    async fn begin_request(&self, request: BeginRequest) -> Result<Box<dyn ExecutionTransaction>> {
         let started = Instant::now();
         let result = self.api.begin(request).await;
         EMBEDDED_SQL_DURATION_SECONDS
@@ -534,8 +536,13 @@ impl Executor {
             let insert_evidence = self.insert_evidence(template)?;
             self.validate_check_evidence(template)?;
             let mut transaction = if table_group_route {
-                self.begin_table_group(TransactionMode::Optimistic, routing_value)
-                    .await?
+                let snapshot = template.catalog_snapshot().ok_or(Error::RuntimeInvariant)?;
+                self.begin_table_group_with_snapshot(
+                    TransactionMode::Optimistic,
+                    routing_value,
+                    snapshot,
+                )
+                .await?
             } else {
                 self.begin(TransactionMode::Optimistic).await?
             };
