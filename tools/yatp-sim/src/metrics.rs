@@ -107,6 +107,7 @@ impl KeyspaceMetricStore {
 
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
+            true,
             fair_queue_keyspace_count,
             move |keyspace_id| {
                 let keyspace_id = keyspace_id.to_string();

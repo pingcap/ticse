@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use prometheus::IntGauge;
 use resource_control::{CpuThrottleConfig, CpuThrottleManager, ReadLimiter};
-use tikv::read_pool::{FairGlobalCpuAdmissionController, ReadPool, ReadPoolHandle};
+use tikv::read_pool::{FairGlobalCpuAdmissionController, HotSwapReadPoolHandle, ReadPool};
 use tikv_util::yatp_pool::{
     DefaultTicker, FairQueueAdmissionController, KeyspaceMetrics, YatpPoolBuilder,
 };
@@ -35,7 +35,7 @@ impl SimulatorReadPool {
         builder
             .name_prefix("yatp-sim")
             .thread_count(config.workers, config.workers, config.workers)
-            .keyspace_metrics(Some(keyspace_metrics.clone()))
+            .keyspace_metrics(keyspace_metrics.clone())
             .after_start(move || register_worker_cpu_time.register_current_thread());
 
         let fair_global_cpu_admission_controller =
@@ -74,7 +74,7 @@ impl SimulatorReadPool {
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(
                 config.keyspace_fairness.slice_precharge_us,
             )),
-            keyspace_metrics: Some(keyspace_metrics),
+            keyspace_metrics,
             running_tasks,
             running_threads,
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
@@ -89,8 +89,8 @@ impl SimulatorReadPool {
         })
     }
 
-    pub fn handle(&self) -> ReadPoolHandle {
-        self.read_pool.handle()
+    pub fn handle(&self) -> HotSwapReadPoolHandle {
+        self.read_pool.hot_swap_handle_for_test()
     }
 
     pub(crate) fn worker_cpu_time_source(&self) -> Arc<dyn WorkerCpuTimeSource> {
@@ -292,7 +292,7 @@ mod tests {
 
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
-        assert!(pool.handle().uses_fair_global_cpu_gate());
+        assert!(pool.handle().inuse().uses_fair_global_cpu_gate());
         pool.shutdown();
     }
 
@@ -304,7 +304,7 @@ mod tests {
 
         let metric_store = KeyspaceMetricStore::new().unwrap();
         let pool = SimulatorReadPool::new(&config, metric_store.keyspace_metrics()).unwrap();
-        assert!(!pool.handle().uses_fair_global_cpu_gate());
+        assert!(!pool.handle().inuse().uses_fair_global_cpu_gate());
         pool.shutdown();
     }
 }

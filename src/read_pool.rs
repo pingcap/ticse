@@ -3,11 +3,12 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     fmt,
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::SyncSender,
     },
@@ -15,12 +16,13 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use arc_swap::ArcSwap;
 use cpu_time::ThreadTime;
 use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
-use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
@@ -250,7 +252,7 @@ pub enum ReadPool {
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
-        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        keyspace_metrics: Arc<KeyspaceMetrics>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -997,7 +999,10 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         let mut this = self.project();
         if this.fairness_recorder.is_none()
             && this.poll_cpu_recorder.is_none()
-            && this.keyspace_inner_metrics.is_none()
+            && this
+                .keyspace_inner_metrics
+                .as_ref()
+                .is_none_or(|m| !m.enabled())
             && !this.req_tracker_observer.enabled()
         {
             // No observer means keyspace fairness is disabled. Preserve the
@@ -1065,7 +1070,7 @@ impl<F> PinnedDrop for ObserveReadPoolTaskFuture<F> {
 }
 
 impl ReadPool {
-    pub fn handle(&self) -> ReadPoolHandle {
+    fn handle(&self) -> ReadPoolHandle {
         match self {
             ReadPool::FuturePools {
                 read_pool_high,
@@ -1121,6 +1126,19 @@ impl ReadPool {
         }
     }
 
+    fn set_yatp_keyspace_metrics_enabled(&self, enabled: bool) {
+        if let ReadPool::Yatp {
+            keyspace_metrics, ..
+        } = self
+        {
+            keyspace_metrics.set_per_keyspace_metrics_enabled(enabled);
+        }
+    }
+
+    pub fn hot_swap_handle_for_test(&self) -> HotSwapReadPoolHandle {
+        HotSwapReadPoolHandle::new(self.handle())
+    }
+
     pub fn shutdown(self) {
         if let ReadPool::Tokio { mut runtime, .. } = self {
             runtime.shutdown();
@@ -1141,7 +1159,7 @@ pub enum ReadPoolHandle {
         fair_global_cpu_admission_enabled: bool,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
-        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        keyspace_metrics: Arc<KeyspaceMetrics>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -1262,11 +1280,9 @@ impl ReadPoolHandle {
                     }
                 };
 
-                if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
-                    f.set_keyspace_inner_metrics(Some(
-                        keyspace_metrics.get_keyspace_metrics(keyspace_id),
-                    ));
-                }
+                f.set_keyspace_inner_metrics(Some(
+                    keyspace_metrics.get_keyspace_metrics(keyspace_id),
+                ));
                 running_tasks.inc();
                 // With keyspace fairness enabled, this fixed level only affects
                 // ordering inside the keyspace selected by the outer fair queue.
@@ -1433,7 +1449,7 @@ impl ReadPoolHandle {
         )
     }
 
-    pub fn scale_pool_size(&mut self, max_thread_count: usize) {
+    pub fn scale_pool_size(&self, max_thread_count: usize) {
         match self {
             ReadPoolHandle::FuturePools { .. } => {
                 unreachable!()
@@ -1493,17 +1509,11 @@ impl ReadPoolHandle {
 
     fn maintain_keyspaces_if_needed(&self) {
         if let ReadPoolHandle::Yatp {
-            keyspace_fair_queue,
-            keyspace_metrics,
+            keyspace_fair_queue: Some(keyspace_fair_queue),
             ..
         } = self
         {
-            if let Some(metrics) = keyspace_metrics {
-                metrics.clear_inactive_keyspace_metrics_if_needed();
-            }
-            if let Some(keyspace_fair_queue) = keyspace_fair_queue {
-                keyspace_fair_queue.maintain_queue_if_needed();
-            }
+            keyspace_fair_queue.maintain_queue_if_needed();
         }
     }
 
@@ -1514,6 +1524,370 @@ impl ReadPoolHandle {
         } = self
         {
             limiter.set_max_tasks_per_keyspace(max_tasks_per_keyspace);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ReadPoolBackendBuilder<E: Engine, R: FlowStatsReporter> {
+    engine: E,
+    reporter: R,
+    read_limiter: Option<ReadLimiter>,
+}
+
+impl<E: Engine, R: FlowStatsReporter> ReadPoolBackendBuilder<E, R> {
+    pub fn new(reporter: R, engine: E, read_limiter: Option<ReadLimiter>) -> Self {
+        Self {
+            reporter,
+            engine,
+            read_limiter,
+        }
+    }
+
+    pub fn build(&self, cfg: &UnifiedReadPoolConfig) -> ReadPool {
+        if cfg.use_tokio {
+            build_tokio_pool(cfg, self.reporter.clone(), self.engine.clone())
+        } else {
+            build_yatp_read_pool(
+                cfg,
+                self.reporter.clone(),
+                self.engine.clone(),
+                self.read_limiter.clone(),
+            )
+        }
+    }
+
+    pub fn build_hot_swap(self, cfg: &UnifiedReadPoolConfig) -> HotSwapReadPool {
+        HotSwapReadPool::new(move |cfg| self.build(cfg), cfg)
+    }
+}
+
+struct ReadPoolGeneration {
+    pool: ReadPool,
+    inuse: Arc<AtomicU64>,
+}
+
+impl ReadPoolGeneration {
+    const INUSE_RETIRED_MASK: u64 = 1 << (u64::BITS - 1);
+    const INUSE_MASK: u64 = !Self::INUSE_RETIRED_MASK;
+
+    fn new(pool: ReadPool) -> Self {
+        Self {
+            pool,
+            inuse: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn retire(&self) {
+        let _ = self
+            .inuse
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current & Self::INUSE_RETIRED_MASK != 0 {
+                    None
+                } else {
+                    Some(current | Self::INUSE_RETIRED_MASK)
+                }
+            });
+    }
+
+    fn shutdown(self) {
+        self.pool.shutdown();
+    }
+
+    fn is_retired_and_drained(&self) -> bool {
+        self.inuse.load(Ordering::Relaxed) == Self::INUSE_RETIRED_MASK
+    }
+}
+
+struct HotSwapInnerReadPools {
+    current: Option<ReadPoolGeneration>,
+    retired: Vec<ReadPoolGeneration>,
+}
+
+#[derive(Clone)]
+pub struct HotSwapReadPool {
+    pool_builder: Arc<Mutex<Box<dyn Fn(&UnifiedReadPoolConfig) -> ReadPool + Send + 'static>>>,
+    pools: Arc<Mutex<HotSwapInnerReadPools>>,
+    shared_handle: HotSwapReadPoolHandle,
+}
+
+impl HotSwapReadPool {
+    pub fn new(
+        pool_builder: impl Fn(&UnifiedReadPoolConfig) -> ReadPool + Send + 'static,
+        initial_cfg: &UnifiedReadPoolConfig,
+    ) -> Self {
+        let pool = ReadPoolGeneration::new(pool_builder(initial_cfg));
+        let shared_handle = HotSwapReadPoolHandle::from_generation(&pool);
+        Self {
+            pool_builder: Arc::new(Mutex::new(Box::new(pool_builder))),
+            pools: Arc::new(Mutex::new(HotSwapInnerReadPools {
+                current: Some(pool),
+                retired: vec![],
+            })),
+            shared_handle,
+        }
+    }
+
+    pub fn handle(&self) -> HotSwapReadPoolHandle {
+        self.shared_handle.clone()
+    }
+
+    pub fn shutdown(&self) {
+        let mut guard = self.pools.lock().unwrap();
+        if let Some(pool) = guard.current.take() {
+            pool.shutdown();
+        }
+        guard.retired.drain(..).for_each(|pool| pool.shutdown());
+    }
+
+    pub fn maintain_if_needed(&self) {
+        self.clear_retired_pools();
+        self.shared_handle
+            .inuse()
+            .inner_ref()
+            .maintain_keyspaces_if_needed();
+    }
+
+    fn swap_with_cfg(&self, cfg: &UnifiedReadPoolConfig) -> Result<(), ReadPoolError> {
+        let mut guard = self.pools.lock().unwrap();
+        let current_pool_size = guard
+            .current
+            .as_ref()
+            .ok_or(ReadPoolError::Shutdown)?
+            .pool
+            .handle()
+            .get_normal_pool_size();
+
+        let new_pool = (*self.pool_builder.lock().unwrap())(cfg);
+        // Preserve the current runtime size across backend rebuilds. The current
+        // size may be larger than the configured size because of auto-adjustment.
+        {
+            let new_pool_handle = new_pool.handle();
+            if new_pool_handle.get_normal_pool_size() != current_pool_size {
+                new_pool_handle.scale_pool_size(current_pool_size);
+            }
+        }
+        let old_pool = guard
+            .current
+            .replace(ReadPoolGeneration::new(new_pool))
+            .unwrap();
+        self.shared_handle
+            .swap_inner(guard.current.as_ref().unwrap());
+        old_pool.retire();
+        if old_pool.is_retired_and_drained() {
+            old_pool.shutdown();
+        } else {
+            guard.retired.push(old_pool);
+        }
+        Ok(())
+    }
+
+    fn clear_retired_pools(&self) {
+        let mut guard = self.pools.lock().unwrap();
+        for pool in guard
+            .retired
+            .extract_if(.., |pool| pool.is_retired_and_drained())
+        {
+            pool.shutdown();
+        }
+    }
+
+    fn set_yatp_keyspace_metrics_enabled(&self, enabled: bool) {
+        let guard = self.pools.lock().unwrap();
+        if let Some(current) = &guard.current {
+            current.pool.set_yatp_keyspace_metrics_enabled(enabled);
+        }
+    }
+}
+
+type ReadPoolHandleGeneration = (ReadPoolHandle, Arc<AtomicU64>);
+
+#[derive(Clone)]
+pub struct HotSwapReadPoolHandle(Arc<ArcSwap<ReadPoolHandleGeneration>>);
+
+impl HotSwapReadPoolHandle {
+    #[inline]
+    pub fn inuse(&self) -> ReadPoolInuseGuard {
+        loop {
+            if let Some(guard) = ReadPoolInuseGuard::new(self.0.load_full()) {
+                return guard;
+            }
+        }
+    }
+
+    #[inline]
+    fn from_generation(generation: &ReadPoolGeneration) -> Self {
+        Self(Arc::new(ArcSwap::new(Arc::new((
+            generation.pool.handle(),
+            generation.inuse.clone(),
+        )))))
+    }
+
+    #[inline]
+    fn new(handle: ReadPoolHandle) -> Self {
+        Self(Arc::new(ArcSwap::new(Arc::new((
+            handle,
+            Arc::new(AtomicU64::new(0)),
+        )))))
+    }
+
+    #[inline]
+    fn swap_inner(&self, generation: &ReadPoolGeneration) {
+        self.0.swap(Arc::new((
+            generation.pool.handle(),
+            generation.inuse.clone(),
+        )));
+    }
+}
+
+#[derive(Clone)]
+pub struct ReadPoolInuseCounterGuard(Arc<AtomicU64>);
+
+impl Drop for ReadPoolInuseCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+pub struct ReadPoolInuseGuard(
+    Arc<ReadPoolHandleGeneration>,
+    Arc<ReadPoolInuseCounterGuard>,
+);
+
+impl ReadPoolInuseGuard {
+    #[inline]
+    pub fn spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.inner_ref()
+            .spawn(self.future_with_guard(f), priority, keyspace_id, task_id)
+    }
+
+    #[inline]
+    pub fn spawn_with_options<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+        options: ReadPoolTaskOptions,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.inner_ref().spawn_with_options(
+            self.future_with_guard(f),
+            priority,
+            keyspace_id,
+            task_id,
+            options,
+        )
+    }
+
+    #[inline]
+    pub fn spawn_handle<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner_ref().spawn_handle_with_options(
+            self.future_with_guard(f),
+            priority,
+            keyspace_id,
+            task_id,
+            ReadPoolTaskOptions::default(),
+        )
+    }
+
+    #[inline]
+    pub fn spawn_handle_with_options<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+        options: ReadPoolTaskOptions,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner_ref().spawn_handle_with_options(
+            self.future_with_guard(f),
+            priority,
+            keyspace_id,
+            task_id,
+            options,
+        )
+    }
+
+    #[inline]
+    pub fn uses_fair_global_cpu_gate(&self) -> bool {
+        self.inner_ref().uses_fair_global_cpu_gate()
+    }
+
+    #[inline]
+    pub fn get_queue_size_per_worker(&self) -> usize {
+        self.inner_ref().get_queue_size_per_worker()
+    }
+
+    #[inline]
+    pub fn get_normal_pool_size(&self) -> usize {
+        self.inner_ref().get_normal_pool_size()
+    }
+
+    fn new(generation: Arc<ReadPoolHandleGeneration>) -> Option<Self> {
+        let mut current = generation.1.load(Ordering::Acquire);
+        loop {
+            if current & ReadPoolGeneration::INUSE_RETIRED_MASK != 0 {
+                return None;
+            }
+
+            assert!(current & ReadPoolGeneration::INUSE_MASK < ReadPoolGeneration::INUSE_MASK);
+            match generation.1.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let inuse = Arc::new(ReadPoolInuseCounterGuard(generation.1.clone()));
+                    return Some(Self(generation, inuse));
+                }
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    #[inline]
+    fn inner_ref(&self) -> &ReadPoolHandle {
+        &self.0.0
+    }
+
+    #[inline]
+    fn future_with_guard<F, T>(&self, f: F) -> impl Future<Output = T> + Send + 'static
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = self.1.clone();
+        async move {
+            let _guard = guard;
+            f.await
         }
     }
 }
@@ -1552,10 +1926,23 @@ fn get_unified_read_pool_name() -> String {
     "unified-read-pool".to_string()
 }
 
-fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetrics> {
+static GLOBAL_READ_POOL_KS_METRICS_MAP: LazyLock<Mutex<HashMap<String, Arc<KeyspaceMetrics>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn create_keyspace_metrics_from_tikv_prom(
+    pool_name: &str,
+    enabled: bool,
+) -> Arc<KeyspaceMetrics> {
+    let mut guard = GLOBAL_READ_POOL_KS_METRICS_MAP.lock().unwrap();
+    if let Some(metrics) = guard.get(pool_name) {
+        metrics.set_per_keyspace_metrics_enabled(enabled);
+        return metrics.clone();
+    }
+
     let create_pool_name = pool_name.to_owned();
     let remove_pool_name = pool_name.to_owned();
-    KeyspaceMetrics::new(
+    let metrics = KeyspaceMetrics::new(
+        enabled,
         metrics::YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC.with_label_values(&[pool_name]),
         move |keyspace_id| {
             let keyspace_id = keyspace_id.to_string();
@@ -1585,7 +1972,9 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             let _ =
                 metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.remove_label_values(&labels);
         },
-    )
+    );
+    guard.insert(pool_name.to_owned(), metrics.clone());
+    metrics
 }
 
 pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
@@ -1597,9 +1986,10 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let keyspace_metrics = config
-        .enable_yatp_keyspace_metrics
-        .then(|| create_keyspace_metrics_from_tikv_prom(&unified_read_pool_name));
+    let keyspace_metrics = create_keyspace_metrics_from_tikv_prom(
+        &unified_read_pool_name,
+        config.enable_yatp_keyspace_metrics,
+    );
     builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
@@ -1817,7 +2207,7 @@ impl ReadPoolCpuTimeTracker {
 struct ReadPoolConfigRunner {
     interval: Duration,
     sender: SyncSender<usize>,
-    handle: ReadPoolHandle,
+    read_pool: HotSwapReadPool,
     cpu_time_tracker: ReadPoolCpuTimeTracker,
     process_stats: ProcessStat,
     // configed thread pool size, it's the min thread count to be scale
@@ -1832,32 +2222,60 @@ struct ReadPoolConfigRunner {
 impl Runnable for ReadPoolConfigRunner {
     type Task = Task;
     fn run(&mut self, task: Self::Task) {
-        match task {
-            Task::PoolSize(s) => {
+        let Task {
+            unified_cfg,
+            update,
+        } = task;
+        match update {
+            TaskUpdate::PoolSize(s) => {
                 if s != self.core_thread_count {
-                    self.handle.scale_pool_size(s);
+                    self.read_pool
+                        .handle()
+                        .inuse()
+                        .inner_ref()
+                        .scale_pool_size(s);
                     self.core_thread_count = s;
                     self.cur_thread_count = s;
                     self.notify_pool_size_change(s);
                 }
             }
-            Task::AutoAdjust(s) => {
+            TaskUpdate::AutoAdjust(s) => {
                 self.auto_adjust = s;
                 // when auto adjust is disabled, reset to the config pool size.
                 if !s && self.cur_thread_count != self.core_thread_count {
-                    self.handle.scale_pool_size(self.core_thread_count);
+                    self.read_pool
+                        .handle()
+                        .inuse()
+                        .inner_ref()
+                        .scale_pool_size(self.core_thread_count);
                     self.cur_thread_count = self.core_thread_count;
                     self.notify_pool_size_change(self.cur_thread_count);
                 }
             }
-            Task::KeyspaceFairnessUseWallTime(s) => {
-                self.handle.set_fairness_use_wall_time(s);
+            TaskUpdate::SwapBackend { .. } => self.rebuild_backend(&unified_cfg),
+            TaskUpdate::EnableYatpKeyspaceMetrics(enabled) => {
+                self.read_pool.set_yatp_keyspace_metrics_enabled(enabled);
             }
-            Task::KeyspaceFairnessSlicePrechargeUs(s) => {
-                self.handle.set_fairness_slice_precharge_us(s);
+            TaskUpdate::KeyspaceFairnessUseWallTime(s) => {
+                self.read_pool
+                    .handle()
+                    .inuse()
+                    .inner_ref()
+                    .set_fairness_use_wall_time(s);
             }
-            Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
-                self.handle.set_max_tasks_per_keyspace(s);
+            TaskUpdate::KeyspaceFairnessSlicePrechargeUs(s) => {
+                self.read_pool
+                    .handle()
+                    .inuse()
+                    .inner_ref()
+                    .set_fairness_slice_precharge_us(s);
+            }
+            TaskUpdate::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
+                self.read_pool
+                    .handle()
+                    .inuse()
+                    .inner_ref()
+                    .set_max_tasks_per_keyspace(s);
             }
         }
     }
@@ -1870,25 +2288,27 @@ impl RunnableWithTimer for ReadPoolConfigRunner {
 
     fn on_timeout(&mut self) {
         self.adjust_pool_size();
-        self.handle.maintain_keyspaces_if_needed();
+        self.read_pool.maintain_if_needed();
+        self.maintain_global_keyspace_metrics();
     }
 }
 
 impl ReadPoolConfigRunner {
-    fn running_tasks(&self) -> i64 {
-        match &self.handle {
+    fn running_tasks(handle: &ReadPoolInuseGuard) -> i64 {
+        match handle.inner_ref() {
             ReadPoolHandle::Yatp { running_tasks, .. } => running_tasks.get(),
             _ => unreachable!(),
         }
     }
 
     // only yatp support auto_adjust thread count.
-    fn support_auto_adjust(&self) -> bool {
-        matches!(&self.handle, ReadPoolHandle::Yatp { .. })
+    fn support_auto_adjust(handle: &ReadPoolInuseGuard) -> bool {
+        matches!(handle.inner_ref(), ReadPoolHandle::Yatp { .. })
     }
 
     fn adjust_pool_size(&mut self) {
-        if !(self.auto_adjust && self.support_auto_adjust())
+        let handle = self.read_pool.handle().inuse();
+        if !(self.auto_adjust && Self::support_auto_adjust(&handle))
             || (self.cur_thread_count == self.max_thread_count
                 && self.core_thread_count == self.max_thread_count)
         {
@@ -1896,7 +2316,7 @@ impl ReadPoolConfigRunner {
         }
 
         let read_pool_cpu = self.cpu_time_tracker.prev_avg_cpu_used();
-        let running_tasks = self.running_tasks();
+        let running_tasks = Self::running_tasks(&handle);
         let process_cpu = match self.process_stats.cpu_usage() {
             Ok(p) => p,
             Err(e) => {
@@ -1932,7 +2352,7 @@ impl ReadPoolConfigRunner {
         };
 
         if new_thread_count != self.cur_thread_count {
-            self.handle.scale_pool_size(new_thread_count);
+            handle.inner_ref().scale_pool_size(new_thread_count);
             self.notify_pool_size_change(new_thread_count);
             self.cur_thread_count = new_thread_count;
         }
@@ -1944,11 +2364,37 @@ impl ReadPoolConfigRunner {
             warn!("notify read pool thread count change failed"; "err" => ?e);
         }
     }
+
+    fn rebuild_backend(&mut self, unified_cfg: &UnifiedReadPoolConfig) {
+        if let Err(err) = self.read_pool.swap_with_cfg(unified_cfg) {
+            warn!("rebuild read pool backend failed"; "err" => ?err);
+        }
+    }
+
+    fn maintain_global_keyspace_metrics(&self) {
+        GLOBAL_READ_POOL_KS_METRICS_MAP
+            .lock()
+            .unwrap()
+            .values()
+            .for_each(|v| {
+                v.clear_inactive_keyspace_metrics_if_needed();
+            });
+    }
 }
 
-enum Task {
+struct Task {
+    unified_cfg: UnifiedReadPoolConfig,
+    update: TaskUpdate,
+}
+
+enum TaskUpdate {
     PoolSize(usize),
     AutoAdjust(bool),
+    SwapBackend {
+        use_tokio: Option<bool>,
+        fairness_enabled: Option<bool>,
+    },
+    EnableYatpKeyspaceMetrics(bool),
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
     KeyspaceFairnessMaxTasksPerKeyspace(usize),
@@ -1956,16 +2402,26 @@ enum Task {
 
 impl std::fmt::Display for Task {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Task::PoolSize(s) => write!(f, "PoolSize({})", *s),
-            Task::AutoAdjust(s) => write!(f, "AutoAdjust({})", *s),
-            Task::KeyspaceFairnessUseWallTime(s) => {
+        match &self.update {
+            TaskUpdate::PoolSize(s) => write!(f, "PoolSize({})", *s),
+            TaskUpdate::AutoAdjust(s) => write!(f, "AutoAdjust({})", *s),
+            TaskUpdate::SwapBackend {
+                use_tokio,
+                fairness_enabled,
+            } => write!(
+                f,
+                "SwapBackend {{ use_tokio: {use_tokio:?}, fairness_enabled: {fairness_enabled:?} }}"
+            ),
+            TaskUpdate::EnableYatpKeyspaceMetrics(s) => {
+                write!(f, "EnableYatpKeyspaceMetrics({})", *s)
+            }
+            TaskUpdate::KeyspaceFairnessUseWallTime(s) => {
                 write!(f, "KeyspaceFairnessUseWallTime({})", *s)
             }
-            Task::KeyspaceFairnessSlicePrechargeUs(s) => {
+            TaskUpdate::KeyspaceFairnessSlicePrechargeUs(s) => {
                 write!(f, "KeyspaceFairnessSlicePrechargeUs({})", *s)
             }
-            Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
+            TaskUpdate::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
             }
         }
@@ -1974,15 +2430,15 @@ impl std::fmt::Display for Task {
 
 pub struct ReadPoolConfigManager {
     scheduler: Scheduler<Task>,
+    unified_cfg: UnifiedReadPoolConfig,
 }
 
 impl ReadPoolConfigManager {
     pub fn new(
-        handle: ReadPoolHandle,
+        read_pool: HotSwapReadPool,
         sender: SyncSender<usize>,
         worker: &Worker,
-        thread_count: usize,
-        auto_adjust: bool,
+        unified_cfg: UnifiedReadPoolConfig,
     ) -> Self {
         let max_thread_count = std::cmp::max(
             UNIFIED_READPOOL_MIN_CONCURRENCY,
@@ -1991,17 +2447,20 @@ impl ReadPoolConfigManager {
         let runner = ReadPoolConfigRunner {
             interval: READ_POOL_THREAD_CHECK_DURATION,
             sender,
-            handle,
+            read_pool,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new(&get_unified_read_pool_name()),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
-            core_thread_count: thread_count,
-            cur_thread_count: thread_count,
+            core_thread_count: unified_cfg.max_thread_count,
+            cur_thread_count: unified_cfg.max_thread_count,
             max_thread_count,
-            auto_adjust,
+            auto_adjust: unified_cfg.auto_adjust_pool_size,
         };
         let scheduler = worker.start_with_timer("read-pool-config-worker", runner);
 
-        Self { scheduler }
+        Self {
+            scheduler,
+            unified_cfg,
+        }
     }
 }
 
@@ -2014,34 +2473,68 @@ impl Drop for ReadPoolConfigManager {
 impl ConfigManager for ReadPoolConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> CfgResult<()> {
         if let Some(ConfigValue::Module(unified)) = change.get("unified") {
+            let mut unified_cfg = self.unified_cfg;
+            unified_cfg.update(unified.clone())?;
+            let task = |update| Task {
+                unified_cfg,
+                update,
+            };
             if let Some(ConfigValue::Usize(max_thread_count)) = unified.get("max_thread_count") {
-                self.scheduler.schedule(Task::PoolSize(*max_thread_count))?;
+                self.scheduler
+                    .schedule(task(TaskUpdate::PoolSize(*max_thread_count)))?;
             }
             if let Some(ConfigValue::Bool(b)) = unified.get("auto_adjust_pool_size") {
-                self.scheduler.schedule(Task::AutoAdjust(*b))?;
+                self.scheduler.schedule(task(TaskUpdate::AutoAdjust(*b)))?;
+            }
+            let use_tokio = match unified.get("use_tokio") {
+                Some(ConfigValue::Bool(use_tokio)) => Some(*use_tokio),
+                _ => None,
+            };
+            let fairness_enabled = match unified.get("keyspace_fairness") {
+                Some(ConfigValue::Module(keyspace_fairness)) => {
+                    match keyspace_fairness.get("enabled") {
+                        Some(ConfigValue::Bool(enabled)) => Some(*enabled),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if use_tokio.is_some() || fairness_enabled.is_some() {
+                self.scheduler.schedule(task(TaskUpdate::SwapBackend {
+                    use_tokio,
+                    fairness_enabled,
+                }))?;
             }
             if let Some(ConfigValue::Module(keyspace_fairness)) = unified.get("keyspace_fairness") {
                 if let Some(ConfigValue::Bool(use_wall_time)) =
                     keyspace_fairness.get("use_wall_time")
                 {
                     self.scheduler
-                        .schedule(Task::KeyspaceFairnessUseWallTime(*use_wall_time))?;
+                        .schedule(task(TaskUpdate::KeyspaceFairnessUseWallTime(
+                            *use_wall_time,
+                        )))?;
                 }
                 if let Some(ConfigValue::U64(slice_precharge_us)) =
                     keyspace_fairness.get("slice_precharge_us")
                 {
                     self.scheduler
-                        .schedule(Task::KeyspaceFairnessSlicePrechargeUs(*slice_precharge_us))?;
+                        .schedule(task(TaskUpdate::KeyspaceFairnessSlicePrechargeUs(
+                            *slice_precharge_us,
+                        )))?;
                 }
                 if let Some(ConfigValue::Usize(max_tasks_per_keyspace)) =
                     keyspace_fairness.get("max_tasks_per_keyspace")
                 {
-                    self.scheduler
-                        .schedule(Task::KeyspaceFairnessMaxTasksPerKeyspace(
-                            *max_tasks_per_keyspace,
-                        ))?;
+                    self.scheduler.schedule(task(
+                        TaskUpdate::KeyspaceFairnessMaxTasksPerKeyspace(*max_tasks_per_keyspace),
+                    ))?;
                 }
             }
+            if let Some(ConfigValue::Bool(enabled)) = unified.get("enable_yatp_keyspace_metrics") {
+                self.scheduler
+                    .schedule(task(TaskUpdate::EnableYatpKeyspaceMetrics(*enabled)))?;
+            }
+            self.unified_cfg = unified_cfg;
         }
         info!(
             "readpool config changed";
@@ -2061,6 +2554,9 @@ pub enum ReadPoolError {
 
     #[error("{0}")]
     Canceled(#[from] oneshot::Canceled),
+
+    #[error("Unified read pool has been shutdown")]
+    Shutdown,
 }
 
 mod metrics {
@@ -4004,17 +4500,14 @@ mod tests {
     #[test]
     fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(
-            &keyspace_fairness_yatp_config(),
-            DummyReporter,
-            engine,
-            None,
-        );
-        let handle = pool.handle();
-        let observed_handle = handle.clone();
+        let config = keyspace_fairness_yatp_config();
+        let read_pool =
+            ReadPoolBackendBuilder::new(DummyReporter, engine, None).build_hot_swap(&config);
+        let observed_handle = read_pool.handle();
         let worker = Worker::new("test-read-pool-config-manager-keyspace-fairness");
         let (pool_size_notifier, _pool_size_receiver) = mpsc::sync_channel(10);
-        let mut manager = ReadPoolConfigManager::new(handle, pool_size_notifier, &worker, 1, false);
+        let mut manager =
+            ReadPoolConfigManager::new(read_pool, pool_size_notifier, &worker, config);
 
         let mut keyspace_fairness = ConfigChange::default();
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
@@ -4030,7 +4523,8 @@ mod tests {
 
         manager.dispatch(change).unwrap();
 
-        match observed_handle {
+        let guard = observed_handle.inuse();
+        match guard.inner_ref() {
             ReadPoolHandle::Yatp {
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
@@ -4441,7 +4935,7 @@ mod tests {
             (task, tx)
         };
 
-        let mut handle = pool.handle();
+        let handle = pool.handle();
         let (task1, _tx1) = gen_task();
         let (task2, _tx2) = gen_task();
         let (task3, _tx3) = gen_task();
@@ -4496,7 +4990,7 @@ mod tests {
             (task, tx)
         };
 
-        let mut handle = pool.handle();
+        let handle = pool.handle();
         let (task1, tx1) = gen_task();
         let (task2, tx2) = gen_task();
         let (task3, _tx3) = gen_task();
@@ -4546,8 +5040,8 @@ mod tests {
         };
 
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
-        let handle = pool.handle();
+        let read_pool =
+            ReadPoolBackendBuilder::new(DummyReporter, engine, None).build_hot_swap(&config);
 
         let (tx, rx) = sync_channel(10);
 
@@ -4561,7 +5055,7 @@ mod tests {
         let mut runner = ReadPoolConfigRunner {
             interval: READ_POOL_THREAD_CHECK_DURATION,
             sender: tx,
-            handle,
+            read_pool,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test"),
             process_stats,
             core_thread_count,
@@ -4571,7 +5065,10 @@ mod tests {
         };
 
         runner.cur_thread_count = 5;
-        runner.run(Task::AutoAdjust(false));
+        runner.run(Task {
+            unified_cfg: config,
+            update: TaskUpdate::AutoAdjust(false),
+        });
 
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(size) => assert_eq!(size, core_thread_count),

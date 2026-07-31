@@ -225,7 +225,7 @@ fn setup_test_suite() -> (TestSuite, Store<RocksEngine>, Endpoint<RocksEngine>) 
     let cm = ConcurrencyManager::new(1.into());
     let endpoint = Endpoint::new(
         &Default::default(),
-        pool.handle(),
+        pool.hot_swap_handle_for_test(),
         cm,
         None,
         test_suite.get_tag_factory(),

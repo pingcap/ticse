@@ -27,7 +27,7 @@ use rfstore::{
 };
 use tikv::{
     import::SstImporter,
-    read_pool::ReadPoolHandle,
+    read_pool::HotSwapReadPoolHandle,
     server::{Config as ServerConfig, lock_manager::LockManager},
     storage::{
         DynamicConfigs as StorageDynamicConfigs, Storage, config::Config as StorageConfig,
@@ -46,7 +46,7 @@ const CHECK_CLUSTER_BOOTSTRAPPED_RETRY_SECONDS: u64 = 3;
 pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     engine: RaftKv,
     config: &StorageConfig,
-    read_pool: ReadPoolHandle,
+    read_pool: HotSwapReadPoolHandle,
     scheduler_pool: tikv::storage::txn::SchedulerPool,
     lock_mgr: LockManager,
     concurrency_manager: ConcurrencyManager,

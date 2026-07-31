@@ -107,7 +107,7 @@ pub fn init_data_with_details<E: Engine>(
     let cm = ConcurrencyManager::new(1.into());
     let copr = Endpoint::new(
         cfg,
-        pool.handle(),
+        pool.hot_swap_handle_for_test(),
         cm,
         None,
         ResourceTagFactory::new_for_test(),

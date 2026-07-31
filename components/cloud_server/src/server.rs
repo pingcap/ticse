@@ -34,7 +34,7 @@ use security::SecurityManager;
 use thiserror::Error;
 use tikv::{
     coprocessor::Endpoint,
-    read_pool::ReadPool,
+    read_pool::HotSwapReadPool,
     server::{
         Config, Proxy, config::GrpcCompressionType, load_statistics::*,
         metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver,
@@ -158,7 +158,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     // Currently load statistics is done in the thread.
     stats_pool: Option<Runtime>,
     grpc_thread_load: Arc<ThreadLoadPool>,
-    read_pool: Option<ReadPool>,
+    read_pool: Option<HotSwapReadPool>,
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<ScalableTokioRuntime>,
     health_controller: HealthController,
@@ -176,7 +176,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
-        read_pool: ReadPool,
+        read_pool: HotSwapReadPool,
         debug_thread_pool: Arc<Runtime>,
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
         scheduler_runtime: Option<ScalableTokioRuntime>,

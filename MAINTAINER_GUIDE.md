@@ -486,7 +486,9 @@ Keyspace fairness and admission:
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
   queue length observed when tasks enter the queue, plus a periodically
-  refreshed gauge for the current number of keyspace groups.
+  refreshed gauge for the current number of keyspace groups. The setting can be
+  changed online; existing metric handles observe its shared atomic flag, so
+  toggling it does not require rebuilding the read pool.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
