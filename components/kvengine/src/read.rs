@@ -2108,7 +2108,7 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        let Some(tracked_index_layout) = self
+        let Some(mut tracked_index_layout) = self
             .data
             .fts_levels
             .tracked_index_layout(table_id, query.info().get_index_id())
@@ -2116,7 +2116,6 @@ impl SnapAccessCore {
         else {
             return Ok(None);
         };
-        let mut tracked_index_layout = tracked_index_layout;
         // Legacy tracked metadata may not contain logical index fields. Query
         // construction still needs them to bind source columns to the
         // persisted physical fields, so recover them from the table schema.
