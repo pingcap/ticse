@@ -458,12 +458,11 @@ async fn execute_template(
             if !matches!(transaction, Transaction::Idle) {
                 return Err(invalid_session_state());
             }
-            let routing_value = routing_value.take();
             begin(
                 executor,
                 transaction,
                 tpcc_run_enabled && *current_database == CurrentDatabase::Tpcc,
-                routing_value,
+                *routing_value,
             )
             .await
         }
@@ -875,9 +874,8 @@ async fn execute_tpcc_insert(
     if !autocommit || !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
     }
-    let routing_value = routing_value.take();
     let result = executor
-        .execute_table_group_autocommit(template, parameters, routing_value)
+        .execute_table_group_autocommit(template, parameters, *routing_value)
         .await;
     if result
         .as_ref()
@@ -899,9 +897,8 @@ async fn execute_tpcc_check(
     if !autocommit || !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
     }
-    let routing_value = routing_value.take();
     let result = executor
-        .execute_table_group_autocommit(template, parameters, routing_value)
+        .execute_table_group_autocommit(template, parameters, *routing_value)
         .await;
     if result
         .as_ref()
@@ -1641,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_tpcc_routing_is_required_consumed_and_immutable_per_transaction() {
+    fn partitioned_tpcc_routing_persists_and_is_immutable_per_transaction() {
         let snapshot =
             CatalogSnapshot::for_test_with_fragmented_tables(&[table_schema("warehouse").unwrap()]);
         let catalog = Arc::new(FakeCatalog {
@@ -1688,17 +1685,32 @@ mod tests {
         );
         block_on(session.execute_text("ROLLBACK", &config)).unwrap();
 
+        block_on(session.execute_text("BEGIN", &config)).unwrap();
         assert_eq!(
-            block_on(session.execute_text("BEGIN", &config))
-                .unwrap_err()
-                .class(),
-            ErrorClass::InvalidSessionState
+            state.begin_requests.lock().unwrap()[1]
+                .table_group_route()
+                .unwrap()
+                .routing_value(),
+            13
         );
-        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
+        block_on(session.execute_text("ROLLBACK", &config)).unwrap();
+
+        block_on(session.execute_text("SET SESSION tidb_table_group_routing_value = 22", &config))
+            .unwrap();
+        block_on(session.execute_text("BEGIN", &config)).unwrap();
+        assert_eq!(
+            state.begin_requests.lock().unwrap()[2]
+                .table_group_route()
+                .unwrap()
+                .routing_value(),
+            22
+        );
+        block_on(session.execute_text("ROLLBACK", &config)).unwrap();
+        assert_eq!(state.begins.load(Ordering::Relaxed), 3);
     }
 
     #[test]
-    fn partitioned_tpcc_autocommit_consumes_one_route_before_u4_begin() {
+    fn partitioned_tpcc_autocommit_reuses_the_session_route() {
         let snapshot =
             CatalogSnapshot::for_test_with_fragmented_tables(&[table_schema("item").unwrap()]);
         let catalog = Arc::new(FakeCatalog {
@@ -1736,11 +1748,18 @@ mod tests {
 
         assert_eq!(
             block_on(session.execute_text(ITEM_INSERT, &config))
-                .unwrap_err()
-                .class(),
-            ErrorClass::InvalidSessionState
+                .unwrap()
+                .affected_rows,
+            1
         );
-        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(state.begins.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.begin_requests.lock().unwrap()[1]
+                .table_group_route()
+                .unwrap()
+                .routing_value(),
+            13
+        );
     }
 
     #[test]

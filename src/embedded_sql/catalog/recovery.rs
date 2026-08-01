@@ -1247,11 +1247,12 @@ fn classify_local_transaction_error(error: crate::storage::local_txn::Error) -> 
             RegistryError::NotFound { .. }
             | RegistryError::RouteNotFound { .. }
             | RegistryError::NotReady { .. }
+            | RegistryError::LeaderTransferInProgress { .. }
             | RegistryError::CatalogTransitionCapacity { .. } => RecoveryPhaseError::Retryable,
             RegistryError::Shutdown => RecoveryPhaseError::ShuttingDown,
-            RegistryError::Validation { .. } | RegistryError::SplitForbidden { .. } => {
-                RecoveryPhaseError::Conflict
-            }
+            RegistryError::Validation { .. }
+            | RegistryError::SplitForbidden { .. }
+            | RegistryError::LocalTransactionGuardExhausted { .. } => RecoveryPhaseError::Conflict,
         },
         crate::storage::local_txn::Error::ShuttingDown => RecoveryPhaseError::ShuttingDown,
         _ => RecoveryPhaseError::Conflict,
@@ -2380,6 +2381,12 @@ mod tests {
         assert!(matches!(
             classify_local_transaction_error(crate::storage::local_txn::Error::Registry {
                 source: RegistryError::NotFound { region_id: 1 },
+            }),
+            RecoveryPhaseError::Retryable
+        ));
+        assert!(matches!(
+            classify_local_transaction_error(crate::storage::local_txn::Error::Registry {
+                source: RegistryError::LeaderTransferInProgress { region_id: 1 },
             }),
             RecoveryPhaseError::Retryable
         ));

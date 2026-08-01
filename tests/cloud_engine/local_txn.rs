@@ -23,13 +23,14 @@ use kvproto::{
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec};
+use test_pd_client::PdClientExt;
 use tikv::{
     config::TikvConfig,
     storage::{
         local_txn::{
             BeginRequest, CapacityFailure, CatalogTransitionRequest, CommitKind, Error,
             LocalTransaction, LocalTransactionHandle, PessimisticLockIntent,
-            PessimisticLockRequest, PinMismatch, PostApplyPinStatus, ScanRequest, TransactionMode,
+            PessimisticLockRequest, PostApplyPinStatus, ScanRequest, TransactionMode,
         },
         table_group_codec::TableGroupKeyCodec,
     },
@@ -574,7 +575,7 @@ fn concurrent_reads_do_not_force_strict_one_pc_fallback() {
 }
 
 #[test]
-fn leader_transfer_invalidates_old_pin_and_admits_new_leader() {
+fn active_local_transaction_blocks_leader_transfer_until_release() {
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids, configure_local_transactions);
     cluster.wait_region_replicated(&[], 3);
@@ -585,14 +586,15 @@ fn leader_transfer_invalidates_old_pin_and_admits_new_leader() {
         block_on(runtime.prefetch_leases()).unwrap();
     }
 
-    // Pin on the original leader, then transfer leadership and wait until both
-    // local Region accessors reflect the new roles.
+    // Pin on the original leader and ask PD to transfer leadership. The
+    // Region-local transaction must fence every retry until its handle is
+    // released.
     let old_leader = cluster.leader_of_region(region.get_id()).unwrap();
     let old_node = cluster
         .get_server_node_id(old_leader.get_store_id())
         .unwrap();
     let old_runtime = cluster.get_local_transaction(old_node).unwrap();
-    let mut pinned = wait_for_begin(
+    let pinned = wait_for_begin(
         &old_runtime,
         request(region.get_id(), TransactionMode::Optimistic),
     );
@@ -600,7 +602,22 @@ fn leader_transfer_invalidates_old_pin_and_admits_new_leader() {
     let new_node = cluster
         .get_server_node_id(new_leader.get_store_id())
         .unwrap();
-    cluster.transfer_leader(region.get_id(), new_leader.clone());
+    cluster
+        .get_pd_client()
+        .transfer_leader(region.get_id(), new_leader.clone(), Vec::new());
+    let fence_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < fence_deadline {
+        assert_eq!(
+            cluster.leader_of_region(region.get_id()),
+            Some(old_leader.clone()),
+            "active local transaction did not fence leader transfer"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    block_on(pinned.rollback()).unwrap();
+
+    // The pending PD operator retries after the transaction releases its
+    // Region guard, so leadership can then move without manual state repair.
     assert!(cluster.wait_leader(region.get_id(), new_leader.clone(), WAIT_TIMEOUT));
 
     let deadline = Instant::now() + WAIT_TIMEOUT;
@@ -622,18 +639,6 @@ fn leader_transfer_invalidates_old_pin_and_admits_new_leader() {
         );
         thread::sleep(Duration::from_millis(50));
     }
-
-    let stale = match block_on(pinned.get(key(b"leader-transfer"))) {
-        Ok(value) => panic!("old pin unexpectedly remained readable: {:?}", value),
-        Err(error) => error,
-    };
-    assert!(matches!(
-        stale,
-        Error::StalePin {
-            mismatch: PinMismatch::LeaderRole | PinMismatch::LeaderPeer | PinMismatch::Store,
-        }
-    ));
-    block_on(pinned.rollback()).unwrap();
 
     let new_runtime = cluster.get_local_transaction(new_node).unwrap();
     let current = wait_for_begin(

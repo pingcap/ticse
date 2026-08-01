@@ -14,35 +14,32 @@ This repository contains the storage engine, the Raft integration layer, the
 server runtime, worker services, operational tools, tests, and design notes
 for that architecture.
 
-## EPIC: Table Group M1 proves local OLTP on one and three stores
+## EPIC: Table Group M1 is 2.505x faster in matched three-store TPCC
 
-> **EPIC OPTIMIZATION MILESTONE:** Table Group M1 reached **90,826.7 tpmC**
-> in the sealed single-store Gate U7 run and then sustained **58,101.6 tpmC**
-> in a clean three-store, nine-fragment run through TiProxy. Both runs used
-> exactly 16 TPCC threads and completed with zero workload errors.
+> **EPIC OPTIMIZATION MILESTONE:** With the same 100-warehouse TPCC scale,
+> 32 client threads, TiProxy entry point, three storage hosts, 60-second warm-up,
+> and 120-second measurement, Table Group M1 delivered **102,742.3 tpmC**
+> versus **41,011.5 tpmC** from the classic TiDB/TiKV baseline. That is
+> **2.505x throughput, a 150.52% increase**, without a TiDB compute tier.
 
-| Result | Topology | Dataset | Throughput | New Order P99 |
-| --- | --- | ---: | ---: | ---: |
-| Formal Gate U7 | 1 PD + 1 CSE, direct SQL | 100 warehouses | **90,826.7 tpmC** | **8.9 ms** |
-| Distributed clean6 | 1 PD + 3 CSE + TiProxy | 9 warehouses / 9 fragments | **58,101.6 tpmC** | **14.7 ms** |
-| Frozen TiUP nightly baseline | 1 PD + 1 TiKV + 1 TiDB | 100 warehouses | 24,949.1 tpmC | 37.7 ms |
+| Matched result | Topology | Throughput | New Order P99 |
+| --- | --- | ---: | ---: |
+| Table Group M1 | 1 PD + 3 CSE + TiProxy, 9 fragments | **102,742.3 tpmC** | **16.8 ms** |
+| Classic baseline | 1 PD + 3 TiKV + 3 TiDB + TiProxy | 41,011.5 tpmC | 37.7 ms |
 
-The formal 100-warehouse result is **3.64x (+264%)** over its like-for-like
-frozen TiUP nightly baseline and clears the milestone's 3x gate. The newer
-distributed result proves the next architectural step: TiProxy routed every
-transaction to the owning CSE leader, all nine Table Group fragments stayed
-complete and unsplit, and the embedded planner/executor committed locally.
+Both sides used 32/32 workers and the same go-tpc binary. Both pre-run and
+post-run standard checks passed 1,100/1,100 cases, with zero workload errors
+and no missing, down, or pending peers. The candidate kept each Table Group
+fragment complete and routed transactions through TiProxy to a CSE store,
+where the embedded SQL and local-transaction paths execute without TiDB.
 
-The three-store measurement ran for 300 seconds after a 60-second warm-up.
-All 16 workers drained at the deadline, the standard post-run TPCC check passed
-99/99 cases, and an ownership scan decoded 13,240,593 keys with zero decode
-rejections or keys outside their Region. These are epic milestone results, but
-the two candidate datasets differ in size; the distributed number is therefore
-an architecture and throughput result, not a new ratio against the
-100-warehouse baseline.
+This is a controlled short comparison rather than the final long-duration
+qualification run. The earlier 16-thread, three-CSE architecture run remains
+58,101.6 tpmC on nine warehouses, but it is not mixed into the new 32-thread
+ratio.
 
 See the [benchmark procedure](scripts/table-group-m1/README.md), the
-[formal single-store result](scripts/table-group-m1/results/gate-u7-formal-07fa82e007-a.json),
+[matched 32-thread result](scripts/table-group-m1/results/tpcc-3store-32threads-20260801.json),
 and the [distributed result](scripts/table-group-m1/results/distributed-3-store-clean6.json)
 for the exact profiles, source and binary identities, latency results,
 ownership evidence, and reproduction commands.

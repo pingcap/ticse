@@ -1768,6 +1768,9 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
+            ctx.global
+                .table_group_registry
+                .finish_leader_transfer(self.region_id);
         } else if let Some(hs) = ready.hs() {
             if hs.get_term() != self.get_store().raft_state.term {
                 self.on_leader_changed(self.leader_id(), hs.get_term());

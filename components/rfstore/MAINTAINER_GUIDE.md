@@ -152,6 +152,12 @@ Safety invariants.
 - A peer cannot be destroyed while dependents exist.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
+- A Ready Table Group local transaction acquires one process-local per-Region
+  guard after building its immutable pin and revalidates the pin while holding
+  that guard. Leader transfer acquires the mutually exclusive side before its
+  existing in-memory-lock fence. Active transactions reject the transfer;
+  transfer timeout, role publication, and durable Region removal clear or
+  retire the volatile gate.
 - Any durable Table Group mirror forbids split or starting a merge independently
   of Registry hydration or feature enablement. Split proposal, PD allocation,
   preprocess, apply/replay, and recovery enforce the split invariant;

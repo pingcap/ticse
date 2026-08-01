@@ -27,7 +27,8 @@ use parking_lot::Mutex;
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rfstore::store::table_group::{
-    AdmissionDecision, CapacityDelta, RegistryError, TableGroupPhase, TableGroupRegistry,
+    AdmissionDecision, CapacityDelta, LocalTransactionRegionGuard, RegistryError, TableGroupPhase,
+    TableGroupRegistry,
 };
 use txn_types::{Key, TimeStamp, Value};
 
@@ -842,6 +843,16 @@ where
                     CapacityDelta::default(),
                 )?;
             }
+            let locality_guard = self
+                .inner
+                .registry
+                .acquire_local_transaction(pin.region_id())?;
+            pin.revalidate(
+                &self.inner.registry,
+                &self.inner.region_info,
+                self.inner.local_store_id,
+                CapacityDelta::default(),
+            )?;
             Ok(RegionTransaction {
                 inner: self.inner.clone(),
                 pin,
@@ -858,6 +869,7 @@ where
                 pessimistic_lock_ttl_millis: DEFAULT_LOCAL_TRANSACTION_LOCK_TTL_MILLIS,
                 prototype_local_lock_guards: Vec::new(),
                 state: TransactionState::Active,
+                _locality_guard: locality_guard,
                 _active_transaction: active_transaction,
             })
         });
@@ -934,6 +946,7 @@ where
     pessimistic_lock_ttl_millis: u64,
     prototype_local_lock_guards: Vec<KeyHandleGuard>,
     state: TransactionState,
+    _locality_guard: LocalTransactionRegionGuard,
     _active_transaction: ActiveTransactionGuard,
 }
 

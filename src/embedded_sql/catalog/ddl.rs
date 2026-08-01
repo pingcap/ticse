@@ -789,7 +789,10 @@ async fn rollback_after_error(
 fn classify_begin_error(error: crate::storage::local_txn::Error) -> StoragePhaseError {
     match error {
         crate::storage::local_txn::Error::Registry {
-            source: RegistryError::NotReady { .. } | RegistryError::NotFound { .. },
+            source:
+                RegistryError::NotReady { .. }
+                | RegistryError::NotFound { .. }
+                | RegistryError::LeaderTransferInProgress { .. },
         }
         | crate::storage::local_txn::Error::RegionUnavailable
         | crate::storage::local_txn::Error::NotLocalLeader => StoragePhaseError::Retryable,

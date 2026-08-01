@@ -1,0 +1,133 @@
+{
+  "baseline": {
+    "binaries": {
+      "pd_sha256": "a7e83706bf24eda04f3c982e40ea5ae99672f39f2b5614f2fa5e1de8ce2e7d92",
+      "tidb_sha256": "634426afa4080e520029e74298940360ecbe786c8cd47fc2094c5256f0cfac70",
+      "tikv_sha256": "3defe645d2241c3a969535e35fb832dd2a899896ccaf1dac31975b4259b4270a",
+      "tiproxy_sha256": "56252dd155030290e3c616a8fef9d271fe7d42f6d030fa3668480e1cf413131a"
+    },
+    "measurement": {
+      "duration_seconds": 120,
+      "p99_ms": {
+        "delivery": 121.6,
+        "new_order": 37.7,
+        "order_status": 19.9,
+        "payment": 30.4,
+        "stock_level": 23.1
+      },
+      "transaction_counts": {
+        "delivery": 7080,
+        "new_order": 82006,
+        "order_status": 7229,
+        "payment": 78238,
+        "stock_level": 7153
+      },
+      "tpmc": 41011.5
+    },
+    "source_commits": {
+      "pd": "e61f727708f63997c0ee555fc7c462a6ac82f8db",
+      "tidb": "23bff313186b8ceb61fcbe9faac43ae700e7fb14",
+      "tikv": "d291ecdf4cc579daca4d6726a66662234856aeb5",
+      "tiproxy": "dd4b39c2103944c8f3b4f805e26fa0249f05508b"
+    },
+    "topology": {
+      "pd_count": 1,
+      "replicas": 3,
+      "tidb_count": 3,
+      "tikv_count": 3,
+      "tiproxy_count": 1
+    },
+    "warmup": {
+      "duration_seconds": 60,
+      "tpmc": 41288.8
+    }
+  },
+  "candidate": {
+    "binaries": {
+      "cse_sha256": "a2163454220315a4231e4ba6ce3dc54415f18be9f8fabea51aba315886c7330d",
+      "go_tpc_sha256": "0060056018fcfd892c55e6f734f2b43d9431b93d4e0a6a690082aedbab4ae04a",
+      "pd_sha256": "eb7e7d2da1275cd073565edd90c1b46ae1572f6eaefd57aaf9c9bceedd393487",
+      "tiproxy_sha256": "e0344aa3f3f0e48325b679d147905ec4b0cd34d6efab4ed5cdfa6bdb47284975"
+    },
+    "measurement": {
+      "duration_seconds": 120,
+      "p99_ms": {
+        "delivery": 46.1,
+        "new_order": 16.8,
+        "order_status": 5.2,
+        "payment": 9.4,
+        "stock_level": 10.5
+      },
+      "transaction_counts": {
+        "delivery": 18392,
+        "new_order": 205461,
+        "order_status": 18289,
+        "payment": 195790,
+        "stock_level": 18257
+      },
+      "tpmc": 102742.3
+    },
+    "source": {
+      "cse_head": "37287bf66a0e95dc07f30eddce2c68219f2ee233",
+      "go_tpc_head": "732e64aa9e8131619993ea7346d0aa3b2d9018aa"
+    },
+    "topology": {
+      "cse_count": 3,
+      "keyspace_id": 7,
+      "pd_count": 1,
+      "replicas": 3,
+      "table_group_fragments": 9,
+      "table_group_id": 60000007,
+      "tidb_count": 0,
+      "tiproxy_count": 1
+    },
+    "warmup": {
+      "duration_seconds": 60,
+      "tpmc": 103762.1
+    }
+  },
+  "comparison": {
+    "throughput_increase_percent": 150.5207,
+    "throughput_multiple": 2.505207
+  },
+  "correctness": {
+    "baseline": {
+      "down_peers": 0,
+      "missing_peers": 0,
+      "pending_peers": 0,
+      "post_run_checks": 1100,
+      "pre_run_checks": 1100,
+      "workload_errors": 0,
+      "workers_drained_at_deadline": 32
+    },
+    "candidate": {
+      "down_peers": 0,
+      "missing_peers": 0,
+      "pending_peers": 0,
+      "post_run_checks": 1100,
+      "pre_run_checks": 1100,
+      "workload_errors": 0,
+      "workers_drained_at_deadline": 32
+    }
+  },
+  "evidence": {
+    "baseline_remote_bundle": "/mnt/nvme/table-group-m1-compare/baseline/evidence/tpcc-32threads-20260801T145911Z",
+    "candidate_remote_bundle": "/mnt/nvme/table-group-m1-compare/candidate/evidence/profile/session-route-32threads-20260801T145024Z"
+  },
+  "kind": "matched-distributed-tpcc-result-summary",
+  "profile": {
+    "client_entry": "TiProxy",
+    "go_tpc_sha256": "0060056018fcfd892c55e6f734f2b43d9431b93d4e0a6a690082aedbab4ae04a",
+    "measurement_seconds": 120,
+    "threads": 32,
+    "warehouses": 100,
+    "warmup_seconds": 60
+  },
+  "schema_version": "1.0",
+  "validation": {
+    "controlled_short_comparison": true,
+    "formal_long_duration_result": false,
+    "valid": true,
+    "violations": []
+  }
+}

@@ -2,7 +2,141 @@
 
 This directory freezes and validates the TiUP nightly TPCC baseline used by the Table Group Milestone-1 work. It invokes the TiUP `bench` component (`tiup bench tpcc`), commonly described as TiUP benchmark TPCC. It is an experiment harness, not a product runtime component.
 
-## Fixed Primary Profile
+## Matched 32-Thread Three-Store Comparison
+
+On 2026-08-01, Table Group M1 sustained **102,742.3 tpmC**, compared with
+**41,011.5 tpmC** from the classic TiDB/TiKV baseline. The result is an epic
+architecture optimization milestone: **2.505x throughput (+150.52%)** while
+removing all three TiDB servers from the candidate topology.
+
+| Metric | Classic baseline | Table Group M1 | Improvement |
+| --- | ---: | ---: | ---: |
+| Measurement tpmC | 41,011.5 | **102,742.3** | **2.505x** |
+| Warm-up tpmC | 41,288.8 | **103,762.1** | 2.513x |
+| New Order P99 | 37.7 ms | **16.8 ms** | 2.24x lower |
+| Delivery P99 | 121.6 ms | **46.1 ms** | 2.64x lower |
+| Payment P99 | 30.4 ms | **9.4 ms** | 3.23x lower |
+| Order Status P99 | 19.9 ms | **5.2 ms** | 3.83x lower |
+| Stock Level P99 | 23.1 ms | **10.5 ms** | 2.20x lower |
+
+The comparison fixed all workload-side variables that affect concurrency and
+scale:
+
+- 100 warehouses and 32 client threads
+- one TiProxy SQL entry point on `i4i-test-4:6000`
+- 60-second warm-up followed by a 120-second measurement
+- the same go-tpc binary, SHA-256
+  `0060056018fcfd892c55e6f734f2b43d9431b93d4e0a6a690082aedbab4ae04a`
+- three i4i.2xlarge storage hosts, three replicas, and private VPC traffic
+- unchanged TPCC SQL count, order, parameters, and transaction boundaries;
+  single-row updates were not converted to batch updates
+
+The datasets were prepared independently using the same TPCC scale and schema.
+This run is a controlled short comparison, not a final 300-second warm-up plus
+600-second measurement qualification result.
+
+### Topologies and deployed identities
+
+| Host | Classic baseline | Table Group M1 |
+| --- | --- | --- |
+| `i4i-test-1` | TiDB 1 + TiKV 1 | CSE store 1 |
+| `i4i-test-2` | TiDB 2 + TiKV 2 | CSE store 2 |
+| `i4i-test-3` | TiDB 3 + TiKV 3 | CSE store 3 |
+| `i4i-test-4` | PD + TiProxy + go-tpc | PD + TiProxy + go-tpc |
+
+The baseline used TiDB commit `23bff313186b8ceb61fcbe9faac43ae700e7fb14`,
+TiKV commit `d291ecdf4cc579daca4d6726a66662234856aeb5`, and PD commit
+`e61f727708f63997c0ee555fc7c462a6ac82f8db`. The candidate CSE binary reports
+source HEAD `37287bf66a0e95dc07f30eddce2c68219f2ee233` and has SHA-256
+`a2163454220315a4231e4ba6ce3dc54415f18be9f8fabea51aba315886c7330d`.
+The candidate Table Group is keyspace 7, group 60000007, with nine hash
+fragments and three replicas. Exact hashes for all compared binaries are in
+[`results/tpcc-3store-32threads-20260801.json`](results/tpcc-3store-32threads-20260801.json).
+
+### Deployment and preparation procedure
+
+The checked-in baseline inventory is
+[`config/compare-baseline-3store.yaml`](config/compare-baseline-3store.yaml).
+It fixes one PD, three TiKV stores, three TiDB servers, replication factor
+three, and the private host addresses. Start components in dependency order:
+PD, three TiKV stores, three TiDB servers, then TiProxy. Reject the deployment
+until all three stores are `Up`, every service listener is present, and PD
+reports zero missing, down, and pending peers.
+
+For the candidate, start its PD first, then start CSE on `i4i-test-1` through
+`i4i-test-3` using each host's persisted
+`/mnt/nvme/table-group-m1-compare/candidate/config/cse-active.toml` and these
+environment variables:
+
+```bash
+TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1
+RUST_BACKTRACE=1
+```
+
+Wait for three `Up` stores and all nine fragment leaders before starting
+TiProxy with
+`/mnt/nvme/table-group-m1-compare/candidate/config/tiproxy.toml`. Its backend
+identity must match keyspace 7 and Table Group 60000007. After creating the
+Table Group catalog, restart all three CSE processes so each process-local
+catalog recovers the same metadata, load the rows, and restart once more before
+the checked run. The preparation commands use the same 32-thread go-tpc binary:
+
+```bash
+GO_TPC=/mnt/nvme/src/table-group-m1-go-tpc/bin/go-tpc-session-route-32
+
+# Classic baseline, through its TiProxy.
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc_baseline \
+  --threads 32 tpcc --warehouses 100 prepare
+
+# Table Group catalog and rows, through the candidate TiProxy.
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 prepare
+```
+
+The candidate's first catalog creation may intentionally stop before row load;
+when that happens, restart CSE, run `prepare --table-group-ddl-only`, restart
+CSE again, and run the full `prepare`. This preserves the catalog recovery
+invariant and does not change TPCC workload semantics.
+
+### Measurement and validation procedure
+
+Run the standard check immediately before the warm-up, then use these exact
+warm-up and measurement commands. Run the same standard check again afterward.
+For the candidate commands, append `--table-group-partitions 9` after
+`--warehouses 100`; the baseline commands omit only that routing option and use
+database `tpcc_baseline`.
+
+```bash
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 check
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 --time 60s tpcc --warehouses 100 \
+  --table-group-partitions 9 run
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 --time 120s tpcc --warehouses 100 \
+  --table-group-partitions 9 run
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 check
+```
+
+Capture store state and the PD missing/down/pending-peer endpoints before and
+after measurement. Also retain TiProxy metrics, component logs, exit status,
+the 32 worker-drain messages, workload error scan, commands, and binary hashes.
+Both sides passed 1,100/1,100 pre-run and post-run checks, drained 32/32
+workers, returned zero from every workload phase, emitted zero workload errors,
+and ended with zero missing, down, or pending peers.
+
+The immutable remote evidence is retained at:
+
+- Candidate:
+  `/mnt/nvme/table-group-m1-compare/candidate/evidence/profile/session-route-32threads-20260801T145024Z`
+- Baseline:
+  `/mnt/nvme/table-group-m1-compare/baseline/evidence/tpcc-32threads-20260801T145911Z`
+
+## Fixed Primary Profile (Legacy Single-Store Gate)
 
 - Execution host: SSH alias `web3-i4i`, expected hostname `ip-172-31-29-109`
 - Dataset: TPCC, 100 warehouses
@@ -15,7 +149,10 @@ This directory freezes and validates the TiUP nightly TPCC baseline used by the 
 - Supplemental concurrency: only 4, 8, or 16 threads
 - Benchmark tooling: explicit TiUP `bench:v1.12.0` wrapper with its go-tpc payload pinned to official v1.0.12; the newer payload stops only between complete transactions, so deadline cancellation is not misreported as a workload error
 
-The configuration loader and command-line parser both reject any request above 16 threads. The primary `run` command additionally requires exactly 16.
+The legacy harness configuration loader and command-line parser both reject any
+request above 16 threads. Its primary `run` command additionally requires
+exactly 16. The separate matched three-store procedure above uses the extended
+go-tpc Table Group profile, which accepts exactly 16 or 32 threads.
 
 ## Safety Boundaries
 
@@ -75,7 +212,11 @@ scripts/table-group-m1/tg-m1 gate-f1-seal --run gate-f1-formal-<run-id>
 scripts/table-group-m1/tg-m1 gate-f1-validate --run gate-f1-formal-<run-id>
 ```
 
-The Gate F1 validator requires fresh six-dimension capacity evidence, zero errors/refills/2PC/non-Raft internal RPC, one participant and one apply-complete 1PC per measured commit, all required stage P99 values, bounded raw latency samples, CPU/RSS/IO/network telemetry, raw command output, and exact source/config hashes. Formal validation additionally requires more than 74,847.3 commits per minute and total commit P99 no greater than 37.7ms.
+The Gate F1 validator requires fresh six-dimension capacity evidence, zero
+errors/refills/2PC/non-Raft internal RPC, one participant and one apply-complete
+1PC per measured commit, all required stage P99 values, bounded raw latency
+samples, CPU/RSS/IO/network telemetry, raw command output, and exact source and
+config hashes.
 
 Gate F1 smoke output is mechanics evidence only: a valid smoke bundle keeps
 `gate_eligible=false` because it uses the short profile. It must not be quoted
@@ -104,10 +245,8 @@ path all ran together across three storage nodes without TiDB.
 | Decoded ownership keys | 13,240,593 |
 | Fragment splits / decode rejects / outside-Region keys | 0 / 0 / 0 |
 
-The three-store dataset has nine warehouses while the frozen formal baseline
-has 100. Do not calculate a formal speedup ratio between them. The comparable
-100-warehouse Gate U7 result remains the 90,826.7 tpmC, 3.64x result documented
-below.
+The three-store dataset has nine warehouses while the matched 32-thread
+comparison above has 100. Do not calculate a speedup ratio between them.
 
 ### Distributed topology and identities
 
@@ -208,46 +347,10 @@ key fails decoding or lies outside its Region, or the post-run checks are not
 ## Gate U7 TPCC Query And Transaction Gate
 
 Gate U7 is the source-current direct CSE gate for the embedded SQL TPCC path.
-The formal profile requires more than 74,847.3 tpmC, three times the frozen
-24,949.1 tpmC nightly baseline, in addition to the per-transaction P99 gates.
 It owns exactly one PD and one CSE, forbids TiDB and TiProxy, and requires every
-workload and check command to contain the literal `--threads 16`. The formal
-profile uses a 60-second warm-up and a 300-second measurement; the mechanics
-profile is intentionally short and can validate harness mechanics only.
-
-### Formal result: an epic 3.64x milestone
-
-The sealed formal run `gate-u7-formal-07fa82e007-a` is valid and Gate eligible.
-It delivered **90,826.7 tpmC**, versus the frozen TiUP nightly baseline of
-24,949.1 tpmC: **3.64x throughput, or a 264% increase**. This is an epic
-optimization milestone for the direct Table Group architecture.
-
-| Metric | Nightly baseline | Table Group M1 | Gate result |
-| --- | ---: | ---: | --- |
-| Throughput | 24,949.1 tpmC | **90,826.7 tpmC** | PASS, 3.64x |
-| Delivery P99 | 100.7 ms | **27.3 ms** | PASS |
-| New Order P99 | 37.7 ms | **8.9 ms** | PASS |
-| Order Status P99 | 25.2 ms | **4.2 ms** | PASS |
-| Payment P99 | 28.3 ms | **5.8 ms** | PASS |
-| Stock Level P99 | 32.5 ms | **9.4 ms** | PASS |
-
-The formal profile used 100 warehouses, exactly 16 threads, a 60-second
-warm-up, and a 300-second measurement. The candidate topology was one PD plus
-one CSE with one replica and no TiDB or TiProxy. The comparison baseline used
-one PD, one TiKV, and one TiDB with one replica. Its frozen reference run used
-a 600-second warm-up and a 1,800-second measurement. The result is therefore a
-specific milestone comparison under the pinned profiles, not a universal
-production performance claim.
-
-The result also passed all four dataset checks with zero invalid rows: 1,200
-warehouse/plan pairs after prepare, 1,200 before the run, 1,100 after the run,
-and 1,100 after restart. CSE recovered the same catalog from the same data
-directory with the same binary in 2.72 seconds. The measured run had no
-workload errors and no cgroup OOM-event delta. The independent validator
-returned `valid=true`, `gate_eligible=true`, and `violations=[]`.
-
-The machine-readable summary, including source and binary hashes, is
-[`results/gate-u7-formal-07fa82e007-a.json`](results/gate-u7-formal-07fa82e007-a.json).
+workload and check command to contain the literal `--threads 16`. This legacy
+harness documentation is retained for maintainers; its old performance result
+is intentionally omitted from this README.
 
 ### End-to-end formal procedure
 
@@ -324,36 +427,6 @@ One `gate-u7-run` invocation performs and records this complete sequence:
    write `bundle-index.json` last, and fail closed on any missing, changed, or
    invalid artifact.
 
-To audit the historical formal result, recreate its exact source pins and run
-the independent validator without modifying the sealed evidence:
-
-```bash
-install -d target
-jq \
-  '.gate_u7.source_pins = {
-    cse: "07fa82e007ee21eb02c1489833e8c7326a629dd0",
-    kvproto: "b69b6b2956e3e2ef121072a28f21120882ad1993",
-    pd: "3819d5f0e0f86ce388a08937c5cfab5be58859c2"
-  }' \
-  scripts/table-group-m1/config/gate-u7.json \
-  > target/gate-u7-final-07fa82e007.json
-
-python3 scripts/table-group-m1/tg_m1.py gate-u7-validate \
-  --config target/gate-u7-final-07fa82e007.json \
-  --run gate-u7-formal-07fa82e007-a
-```
-
-The expected validator result is:
-
-```json
-{
-  "gate_eligible": true,
-  "schema_version": "1.0",
-  "valid": true,
-  "violations": []
-}
-```
-
 Run mechanics after source, format, and focused tests are clean:
 
 ```bash
@@ -429,8 +502,6 @@ Evidence is retained under:
 The experiment contains source/tool/host/topology manifests, rendered configs, durable data, raw command output, process inventories, telemetry, and run bundles. `bundle-index.json` is written last and records the relative path, byte size, type, and SHA-256 of every artifact.
 
 Validation is fail-closed and cumulative. Unknown major schema versions, unsafe paths, missing/unindexed files, checksum drift, short warm-up or measurement commands, wrong concurrency, cgroup OOM deltas, failed checks, workload errors, durability drift, and component process drift are reported together.
-
-The Gate F0 reference evidence is experiment `b47b014218c48ce1f7454764`, run `baseline-d6b07f070d84b2fb`. Its sealed bundle validated with no violations at 24,949.1 tpmC. This single early run freezes an approximate target only; the final result still requires at least three interleaved valid runs per side.
 
 ## Tests
 

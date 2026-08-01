@@ -33,6 +33,7 @@ use txn_types::Key;
 const DEFAULT_SCAN_PAGE_KEYS: u32 = 4096;
 const MAX_CATALOG_RECORDS: u32 = 128;
 const MAX_TABLE_GROUP_PARTITIONS: u32 = 1024;
+const MAX_TABLE_GROUP_REPLICAS: u32 = 16;
 const REGION_RECONCILE_TIMEOUT: Duration = Duration::from_secs(60);
 const REGION_RECONCILE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_PD_ENDPOINT: &str = "http://127.0.0.1:2379";
@@ -129,6 +130,9 @@ pub struct CreateArgs {
     /// Hash partition count. One preserves the legacy single-Region format.
     #[clap(long, default_value_t = 1)]
     partitions: u32,
+    /// Requested number of Region replicas.
+    #[clap(long, default_value_t = 1)]
+    replicas: u32,
     /// Stable requested Table Group ID, or zero for PD allocation.
     #[clap(long, default_value_t = 0)]
     requested_table_group_id: u64,
@@ -194,6 +198,7 @@ fn execute_create(args: CreateArgs) -> Result<(), String> {
     if !(1..=MAX_TABLE_GROUP_PARTITIONS).contains(&args.partitions) {
         return Err("partitions must be between 1 and 1024".to_owned());
     }
+    validate_replica_count(args.replicas)?;
     let operation_token =
         hex::decode(&args.operation_token_hex).map_err(|error| error.to_string())?;
     if operation_token.len() != 32 {
@@ -214,7 +219,7 @@ fn execute_create(args: CreateArgs) -> Result<(), String> {
     capacity.set_max_recovery_seconds(args.max_recovery_seconds);
     capacity.set_limit_action(CapacityLimitAction::CapacityLimitActionReject);
     let mut placement = PlacementIntent::default();
-    placement.set_replica_count(1);
+    placement.set_replica_count(args.replicas);
 
     let mut request = CreateTableGroupRequest::default();
     request.set_keyspace_id(args.keyspace_id);
@@ -294,6 +299,15 @@ fn execute_create(args: CreateArgs) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&authority_json(&group)).unwrap()
     );
+    Ok(())
+}
+
+fn validate_replica_count(replicas: u32) -> Result<(), String> {
+    if !(1..=MAX_TABLE_GROUP_REPLICAS).contains(&replicas) {
+        return Err(format!(
+            "replicas must be between 1 and {MAX_TABLE_GROUP_REPLICAS}"
+        ));
+    }
     Ok(())
 }
 
@@ -1197,6 +1211,20 @@ mod tests {
                 split_keys: Mutex::new(Vec::new()),
             }
         }
+    }
+
+    #[test]
+    fn replica_count_must_be_within_supported_range() {
+        validate_replica_count(1).unwrap();
+        validate_replica_count(MAX_TABLE_GROUP_REPLICAS).unwrap();
+        assert_eq!(
+            validate_replica_count(0).unwrap_err(),
+            "replicas must be between 1 and 16"
+        );
+        assert_eq!(
+            validate_replica_count(MAX_TABLE_GROUP_REPLICAS + 1).unwrap_err(),
+            "replicas must be between 1 and 16"
+        );
     }
 
     impl GetSecurityManager for ReconcilePdClient {}

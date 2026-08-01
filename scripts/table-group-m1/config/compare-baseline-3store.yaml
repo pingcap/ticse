@@ -1,0 +1,46 @@
+# Baseline topology for the 100-warehouse Table Group comparison.
+# SSH resolves these private addresses through explicit local SSH host mappings;
+# database traffic stays on the VPC addresses covered by security-group ingress.
+global:
+  user: ec2-user
+  ssh_port: 22
+  systemd_mode: system
+  deploy_dir: /mnt/nvme/table-group-m1-compare/baseline/deploy
+  data_dir: /mnt/nvme/table-group-m1-compare/baseline/data
+  log_dir: /mnt/nvme/table-group-m1-compare/baseline/log
+  arch: amd64
+
+server_configs:
+  pd:
+    replication.max-replicas: 3
+  tikv:
+    memory-usage-limit: 10GiB
+    storage.block-cache.capacity: 6GiB
+
+pd_servers:
+  - host: 172.31.36.41
+    name: pd-1
+    client_port: 2379
+    peer_port: 2380
+
+tidb_servers:
+  - host: 172.31.37.44
+    port: 4000
+    status_port: 10080
+  - host: 172.31.40.73
+    port: 4000
+    status_port: 10080
+  - host: 172.31.35.208
+    port: 4000
+    status_port: 10080
+
+tikv_servers:
+  - host: 172.31.37.44
+    port: 20160
+    status_port: 20180
+  - host: 172.31.40.73
+    port: 20160
+    status_port: 20180
+  - host: 172.31.35.208
+    port: 20160
+    status_port: 20180

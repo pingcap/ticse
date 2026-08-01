@@ -506,6 +506,12 @@ process or a TiKV client loopback.
   same catalog capability; absent TPCC returns MySQL unknown-database without
   retaining the client name. Table DDL without a selected database fails before
   queue admission, while `CREATE DATABASE tpcc` remains valid with no selection.
+- `SET SESSION tidb_table_group_routing_value` installs one connection-scoped
+  route only while the Session is transaction-idle. Explicit TPCC transactions
+  and routed autocommit statements reuse that value without consuming it, so a
+  fragment-pinned client does not need an extra routing round trip per
+  transaction. An idle Session may replace the value; an active transaction
+  rejects replacement and retains its immutable U4 Table Group pin.
 - Every TPCC statement loads one immutable catalog Arc before binding and
   retains it through execution. A prepared statement keeps that exact Arc
   across execute calls; text statements load the current Arc once per statement.

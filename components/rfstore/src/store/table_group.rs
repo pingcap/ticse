@@ -139,6 +139,10 @@ pub enum RegistryError {
         region_id: u64,
         phase: TableGroupPhase,
     },
+    #[error("table group Region {region_id} is transferring leadership")]
+    LeaderTransferInProgress { region_id: u64 },
+    #[error("table group Region {region_id} local transaction guard capacity is exhausted")]
+    LocalTransactionGuardExhausted { region_id: u64 },
     #[error("table group route {keyspace_id}/{table_group_id}/{fragment_id} is not registered")]
     RouteNotFound {
         keyspace_id: u32,
@@ -637,6 +641,38 @@ impl fmt::Debug for CatalogTransitionProof {
     }
 }
 
+#[derive(Debug, Default)]
+struct RegionLocalityGate {
+    state: Mutex<RegionLocalityState>,
+}
+
+#[derive(Debug, Default)]
+struct RegionLocalityState {
+    active_transactions: usize,
+    leader_transfer_in_progress: bool,
+    retired: bool,
+}
+
+/// Keeps one local transaction inside the Region leadership interval pinned at
+/// begin time.
+///
+/// Dropping the guard releases the Region for a later leader-transfer attempt.
+/// A guard is process-local and must never be persisted or transferred.
+#[must_use = "dropping the guard permits leader transfer"]
+pub struct LocalTransactionRegionGuard {
+    gate: Arc<RegionLocalityGate>,
+}
+
+impl Drop for LocalTransactionRegionGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock();
+        state.active_transactions = state
+            .active_transactions
+            .checked_sub(1)
+            .expect("local transaction Region guard count underflow");
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TableGroupEntry {
     region_id: u64,
@@ -646,6 +682,7 @@ struct TableGroupEntry {
     quarantine_reason: Option<QuarantineReason>,
     capacity: Option<CapacitySample>,
     capacity_invalidated_at: Option<Instant>,
+    locality_gate: Arc<RegionLocalityGate>,
 }
 
 impl TableGroupEntry {
@@ -787,6 +824,89 @@ impl TableGroupRegistry {
                 .is_some_and(|entry| entry.phase == TableGroupPhase::Ready)
     }
 
+    /// Acquires the Region-local transaction side of the leader-transfer gate.
+    ///
+    /// Ready data transactions and update-pending catalog transitions share the
+    /// same Region gate. The caller's required pin revalidation distinguishes
+    /// the two phases and rejects a concurrent phase change.
+    ///
+    /// The caller must revalidate its immutable pin after this method returns.
+    /// That closes the interval between building the pin and acquiring the
+    /// gate if a Region entry was removed or leadership changed concurrently.
+    pub fn acquire_local_transaction(
+        &self,
+        region_id: u64,
+    ) -> Result<LocalTransactionRegionGuard, RegistryError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RegistryError::Shutdown);
+        }
+        let entry = self
+            .entry(region_id)
+            .ok_or(RegistryError::NotFound { region_id })?;
+        if !matches!(
+            entry.phase,
+            TableGroupPhase::Ready | TableGroupPhase::UpdatePending
+        ) {
+            return Err(RegistryError::NotReady {
+                region_id,
+                phase: entry.phase,
+            });
+        }
+        let gate = Arc::clone(&entry.locality_gate);
+        let mut state = gate.state.lock();
+        if self.shutting_down.load(Ordering::Acquire) || state.retired {
+            return Err(RegistryError::NotFound { region_id });
+        }
+        if state.leader_transfer_in_progress {
+            return Err(RegistryError::LeaderTransferInProgress { region_id });
+        }
+        let current = self
+            .entry(region_id)
+            .ok_or(RegistryError::NotFound { region_id })?;
+        if !Arc::ptr_eq(&current.locality_gate, &gate) {
+            return Err(RegistryError::NotFound { region_id });
+        }
+        if !matches!(
+            current.phase,
+            TableGroupPhase::Ready | TableGroupPhase::UpdatePending
+        ) {
+            return Err(RegistryError::NotReady {
+                region_id,
+                phase: current.phase,
+            });
+        }
+        state.active_transactions = state
+            .active_transactions
+            .checked_add(1)
+            .ok_or(RegistryError::LocalTransactionGuardExhausted { region_id })?;
+        drop(state);
+        Ok(LocalTransactionRegionGuard { gate })
+    }
+
+    /// Starts the Region leader-transfer side of the locality gate.
+    ///
+    /// Ordinary Regions have no Registry entry and retain their existing
+    /// transfer behavior. Repeated messages for one in-progress transfer are
+    /// idempotently accepted.
+    pub fn try_begin_leader_transfer(&self, region_id: u64) -> bool {
+        let Some(entry) = self.entry(region_id) else {
+            return true;
+        };
+        let mut state = entry.locality_gate.state.lock();
+        if state.retired || state.active_transactions != 0 {
+            return false;
+        }
+        state.leader_transfer_in_progress = true;
+        true
+    }
+
+    /// Clears a completed or timed-out Region leader-transfer attempt.
+    pub fn finish_leader_transfer(&self, region_id: u64) {
+        if let Some(entry) = self.entry(region_id) {
+            entry.locality_gate.state.lock().leader_transfer_in_progress = false;
+        }
+    }
+
     /// Prevents later consumers from acquiring ready snapshots during process
     /// shutdown while retaining mirror-backed split protection.
     pub fn shutdown(&self) {
@@ -905,6 +1025,10 @@ impl TableGroupRegistry {
             quarantine_reason: None,
             capacity: None,
             capacity_invalidated_at: None,
+            locality_gate: self
+                .entry(region.get_id())
+                .map(|entry| Arc::clone(&entry.locality_gate))
+                .unwrap_or_default(),
         };
         Ok(Some(self.replace(entry).status()))
     }
@@ -1081,6 +1205,9 @@ impl TableGroupRegistry {
     pub fn remove_region(&self, region_id: u64) {
         let removed = {
             let _write_guard = self.write_lock.lock();
+            if let Some(entry) = self.entry(region_id) {
+                entry.locality_gate.state.lock().retired = true;
+            }
             self.entries.pin().remove(&region_id).is_some()
         };
         if removed {
@@ -1145,6 +1272,10 @@ impl TableGroupRegistry {
                 capacity_invalidated_at: existing
                     .as_ref()
                     .and_then(|entry| entry.capacity_invalidated_at),
+                locality_gate: existing
+                    .as_ref()
+                    .map(|entry| Arc::clone(&entry.locality_gate))
+                    .unwrap_or_default(),
             })
             .status()
         };
@@ -1437,6 +1568,10 @@ impl TableGroupRegistry {
             quarantine_reason: None,
             capacity,
             capacity_invalidated_at,
+            locality_gate: existing
+                .as_ref()
+                .map(|entry| Arc::clone(&entry.locality_gate))
+                .unwrap_or_default(),
         };
         Ok(self.replace(entry).status())
     }
@@ -1479,6 +1614,10 @@ impl TableGroupRegistry {
             capacity_invalidated_at: existing
                 .as_ref()
                 .and_then(|entry| entry.capacity_invalidated_at),
+            locality_gate: existing
+                .as_ref()
+                .map(|entry| Arc::clone(&entry.locality_gate))
+                .unwrap_or_default(),
         });
         Err(RegistryError::Validation { region_id, reason })
     }
@@ -1492,6 +1631,7 @@ impl TableGroupRegistry {
             quarantine_reason: Some(reason),
             capacity: entry.capacity.clone(),
             capacity_invalidated_at: entry.capacity_invalidated_at,
+            locality_gate: Arc::clone(&entry.locality_gate),
         });
     }
 
@@ -3329,6 +3469,7 @@ mod tests {
                 ..
             })
         ));
+        drop(registry.acquire_local_transaction(REGION_ID).unwrap());
 
         let delta = full_delta(1);
         let proof = registry
@@ -3876,6 +4017,37 @@ mod tests {
                 .unwrap(),
             AdmissionDecision::Throttle { .. }
         ));
+    }
+
+    #[test]
+    fn active_local_transaction_fences_leader_transfer_until_release() {
+        let (registry, ..) = ready_registry(CapacityLimitAction::CapacityLimitActionReject);
+        let transaction = registry.acquire_local_transaction(REGION_ID).unwrap();
+
+        // Entry replacement must retain the same Region gate while a local
+        // transaction is active.
+        registry
+            .observe_capacity(
+                REGION_ID,
+                CapacitySample::new(full_usage(1), Instant::now(), Duration::from_secs(1)),
+            )
+            .unwrap();
+        assert!(!registry.try_begin_leader_transfer(REGION_ID));
+
+        drop(transaction);
+        assert!(registry.try_begin_leader_transfer(REGION_ID));
+        assert!(registry.try_begin_leader_transfer(REGION_ID));
+        assert!(matches!(
+            registry.acquire_local_transaction(REGION_ID),
+            Err(RegistryError::LeaderTransferInProgress {
+                region_id: REGION_ID
+            })
+        ));
+
+        registry.finish_leader_transfer(REGION_ID);
+        let transaction = registry.acquire_local_transaction(REGION_ID).unwrap();
+        registry.remove_region(REGION_ID);
+        drop(transaction);
     }
 
     #[test]
