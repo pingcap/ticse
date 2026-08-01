@@ -2108,7 +2108,7 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        let Some(mut tracked_index_layout) = self
+        let Some(tracked_index_layout) = self
             .data
             .fts_levels
             .tracked_index_layout(table_id, query.info().get_index_id())
@@ -2116,31 +2116,6 @@ impl SnapAccessCore {
         else {
             return Ok(None);
         };
-        // Legacy tracked metadata may not contain logical index fields. Query
-        // construction still needs them to bind source columns to the
-        // persisted physical fields, so recover them from the table schema.
-        if tracked_index_layout.index_fields.is_empty() {
-            let index_def = output_schema
-                .fulltext_indexes
-                .iter()
-                .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
-                .ok_or_else(|| {
-                    Error::Other(
-                        format!(
-                            "missing fulltext index definition for table_id {}, index_id {}",
-                            table_id,
-                            query.info().get_index_id()
-                        )
-                        .into(),
-                    )
-                })?;
-            tracked_index_layout.index_fields =
-                crate::table::fts::tracked_index_fields_from_layout_or_index_def(
-                    &tracked_index_layout,
-                    index_def,
-                )
-                .map_err(|e| Error::Other(e.to_string().into()))?;
-        }
         let query = if query.uses_match_expr() {
             query.resolve_with_index_layout(
                 &tracked_index_layout.index_fields,
