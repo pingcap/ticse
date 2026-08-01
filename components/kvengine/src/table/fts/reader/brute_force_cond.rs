@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefix_errors_only_when_a_row_requires_fallback() {
+    async fn prefix_matches_rows_requiring_fallback() {
         let schema = build_schema();
         let indexed_block = new_block::<IntPk>(&schema, |row| {
             row(1, 10, false, |datum| {
@@ -545,20 +545,24 @@ mod tests {
                 datum("rust");
                 datum.null();
             });
+            row(3, 10, false, |datum| {
+                datum("database");
+                datum.null();
+            });
         });
         let mut fallback_reader = FtsBruteForceCondReader::new(
-            MockColumnarFilterReader::new(schema.clone(), fallback_block),
+            MockColumnarFilterReader::new(schema, fallback_block),
             &query,
         )
         .unwrap();
-        let mut output = Block::new(fallback_reader.get_schema());
-        let error = fallback_reader
-            .read_block(&mut output, 32)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("brute-force FTS fallback does not support"));
-        assert!(error.contains("FuzzyTermQuery"));
+        let output = fallback_reader.read_all().await;
+        let expected = new_block::<IntPk>(fallback_reader.get_schema(), |row| {
+            row(2, 10, false, |datum| {
+                datum("rust");
+                datum(1.0);
+            });
+        });
+        assert!(output.eq(&expected));
     }
 
     #[tokio::test]
