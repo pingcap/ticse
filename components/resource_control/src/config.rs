@@ -2,14 +2,16 @@
 
 use std::{error::Error, sync::Arc, time::Duration};
 
-use online_config::{ConfigChange, OnlineConfig};
+use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
+    warn,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
+use crate::{ReadLimiter, ResourceEvent, ResourcePublisher, SeverityThreshold};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -22,6 +24,11 @@ pub struct CpuThrottleSettings {
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
+    /// Maximum number of local low-priority DAG requests executing concurrently
+    /// on the legacy CPU-throttle path. Defaults to half the detected CPU core
+    /// quota, rounded down, with a minimum of 2. Set to 0 to disable the
+    /// concurrency limiter. The YATP keyspace-fair global CPU gate bypasses it.
+    pub low_priority_dag_max_concurrency: usize,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     /// Token refill cadence. This controls how frequently new CPU budget
@@ -66,6 +73,7 @@ impl Default for CpuThrottleSettings {
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
+            low_priority_dag_max_concurrency: ((SysQuota::cpu_cores_quota() / 2.0) as usize).max(2),
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
             refill_interval: ReadableDuration::millis(10),
@@ -432,14 +440,29 @@ impl Config {
 pub struct ConfigManager {
     pub(crate) event_publisher: Arc<dyn ResourcePublisher>,
     pub(crate) current_config: Config,
+    read_limiter: ReadLimiter,
 }
 
 impl ConfigManager {
-    pub fn new(event_publisher: Arc<dyn ResourcePublisher>, config: Config) -> Self {
+    pub fn new(
+        event_publisher: Arc<dyn ResourcePublisher>,
+        config: Config,
+        read_limiter: ReadLimiter,
+    ) -> Self {
         info!("new config manager for resource control {:?}", config);
+        let configured_max_concurrency = config.cpu_throttle.low_priority_dag_max_concurrency;
+        let previous_runtime_max_concurrency = read_limiter.low_priority_dag_max_concurrency();
+        if read_limiter.update_low_priority_dag_max_concurrency(configured_max_concurrency) {
+            info!(
+                "synchronized low-priority DAG concurrency limiter during config manager registration";
+                "previous_runtime_max_concurrency" => previous_runtime_max_concurrency,
+                "configured_max_concurrency" => configured_max_concurrency,
+            );
+        }
         Self {
             event_publisher,
             current_config: config,
+            read_limiter,
         }
     }
 }
@@ -447,9 +470,51 @@ impl ConfigManager {
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
         info!("resource control config change {:?}", change);
+        let max_concurrency_dispatched = matches!(
+            change.get("cpu_throttle"),
+            Some(ConfigValue::Module(cpu_throttle_change))
+                if cpu_throttle_change.contains_key("low_priority_dag_max_concurrency")
+        );
+        let max_concurrency_only = change.len() == 1
+            && matches!(
+                change.get("cpu_throttle"),
+                Some(ConfigValue::Module(cpu_throttle_change))
+                    if cpu_throttle_change.len() == 1
+                        && cpu_throttle_change
+                            .contains_key("low_priority_dag_max_concurrency")
+            );
         let mut new_config = self.current_config.clone();
         new_config.update(change)?;
-        new_config.validate()?;
+        // This field has no cross-field invariants. Do not reject its update
+        // because of an unrelated validation error already present in a
+        // running deployment's resource-control profile.
+        if !max_concurrency_only {
+            if let Err(err) = new_config.validate() {
+                warn!(
+                    "rejected resource control config change";
+                    "error" => %err,
+                );
+                return Err(err);
+            }
+        }
+        let previous_configured_max_concurrency = self
+            .current_config
+            .cpu_throttle
+            .low_priority_dag_max_concurrency;
+        let desired_max_concurrency = new_config.cpu_throttle.low_priority_dag_max_concurrency;
+        let previous_runtime_max_concurrency = self.read_limiter.low_priority_dag_max_concurrency();
+        let runtime_state_repaired = self
+            .read_limiter
+            .update_low_priority_dag_max_concurrency(desired_max_concurrency);
+        if max_concurrency_dispatched || runtime_state_repaired {
+            info!(
+                "updated low-priority DAG concurrency limiter";
+                "previous_configured_max_concurrency" => previous_configured_max_concurrency,
+                "previous_runtime_max_concurrency" => previous_runtime_max_concurrency,
+                "desired_max_concurrency" => desired_max_concurrency,
+                "runtime_state_repaired" => runtime_state_repaired,
+            );
+        }
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
@@ -459,7 +524,60 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use online_config::ConfigManager as _;
+
     use super::*;
+
+    #[derive(Default)]
+    struct NoopPublisher;
+
+    #[async_trait::async_trait]
+    impl ResourcePublisher for NoopPublisher {
+        fn publish(&self, _event: ResourceEvent) {}
+    }
+
+    fn low_priority_dag_max_concurrency_change(max_concurrency: usize) -> ConfigChange {
+        let mut cpu_throttle_change = ConfigChange::new();
+        cpu_throttle_change.insert(
+            "low_priority_dag_max_concurrency".to_owned(),
+            ConfigValue::Usize(max_concurrency),
+        );
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cpu_throttle".to_owned(),
+            ConfigValue::Module(cpu_throttle_change),
+        );
+        change
+    }
+
+    fn resource_control_config_with_preexisting_validation_error() -> Config {
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.tenant_max_cpu_ratio = 1.0;
+        config.cpu_throttle.enforce_global_limit = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+        config.cpu_throttle.enable_fair_allocation = false;
+        config.cpu_throttle.enable_dynamic_adjustment = false;
+        config.cpu_throttle.enable_burst = false;
+        config.cpu_throttle.low_priority_dag_global_enabled = true;
+        config
+    }
+
+    #[test]
+    fn test_low_priority_dag_max_concurrency_default_and_override() {
+        let default_settings = CpuThrottleSettings::default();
+        assert_eq!(
+            default_settings.low_priority_dag_max_concurrency,
+            ((SysQuota::cpu_cores_quota() / 2.0) as usize).max(2)
+        );
+
+        let explicit_settings: CpuThrottleSettings = serde_json::from_value(serde_json::json!({
+            "low-priority-dag-max-concurrency": 0
+        }))
+        .unwrap();
+        assert_eq!(explicit_settings.low_priority_dag_max_concurrency, 0);
+    }
 
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {
@@ -512,5 +630,80 @@ mod tests {
 
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("0us quota"));
+    }
+
+    #[test]
+    fn test_non_limiter_hot_update_still_validates_full_config() {
+        let config = resource_control_config_with_preexisting_validation_error();
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager = ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter);
+        let mut cpu_throttle_change = ConfigChange::new();
+        cpu_throttle_change.insert(
+            "low_priority_dag_global_ratio".to_owned(),
+            ConfigValue::F64(0.5),
+        );
+        let mut change = ConfigChange::new();
+        change.insert(
+            "cpu_throttle".to_owned(),
+            ConfigValue::Module(cpu_throttle_change),
+        );
+
+        let err = config_manager.dispatch(change).unwrap_err().to_string();
+
+        assert!(err.contains(
+            "low-priority-dag-global-enabled must be false when tenant-max-cpu-ratio is enabled"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_low_priority_dag_concurrency_hot_update_through_config_manager() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 0;
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager =
+            ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter.clone());
+
+        config_manager
+            .dispatch(low_priority_dag_max_concurrency_change(8))
+            .unwrap();
+
+        let permit = read_limiter
+            .acquire_low_priority_dag_concurrency_permit(
+                std::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert!(
+            permit.is_some(),
+            "dispatch must synchronously apply the 0 -> 8 runtime update"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_low_priority_dag_concurrency_hot_update_repairs_runtime_drift() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 8;
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut config_manager =
+            ConfigManager::new(Arc::new(NoopPublisher), config, read_limiter.clone());
+
+        assert!(read_limiter.update_low_priority_dag_max_concurrency(0));
+        assert_eq!(read_limiter.low_priority_dag_max_concurrency(), 0);
+
+        config_manager
+            .dispatch(low_priority_dag_max_concurrency_change(8))
+            .unwrap();
+
+        let permit = read_limiter
+            .acquire_low_priority_dag_concurrency_permit(
+                std::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert!(
+            permit.is_some(),
+            "dispatch must repair runtime state even when the config snapshot is already 8"
+        );
     }
 }

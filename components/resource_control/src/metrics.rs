@@ -77,6 +77,40 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref LOW_PRIORITY_DAG_CONCURRENCY_LIMIT: IntGauge = register_int_gauge!(
+        "tikv_resource_control_low_priority_dag_concurrency_limit",
+        "Configured concurrency limit for local low-priority DAG requests"
+    )
+    .unwrap();
+
+    pub static ref LOW_PRIORITY_DAG_CONCURRENCY_IN_USE: IntGauge = register_int_gauge!(
+        "tikv_resource_control_low_priority_dag_concurrency_in_use",
+        "Number of local low-priority DAG requests holding a concurrency permit"
+    )
+    .unwrap();
+
+    pub static ref LOW_PRIORITY_DAG_CONCURRENCY_WAITING: IntGauge = register_int_gauge!(
+        "tikv_resource_control_low_priority_dag_concurrency_waiting",
+        "Number of local low-priority DAG requests waiting for a concurrency permit"
+    )
+    .unwrap();
+
+    pub static ref LOW_PRIORITY_DAG_CONCURRENCY_ADMISSION_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_resource_control_low_priority_dag_concurrency_admission_total",
+            "Total low-priority DAG concurrency admission attempts",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref LOW_PRIORITY_DAG_CONCURRENCY_WAIT_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "tikv_resource_control_low_priority_dag_concurrency_wait_duration_seconds",
+            "Histogram of low-priority DAG concurrency permit wait duration",
+            &["result"]
+        )
+        .unwrap();
+
     pub static ref CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE: IntGaugeVec =
         register_int_gauge_vec!(
             "tikv_cpu_throttle_keyspace_bucket_available_us",

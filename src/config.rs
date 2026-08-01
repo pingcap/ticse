@@ -4573,6 +4573,65 @@ mod tests {
     }
 
     #[test]
+    fn test_low_priority_dag_limiter_hot_update_through_config_controller() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.resource_control
+            .cpu_throttle
+            .low_priority_dag_max_concurrency = 0;
+        cfg.resource_control.enabled = true;
+        cfg.resource_control.cpu_throttle.enabled = true;
+        cfg.resource_control.cpu_throttle.tenant_max_cpu_ratio = 1.0;
+        cfg.resource_control.cpu_throttle.enforce_global_limit = true;
+        cfg.resource_control.cpu_throttle.enable_pd_service_limit = false;
+        cfg.resource_control.cpu_throttle.enable_fair_allocation = false;
+        cfg.resource_control.cpu_throttle.enable_dynamic_adjustment = false;
+        cfg.resource_control.cpu_throttle.enable_burst = false;
+        cfg.resource_control
+            .cpu_throttle
+            .low_priority_dag_global_enabled = true;
+
+        let read_limiter = resource_control::ReadLimiter::new(cfg.resource_control.clone());
+        let resource_controller =
+            resource_control::ResourceController::new(cfg.resource_control.clone());
+        let config_manager = resource_control::ConfigManager::new(
+            resource_controller.publisher(),
+            cfg.resource_control.clone(),
+            read_limiter.clone(),
+        );
+        let cfg_controller = ConfigController::new(cfg);
+        cfg_controller.register(Module::ResourceControl, Box::new(config_manager));
+
+        cfg_controller
+            .update_config(
+                "resource-control.cpu-throttle.low-priority-dag-max-concurrency",
+                "8",
+            )
+            .unwrap();
+
+        assert_eq!(
+            cfg_controller
+                .get_current()
+                .resource_control
+                .cpu_throttle
+                .low_priority_dag_max_concurrency,
+            8
+        );
+        assert_eq!(
+            resource_control::LOW_PRIORITY_DAG_CONCURRENCY_LIMIT.get(),
+            8
+        );
+        let permit = tikv_util::future::block_on_timeout(
+            read_limiter.acquire_low_priority_dag_concurrency_permit(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            ),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(permit.is_some());
+    }
+
+    #[test]
     fn test_change_kvengine_ia_rate_limit_config() {
         use crossbeam::channel;
 

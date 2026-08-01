@@ -304,6 +304,18 @@ It is created during init_config and passed to status server and modules.
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.
+- The resource control config manager owns a clone of the process read limiter
+  and applies low-priority DAG concurrency-limit changes synchronously before
+  publishing the asynchronous config event. A successful online update
+  therefore guarantees that the runtime limiter and its gauge already reflect
+  the accepted value. Synchronization compares the desired value with the
+  limiter's runtime state, not only the config manager's cached config, so a
+  later update can repair config/runtime drift. The limiter pointer uses an
+  atomic snapshot so continuous request-side reads cannot starve the hot-update
+  path. A change containing only the concurrency limit bypasses full
+  resource-control profile validation because the field has no cross-field
+  invariants; this lets a running deployment update the limiter even when its
+  pre-existing profile predates stricter resource-control validation.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
 Why this matters.
@@ -503,6 +515,11 @@ Where it matters.
   validation instead of being treated as a refill-cadence optimization.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
+- Low-priority DAG concurrency admission runs only on the legacy CPU-throttle
+  path: Tokio and YATP without the keyspace-fair global CPU gate. The fair-gate
+  path already admits task slices against the global CPU budget and bypasses
+  this limiter. Its deadline wait must use the process-global timer rather than
+  `tokio::time`, because a YATP worker does not provide a Tokio timer context.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
