@@ -754,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn test_match_expr_prefix_errors_only_when_brute_force_is_used() -> Result<()> {
+    fn test_match_expr_prefix_matches_with_brute_force() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
         let index_fields = vec![standard_index_field(101, true)];
         let mut info = PlainFtsQueryInfo::default().as_query_info();
@@ -768,11 +768,16 @@ mod tests {
         let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
 
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
-        let mut document = tantivy::TantivyDocument::new();
-        document.add_text(Field::from_field_id(0), "rust");
-        let error = brute.add_document(&document).unwrap_err().to_string();
-        assert!(error.contains("brute-force FTS fallback does not support"));
-        assert!(error.contains("FuzzyTermQuery"));
+        let mut matching_document = tantivy::TantivyDocument::new();
+        matching_document.add_text(Field::from_field_id(0), "rust");
+        brute.add_document(&matching_document)?;
+        let mut non_matching_document = tantivy::TantivyDocument::new();
+        non_matching_document.add_text(Field::from_field_id(0), "database");
+        brute.add_document(&non_matching_document)?;
+
+        let mut results = Vec::new();
+        brute.search(&mut results)?;
+        assert_eq!(doc_ids(&results), vec![0]);
         Ok(())
     }
 
