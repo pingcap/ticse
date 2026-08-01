@@ -189,7 +189,7 @@ pub(crate) fn lower_match_expr_query(
     let mut metadata =
         LoweringMetadata::new(info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore);
     let query =
-        lower_expr(expr, info.get_query_type(), &resolver, &mut metadata, false)?.into_query();
+        lower_expr(expr, info.get_query_type(), &resolver, false, &mut metadata)?.into_query();
     let mut document_fields = metadata.document_fields.into_values().collect::<Vec<_>>();
     document_fields.sort_unstable_by_key(QueryDocumentField::field);
 
@@ -222,8 +222,8 @@ fn lower_expr(
     expr: &FtsMatchExpr,
     query_type: tipb::FtsQueryType,
     resolver: &MatchFieldResolver,
-    metadata: &mut LoweringMetadata,
     inside_const_score: bool,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let current_is_filter = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
         && expr.score_mode == FtsScoreMode::Filter;
@@ -234,7 +234,7 @@ fn lower_expr(
 
     let lowered = match &expr.kind {
         FtsMatchExprKind::Match(predicate) => {
-            lower_match(predicate, resolver, metadata, score_contributes)?
+            lower_match(predicate, resolver, score_contributes, metadata)?
         }
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
@@ -244,8 +244,8 @@ fn lower_expr(
                         child,
                         query_type,
                         resolver,
-                        metadata,
                         child_inside_const_score,
+                        metadata,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -259,8 +259,8 @@ fn lower_expr(
                         child,
                         query_type,
                         resolver,
-                        metadata,
                         child_inside_const_score,
+                        metadata,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -270,8 +270,8 @@ fn lower_expr(
             child,
             query_type,
             resolver,
-            metadata,
             child_inside_const_score,
+            metadata,
         )?),
     };
 
@@ -285,8 +285,8 @@ fn lower_expr(
 fn lower_match(
     predicate: &FtsMatchPredicate,
     resolver: &MatchFieldResolver,
-    metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let mut field_queries = Vec::with_capacity(predicate.fields.len());
     for field_ref in &predicate.fields {
@@ -294,8 +294,8 @@ fn lower_match(
         field_queries.push(lower_field_match(
             predicate,
             resolved,
-            metadata,
             score_contributes,
+            metadata,
         )?);
     }
     Ok(lower_or(field_queries))
@@ -304,8 +304,8 @@ fn lower_match(
 fn lower_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
-    metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     metadata.record_document_field(resolved);
     let analyzer_type = analyzer_type(&resolved.index_field)?;
@@ -377,8 +377,8 @@ fn lower_field_match(
             &resolved.index_field,
             analyzer_type,
             record_option,
-            metadata,
             score_contributes,
+            metadata,
         ),
     }
 }
@@ -519,8 +519,8 @@ fn lower_non_path_field_match(
     index_field: &FullTextIndexFieldDef,
     analyzer_type: FullTextAnalyzerType,
     record_option: IndexRecordOption,
-    metadata: &mut LoweringMetadata,
     score_contributes: bool,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let analyzed_terms = analyzed_terms(index_field, query_text)?;
     if analyzed_terms.is_empty() {
