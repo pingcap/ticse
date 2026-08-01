@@ -114,8 +114,8 @@ pub(crate) struct LoweredMatchExprQuery {
     pub(crate) document_fields: Vec<QueryDocumentField>,
     /// Scored terms sorted by Tantivy term order for direct binary lookup.
     pub(crate) bm25_terms: Vec<Term>,
-    /// Scored physical fields, derived from `bm25_terms`, sorted and
-    /// deduplicated.
+    /// Physical fields whose token totals may be requested by Tantivy weights,
+    /// sorted and deduplicated.
     pub(crate) bm25_fields: Vec<Field>,
 }
 
@@ -127,12 +127,8 @@ pub(crate) struct LoweredMatchExprQuery {
 /// complete, [`lower_match_expr_query`] converts these collections into the
 /// deterministic vectors exposed by [`LoweredMatchExprQuery`].
 struct LoweringMetadata {
-    /// Whether to collect terms whose BM25 statistics may be requested.
-    ///
-    /// Tantivy's indexed `ConstScoreQuery` passes scoring-enabled context to
-    /// its child weight. Scored queries therefore also need BM25 statistics
-    /// for terms below a filter, even though the outer query replaces their
-    /// scores with a constant.
+    /// Whether to retain terms recorded while lowering this query.
+    /// No-score queries never require BM25 statistics.
     collect_bm25_terms: bool,
     /// One logical source-column binding for each physical Tantivy field.
     document_fields: HashMap<Field, QueryDocumentField>,
@@ -186,8 +182,8 @@ pub(crate) fn lower_match_expr_query(
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
-    let mut metadata =
-        LoweringMetadata::new(info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore);
+    let scoring_enabled = info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore;
+    let mut metadata = LoweringMetadata::new(scoring_enabled);
     let query =
         lower_expr(expr, info.get_query_type(), &resolver, false, &mut metadata)?.into_query();
     let mut document_fields = metadata.document_fields.into_values().collect::<Vec<_>>();
@@ -196,9 +192,23 @@ pub(crate) fn lower_match_expr_query(
     let mut bm25_terms = metadata.bm25_terms.into_iter().collect::<Vec<_>>();
     bm25_terms.sort_unstable();
 
-    let mut bm25_fields = bm25_terms.iter().map(Term::field).collect::<Vec<_>>();
-    bm25_fields.sort_unstable();
-    bm25_fields.dedup();
+    // Tantivy's ConstScoreQuery currently forwards its scoring-enabled context
+    // to the child weight. A filter-only child may therefore request
+    // total_num_tokens for any field referenced by the query, even though its
+    // score is replaced by a constant. Use the complete, already deduplicated
+    // and sorted document field set instead of deriving fields from collected
+    // BM25 terms.
+    //
+    // TODO: Change Tantivy's ConstScoreQuery to construct its child weight with
+    // scoring disabled, then collect only fields that contribute BM25 scores.
+    let bm25_fields = if scoring_enabled {
+        document_fields
+            .iter()
+            .map(QueryDocumentField::field)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(LoweredMatchExprQuery {
         query,

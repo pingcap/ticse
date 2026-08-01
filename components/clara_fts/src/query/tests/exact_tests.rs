@@ -167,6 +167,39 @@ fn test_scored_exact_text_uses_raw_tokenizer_and_basic_postings() -> Result<()> 
 }
 
 #[test]
+fn test_scored_exact_filter_prepares_filter_only_field_token_totals() -> Result<()> {
+    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let index_fields = vec![exact_index_field(101, false)];
+    let mut writer =
+        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+    writer.add_document("hello world")?;
+    writer.add_document("other")?;
+    let physical_layout = writer.physical_schema().index_layout().clone();
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+    let mut info = PlainFtsQueryInfo::default().as_query_info();
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+    info.mut_match_expr().push(exact_match_leaf(
+        "filter",
+        "hello world",
+        vec![field_ref(101, "EXACT_VALUE_V1")],
+    ));
+    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    assert!(query.bm25_terms().is_empty());
+    assert_eq!(query.bm25_fields(), &[Field::from_field_id(0)]);
+
+    let mut stats = Bm25Stats::empty(&query);
+    reader.accumulate_bm25_stats(&query, &mut stats)?;
+    assert!(query.prepare_bm25_once(stats)?);
+
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(doc_ids(&results), vec![0]);
+    assert_eq!(results[0].score, 0.0);
+    Ok(())
+}
+
+#[test]
 fn test_legacy_query_text_rejects_native_exact_field() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_type_and_bm25(
