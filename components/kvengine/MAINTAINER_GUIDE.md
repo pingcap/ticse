@@ -184,6 +184,9 @@ Why:
 - Extra CF stores auxiliary transaction status keys and other side data.
 - Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
   `raw_key + BigEndian(!start_ts)`.
+- API v2 raw keys may be prefixes of other raw keys. EXTRA CF prefix scans can
+  therefore encounter adjacent entries for longer keys; readers identify an
+  exact txn-status key by `raw_key.len() + 8` and skip other prefix matches.
 - Readers remain backward-compatible with the legacy `reverse_bits` format
   for historical data written before the encoding switch.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.

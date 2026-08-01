@@ -440,6 +440,73 @@ fn test_cloud_reader_find_extra_cf_conflict_record_legacy_mode_returns_newer_loc
 }
 
 #[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_skips_longer_raw_key_prefixes() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let target_key = b"x123_sys_user_legacy_a";
+    let longer_key = b"x123_sys_user_legacy_admin";
+
+    let longer_start_ts = commit_single_extra_cf_record(&mut client, longer_key, Op::Lock);
+    let longer_commit_ts = must_get_extra_cf_commit_ts(&mut client, longer_key, longer_start_ts);
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, target_key);
+    let mut reader = CloudReader::new(snapshot.clone(), false);
+    assert!(
+        reader
+            .get_extras(&Key::from_raw(target_key))
+            .unwrap()
+            .is_empty(),
+        "a longer raw key must not appear in the target key's EXTRA CF history"
+    );
+    for mode in [
+        ExtraCfScanMode::Legacy,
+        ExtraCfScanMode::Pruned,
+        ExtraCfScanMode::Both,
+    ] {
+        let mut reader = CloudReader::new_with_scan_mode(snapshot.clone(), false, mode);
+        let result = reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(target_key),
+                client.get_ts(),
+                longer_commit_ts.prev(),
+            )
+            .unwrap();
+        assert!(
+            result.is_none(),
+            "a conflict for a longer raw key must not apply to its prefix in {:?} mode",
+            mode
+        );
+    }
+
+    let target_start_ts = commit_single_extra_cf_record(&mut client, target_key, Op::Lock);
+    let target_commit_ts = must_get_extra_cf_commit_ts(&mut client, target_key, target_start_ts);
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, target_key);
+    let mut reader = CloudReader::new(snapshot.clone(), false);
+    let extras = reader.get_extras(&Key::from_raw(target_key)).unwrap();
+    assert_eq!(extras.len(), 1);
+    assert_eq!(extras[0].1.start_ts, target_start_ts);
+    for mode in [
+        ExtraCfScanMode::Legacy,
+        ExtraCfScanMode::Pruned,
+        ExtraCfScanMode::Both,
+    ] {
+        let mut reader = CloudReader::new_with_scan_mode(snapshot.clone(), false, mode);
+        let result = reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(target_key),
+                client.get_ts(),
+                target_commit_ts.prev(),
+            )
+            .unwrap()
+            .expect("target key conflict should be found after skipping the longer raw key");
+        assert_eq!(result.start_ts, target_start_ts.into_inner());
+        assert_eq!(result.commit_ts, target_commit_ts.into_inner());
+    }
+
+    cluster.stop();
+}
+
+#[test]
 fn test_cloud_reader_legacy_restores_ordered_conflict_selection_across_strategy_boundary() {
     test_util::init_log_for_test();
     let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
