@@ -11,7 +11,7 @@ use tantivy::{
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
     schema::{Field, IndexRecordOption},
-    tokenizer::{RawTokenizer, TextAnalyzer, TokenStream},
+    tokenizer::{TextAnalyzer, TokenStream},
 };
 
 use super::{
@@ -612,7 +612,7 @@ fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
         })?;
     match option.get_analyzer_type() {
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-            Ok(TextAnalyzer::from(RawTokenizer::default()))
+            bail!("EXACT_VALUE_V1 queries must use exact query lowering")
         }
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),
