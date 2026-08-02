@@ -38,6 +38,9 @@ pub(super) struct YatpDispatchPrepareContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     pub fair_queue_waited_task_slices: Option<u64>,
+    /// Virtual time reserved for this dispatch when the fair queue selected
+    /// its keyspace.
+    pub fairness_precharge_us: u64,
 }
 
 /// Information associated with the current task dispatch on a YATP worker.
@@ -56,6 +59,9 @@ pub struct YatpDispatchContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
+    /// Virtual time reserved for this dispatch when the fair queue selected
+    /// its keyspace.
+    fairness_precharge_us: u64,
 }
 
 impl YatpDispatchContext {
@@ -84,10 +90,12 @@ impl YatpDispatchContext {
                 schedule_time,
                 dispatch_start_time: Instant::now(),
                 fair_queue_waited_task_slices: None,
+                fairness_precharge_us: 0,
             };
             match current.borrow_mut().take() {
                 Some(YatpDispatchTlsState::Prepare(p)) => {
                     ctx.fair_queue_waited_task_slices = p.fair_queue_waited_task_slices;
+                    ctx.fairness_precharge_us = p.fairness_precharge_us;
                 }
                 Some(YatpDispatchTlsState::Context(_)) => {
                     debug_assert!(false, "YATP task dispatch must not be nested");
@@ -164,6 +172,12 @@ impl YatpDispatchContext {
     pub fn fair_queue_waited_task_slices(&self) -> Option<u64> {
         self.fair_queue_waited_task_slices
     }
+
+    /// Returns the virtual time reserved by the fair queue for this dispatch.
+    #[inline]
+    pub fn fairness_precharge_us(&self) -> u64 {
+        self.fairness_precharge_us
+    }
 }
 
 /// Uninstalls the current task dispatch context when the dispatch finishes.
@@ -201,6 +215,7 @@ mod tests {
 
         YatpDispatchContext::prepare(YatpDispatchPrepareContext {
             fair_queue_waited_task_slices: Some(0),
+            fairness_precharge_us: 7,
         });
         // The prepare state is supplementary and must not be exposed as a
         // complete dispatch context.
@@ -217,6 +232,7 @@ mod tests {
             assert!(ctx.dispatch_start_time() >= before_install);
             assert!(ctx.dispatch_start_time() <= after_install);
             assert_eq!(ctx.fair_queue_waited_task_slices(), Some(0));
+            assert_eq!(ctx.fairness_precharge_us(), 7);
         });
         drop(guard);
         YatpDispatchContext::with_tls(|ctx| assert!(ctx.is_none()));
@@ -224,7 +240,9 @@ mod tests {
         let mut task_cell = new_test_task_cell(2);
         let guard = YatpDispatchContext::install(&mut task_cell);
         YatpDispatchContext::with_tls(|ctx| {
-            assert_eq!(ctx.unwrap().fair_queue_waited_task_slices(), None);
+            let ctx = ctx.unwrap();
+            assert_eq!(ctx.fair_queue_waited_task_slices(), None);
+            assert_eq!(ctx.fairness_precharge_us(), 0);
         });
         drop(guard);
         YatpDispatchContext::with_tls(|ctx| assert!(ctx.is_none()));
