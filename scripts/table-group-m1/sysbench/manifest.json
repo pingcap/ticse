@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "source_commit": "ebf1c90da05dea94648165e4f149abc20c979557",
+  "binary_sha256": "84373141a915b05c5542f719140481c5d21975b92124c8019e5ab63f7af9845c",
+  "files": {
+    "bulk_insert.lua": "b183f7a112ce78e7d6f5d1c151c0192f83318593db8a51122f2e93e344b7cee6",
+    "oltp_common.lua": "710c3b38027668c83e46f3c0814dc7cfd67cc8c4012df6cab461e46d62b5996a",
+    "oltp_insert.lua": "2f7f740ef7281b0ce77236d979ff67e16580b6de5082dd711d6a91560ccdbdb3",
+    "oltp_point_select.lua": "ffd9a921aac15b2e7031502e39d83b9d155190bde3e537fe66a3b7bb36dfd737",
+    "oltp_read_only.lua": "fceacbc1f33fed843dd6e266d3459814d1bf4301f27c7ab89da0407942c8e380",
+    "oltp_read_write.lua": "09620dd1aa3168444b9cb738e3ab0c049ecff1aa003ffba6e416f7ae59254ae4",
+    "oltp_update_index.lua": "49ede5944e74c083c65acfdd551709d2f9aab45310887b7ec0f368af61f931bf",
+    "oltp_update_non_index.lua": "8711cd26a0dbc7214322afef62f9cf31be8763ea57e9a082cfe996496d13a8cd",
+    "oltp_write_only.lua": "8adb32e1833e712494db101f6f6f90448d0465535b9769b0f86d2ba596bb2c71",
+    "select_random_points.lua": "c84d035191a8c895f31b9d6e92089105041aa6a1cf21f3dec07aca8c15d62306",
+    "select_random_ranges.lua": "aba6f88f3fe18a24a9ff2926e0fd535164f3b22866e96db32b7d6319bd288593"
+  },
+  "unchanged_workloads": [
+    "oltp_read_write.lua",
+    "oltp_read_only.lua",
+    "oltp_write_only.lua",
+    "oltp_point_select.lua",
+    "oltp_update_index.lua",
+    "oltp_update_non_index.lua"
+  ],
+  "patched_workloads": {
+    "bulk_insert.lua": "bulk_insert.patch",
+    "oltp_common.lua": "oltp_common.patch",
+    "oltp_insert.lua": "oltp_insert.patch",
+    "select_random_points.lua": "select_random_points.patch",
+    "select_random_ranges.lua": "select_random_ranges.patch"
+  },
+  "generated_sha256": {
+    "bulk_insert.lua": "fc085e16d7ab2cfd17f217bcd51b037d14df3a29c0bed2e2e56eafc0fe90e0b0",
+    "oltp_common.lua": "d449c7bd594adccf83a647d7b33519a31148d844a8bf00815c0873cd4409cdb5",
+    "oltp_insert.lua": "04211cbc3cd27c329f7600f7aa9312015553b144e51f8b08ad0f3daaf9b55997",
+    "oltp_point_select.lua": "ffd9a921aac15b2e7031502e39d83b9d155190bde3e537fe66a3b7bb36dfd737",
+    "oltp_read_only.lua": "fceacbc1f33fed843dd6e266d3459814d1bf4301f27c7ab89da0407942c8e380",
+    "oltp_read_write.lua": "09620dd1aa3168444b9cb738e3ab0c049ecff1aa003ffba6e416f7ae59254ae4",
+    "oltp_update_index.lua": "49ede5944e74c083c65acfdd551709d2f9aab45310887b7ec0f368af61f931bf",
+    "oltp_update_non_index.lua": "8711cd26a0dbc7214322afef62f9cf31be8763ea57e9a082cfe996496d13a8cd",
+    "oltp_write_only.lua": "8adb32e1833e712494db101f6f6f90448d0465535b9769b0f86d2ba596bb2c71",
+    "prepare.lua": "6cad222dd1a6c6a08af171358b80cadcc4fad984328b91997a38df765913a413",
+    "select_random_points.lua": "5de70f02773bfd60f73e3345c8b750bfb8c55312af0b4c5c3f7cbeb961d27467",
+    "select_random_ranges.lua": "4a9d1d0a54828d4a8cbcc5b180a93fada5453d02ddd482b172386cfb94afaa35"
+  },
+  "event_sql_contract": {
+    "bulk_insert.lua": ["bulk_insert_next"],
+    "oltp_insert.lua": ["insert"],
+    "oltp_point_select.lua": ["point_select"],
+    "oltp_read_only.lua": ["begin", "point_select:10", "simple_range", "sum_range", "order_range", "distinct_range", "commit"],
+    "oltp_read_write.lua": ["begin", "point_select:10", "simple_range", "sum_range", "order_range", "distinct_range", "index_update", "non_index_update", "delete", "insert", "commit"],
+    "oltp_update_index.lua": ["index_update"],
+    "oltp_update_non_index.lua": ["non_index_update"],
+    "oltp_write_only.lua": ["begin", "index_update", "non_index_update", "delete", "insert", "commit"],
+    "select_random_points.lua": ["random_points"],
+    "select_random_ranges.lua": ["random_ranges"]
+  }
+}

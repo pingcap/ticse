@@ -621,7 +621,16 @@ impl CatalogSnapshot {
         root_versions: CatalogVersions,
     ) -> Arc<Self> {
         assert_eq!(templates.len(), table_versions.len());
-        let database = DatabaseDescriptor::new(1, 1).unwrap();
+        let database_name = templates
+            .first()
+            .map(|template| template.database_name)
+            .unwrap_or(crate::embedded_sql::tpcc::schema::TPCC_DATABASE_NAME);
+        assert!(
+            templates
+                .iter()
+                .all(|template| template.database_name == database_name)
+        );
+        let database = DatabaseDescriptor::new_named(1, 1, database_name).unwrap();
         let mut next_object_id = 2_u64;
         let mut members = Vec::with_capacity(templates.len());
         let tables = templates

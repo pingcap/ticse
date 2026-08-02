@@ -17,9 +17,12 @@ use sha2::{Digest, Sha256};
 use txn_types::Key;
 
 use crate::{
-    embedded_sql::tpcc::schema::{
-        PrimaryHandleTemplate, SqlType, TPCC_COLUMN_COUNT, TPCC_DATABASE_NAME,
-        TPCC_SECONDARY_INDEX_COUNT, TPCC_TABLE_COUNT, TPCC_TABLES, TableSchema,
+    embedded_sql::{
+        sysbench::schema::{SYSBENCH_DATABASE_NAME, SYSBENCH_TABLES},
+        tpcc::schema::{
+            PrimaryHandleTemplate, SqlType, TPCC_COLUMN_COUNT, TPCC_DATABASE_NAME, TPCC_TABLES,
+            TableSchema,
+        },
     },
     storage::table_group_codec::{
         CatalogRecord, Error, Result, TableGroupKeyCodec, encode_catalog_record,
@@ -30,6 +33,8 @@ use crate::{
 const CATALOG_FORMAT_VERSION: u16 = 1;
 pub(crate) const MAX_CATALOG_RECORDS: usize = 128;
 pub(crate) const MAX_CATALOG_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_SUPPORTED_TABLE_COUNT: usize = SYSBENCH_TABLES.len();
+const MAX_SUPPORTED_SECONDARY_INDEX_COUNT: usize = SYSBENCH_TABLES.len();
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct CatalogVersions {
@@ -77,8 +82,8 @@ pub(crate) struct CatalogCounts {
 impl CatalogCounts {
     fn validate(self) -> Result<()> {
         if usize::from(self.databases) > 1
-            || usize::from(self.tables) > TPCC_TABLE_COUNT
-            || usize::from(self.secondary_indexes) > TPCC_SECONDARY_INDEX_COUNT
+            || usize::from(self.tables) > MAX_SUPPORTED_TABLE_COUNT
+            || usize::from(self.secondary_indexes) > MAX_SUPPORTED_SECONDARY_INDEX_COUNT
         {
             return Err(Error::NonCanonicalValue);
         }
@@ -190,12 +195,21 @@ pub(crate) struct DatabaseDescriptor {
 }
 
 impl DatabaseDescriptor {
+    #[cfg(test)]
     pub(crate) fn new(object_id: u64, schema_version: u64) -> Result<Self> {
+        Self::new_named(object_id, schema_version, TPCC_DATABASE_NAME)
+    }
+
+    pub(crate) fn new_named(
+        object_id: u64,
+        schema_version: u64,
+        name: &'static str,
+    ) -> Result<Self> {
         let descriptor = Self {
             format_version: CATALOG_FORMAT_VERSION,
             object_id,
             schema_version,
-            name: TPCC_DATABASE_NAME.to_owned(),
+            name: name.to_owned(),
             visibility: CatalogVisibility::Public,
         };
         descriptor.validate()?;
@@ -234,7 +248,10 @@ impl CatalogRecord for DatabaseDescriptor {
         }
         if self.object_id == 0
             || self.schema_version == 0
-            || self.name != TPCC_DATABASE_NAME
+            || !matches!(
+                self.name.as_str(),
+                TPCC_DATABASE_NAME | SYSBENCH_DATABASE_NAME
+            )
             || self.visibility != CatalogVisibility::Public
         {
             return Err(Error::NonCanonicalValue);
@@ -505,10 +522,7 @@ impl TableBundle {
     }
 
     pub(crate) fn template(&self) -> Result<&'static TableSchema> {
-        TPCC_TABLES
-            .iter()
-            .find(|template| template.name == self.name)
-            .ok_or(Error::NonCanonicalValue)
+        supported_table_schema(&self.name).ok_or(Error::NonCanonicalValue)
     }
 }
 
@@ -719,8 +733,7 @@ impl DdlOperationRecord {
     }
 
     fn table_template(&self) -> Result<&'static TableSchema> {
-        TPCC_TABLES
-            .iter()
+        supported_table_schemas()
             .find(|template| template.ddl_digest() == self.semantic_ddl_digest)
             .ok_or(Error::NonCanonicalValue)
     }
@@ -797,7 +810,7 @@ pub(crate) fn public_manifest_digest(
     tables: &[TableBundle],
 ) -> Result<[u8; 32]> {
     database.validate()?;
-    if tables.len() > TPCC_TABLE_COUNT
+    if tables.len() > MAX_SUPPORTED_TABLE_COUNT
         || !tables
             .windows(2)
             .all(|pair| pair[0].table_id < pair[1].table_id)
@@ -841,7 +854,7 @@ pub(crate) fn validate_catalog_state(
     root.validate()?;
     database.validate()?;
     if database.schema_version > root.schema_version
-        || tables.len() > TPCC_TABLE_COUNT + 1
+        || tables.len() > MAX_SUPPORTED_TABLE_COUNT + 1
         || !tables
             .windows(2)
             .all(|pair| pair[0].table_id < pair[1].table_id)
@@ -857,6 +870,7 @@ pub(crate) fn validate_catalog_state(
     for table in tables {
         table.validate()?;
         if table.database_id != database.object_id
+            || table.template()?.database_name != database.name
             || !all_ids.insert(table.table_id)
             || !names.insert(table.name.as_str())
         {
@@ -955,6 +969,14 @@ pub(crate) fn validate_catalog_state(
     validate_catalog_input_limits(&encoded.iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
+fn supported_table_schemas() -> impl Iterator<Item = &'static TableSchema> {
+    TPCC_TABLES.iter().chain(SYSBENCH_TABLES.iter())
+}
+
+fn supported_table_schema(name: &str) -> Option<&'static TableSchema> {
+    supported_table_schemas().find(|template| template.name == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,6 +992,50 @@ mod tests {
             column_ids: (column_start..column_end).collect(),
             secondary_index_ids: (column_end..index_end).collect(),
         }
+    }
+
+    #[test]
+    fn sysbench_catalog_is_valid_but_mixed_workload_catalog_is_rejected() {
+        let versions = CatalogVersions {
+            schema: 1,
+            membership: 1,
+            metadata: 1,
+        };
+        let database =
+            DatabaseDescriptor::new_named(1, versions.schema, SYSBENCH_DATABASE_NAME).unwrap();
+        let sysbench = TableBundle::from_template(
+            &SYSBENCH_TABLES[0],
+            database.object_id(),
+            object_ids(SYSBENCH_TABLES[0], 2),
+            versions,
+            TableVisibility::Public,
+        )
+        .unwrap();
+        let tables = [sysbench];
+        let root = CatalogRoot::new(
+            versions,
+            CatalogCounts {
+                databases: 1,
+                tables: 1,
+                secondary_indexes: 1,
+            },
+            public_manifest_digest(&database, &tables).unwrap(),
+        )
+        .unwrap();
+        validate_catalog_state(&root, &database, &tables, None).unwrap();
+
+        let tpcc = TableBundle::from_template(
+            &TPCC_TABLES[0],
+            database.object_id(),
+            object_ids(TPCC_TABLES[0], 20),
+            versions,
+            TableVisibility::Public,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_catalog_state(&root, &database, &[tpcc], None),
+            Err(Error::NonCanonicalValue)
+        );
     }
 
     fn public_bundle(

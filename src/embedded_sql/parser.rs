@@ -17,6 +17,7 @@ use super::{
     error::{Error, Result},
     metrics::{EMBEDDED_SQL_DURATION_SECONDS, EMBEDDED_SQL_OPERATION_TOTAL},
     plan::{BoundOperand, BoundOperation, BoundStatement, ParameterSlot, SessionInitialization},
+    sysbench::parser as sysbench_parser,
     tpcc::{
         check,
         ddl::{self, DdlCommentSummary},
@@ -148,6 +149,22 @@ fn bind_statement(
     if let Some(id) = run_parser::match_exact_statement(statement, run_comments)? {
         *next_parameter = id.descriptor().parameters.len();
         return Ok(BoundOperation::TpccRun(id));
+    }
+    if config.sysbench.enabled {
+        match sysbench_parser::match_statement(statement) {
+            Ok(Some(id)) => {
+                *next_parameter = id.parameter_count();
+                return Ok(BoundOperation::Sysbench(id));
+            }
+            Err(_) if matches!(statement, Statement::Insert(_)) => {
+                let Statement::Insert(insert) = statement else {
+                    return Err(Error::RuntimeInvariant);
+                };
+                return insert::bind(insert, config).map(BoundOperation::TpccInsert);
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
     }
     match statement {
         Statement::Query(query) => match check::bind(query, config, next_parameter)? {
@@ -455,7 +472,7 @@ fn bind_set(set: &Set, config: &Config) -> Result<BoundOperation> {
             hivevar: false,
             variable,
             values,
-        } if config.tpcc.enabled
+        } if config.catalog_enabled()
             && object_name_is(variable, "tidb_table_group_routing_value")
             && values.len() == 1 =>
         {
@@ -547,7 +564,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::embedded_sql::tpcc::schema::{ValidatedDdl, table_schema};
+    use crate::embedded_sql::{
+        sysbench::schema::{SYSBENCH_DATABASE_NAME, SYSBENCH_TABLES},
+        tpcc::schema::{TPCC_DATABASE_NAME, ValidatedDdl, table_schema},
+    };
 
     const WAREHOUSE_DDL: &str = r#"
         CREATE TABLE IF NOT EXISTS warehouse (
@@ -728,14 +748,80 @@ mod tests {
         request
     }
 
+    fn sysbench_ddl(number: usize) -> String {
+        format!(
+            "CREATE TABLE IF NOT EXISTS sbtest{number} (\
+                id INT NOT NULL,\
+                k INT NOT NULL,\
+                c CHAR(120) NOT NULL,\
+                pad CHAR(60) NOT NULL,\
+                PRIMARY KEY (id),\
+                INDEX k_{number} (k)\
+            )"
+        )
+    }
+
     #[test]
     fn canonicalizes_the_pinned_database_and_all_nine_table_ddl_statements() {
-        assert_eq!(ddl_request("CREATE DATABASE tpcc;"), ValidatedDdl::Database);
+        assert_eq!(
+            ddl_request("CREATE DATABASE tpcc;"),
+            ValidatedDdl::Database(TPCC_DATABASE_NAME)
+        );
         for (name, sql) in TABLE_DDL {
             assert_eq!(
                 ddl_request(sql),
                 ValidatedDdl::Table(table_schema(name).unwrap()),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalizes_the_final_sysbench_schema_without_tidb_specific_comments() {
+        assert_eq!(
+            ddl_request("CREATE DATABASE sbtest"),
+            ValidatedDdl::Database(SYSBENCH_DATABASE_NAME)
+        );
+        for (number, table) in SYSBENCH_TABLES.iter().enumerate() {
+            let index_number = number + 1;
+            let sql = sysbench_ddl(index_number);
+            assert_eq!(
+                ddl_request(&sql),
+                ValidatedDdl::Table(table),
+                "{}",
+                table.name
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_sysbench_schema_near_misses_before_ddl_admission() {
+        let ddl = sysbench_ddl(1);
+        let conflicts = [
+            ddl.replacen("k_1", "k_2", 1),
+            ddl.replacen("INDEX k_1 (k)", "INDEX k_1 (id)", 1),
+            ddl.replacen(",INDEX k_1 (k)", "", 1),
+            ddl.replacen("PRIMARY KEY (id)", "PRIMARY KEY (k)", 1),
+        ];
+        for (index, sql) in conflicts.iter().enumerate() {
+            assert_eq!(
+                parse_and_bind(sql, &Config::default()).unwrap_err().class(),
+                ErrorClass::InvalidSessionState,
+                "conflict case {index}"
+            );
+        }
+
+        let unsupported = [
+            ddl.replacen("id INT NOT NULL", "id INT NOT NULL AUTO_INCREMENT", 1),
+            ddl.replacen("k INT NOT NULL", "k INT NOT NULL DEFAULT 0", 1),
+            ddl.replacen("PRIMARY KEY (id)", "PRIMARY KEY (id) /* comment */", 1),
+            format!("{ddl} ENGINE=InnoDB"),
+        ];
+        for (index, sql) in unsupported.iter().enumerate() {
+            assert_eq!(
+                parse_and_bind(sql, &Config::default()).unwrap_err().class(),
+                ErrorClass::UnsupportedStatement,
+                "unsupported case {index}"
             );
         }
     }

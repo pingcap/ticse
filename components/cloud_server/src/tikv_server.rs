@@ -1391,7 +1391,7 @@ impl TikvServer {
         if !self.config.embedded_sql.enabled {
             return;
         }
-        let membership = if self.config.embedded_sql.tpcc.enabled {
+        let membership = if self.config.embedded_sql.catalog_enabled() {
             let membership = Arc::new(crate::embedded_sql_membership::PdMembershipApi::new(
                 self.pd_client.clone(),
             )) as MembershipApiHandle;
@@ -1400,7 +1400,7 @@ impl TikvServer {
         } else {
             None
         };
-        let bootstrap_reader = self.config.embedded_sql.tpcc.enabled.then(|| {
+        let bootstrap_reader = self.config.embedded_sql.catalog_enabled().then(|| {
             Arc::new(TikvCatalogBootstrapReader::new(
                 self.config.pd.endpoints.clone(),
                 self.config.security.clone(),

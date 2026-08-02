@@ -20,6 +20,7 @@ use super::{
         record_tpcc_run_terminal_error,
     },
     plan::{PhysicalPlan, PreparedTemplate, SessionInitialization},
+    sysbench::{execution::SysbenchTransaction, schema::SYSBENCH_DATABASE_NAME},
     tpcc::{
         run::{
             coordinator::{CommitExpectation, TpccRunTransaction},
@@ -51,6 +52,18 @@ pub(crate) enum CurrentDatabase {
     None,
     Fixture,
     Tpcc,
+    Sysbench,
+}
+
+impl CurrentDatabase {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Fixture => Some(super::plan::FIXTURE_DATABASE_NAME),
+            Self::Tpcc => Some(TPCC_DATABASE_NAME),
+            Self::Sysbench => Some(SYSBENCH_DATABASE_NAME),
+        }
+    }
 }
 
 enum Transaction {
@@ -58,6 +71,7 @@ enum Transaction {
     Active {
         transaction: Box<dyn ExecutionTransaction>,
         tpcc: Option<TpccRunTransaction>,
+        sysbench: Option<SysbenchTransaction>,
         failed: bool,
     },
     Committing,
@@ -364,19 +378,20 @@ impl Session {
     }
 
     fn bind_catalog(&self, template: &mut PreparedTemplate) -> Result<()> {
-        if !template.requires_tpcc_database() {
+        let Some(required_database) = template.required_database_name()? else {
             return Ok(());
-        }
-        match self.current_database {
-            CurrentDatabase::None => Err(catalog_error(CatalogErrorKind::NoDatabaseSelected)),
-            CurrentDatabase::Fixture => Err(Error::Unsupported {
+        };
+        match self.current_database.name() {
+            None => Err(catalog_error(CatalogErrorKind::NoDatabaseSelected)),
+            Some(super::plan::FIXTURE_DATABASE_NAME) => Err(Error::Unsupported {
                 class: ErrorClass::UnsupportedStatement,
             }),
-            CurrentDatabase::Tpcc => {
-                let snapshot = current_tpcc_snapshot(&self.executor)?;
+            Some(selected) if selected == required_database => {
+                let snapshot = current_catalog_snapshot(&self.executor, required_database)?;
                 template.bind_catalog(snapshot)?;
                 Ok(())
             }
+            Some(_) => Err(catalog_error(CatalogErrorKind::VersionConflict)),
         }
     }
 
@@ -461,7 +476,12 @@ async fn execute_template(
             begin(
                 executor,
                 transaction,
+                matches!(
+                    current_database,
+                    CurrentDatabase::Tpcc | CurrentDatabase::Sysbench
+                ),
                 tpcc_run_enabled && *current_database == CurrentDatabase::Tpcc,
+                *current_database == CurrentDatabase::Sysbench,
                 *routing_value,
             )
             .await
@@ -502,6 +522,18 @@ async fn execute_template(
         PhysicalPlan::TpccRun(_) => {
             execute_tpcc_run(executor, transaction, template, parameters, evidence).await
         }
+        PhysicalPlan::UnboundSysbench(_) => Err(Error::RuntimeInvariant),
+        PhysicalPlan::Sysbench(_) => {
+            execute_sysbench(
+                executor,
+                transaction,
+                *autocommit,
+                *routing_value,
+                template,
+                parameters,
+            )
+            .await
+        }
         PhysicalPlan::Ddl(request) => {
             if matches!(request, ValidatedDdl::Table(_)) && template.catalog_snapshot().is_none() {
                 return Err(Error::RuntimeInvariant);
@@ -528,6 +560,10 @@ async fn execute_template(
                 select_database(executor, transaction, current_database, *initialization)
                     .map(|_| QueryResult::affected(0))
             }
+            SessionInitialization::UseSysbenchDatabase => {
+                select_database(executor, transaction, current_database, *initialization)
+                    .map(|_| QueryResult::affected(0))
+            }
             SessionInitialization::SetAutocommit(enabled) => {
                 set_autocommit(executor, transaction, autocommit, *enabled, evidence).await
             }
@@ -545,8 +581,12 @@ fn select_database(
     let selected = match initialization {
         SessionInitialization::UseFixtureDatabase => CurrentDatabase::Fixture,
         SessionInitialization::UseTpccDatabase => {
-            current_tpcc_snapshot(executor)?;
+            current_catalog_snapshot(executor, TPCC_DATABASE_NAME)?;
             CurrentDatabase::Tpcc
+        }
+        SessionInitialization::UseSysbenchDatabase => {
+            current_catalog_snapshot(executor, SYSBENCH_DATABASE_NAME)?;
+            CurrentDatabase::Sysbench
         }
         SessionInitialization::SetNamesUtf8Mb4 | SessionInitialization::SetAutocommit(_) => {
             return Err(Error::RuntimeInvariant);
@@ -556,11 +596,14 @@ fn select_database(
     Ok(())
 }
 
-fn current_tpcc_snapshot(executor: &Executor) -> Result<Arc<CatalogSnapshot>> {
+fn current_catalog_snapshot(
+    executor: &Executor,
+    database_name: &'static str,
+) -> Result<Arc<CatalogSnapshot>> {
     let snapshot = executor
         .catalog_snapshot()?
         .ok_or_else(|| catalog_error(CatalogErrorKind::UnknownDatabase))?;
-    if snapshot.database().name() != TPCC_DATABASE_NAME {
+    if snapshot.database().name() != database_name {
         return Err(catalog_error(CatalogErrorKind::VersionConflict));
     }
     Ok(snapshot)
@@ -573,27 +616,33 @@ fn catalog_error(kind: CatalogErrorKind) -> Error {
 async fn begin(
     executor: &Executor,
     transaction: &mut Transaction,
+    catalog_transaction: bool,
     tpcc_run: bool,
+    sysbench_run: bool,
     routing_value: Option<u64>,
 ) -> Result<QueryResult> {
     if !matches!(transaction, Transaction::Idle) {
         return Err(invalid_session_state());
     }
-    let mode = if tpcc_run {
+    let mode = if tpcc_run || sysbench_run {
         TransactionMode::Pessimistic
     } else {
         TransactionMode::Optimistic
     };
-    let begin = if tpcc_run {
+    let begin = if catalog_transaction {
         executor.begin_table_group(mode, routing_value).await
     } else {
         executor.begin(mode).await
     };
     match begin {
         Ok(active) => {
+            let sysbench = sysbench_run
+                .then(|| SysbenchTransaction::new(active.start_ts()))
+                .transpose()?;
             *transaction = Transaction::Active {
                 transaction: active,
                 tpcc: tpcc_run.then(TpccRunTransaction::default),
+                sysbench,
                 failed: false,
             };
             Ok(QueryResult::affected(0))
@@ -667,6 +716,7 @@ async fn commit(
         Transaction::Active {
             transaction: active,
             tpcc: _,
+            sysbench: _,
             failed: false,
         } => active,
         previous => {
@@ -819,6 +869,7 @@ async fn execute_data(
                     *transaction = Transaction::Active {
                         transaction: active,
                         tpcc: None,
+                        sysbench: None,
                         failed: false,
                     };
                     Ok(result)
@@ -830,6 +881,7 @@ async fn execute_data(
                         *transaction = Transaction::Active {
                             transaction: active,
                             tpcc: None,
+                            sysbench: None,
                             failed: true,
                         };
                     }
@@ -840,6 +892,7 @@ async fn execute_data(
         Transaction::Active {
             transaction: active,
             tpcc: _,
+            sysbench: _,
             failed: false,
         } => {
             let result = executor
@@ -920,6 +973,7 @@ async fn execute_tpcc_run(
         Transaction::Active {
             transaction,
             tpcc: Some(state),
+            sysbench: None,
             failed: false,
         } => {
             let result = executor
@@ -948,6 +1002,82 @@ async fn execute_tpcc_run(
     result
 }
 
+async fn execute_sysbench(
+    executor: &Executor,
+    transaction: &mut Transaction,
+    autocommit: bool,
+    routing_value: Option<u64>,
+    template: &PreparedTemplate,
+    parameters: &[ParameterValue],
+) -> Result<QueryResult> {
+    let PhysicalPlan::Sysbench(plan) = &template.plan else {
+        return Err(Error::RuntimeInvariant);
+    };
+    if matches!(transaction, Transaction::Idle) {
+        let route = routing_value.unwrap_or_else(|| u64::from(plan.id().table().fragment_id()));
+        let mut active = executor
+            .begin_table_group(TransactionMode::Pessimistic, Some(route))
+            .await?;
+        let mut state = SysbenchTransaction::new(active.start_ts())?;
+        let result = executor
+            .execute_sysbench(active.as_mut(), &mut state, template, parameters)
+            .await;
+        match result {
+            Ok(result) if autocommit => {
+                if let Err(error) = executor.commit(active).await {
+                    if error.class() == ErrorClass::Undetermined {
+                        *transaction = Transaction::Undetermined;
+                    }
+                    return Err(error);
+                }
+                return Ok(result);
+            }
+            Ok(result) => {
+                *transaction = Transaction::Active {
+                    transaction: active,
+                    tpcc: None,
+                    sysbench: Some(state),
+                    failed: false,
+                };
+                return Ok(result);
+            }
+            Err(error) => {
+                let rollback = executor.rollback(active).await;
+                if rollback
+                    .as_ref()
+                    .is_err_and(|rollback| rollback.class() == ErrorClass::Undetermined)
+                {
+                    *transaction = Transaction::Undetermined;
+                    return Err(rollback.unwrap_err());
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let result = match transaction {
+        Transaction::Active {
+            transaction,
+            tpcc: None,
+            sysbench: Some(state),
+            failed: false,
+        } => {
+            executor
+                .execute_sysbench(transaction.as_mut(), state, template, parameters)
+                .await
+        }
+        _ => return Err(invalid_session_state()),
+    };
+    if let Err(error) = &result {
+        if error.class() == ErrorClass::Undetermined {
+            *transaction = Transaction::Undetermined;
+        } else if let Transaction::Active { failed, .. } = transaction {
+            *failed = true;
+        }
+    }
+    result
+}
+
 fn ensure_transaction_usable(transaction: &Transaction) -> Result<()> {
     match transaction {
         Transaction::Idle | Transaction::Active { failed: false, .. } => Ok(()),
@@ -966,6 +1096,7 @@ fn validate_tpcc_plan(transaction: &mut Transaction, plan: &LocalTpccPlan) -> Re
         Transaction::Active {
             transaction,
             tpcc: Some(context),
+            sysbench: None,
             failed: false,
         } => context.validate_plan(transaction.as_ref(), plan),
         Transaction::Idle
@@ -1006,6 +1137,8 @@ fn evidence_operation(plan: &PhysicalPlan) -> EvidenceOperation {
         | PhysicalPlan::TpccCheck(_)
         | PhysicalPlan::UnboundTpccRun(_)
         | PhysicalPlan::TpccRun(_)
+        | PhysicalPlan::UnboundSysbench(_)
+        | PhysicalPlan::Sysbench(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::Explain(_)
         | PhysicalPlan::Initialize(_) => EvidenceOperation::Other,
@@ -1069,6 +1202,7 @@ mod tests {
         embedded_sql::{
             catalog::CatalogExecutionApi,
             executor::{CommitEvidence, ExecutionApi, OutputValue},
+            sysbench::schema::{SYSBENCH_DATABASE_NAME, SYSBENCH_TABLES},
             tpcc::schema::table_schema,
         },
         storage::local_txn::{BeginRequest, PostApplyPinStatus},
@@ -1378,6 +1512,28 @@ mod tests {
         }
     }
 
+    fn sysbench_session(fragment_id: u32) -> (Session, Arc<FakeState>, Config) {
+        let state = FakeState::with_group(
+            crate::storage::local_txn::PinnedTableGroup::for_fragment_test(1, 1, fragment_id, 1, 1),
+        );
+        let snapshot = CatalogSnapshot::for_test_with_fragmented_tables(
+            &SYSBENCH_TABLES.iter().collect::<Vec<_>>(),
+        );
+        let catalog = Arc::new(FakeCatalog {
+            submissions: AtomicU64::new(0),
+            snapshot_loads: AtomicU64::new(0),
+            snapshot: Mutex::new(Some(snapshot)),
+            insert_statements: AtomicU64::new(0),
+            insert_rows: AtomicU64::new(0),
+            insert_mutations: AtomicU64::new(0),
+        });
+        let mut config = config();
+        config.sysbench.enabled = true;
+        let mut session = session_with_catalog(Arc::clone(&state), catalog, &config);
+        session.init_database(SYSBENCH_DATABASE_NAME).unwrap();
+        (session, state, config)
+    }
+
     fn session(state: Arc<FakeState>, config: &Config) -> Session {
         let executor = Executor::with_api(Arc::new(FakeApi { state }), config.region_id, config);
         Session::new(Arc::new(executor), config, EvidenceRecorder::new())
@@ -1457,6 +1613,64 @@ mod tests {
                 .unwrap_err()
                 .class(),
             ErrorClass::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn sysbench_autocommit_undetermined_commit_poison_session() {
+        let (mut session, state, config) = sysbench_session(4);
+        state.undetermined_commit.store(true, Ordering::Relaxed);
+        let statement = prepare(&mut session, "SELECT c FROM sbtest5 WHERE id=?", &config);
+
+        let error = block_on(session.execute_prepared(statement, vec![ParameterValue::Signed(1)]))
+            .unwrap_err();
+
+        assert_eq!(error.class(), ErrorClass::Undetermined);
+        assert_eq!(session.state(), TransactionState::Undetermined);
+        assert_eq!(state.commits.load(Ordering::Relaxed), 1);
+        assert_eq!(state.rollbacks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sysbench_autocommit_and_explicit_transactions_use_the_table_fragment_route() {
+        let (mut autocommit, state, config) = sysbench_session(4);
+        let statement = prepare(&mut autocommit, "SELECT c FROM sbtest5 WHERE id=?", &config);
+
+        let result =
+            block_on(autocommit.execute_prepared(statement, vec![ParameterValue::Signed(1)]))
+                .unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(autocommit.state(), TransactionState::Idle);
+        assert_eq!(state.commits.load(Ordering::Relaxed), 1);
+        let request = state.begin_requests.lock().unwrap()[0];
+        assert_eq!(request.mode(), TransactionMode::Pessimistic);
+        assert_eq!(request.table_group_route().unwrap().routing_value(), 4);
+
+        let (mut explicit, state, config) = sysbench_session(4);
+        assert_eq!(
+            block_on(explicit.execute_text("BEGIN", &config))
+                .unwrap_err()
+                .class(),
+            ErrorClass::InvalidSessionState
+        );
+        assert_eq!(state.begins.load(Ordering::Relaxed), 0);
+        block_on(explicit.execute_text("SET SESSION tidb_table_group_routing_value = 4", &config))
+            .unwrap();
+        let statement = prepare(&mut explicit, "SELECT c FROM sbtest5 WHERE id=?", &config);
+        block_on(explicit.execute_text("BEGIN", &config)).unwrap();
+        assert_eq!(explicit.state(), TransactionState::Active);
+        block_on(explicit.execute_prepared(statement, vec![ParameterValue::Signed(1)])).unwrap();
+        assert_eq!(explicit.state(), TransactionState::Active);
+        block_on(explicit.execute_text("COMMIT", &config)).unwrap();
+        assert_eq!(explicit.state(), TransactionState::Idle);
+        assert_eq!(state.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(state.commits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.begin_requests.lock().unwrap()[0]
+                .table_group_route()
+                .unwrap()
+                .routing_value(),
+            4
         );
     }
 
@@ -2363,6 +2577,7 @@ mod tests {
                 group: crate::storage::local_txn::PinnedTableGroup::for_test(42, 1, 1, 7),
             }),
             tpcc: None,
+            sysbench: None,
             failed: false,
         };
         let connection = async move {

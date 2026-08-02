@@ -1,0 +1,46 @@
+--- bulk_insert.lua
++++ bulk_insert.lua
+@@ -6,10 +6,26 @@
+ -- -------------------------------------------------------------------------- --
+ 
+ cursize=0
++row_padding=string.rep("x", 600)
++
++sysbench.cmdline.options = {
++   tables =
++      {"Number of pre-created four-column tables", 32},
++   table_group_routing =
++      {"Set the Table Group fragment route for each worker connection",
++       false}
++}
+ 
+ function thread_init()
+    drv = sysbench.sql.driver()
+    con = drv:connect()
++   worker_table_num = sysbench.tid % sysbench.opt.tables + 1
++
++   if sysbench.opt.table_group_routing then
++      con:query(string.format(
++         "SET SESSION tidb_table_group_routing_value = %u",
++         worker_table_num - 1))
++   end
+ end
+ 
+ function prepare()
+@@ -30,12 +46,14 @@
+ 
+ function event()
+    if (cursize == 0) then
+-      con:bulk_insert_init("INSERT INTO sbtest" .. thread_id+1 .. " VALUES")
++      con:bulk_insert_init("INSERT INTO sbtest" .. worker_table_num ..
++         " (id, k, c, pad) VALUES")
+    end
+ 
+    cursize = cursize + 1
+ 
+-   con:bulk_insert_next("(" .. cursize .. "," .. cursize .. ")")
++   con:bulk_insert_next("(" .. cursize .. "," .. cursize ..
++      ",'','')/*" .. row_padding .. "*/")
+ end
+ 
+ function thread_done(thread_9d)

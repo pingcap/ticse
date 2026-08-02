@@ -351,7 +351,7 @@ Region provider, PD lease client, and cloned Storage are available.
 server and consumes the already-ready `LocalTransactionHandle`; it never owns
 Storage, a Raft router, engines, PD, a Region cache, or a TiKV client.
 
-When `embedded-sql.tpcc.enabled` is also true, `TikvServer` constructs one
+When either closed catalog profile is enabled, `TikvServer` constructs one
 process-owned membership adapter around its existing `Arc<dyn PdClient>`. The
 adapter is dropped after embedded SQL stops and before U4 shutdown. It is the
 only cloud_server boundary that converts generated Table Group protobufs into
@@ -402,6 +402,9 @@ Runtime and protocol invariants.
   16 long-lived workload connections and up to 16 go-tpc SQLSink connections
   to coexist with the database/sql pool opener while workload and U4
   transaction concurrency remain 16.
+- The Sysbench profile uses the same 33-socket admission bound, permits 512
+  prepared statements, and raises only U4 transaction concurrency to 32. Its
+  distributed benchmark runs exactly 16 or 32 clients.
 - Ordinary and TPCC-disabled profiles accept at most 64 parameters. The exact
   TPCC profile admits 128 prepared statements, 135 parameters, and 1 MiB of
   aggregate parameter data per execution. Other TPCC values fail startup;
@@ -420,6 +423,11 @@ Runtime and protocol invariants.
 - The U5 parser accepts only point get/put on the private `u5_kv` fixture,
   BEGIN/COMMIT/ROLLBACK, local EXPLAIN, and required client initialization.
   Unsupported syntax fails before transaction or storage work.
+- The Sysbench parser adds only 11 exact prepared AST families per fixed table.
+  Each of 32 tables maps to one Table Group fragment, and execution remains on
+  the erased local U4 transaction handle. Indexed UPDATE and DELETE/INSERT lock
+  all final row and secondary-index mutations; no client UPDATE is batched or
+  rewritten.
 - Executor calls only the erased U4 transaction API plus one object-safe catalog
   submission capability. Successful data writes require apply completion, one
   participant, and non-zero 1PC; DDL success requires the serialized worker's
@@ -1366,6 +1374,10 @@ Integration suites.
   33-permit boundaries, malformed/panicking connection isolation, bind failure,
   bounded shutdown, startup-reader release, and non-zero-fragment DDL rejection
   without Membership mutation.
+- `src/embedded_sql/sysbench/` covers the fixed 32-table schema, 352 prepared
+  templates, fragment routing, bounded scans, and complete row/index lock
+  obligations. `scripts/table-group-m1/tests/test_sysbench_harness.py` verifies
+  the pinned upstream Lua sources and measured-event semantic contracts.
 - `components/cloud_server/src/embedded_sql_catalog_bootstrap.rs` covers exact
   scan forwarding, redacted transport classification, and oversized row-count
   or decoded-byte rejection for the startup-only adapter.

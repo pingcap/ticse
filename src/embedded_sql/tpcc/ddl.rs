@@ -17,7 +17,7 @@ use sqlparser::ast::{
 use super::schema::{
     ColumnTemplate, DdlCandidate, DeclaredPrimaryKey, ParsedColumn, ParsedDatabase,
     ParsedSecondaryIndex, ParsedTable, PrimaryHandleTemplate, SqlType, TPCC_DATABASE_NAME,
-    TPCC_TABLES, TableSchema, ValidatedDdl, validate_ddl,
+    TableSchema, ValidatedDdl, supported_table_schema, validate_ddl,
 };
 use crate::embedded_sql::{
     error::{Error, Result},
@@ -63,8 +63,7 @@ fn canonicalize_database(
     option_count: usize,
 ) -> Result<ValidatedDdl> {
     let name = single_identifier(name)
-        .filter(|name| name.eq_ignore_ascii_case(TPCC_DATABASE_NAME))
-        .map(|_| TPCC_DATABASE_NAME)
+        .and_then(canonical_database_name)
         .unwrap_or("");
     validate_ddl(DdlCandidate::CreateDatabase(ParsedDatabase {
         name,
@@ -75,10 +74,7 @@ fn canonicalize_database(
 
 fn canonicalize_table(table: &CreateTable) -> Result<ValidatedDdl> {
     let name = single_identifier(&table.name).ok_or_else(unsupported)?;
-    let expected = TPCC_TABLES
-        .iter()
-        .find(|candidate| name.eq_ignore_ascii_case(candidate.name))
-        .ok_or_else(unsupported)?;
+    let expected = supported_table_schema(name).ok_or_else(unsupported)?;
 
     if has_table_options(table) {
         return Err(unsupported());
@@ -110,7 +106,7 @@ fn canonicalize_table(table: &CreateTable) -> Result<ValidatedDdl> {
         .collect::<Vec<_>>();
 
     validate_ddl(DdlCandidate::CreateTable(ParsedTable {
-        database: TPCC_DATABASE_NAME,
+        database: expected.database_name,
         name: expected.name,
         if_not_exists: table.if_not_exists,
         columns: &columns,
@@ -121,6 +117,14 @@ fn canonicalize_table(table: &CreateTable) -> Result<ValidatedDdl> {
         unsupported_constraint_count: constraints.unsupported,
         table_option_count: 0,
     }))
+}
+
+fn canonical_database_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(TPCC_DATABASE_NAME) {
+        return Some(TPCC_DATABASE_NAME);
+    }
+    let sysbench = crate::embedded_sql::sysbench::schema::SYSBENCH_DATABASE_NAME;
+    name.eq_ignore_ascii_case(sysbench).then_some(sysbench)
 }
 
 fn canonicalize_column<'a>(
@@ -290,11 +294,11 @@ fn canonical_index_name<'a>(input: &'a Ident, table: &TableSchema) -> Result<&'a
 
 fn validate_comments(request: ValidatedDdl, comments: DdlCommentSummary) -> Result<()> {
     let expected_clustered_comments = match request {
-        ValidatedDdl::Database => 0,
-        ValidatedDdl::Table(table) => usize::from(matches!(
-            table.primary_handle,
-            PrimaryHandleTemplate::Clustered(_)
-        )),
+        ValidatedDdl::Database(_) => 0,
+        ValidatedDdl::Table(table) => usize::from(
+            table.database_name == TPCC_DATABASE_NAME
+                && matches!(table.primary_handle, PrimaryHandleTemplate::Clustered(_)),
+        ),
     };
     if comments.unsupported != 0 || comments.clustered_index != expected_clustered_comments {
         return Err(unsupported());

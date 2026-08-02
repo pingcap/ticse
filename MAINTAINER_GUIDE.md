@@ -472,6 +472,10 @@ process or a TiKV client loopback.
   rejected before task creation. SQL
   bytes, prepared statements, parameters, keys, values, task count, shutdown
   waiting, and retained evidence are independently bounded.
+- The Sysbench profile also admits at most 33 sockets and raises only the local
+  transaction ceiling to 32 and the prepared-statement ceiling to 512. It is a
+  successor benchmark profile: clients may measure exactly 16 or 32 workers,
+  but no 33rd local transaction can enter U4.
 - Ordinary and TPCC-disabled profiles accept at most 64 parameters. Enabling
   TPCC requires the exact 128-prepared-statement, 135-parameter, and 1-MiB
   aggregate parameter profile; 136 parameters fail configuration validation
@@ -485,36 +489,38 @@ process or a TiKV client loopback.
 - The parser accepts only the private `u5_kv(k, v)` point get/put fixture,
   transaction control, bounded EXPLAIN, and required SQLx initialization. All
   other SQL is rejected before persistent side effects.
-- The U6 TPCC DDL path canonicalizes the structured `sqlparser` AST for only
-  `CREATE DATABASE tpcc` and the pinned nine `CREATE TABLE IF NOT EXISTS`
-  definitions. Exact columns, types, nullability, primary handles, inline
-  indexes, table options, and clustered-index comments are validated before
-  queue admission or object-ID allocation. Success retains only a static
+- The catalog DDL path canonicalizes the structured `sqlparser` AST for only
+  the TPCC database and nine tables or the Sysbench database and 32 tables.
+  Exact columns, types, nullability, primary handles, inline indexes, table
+  options, and permitted clustered-index comments are validated before queue
+  admission or object-ID allocation. Success retains only a static
   `ValidatedDdl`; raw SQL and client-owned identifiers do not cross the parser
-  boundary.
-- With the TPCC path enabled, startup binds but does not serve the loopback
-  socket, derives the mirror identity through U4, runs deterministic catalog
-  recovery through only Membership and U4, publishes the validated immutable
-  snapshot, and starts the sole bounded DDL worker before the accept loop may
-  publish readiness. Any recovery conflict or ambiguity leaves the listener
-  unavailable.
+  boundary. A catalog cannot mix TPCC and Sysbench descriptors.
+- With either catalog profile enabled, startup binds but does not serve the
+  loopback socket, derives the mirror identity through U4, runs deterministic
+  catalog recovery through only Membership and U4, publishes the validated
+  immutable snapshot, and starts the sole bounded DDL worker before the accept
+  loop may publish readiness. Any recovery conflict or ambiguity leaves the
+  listener unavailable.
 - Session submits canonical DDL only while it is transaction-idle. Executor
   holds one object-safe catalog capability, never Storage or PD, and returns
   success only after the worker completes the exact durable transition.
-- Session current-database state is finite: none, the isolated U5 fixture, or
-  TPCC. Handshake database selection, `COM_INIT_DB`, and `USE tpcc` consult the
-  same catalog capability; absent TPCC returns MySQL unknown-database without
-  retaining the client name. Table DDL without a selected database fails before
-  queue admission, while `CREATE DATABASE tpcc` remains valid with no selection.
+- Session current-database state is finite: none, the isolated U5 fixture,
+  TPCC, or Sysbench. Handshake database selection, `COM_INIT_DB`, and `USE`
+  consult the same catalog capability; an absent or mismatched catalog returns
+  a fixed error without retaining the client name. Table DDL without its exact
+  selected database fails before queue admission; database DDL remains valid
+  with no selection.
 - `SET SESSION tidb_table_group_routing_value` installs one connection-scoped
-  route only while the Session is transaction-idle. Explicit TPCC transactions
-  and routed autocommit statements reuse that value without consuming it, so a
-  fragment-pinned client does not need an extra routing round trip per
-  transaction. An idle Session may replace the value; an active transaction
-  rejects replacement and retains its immutable U4 Table Group pin.
-- Every TPCC statement loads one immutable catalog Arc before binding and
-  retains it through execution. A prepared statement keeps that exact Arc
-  across execute calls; text statements load the current Arc once per statement.
+  route only while the Session is transaction-idle. Explicit TPCC or Sysbench
+  transactions and routed autocommit statements reuse that value without
+  consuming it, so a fragment-pinned client does not need an extra routing
+  round trip per transaction. An idle Session may replace the value; an active
+  transaction rejects replacement and retains its immutable U4 Table Group pin.
+- Every catalog-backed statement loads one immutable catalog Arc before
+  binding and retains it through execution. A prepared statement keeps that
+  exact Arc across execute calls; text statements load the current Arc once per
+  statement.
   While the sole DDL worker owns a transition, ordinary statements and database
   selection continue to load the last complete published Arc; only new DDL is
   blocked. Publication atomically replaces that Arc after the durable transition,
@@ -562,6 +568,14 @@ process or a TiKV client loopback.
   Every plan performs checked integer/Decimal arithmetic and exact SQL NULL
   comparison semantics before returning its frozen one-row or per-district
   result shape.
+- The Sysbench executor accepts only the pinned 11 prepared AST families for
+  each of `sbtest1` through `sbtest32`. Table N is bound to fragment N-1; one
+  explicit transaction cannot cross tables. Point/range/index reads and every
+  row/index mutation use the catalog codec and the erased U4 handle. Indexed
+  UPDATE and DELETE-then-INSERT lock every final row and index mutation without
+  rewriting a single-row client UPDATE into a batch. Generic bounded multi-row
+  INSERT remains available only for dataset preparation and bulk-insert packet
+  compatibility.
 - Prepared parameters are decoded and size-checked before Session ownership.
   Authentication, errors, plans, metrics, and evidence retain no SQL, key,
   value, password, username, Region ID, or statement ID.
@@ -1668,10 +1682,10 @@ Specific cautions:
 - cloud_worker runtime changes can alter load-shedding behavior.
 - Embedded SQL changes must preserve loopback validation, admission-before-
   spawn, validate-before-retain parameters, fixed error text, redaction, the
-  U4-only execution dependency, and SQL-before-U4 shutdown ordering. Every
-  benchmark and workload-concurrency gate remains fixed at exactly 16 workers;
-  the pinned TPCC listener profile admits exactly 33 sessions and rejects the
-  34th session.
+  U4-only execution dependency, and SQL-before-U4 shutdown ordering. Legacy
+  TPCC U6/U7 gates remain fixed at exactly 16 workers. The Sysbench successor
+  profile permits exactly 16 or 32 benchmark clients while capping U4 at 32;
+  both catalog profiles admit at most 33 sessions and reject the 34th socket.
 - txn-file admission is split between a scheduler fast path and an authoritative
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts`
   merge/update semantics, keep txn-file prewrite flow-controlled, and keep
@@ -1806,7 +1820,7 @@ rows. Evidence is append-only under
 `/mnt/nvme/table-group-m1/evidence/gate-u7/`; a changed source, tool, topology,
 resource, or profile requires a new run identity.
 
-U8 may consume U7 only after a fresh independently valid formal bundle, final
-quality gates, and review. Until then, publication is intentionally blocked:
-do not commit, push, or open a pull request. Every TPCC workload and check
-command remains pinned to the literal `--threads 16`.
+The distributed Table Group and Sysbench successor profiles do not retroactively
+change Gate U7 evidence. Every standalone U7 workload and check command remains
+pinned to the literal `--threads 16`; distributed 16/32-client evidence is
+recorded and qualified separately.

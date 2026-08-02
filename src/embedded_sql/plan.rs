@@ -12,6 +12,11 @@ use super::{
     error::{Error, Result},
     metrics::{EMBEDDED_SQL_DURATION_SECONDS, EMBEDDED_SQL_OPERATION_TOTAL},
     parser,
+    sysbench::{
+        inventory::{SysbenchParameterType, SysbenchStatementId, SysbenchStatementKind},
+        plan::LocalSysbenchPlan,
+        schema::SYSBENCH_DATABASE_NAME,
+    },
     tpcc::{
         check::{CheckCandidate, CheckPlan},
         insert::{InsertCandidate, InsertPlan},
@@ -51,6 +56,7 @@ pub(crate) enum BoundOperation {
     TpccInsert(InsertCandidate),
     TpccCheck(CheckCandidate),
     TpccRun(TpccRunStatementId),
+    Sysbench(SysbenchStatementId),
     Ddl(ValidatedDdl),
     Explain(Box<BoundOperation>),
     Initialize(SessionInitialization),
@@ -85,6 +91,7 @@ pub(crate) enum SessionInitialization {
     SetNamesUtf8Mb4,
     UseFixtureDatabase,
     UseTpccDatabase,
+    UseSysbenchDatabase,
     SetAutocommit(bool),
 }
 
@@ -95,6 +102,9 @@ impl SessionInitialization {
         }
         if name.eq_ignore_ascii_case(TPCC_DATABASE_NAME) {
             return Ok(Self::UseTpccDatabase);
+        }
+        if name.eq_ignore_ascii_case(SYSBENCH_DATABASE_NAME) {
+            return Ok(Self::UseSysbenchDatabase);
         }
         Err(Error::Catalog {
             kind: CatalogErrorKind::UnknownDatabase,
@@ -107,6 +117,7 @@ pub(crate) enum ParameterKind {
     Bytes,
     TpccWarehouseId,
     TpccRun(RunParameterType),
+    Sysbench(SysbenchParameterType),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +156,43 @@ const EXPLAIN_COLUMNS: &[ResultColumn] = &[ResultColumn {
     kind: ResultColumnKind::Utf8,
     nullable: false,
 }];
+const SYSBENCH_C_COLUMNS: &[ResultColumn] = &[ResultColumn {
+    name: "c",
+    kind: ResultColumnKind::Text,
+    nullable: false,
+}];
+const SYSBENCH_SUM_COLUMNS: &[ResultColumn] = &[ResultColumn {
+    name: "SUM(k)",
+    kind: ResultColumnKind::Signed64,
+    nullable: true,
+}];
+const SYSBENCH_COUNT_COLUMNS: &[ResultColumn] = &[ResultColumn {
+    name: "count(k)",
+    kind: ResultColumnKind::Signed64,
+    nullable: false,
+}];
+const SYSBENCH_ROW_COLUMNS: &[ResultColumn] = &[
+    ResultColumn {
+        name: "id",
+        kind: ResultColumnKind::Signed64,
+        nullable: false,
+    },
+    ResultColumn {
+        name: "k",
+        kind: ResultColumnKind::Signed64,
+        nullable: false,
+    },
+    ResultColumn {
+        name: "c",
+        kind: ResultColumnKind::Text,
+        nullable: false,
+    },
+    ResultColumn {
+        name: "pad",
+        kind: ResultColumnKind::Text,
+        nullable: false,
+    },
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ResultMetadata {
@@ -191,6 +239,8 @@ pub(crate) enum PhysicalPlan {
     TpccCheck(CheckPlan),
     UnboundTpccRun(TpccRunStatementId),
     TpccRun(LocalTpccPlan),
+    UnboundSysbench(SysbenchStatementId),
+    Sysbench(LocalSysbenchPlan),
     Ddl(ValidatedDdl),
     Explain(ExplainPlan),
     Initialize(SessionInitialization),
@@ -208,17 +258,29 @@ pub(crate) struct PreparedTemplate {
 }
 
 impl PreparedTemplate {
-    pub(crate) fn requires_tpcc_database(&self) -> bool {
-        matches!(
-            self.plan,
-            PhysicalPlan::Ddl(ValidatedDdl::Table(_))
-                | PhysicalPlan::UnboundTpccInsert(_)
-                | PhysicalPlan::TpccInsert(_)
-                | PhysicalPlan::UnboundTpccCheck(_)
-                | PhysicalPlan::TpccCheck(_)
-                | PhysicalPlan::UnboundTpccRun(_)
-                | PhysicalPlan::TpccRun(_)
-        )
+    pub(crate) fn required_database_name(&self) -> Result<Option<&'static str>> {
+        let name = match &self.plan {
+            PhysicalPlan::Ddl(request @ ValidatedDdl::Table(_)) => Some(request.database_name()),
+            PhysicalPlan::UnboundTpccInsert(candidate) => Some(candidate.database_name()),
+            PhysicalPlan::TpccInsert(plan) => Some(plan.database_name()?),
+            PhysicalPlan::UnboundTpccCheck(_)
+            | PhysicalPlan::TpccCheck(_)
+            | PhysicalPlan::UnboundTpccRun(_)
+            | PhysicalPlan::TpccRun(_) => Some(TPCC_DATABASE_NAME),
+            PhysicalPlan::UnboundSysbench(_) | PhysicalPlan::Sysbench(_) => {
+                Some(SYSBENCH_DATABASE_NAME)
+            }
+            PhysicalPlan::Begin
+            | PhysicalPlan::SetRoutingValue(_)
+            | PhysicalPlan::Commit
+            | PhysicalPlan::Rollback
+            | PhysicalPlan::InProcessPointGet { .. }
+            | PhysicalPlan::InProcessPut { .. }
+            | PhysicalPlan::Ddl(ValidatedDdl::Database(_))
+            | PhysicalPlan::Explain(_)
+            | PhysicalPlan::Initialize(_) => None,
+        };
+        Ok(name)
     }
 
     pub(crate) fn bind_catalog(&mut self, snapshot: Arc<CatalogSnapshot>) -> Result<()> {
@@ -243,7 +305,15 @@ impl PreparedTemplate {
                 self.plan = PhysicalPlan::TpccRun(plan?);
                 retain_snapshot = false;
             }
-            PhysicalPlan::TpccInsert(_) | PhysicalPlan::TpccCheck(_) | PhysicalPlan::TpccRun(_) => {
+            PhysicalPlan::UnboundSysbench(id) => {
+                self.plan =
+                    PhysicalPlan::Sysbench(LocalSysbenchPlan::compile(*id, snapshot.clone())?);
+                retain_snapshot = false;
+            }
+            PhysicalPlan::TpccInsert(_)
+            | PhysicalPlan::TpccCheck(_)
+            | PhysicalPlan::TpccRun(_)
+            | PhysicalPlan::Sysbench(_) => {
                 return Err(Error::RuntimeInvariant);
             }
             PhysicalPlan::Begin
@@ -318,6 +388,7 @@ fn optimize(operation: BoundOperation) -> Result<PhysicalPlan> {
         BoundOperation::TpccInsert(candidate) => Ok(PhysicalPlan::UnboundTpccInsert(candidate)),
         BoundOperation::TpccCheck(candidate) => Ok(PhysicalPlan::UnboundTpccCheck(candidate)),
         BoundOperation::TpccRun(id) => Ok(PhysicalPlan::UnboundTpccRun(id)),
+        BoundOperation::Sysbench(id) => Ok(PhysicalPlan::UnboundSysbench(id)),
         BoundOperation::Ddl(request) => Ok(PhysicalPlan::Ddl(request)),
         BoundOperation::Explain(operation) => {
             let operator = match *operation {
@@ -344,6 +415,27 @@ fn collect_parameter_metadata(bound: &BoundStatement) -> Result<Vec<ParameterMet
                     kind: ParameterKind::TpccRun(descriptor.parameter_type),
                     nullable: descriptor.nullable,
                     max_bytes: descriptor.parameter_type.maximum_encoded_bytes(),
+                })
+            })
+            .collect();
+    }
+    if let BoundOperation::Sysbench(id) = &bound.operation {
+        if bound.parameter_count != id.parameter_count() {
+            return Err(invalid_parameter());
+        }
+        return (0..id.parameter_count())
+            .map(|index| {
+                let kind = id
+                    .kind()
+                    .parameter_type(index)
+                    .ok_or(Error::RuntimeInvariant)?;
+                Ok(ParameterMetadata {
+                    kind: ParameterKind::Sysbench(kind),
+                    nullable: false,
+                    max_bytes: match kind {
+                        SysbenchParameterType::SignedInt => 8,
+                        SysbenchParameterType::Text { max_bytes } => max_bytes,
+                    },
                 })
             })
             .collect();
@@ -399,6 +491,7 @@ fn visit_operands(
         | BoundOperation::TpccInsert(_)
         | BoundOperation::TpccCheck(_)
         | BoundOperation::TpccRun(_)
+        | BoundOperation::Sysbench(_)
         | BoundOperation::Ddl(_)
         | BoundOperation::Initialize(_) => Ok(()),
     }
@@ -411,6 +504,8 @@ fn result_metadata(plan: &PhysicalPlan) -> ResultMetadata {
         PhysicalPlan::UnboundTpccCheck(candidate) => candidate.descriptor().result.columns,
         PhysicalPlan::TpccCheck(plan) => plan.descriptor().result.columns,
         PhysicalPlan::UnboundTpccRun(_) | PhysicalPlan::TpccRun(_) => NO_RESULT_COLUMNS,
+        PhysicalPlan::UnboundSysbench(id) => sysbench_result_columns(id.kind()),
+        PhysicalPlan::Sysbench(plan) => sysbench_result_columns(plan.id().kind()),
         PhysicalPlan::Begin
         | PhysicalPlan::SetRoutingValue(_)
         | PhysicalPlan::Commit
@@ -422,6 +517,22 @@ fn result_metadata(plan: &PhysicalPlan) -> ResultMetadata {
         | PhysicalPlan::Initialize(_) => NO_RESULT_COLUMNS,
     };
     ResultMetadata { columns }
+}
+
+fn sysbench_result_columns(kind: SysbenchStatementKind) -> &'static [ResultColumn] {
+    match kind {
+        SysbenchStatementKind::PointSelect
+        | SysbenchStatementKind::SimpleRange
+        | SysbenchStatementKind::OrderRange
+        | SysbenchStatementKind::DistinctRange => SYSBENCH_C_COLUMNS,
+        SysbenchStatementKind::SumRange => SYSBENCH_SUM_COLUMNS,
+        SysbenchStatementKind::RandomPoints => SYSBENCH_ROW_COLUMNS,
+        SysbenchStatementKind::RandomRanges => SYSBENCH_COUNT_COLUMNS,
+        SysbenchStatementKind::IndexUpdate
+        | SysbenchStatementKind::NonIndexUpdate
+        | SysbenchStatementKind::Delete
+        | SysbenchStatementKind::Insert => NO_RESULT_COLUMNS,
+    }
 }
 
 fn run_result_columns(id: TpccRunStatementId) -> Arc<[ResultColumn]> {
@@ -523,7 +634,10 @@ mod tests {
     #[test]
     fn prepares_canonical_ddl_without_parameters_or_raw_sql() {
         let template = prepare("CREATE DATABASE tpcc", &Config::default()).unwrap();
-        assert_eq!(template.plan, PhysicalPlan::Ddl(ValidatedDdl::Database));
+        assert_eq!(
+            template.plan,
+            PhysicalPlan::Ddl(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+        );
         assert!(template.parameters.is_empty());
         assert_eq!(template.result.columns, NO_RESULT_COLUMNS);
         assert!(!format!("{template:?}").contains("CREATE DATABASE"));

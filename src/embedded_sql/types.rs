@@ -28,6 +28,10 @@ pub enum ConfigurationError {
     LocalTransactionsDisabled,
     /// The TPCC catalog path was enabled while embedded SQL was disabled.
     TpccRequiresEmbeddedSql,
+    /// The Sysbench catalog path was enabled while embedded SQL was disabled.
+    SysbenchRequiresEmbeddedSql,
+    /// More than one closed workload profile was enabled.
+    ConflictingWorkloadProfiles,
 }
 
 /// Fixed public-safe class used by errors and bounded metrics.

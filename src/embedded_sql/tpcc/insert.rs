@@ -16,7 +16,7 @@ use tidb_query_datatype::{
 };
 use txn_types::{Key, TimeStamp};
 
-use super::schema::{PrimaryHandleTemplate, SqlType, TPCC_TABLES, TableSchema};
+use super::schema::{PrimaryHandleTemplate, SqlType, TableSchema, supported_table_schema};
 use crate::{
     embedded_sql::{
         catalog::{
@@ -47,6 +47,10 @@ pub(crate) struct InsertCandidate {
 }
 
 impl InsertCandidate {
+    pub(crate) fn database_name(&self) -> &'static str {
+        self.schema.database_name
+    }
+
     pub(crate) fn plan(&mut self, snapshot: &CatalogSnapshot) -> Result<InsertPlan> {
         let table = snapshot
             .table_by_name(self.schema.name)
@@ -139,11 +143,18 @@ pub(crate) struct InsertPlan {
 }
 
 impl InsertPlan {
+    pub(crate) fn database_name(&self) -> Result<&'static str> {
+        self.table
+            .template()
+            .map(|schema| schema.database_name)
+            .map_err(|_| catalog_error(CatalogErrorKind::CorruptRecord))
+    }
+
     /// Builds a complete row/index Insert plan from already typed TPCC rows.
     ///
     /// U7 uses this narrow entry point after exact run-plan and parameter
     /// validation so load and transaction Inserts retain one durable codec.
-    pub(super) fn from_bound_rows(
+    pub(crate) fn from_bound_rows(
         snapshot: &CatalogSnapshot,
         table: &TableBundle,
         rows: Vec<Vec<Datum>>,
@@ -385,9 +396,7 @@ pub(crate) fn bind(insert: &Insert, config: &Config) -> Result<InsertCandidate> 
     let Some(table_identifier) = part.as_ident() else {
         return Err(row_error(RowErrorKind::UnsupportedTable));
     };
-    let schema = TPCC_TABLES
-        .iter()
-        .find(|table| table.name.eq_ignore_ascii_case(&table_identifier.value))
+    let schema = supported_table_schema(&table_identifier.value)
         .ok_or_else(|| row_error(RowErrorKind::UnsupportedTable))?;
 
     if insert.or.is_some()
@@ -999,7 +1008,10 @@ mod tests {
     #[cfg(not(debug_assertions))]
     use crate::embedded_sql::plan::{PhysicalPlan, prepare};
     use crate::embedded_sql::{
-        config::MAX_SQL_BYTES, parser, plan::BoundOperation, tpcc::schema::table_schema,
+        config::MAX_SQL_BYTES,
+        parser,
+        plan::BoundOperation,
+        tpcc::schema::{TPCC_TABLES, table_schema},
     };
 
     const INSERTS: [&str; 9] = [

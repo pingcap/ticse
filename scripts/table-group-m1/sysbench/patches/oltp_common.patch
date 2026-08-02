@@ -1,0 +1,54 @@
+--- oltp_common.lua
++++ oltp_common.lua
+@@ -73,7 +73,10 @@
+           "PostgreSQL driver. The only currently supported " ..
+           "variant is 'redshift'. When enabled, " ..
+           "create_secondary is automatically disabled, and " ..
+-          "delete_inserts is set to 0"}
++          "delete_inserts is set to 0"},
++   table_group_routing =
++      {"Set the Table Group fragment route for each worker connection",
++       false}
+ }
+ 
+ -- Prepare the dataset. This command supports parallel execution, i.e. will
+@@ -344,9 +347,22 @@
+    prepare_for_each_table("inserts")
+ end
+ 
++function configure_worker_route(connection)
++   if not sysbench.opt.table_group_routing then
++      return
++   end
++
++   local target = connection or con
++   target:query(string.format(
++      "SET SESSION tidb_table_group_routing_value = %u",
++      worker_table_num - 1))
++end
++
+ function thread_init()
+    drv = sysbench.sql.driver()
+    con = drv:connect()
++   worker_table_num = sysbench.tid % sysbench.opt.tables + 1
++   configure_worker_route()
+ 
+    -- Create global nested tables for prepared statements and their
+    -- parameters. We need a statement and a parameter set for each combination
+@@ -394,7 +410,7 @@
+ end
+ 
+ local function get_table_num()
+-   return sysbench.rand.uniform(1, sysbench.opt.tables)
++   return worker_table_num
+ end
+ 
+ local function get_id()
+@@ -498,6 +514,7 @@
+       errdesc.sql_errno == 2011    -- CR_TCP_CONNECTION
+    then
+       close_statements()
++      configure_worker_route()
+       prepare_statements()
+    end
+ end

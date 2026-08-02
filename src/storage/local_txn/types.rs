@@ -280,6 +280,20 @@ impl PessimisticLockRequest {
     }
 
     #[cfg(test)]
+    pub(crate) fn encoded_intents_for_test(&self) -> Vec<(Vec<u8>, bool, bool)> {
+        self.intents
+            .iter()
+            .map(|intent| {
+                (
+                    intent.key.as_encoded().to_vec(),
+                    intent.should_not_exist,
+                    intent.need_value,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn primary_key_for_test(&self) -> &Key {
         &self.primary_key
     }

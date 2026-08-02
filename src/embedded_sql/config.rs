@@ -16,6 +16,7 @@ use crate::storage::config::LocalTransactionConfig;
 
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 16;
 pub(crate) const TPCC_WORKLOAD_THREADS: usize = 16;
+pub(crate) const SYSBENCH_WORKLOAD_THREADS: usize = 32;
 // Go's database/sql pool may open one connection beyond the 16 pinned worker
 // connections and 16 concurrent SQLSink connections.
 pub(crate) const TPCC_MAX_CONNECTIONS: usize = 2 * TPCC_WORKLOAD_THREADS + 1;
@@ -24,6 +25,7 @@ pub(crate) const MAX_PREPARED_STATEMENTS: usize = 256;
 pub(crate) const MAX_SQL_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_PARAMETERS: usize = 64;
 pub(crate) const TPCC_MAX_PREPARED_STATEMENTS: usize = 128;
+pub(crate) const SYSBENCH_MAX_PREPARED_STATEMENTS: usize = 512;
 pub(crate) const TPCC_MAX_PARAMETERS: usize = 135;
 pub(crate) const MAX_PARAMETER_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_KEY_BYTES: u64 = 4 * 1024;
@@ -35,7 +37,7 @@ const MAX_TPCC_CATALOG_BYTES: u64 = 1024 * 1024;
 const TPCC_DDL_WORKERS: usize = 1;
 const MAX_TPCC_DDL_QUEUE_CAPACITY: usize = TPCC_WORKLOAD_THREADS;
 const MAX_TPCC_STAGED_OPERATIONS: usize = 1;
-const MAX_TPCC_SCAN_PAGE_KEYS: usize = 4096;
+pub(crate) const MAX_CATALOG_SCAN_PAGE_KEYS: usize = 4096;
 const MAX_TPCC_SCAN_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TPCC_CHECK_WORKSPACE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TPCC_AGGREGATE_CHECK_WORKSPACE_BYTES: u64 =
@@ -45,6 +47,54 @@ pub(crate) const REQUIRED_TPCC_MUTATIONS: usize = 4096;
 pub(crate) const REQUIRED_TPCC_MUTATION_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const REQUIRED_TPCC_KEY_BYTES: u64 = 8 * 1024;
 pub(crate) const REQUIRED_TPCC_VALUE_BYTES: u64 = 4 * 1024 * 1024;
+const SYSBENCH_DDL_QUEUE_CAPACITY: usize = SYSBENCH_WORKLOAD_THREADS;
+
+/// Restart-only switch for the fixed 32-table Sysbench profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct SysbenchConfig {
+    /// Enables the fixed Sysbench catalog and local execution inventory.
+    pub enabled: bool,
+}
+
+impl SysbenchConfig {
+    fn validate(&self, parent: &Config) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !parent.enabled {
+            return Err(Error::InvalidConfiguration {
+                reason: ConfigurationError::SysbenchRequiresEmbeddedSql,
+            });
+        }
+        if parent.max_connections != TPCC_MAX_CONNECTIONS {
+            return Err(invalid_limit("sysbench.requires-max-connections-33"));
+        }
+        if parent.max_prepared_statements != SYSBENCH_MAX_PREPARED_STATEMENTS {
+            return Err(invalid_limit(
+                "sysbench.requires-max-prepared-statements-512",
+            ));
+        }
+        if parent.max_sql_bytes.0 != MAX_SQL_BYTES {
+            return Err(invalid_limit("sysbench.requires-max-sql-bytes-2mib"));
+        }
+        if parent.max_parameters != MAX_PARAMETERS {
+            return Err(invalid_limit("sysbench.requires-max-parameters-64"));
+        }
+        if parent.max_parameter_bytes.0 != MAX_PARAMETER_BYTES {
+            return Err(invalid_limit("sysbench.requires-max-parameter-bytes-1mib"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CatalogRuntimeLimits {
+    pub(crate) ddl_queue_capacity: usize,
+    pub(crate) ddl_phase_timeout: ReadableDuration,
+    pub(crate) recovery_timeout: ReadableDuration,
+}
 
 /// Restart-only resource and deadline bounds for the frozen TPCC catalog path.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -91,7 +141,7 @@ impl Default for TpccConfig {
             ddl_worker_count: TPCC_DDL_WORKERS,
             ddl_queue_capacity: MAX_TPCC_DDL_QUEUE_CAPACITY,
             max_staged_operations: MAX_TPCC_STAGED_OPERATIONS,
-            scan_page_keys: MAX_TPCC_SCAN_PAGE_KEYS,
+            scan_page_keys: MAX_CATALOG_SCAN_PAGE_KEYS,
             scan_page_bytes: ReadableSize(MAX_TPCC_SCAN_PAGE_BYTES),
             check_workspace_bytes: ReadableSize(MAX_TPCC_CHECK_WORKSPACE_BYTES),
             aggregate_check_workspace_bytes: ReadableSize(MAX_TPCC_AGGREGATE_CHECK_WORKSPACE_BYTES),
@@ -133,7 +183,7 @@ impl TpccConfig {
         validate_nonzero_limit(
             "tpcc.scan-page-keys",
             self.scan_page_keys as u64,
-            MAX_TPCC_SCAN_PAGE_KEYS as u64,
+            MAX_CATALOG_SCAN_PAGE_KEYS as u64,
         )?;
         validate_nonzero_limit(
             "tpcc.scan-page-bytes",
@@ -297,6 +347,8 @@ pub struct Config {
     pub shutdown_timeout: ReadableDuration,
     /// Frozen TPCC catalog-path configuration, disabled by default.
     pub tpcc: TpccConfig,
+    /// Fixed 32-table Sysbench profile, disabled by default.
+    pub sysbench: SysbenchConfig,
 }
 
 impl Default for Config {
@@ -319,6 +371,7 @@ impl Default for Config {
             max_value_bytes: ReadableSize(MAX_VALUE_BYTES),
             shutdown_timeout: ReadableDuration::secs(5),
             tpcc: TpccConfig::default(),
+            sysbench: SysbenchConfig::default(),
         }
     }
 }
@@ -335,12 +388,17 @@ impl Config {
                 })?;
         self.validate_addresses(address)?;
 
+        if self.tpcc.enabled && self.sysbench.enabled {
+            return Err(Error::InvalidConfiguration {
+                reason: ConfigurationError::ConflictingWorkloadProfiles,
+            });
+        }
         if self.tpcc.enabled && !self.enabled {
             return Err(Error::InvalidConfiguration {
                 reason: ConfigurationError::TpccRequiresEmbeddedSql,
             });
         }
-        let maximum_connections = if self.tpcc.enabled {
+        let maximum_connections = if self.catalog_enabled() {
             TPCC_MAX_CONNECTIONS
         } else {
             DEFAULT_MAX_CONNECTIONS
@@ -355,10 +413,15 @@ impl Config {
             self.runtime_worker_threads as u64,
             MAX_RUNTIME_WORKERS as u64,
         )?;
+        let maximum_prepared_statements = if self.sysbench.enabled {
+            SYSBENCH_MAX_PREPARED_STATEMENTS
+        } else {
+            MAX_PREPARED_STATEMENTS
+        };
         validate_nonzero_limit(
             "max-prepared-statements",
             self.max_prepared_statements as u64,
-            MAX_PREPARED_STATEMENTS as u64,
+            maximum_prepared_statements as u64,
         )?;
         validate_nonzero_limit("max-sql-bytes", self.max_sql_bytes.0, MAX_SQL_BYTES)?;
         let maximum_parameters = if self.tpcc.enabled {
@@ -382,6 +445,7 @@ impl Config {
             return Err(invalid_limit("shutdown-timeout"));
         }
         self.tpcc.validate(self)?;
+        self.sysbench.validate(self)?;
 
         if self.enabled {
             if self.region_id == 0 {
@@ -402,11 +466,79 @@ impl Config {
 
     /// Returns the transaction concurrency required behind admitted sessions.
     pub(crate) fn required_local_transaction_concurrency(&self) -> usize {
-        if self.tpcc.enabled {
+        if self.sysbench.enabled {
+            SYSBENCH_WORKLOAD_THREADS
+        } else if self.tpcc.enabled {
             TPCC_WORKLOAD_THREADS
         } else {
             self.max_connections
         }
+    }
+
+    /// Returns whether either closed catalog-backed workload is enabled.
+    pub fn catalog_enabled(&self) -> bool {
+        self.tpcc.enabled || self.sysbench.enabled
+    }
+
+    pub(crate) fn catalog_runtime_limits(&self) -> Option<CatalogRuntimeLimits> {
+        if self.tpcc.enabled {
+            Some(CatalogRuntimeLimits {
+                ddl_queue_capacity: self.tpcc.ddl_queue_capacity,
+                ddl_phase_timeout: self.tpcc.ddl_phase_timeout,
+                recovery_timeout: self.tpcc.recovery_timeout,
+            })
+        } else if self.sysbench.enabled {
+            Some(CatalogRuntimeLimits {
+                ddl_queue_capacity: SYSBENCH_DDL_QUEUE_CAPACITY,
+                ddl_phase_timeout: ReadableDuration::secs(30),
+                recovery_timeout: ReadableDuration::secs(60),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn validate_local_transaction(
+        &self,
+        local_transaction: &LocalTransactionConfig,
+    ) -> std::result::Result<(), &'static str> {
+        if self.tpcc.enabled {
+            return self.tpcc.validate_local_transaction(local_transaction);
+        }
+        if !self.sysbench.enabled {
+            return Ok(());
+        }
+        if local_transaction.max_mutations != REQUIRED_TPCC_MUTATIONS {
+            return Err(
+                "embedded-sql.sysbench requires storage.local-transaction.max-mutations = 4096",
+            );
+        }
+        if local_transaction.max_mutation_bytes.0 != REQUIRED_TPCC_MUTATION_BYTES {
+            return Err(
+                "embedded-sql.sysbench requires storage.local-transaction.max-mutation-bytes = 16MiB",
+            );
+        }
+        if local_transaction.max_key_size.0 != REQUIRED_TPCC_KEY_BYTES {
+            return Err(
+                "embedded-sql.sysbench requires storage.local-transaction.max-key-size = 8KiB",
+            );
+        }
+        if local_transaction.max_value_size.0 != REQUIRED_TPCC_VALUE_BYTES {
+            return Err(
+                "embedded-sql.sysbench requires storage.local-transaction.max-value-size = 4MiB",
+            );
+        }
+        if local_transaction.max_scan_keys < MAX_CATALOG_SCAN_PAGE_KEYS {
+            return Err(
+                "embedded-sql.sysbench scan-page-keys must not exceed storage.local-transaction.max-scan-keys",
+            );
+        }
+        if local_transaction.max_scan_bytes.0 < MAX_TPCC_SCAN_PAGE_BYTES {
+            return Err(
+                "embedded-sql.sysbench scan-page-bytes must not exceed storage.local-transaction.max-scan-bytes",
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn advertised_address(&self, bound_address: SocketAddr) -> Result<SocketAddr> {
@@ -523,6 +655,17 @@ mod tests {
         config
     }
 
+    fn enabled_sysbench_config() -> Config {
+        let mut config = enabled_config();
+        config.max_connections = TPCC_MAX_CONNECTIONS;
+        config.max_prepared_statements = SYSBENCH_MAX_PREPARED_STATEMENTS;
+        config.max_sql_bytes = ReadableSize(MAX_SQL_BYTES);
+        config.max_parameters = MAX_PARAMETERS;
+        config.max_parameter_bytes = ReadableSize(MAX_PARAMETER_BYTES);
+        config.sysbench.enabled = true;
+        config
+    }
+
     fn assert_invalid(config: Config, expected: ConfigurationError) {
         match config.validate() {
             Err(Error::InvalidConfiguration { reason }) => assert_eq!(reason, expected),
@@ -545,6 +688,40 @@ mod tests {
         assert!(config.max_key_bytes.0 <= MAX_KEY_BYTES);
         assert!(config.max_value_bytes.0 <= MAX_VALUE_BYTES);
         assert!(!config.tpcc.enabled);
+        assert!(!config.sysbench.enabled);
+    }
+
+    #[test]
+    fn sysbench_profile_requires_its_exact_bounded_resources() {
+        let config = enabled_sysbench_config();
+        config.validate().unwrap();
+        assert!(config.catalog_enabled());
+        assert_eq!(
+            config.required_local_transaction_concurrency(),
+            SYSBENCH_WORKLOAD_THREADS
+        );
+        let limits = config.catalog_runtime_limits().unwrap();
+        assert_eq!(limits.ddl_queue_capacity, SYSBENCH_DDL_QUEUE_CAPACITY);
+
+        let mut disabled_listener = config.clone();
+        disabled_listener.enabled = false;
+        assert_invalid(
+            disabled_listener,
+            ConfigurationError::SysbenchRequiresEmbeddedSql,
+        );
+
+        let mut insufficient_prepared = config.clone();
+        insufficient_prepared.max_prepared_statements = MAX_PREPARED_STATEMENTS;
+        assert_invalid(
+            insufficient_prepared,
+            ConfigurationError::InvalidLimits {
+                field: "sysbench.requires-max-prepared-statements-512",
+            },
+        );
+
+        let mut conflicting = config;
+        conflicting.tpcc.enabled = true;
+        assert_invalid(conflicting, ConfigurationError::ConflictingWorkloadProfiles);
     }
 
     #[test]

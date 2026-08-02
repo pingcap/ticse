@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     embedded_sql::{
-        config::TpccConfig,
+        config::CatalogRuntimeLimits,
         error::{Error, Result},
         membership::{
             CommitMembershipRequest, GetMembershipRequest, Membership, MembershipApiHandle,
@@ -313,7 +313,7 @@ impl CatalogRuntime {
         membership: MembershipApiHandle,
         local_transactions: LocalTransactionHandle,
         bootstrap_reader: Option<super::super::CatalogBootstrapReaderHandle>,
-        config: &TpccConfig,
+        config: CatalogRuntimeLimits,
     ) -> Result<Self> {
         let holder = Arc::new(CatalogSnapshotHolder::default());
         let evidence = DdlEvidence::new(CatalogLifecycleState::Starting);
@@ -834,7 +834,7 @@ impl DdlJobExecutor for CatalogDdlExecutor {
     fn execute(&self, request: ValidatedDdl) -> BoxFuture<'_, DdlResult<()>> {
         Box::pin(async move {
             match request {
-                ValidatedDdl::Database => self.create_database().await,
+                ValidatedDdl::Database(name) => self.create_database(name).await,
                 ValidatedDdl::Table(template) => self.create_table(template).await,
             }
         })
@@ -842,7 +842,7 @@ impl DdlJobExecutor for CatalogDdlExecutor {
 }
 
 impl CatalogDdlExecutor {
-    async fn create_database(&self) -> DdlResult<()> {
+    async fn create_database(&self, name: &'static str) -> DdlResult<()> {
         let membership = self.active_membership().await?;
         let view = self.load_catalog(&membership).await?;
         if view.database.is_some() || view.root.is_some() || !view.tables.is_empty() {
@@ -856,7 +856,7 @@ impl CatalogDdlExecutor {
             .storage
             .allocate_object_id()
             .map_err(classify_pre_side_effect_failure)?;
-        let database = DatabaseDescriptor::new(object_id, 1)
+        let database = DatabaseDescriptor::new_named(object_id, 1, name)
             .map_err(map_codec_error)
             .map_err(DdlFailure::continuing)?;
         let versions = CatalogVersions {
@@ -1724,7 +1724,7 @@ mod tests {
             MembershipPlacement, MembershipPolicy, MembershipRegionBinding, MembershipResult,
             PendingMembershipOperation, PrepareMembershipResponse,
         },
-        tpcc::schema::table_schema,
+        tpcc::schema::{TPCC_DATABASE_NAME, table_schema},
     };
 
     const KEYSPACE_ID: u32 = 7;
@@ -1990,14 +1990,24 @@ mod tests {
         let executor = BlockingExecutor::new();
         let runtime = Arc::new(runtime_with_executor(executor.clone(), 1));
         let first_runtime = Arc::clone(&runtime);
-        let first = tokio::spawn(async move { first_runtime.submit(ValidatedDdl::Database).await });
+        let first = tokio::spawn(async move {
+            first_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         executor.wait_for_calls(1).await;
 
         let second_runtime = Arc::clone(&runtime);
-        let second =
-            tokio::spawn(async move { second_runtime.submit(ValidatedDdl::Database).await });
+        let second = tokio::spawn(async move {
+            second_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         wait_for_waiting(&runtime, 1).await;
-        let error = runtime.submit(ValidatedDdl::Database).await.unwrap_err();
+        let error = runtime
+            .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+            .await
+            .unwrap_err();
         assert!(matches!(
             error,
             Error::Ddl {
@@ -2028,8 +2038,11 @@ mod tests {
         ));
 
         let submitted_runtime = Arc::clone(&runtime);
-        let submitted =
-            tokio::spawn(async move { submitted_runtime.submit(ValidatedDdl::Database).await });
+        let submitted = tokio::spawn(async move {
+            submitted_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         executor.wait_for_calls(1).await;
         assert_eq!(
             runtime.evidence().catalog_state,
@@ -2070,7 +2083,10 @@ mod tests {
             let runtime = Arc::clone(&runtime);
             submitters.push(tokio::spawn(async move {
                 for _ in 0..SUBMISSIONS_PER_TASK {
-                    runtime.submit(ValidatedDdl::Database).await.unwrap();
+                    runtime
+                        .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                        .await
+                        .unwrap();
                 }
             }));
         }
@@ -2097,8 +2113,11 @@ mod tests {
         let executor = BlockingExecutor::new();
         let runtime = Arc::new(runtime_with_executor(executor.clone(), 1));
         let submitted_runtime = Arc::clone(&runtime);
-        let submitted =
-            tokio::spawn(async move { submitted_runtime.submit(ValidatedDdl::Database).await });
+        let submitted = tokio::spawn(async move {
+            submitted_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         executor.wait_for_calls(1).await;
         submitted.abort();
         executor.release.add_permits(1);
@@ -2118,11 +2137,18 @@ mod tests {
         let executor = BlockingExecutor::new();
         let runtime = Arc::new(runtime_with_executor(executor.clone(), 1));
         let first_runtime = Arc::clone(&runtime);
-        let first = tokio::spawn(async move { first_runtime.submit(ValidatedDdl::Database).await });
+        let first = tokio::spawn(async move {
+            first_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         executor.wait_for_calls(1).await;
         let second_runtime = Arc::clone(&runtime);
-        let second =
-            tokio::spawn(async move { second_runtime.submit(ValidatedDdl::Database).await });
+        let second = tokio::spawn(async move {
+            second_runtime
+                .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+        });
         wait_for_waiting(&runtime, 1).await;
 
         let shutdown_runtime = Arc::clone(&runtime);
@@ -2413,7 +2439,12 @@ mod tests {
             [7; 32],
         );
 
-        assert!(executor.execute(ValidatedDdl::Database).await.is_ok());
+        assert!(
+            executor
+                .execute(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+                .await
+                .is_ok()
+        );
         let writes = storage.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert!(matches!(writes[0].mode, CatalogWriteMode::Ordinary));
@@ -2592,7 +2623,10 @@ mod tests {
             CatalogLifecycleState::NeedsRestartRecovery
         );
         runtime.snapshot().unwrap_err();
-        let later = runtime.submit(ValidatedDdl::Database).await.unwrap_err();
+        let later = runtime
+            .submit(ValidatedDdl::Database(TPCC_DATABASE_NAME))
+            .await
+            .unwrap_err();
         assert!(matches!(
             later,
             Error::Ddl {

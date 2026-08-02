@@ -28,6 +28,10 @@ use super::{
         BoundOperand, ParameterKind, ParameterMetadata, PhysicalPlan, PreparedTemplate,
         ResultColumn, ResultMetadata,
     },
+    sysbench::{
+        execution::{self as sysbench_execution, SysbenchTransaction},
+        inventory::SysbenchParameterType,
+    },
     tpcc::{
         check::{self, MAX_TPCC_WAREHOUSE_ID},
         run::{
@@ -525,6 +529,8 @@ impl Executor {
             | PhysicalPlan::UnboundTpccCheck(_)
             | PhysicalPlan::UnboundTpccRun(_)
             | PhysicalPlan::TpccRun(_)
+            | PhysicalPlan::UnboundSysbench(_)
+            | PhysicalPlan::Sysbench(_)
             | PhysicalPlan::Ddl(_)
             | PhysicalPlan::Explain(_)
             | PhysicalPlan::Initialize(_) => None,
@@ -659,6 +665,20 @@ impl Executor {
         tpcc_query_result(template, plan, result)
     }
 
+    pub(crate) async fn execute_sysbench(
+        &self,
+        transaction: &mut dyn ExecutionTransaction,
+        state: &mut SysbenchTransaction,
+        template: &PreparedTemplate,
+        parameters: &[ParameterValue],
+    ) -> Result<QueryResult> {
+        self.validate_parameters(&template.parameters, parameters)?;
+        let PhysicalPlan::Sysbench(plan) = &template.plan else {
+            return Err(Error::RuntimeInvariant);
+        };
+        sysbench_execution::execute(transaction, state, plan, template.result, parameters).await
+    }
+
     pub(crate) async fn commit(
         &self,
         transaction: Box<dyn ExecutionTransaction>,
@@ -717,6 +737,7 @@ impl Executor {
                 )
                 .await
             }
+            PhysicalPlan::Sysbench(_) => Err(Error::RuntimeInvariant),
             PhysicalPlan::Begin
             | PhysicalPlan::SetRoutingValue(_)
             | PhysicalPlan::Commit
@@ -725,6 +746,7 @@ impl Executor {
             | PhysicalPlan::UnboundTpccCheck(_)
             | PhysicalPlan::UnboundTpccRun(_)
             | PhysicalPlan::TpccRun(_)
+            | PhysicalPlan::UnboundSysbench(_)
             | PhysicalPlan::Ddl(_)
             | PhysicalPlan::Explain(_)
             | PhysicalPlan::Initialize(_) => Err(Error::Unsupported {
@@ -762,6 +784,16 @@ impl Executor {
                 (ParameterKind::TpccRun(kind), parameter) => {
                     run_parameter_type_matches(kind, parameter)
                 }
+                (ParameterKind::Sysbench(SysbenchParameterType::SignedInt), parameter) => {
+                    matches!(
+                        parameter,
+                        ParameterValue::Signed(_) | ParameterValue::Unsigned(_)
+                    )
+                }
+                (
+                    ParameterKind::Sysbench(SysbenchParameterType::Text { .. }),
+                    ParameterValue::Bytes(_),
+                ) => true,
                 _ => false,
             };
             if !type_matches {
@@ -891,6 +923,16 @@ fn parameter_retained_bytes(kind: ParameterKind, parameter: &ParameterValue) -> 
         | (ParameterKind::TpccRun(RunParameterType::Decimal { .. }), ParameterValue::Unsigned(_))
         | (ParameterKind::TpccRun(RunParameterType::Decimal { .. }), ParameterValue::Double(_)) => {
             Ok(8)
+        }
+        (ParameterKind::Sysbench(SysbenchParameterType::SignedInt), _)
+        | (ParameterKind::Sysbench(SysbenchParameterType::Text { .. }), ParameterValue::Bytes(_)) => {
+            match parameter {
+                ParameterValue::Bytes(value) => {
+                    u64::try_from(value.len()).map_err(|_| resource_limit())
+                }
+                ParameterValue::Signed(_) | ParameterValue::Unsigned(_) => Ok(8),
+                _ => Err(invalid_parameter()),
+            }
         }
         (_, ParameterValue::Bytes(value)) | (_, ParameterValue::Datetime(value)) => {
             u64::try_from(value.len()).map_err(|_| resource_limit())
@@ -1081,7 +1123,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        embedded_sql::catalog::CatalogExecutionApi,
+        embedded_sql::{catalog::CatalogExecutionApi, tpcc::schema::TPCC_DATABASE_NAME},
         storage::local_txn::Error as LocalTransactionError,
     };
 
@@ -1529,13 +1571,17 @@ mod tests {
         });
         let catalog_executor = executor_with_catalog(Arc::clone(&state), Arc::clone(&catalog));
 
-        let result = block_on(catalog_executor.execute_ddl(ValidatedDdl::Database)).unwrap();
+        let result =
+            block_on(catalog_executor.execute_ddl(ValidatedDdl::Database(TPCC_DATABASE_NAME)))
+                .unwrap();
         assert_eq!(result.affected_rows, 0);
         assert_eq!(catalog.submissions.load(Ordering::Relaxed), 1);
         assert_eq!(state.begins.load(Ordering::Relaxed), 0);
 
-        let error =
-            block_on(executor(Arc::clone(&state)).execute_ddl(ValidatedDdl::Database)).unwrap_err();
+        let error = block_on(
+            executor(Arc::clone(&state)).execute_ddl(ValidatedDdl::Database(TPCC_DATABASE_NAME)),
+        )
+        .unwrap_err();
         assert_eq!(error.class(), ErrorClass::UnsupportedStatement);
         assert_eq!(state.begins.load(Ordering::Relaxed), 0);
     }

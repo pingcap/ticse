@@ -1,0 +1,22 @@
+--- select_random_ranges.lua
++++ select_random_ranges.lua
+@@ -34,6 +34,8 @@
+ function thread_init()
+    drv = sysbench.sql.driver()
+    con = drv:connect()
++   worker_table_num = sysbench.tid % sysbench.opt.tables + 1
++   configure_worker_route()
+ 
+    local ranges = string.rep("k BETWEEN ? AND ? OR ",
+                              sysbench.opt.number_of_ranges - 1) ..
+@@ -41,8 +43,8 @@
+ 
+    stmt = con:prepare(string.format([[
+         SELECT count(k)
+-          FROM sbtest1
+-          WHERE %s]], ranges))
++          FROM sbtest%u
++          WHERE %s]], worker_table_num, ranges))
+ 
+    params = {}
+    for j = 1, sysbench.opt.number_of_ranges*2 do

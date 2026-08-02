@@ -1,0 +1,21 @@
+--- select_random_points.lua
++++ select_random_points.lua
+@@ -32,14 +32,16 @@
+ function thread_init()
+    drv = sysbench.sql.driver()
+    con = drv:connect()
++   worker_table_num = sysbench.tid % sysbench.opt.tables + 1
++   configure_worker_route()
+ 
+    local points = string.rep("?, ", sysbench.opt.random_points - 1) .. "?"
+ 
+    stmt = con:prepare(string.format([[
+         SELECT id, k, c, pad
+-          FROM sbtest1
++          FROM sbtest%u
+           WHERE k IN (%s)
+-        ]], points))
++        ]], worker_table_num, points))
+ 
+    params = {}
+    for j = 1, sysbench.opt.random_points do

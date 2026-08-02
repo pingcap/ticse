@@ -212,7 +212,7 @@ impl EmbeddedSqlServer {
         config: &Config,
     ) -> Result<Self> {
         config.validate()?;
-        if config.tpcc.enabled && membership.is_none() {
+        if config.catalog_enabled() && membership.is_none() {
             return Err(Error::Catalog {
                 kind: CatalogErrorKind::NotReady,
             });
@@ -235,7 +235,7 @@ impl EmbeddedSqlServer {
             .map_err(Error::from)?;
         let bound_address = listener.local_addr().map_err(Error::from)?;
         let advertised_address = config.advertised_address(bound_address)?;
-        let catalog = if config.tpcc.enabled {
+        let catalog = if config.catalog_enabled() {
             let membership = membership.ok_or(Error::Catalog {
                 kind: CatalogErrorKind::NotReady,
             })?;
@@ -255,7 +255,9 @@ impl EmbeddedSqlServer {
                     membership,
                     Arc::clone(&handle),
                     bootstrap_reader,
-                    &config.tpcc,
+                    config
+                        .catalog_runtime_limits()
+                        .ok_or(Error::RuntimeInvariant)?,
                 ),
             ))?;
             Some(Arc::new(catalog))
@@ -1381,7 +1383,11 @@ mod tests {
 
         for _ in 0..2 {
             let error = runtime
-                .block_on(catalog.submit(crate::embedded_sql::tpcc::schema::ValidatedDdl::Database))
+                .block_on(catalog.submit(
+                    crate::embedded_sql::tpcc::schema::ValidatedDdl::Database(
+                        crate::embedded_sql::tpcc::schema::TPCC_DATABASE_NAME,
+                    ),
+                ))
                 .unwrap_err();
             assert_eq!(
                 error.class(),

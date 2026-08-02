@@ -19,6 +19,7 @@ mod plan;
 mod protocol;
 mod server;
 mod session;
+mod sysbench;
 mod tpcc;
 mod types;
 
@@ -27,7 +28,7 @@ pub use self::{
         CatalogBootstrapError, CatalogBootstrapErrorKind, CatalogBootstrapReader,
         CatalogBootstrapReaderHandle, CatalogBootstrapRequest, CatalogBootstrapRow,
     },
-    config::{Config, TpccConfig},
+    config::{Config, SysbenchConfig, TpccConfig},
     error::{Error, Result},
     membership::{
         AbortMembershipRequest, AbortMembershipResponse, CommitMembershipRequest,

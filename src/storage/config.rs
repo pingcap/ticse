@@ -235,7 +235,8 @@ impl TryFrom<String> for ExtraCfScanMode {
     }
 }
 
-pub const MAX_LOCAL_TRANSACTION_CONCURRENCY: usize = 16;
+pub const DEFAULT_LOCAL_TRANSACTION_CONCURRENCY: usize = 16;
+pub const MAX_LOCAL_TRANSACTION_CONCURRENCY: usize = 32;
 const MAX_LOCAL_TRANSACTION_LEASE_WINDOWS: usize = 64;
 const MAX_TIMESTAMP_LEASE_COUNT: u32 = ((1u64 << TSO_PHYSICAL_SHIFT_BITS) - 2) as u32;
 const MAX_ID_LEASE_COUNT: u32 = 1024 * 1024;
@@ -563,7 +564,7 @@ impl Default for LocalTransactionConfig {
         Self {
             enabled: false,
             measurement_enabled: false,
-            max_concurrent_transactions: MAX_LOCAL_TRANSACTION_CONCURRENCY,
+            max_concurrent_transactions: DEFAULT_LOCAL_TRANSACTION_CONCURRENCY,
             timestamp_lease_windows: 32,
             timestamp_lease_count: MAX_TIMESTAMP_LEASE_COUNT,
             id_lease_windows: 4,

@@ -51,7 +51,7 @@ Non-goals:
      +------------------+    +---------------------+  +--------------------+
 ```
 
-### Three subsystems
+### Four subsystems
 
 1. **Build / test / quality gates**
    - `scripts/test`, `scripts/test-all` — cargo test wrappers.
@@ -69,6 +69,13 @@ Non-goals:
      (all, TiDB, replication, CDC, upgrade scenarios).
    - `scripts/random-all.sh`, `scripts/random-tidb.sh` — ad hoc local random loops.
    - `scripts/merge-test.sh`, `scripts/br-test.sh` — legacy focused stress loops.
+
+4. **Table Group benchmark harnesses**
+   - `scripts/table-group-m1/` — pinned TPCC and Sysbench deployment,
+     preparation, workload, validation, profiling, and evidence tooling.
+   - `scripts/table-group-m1/sysbench/` — materializes a hash-verified Sysbench
+     1.0.20 Lua workload set without changing measured SQL order, parameters,
+     transaction boundaries, or single-row UPDATE semantics.
 
 ### Key design patterns
 
@@ -182,6 +189,7 @@ scripts/
 ├── random-all.sh              # Ad hoc random test loop (all scenarios)
 ├── random-tidb.sh             # Ad hoc random test loop (with TiDB)
 ├── run-cargo.sh               # Makefile-driven cargo profile helper
+├── table-group-m1/            # Reproducible Table Group benchmark harnesses and evidence
 ├── test                       # Main cargo test wrapper
 └── test-all                   # Test suite driver with extra env / bin checks
 ```
@@ -263,6 +271,10 @@ When modifying any script in this directory, keep the following invariants:
   is written, do not modify it in place. Write new versions and swap atomically.
 - **Generated file hygiene**: Do not hand-edit generated dashboard JSON or
   coverage-site `public/` content. Regenerate via the approved scripts.
+- **Benchmark fidelity**: Keep pinned source/binary hashes and validate the
+  generated Lua inventory. Candidate routing adaptations must also run on the
+  matched baseline and must not change measured SQL order, parameters,
+  transaction boundaries, or single-row UPDATE semantics.
 
 Testing script changes:
 1. Run the corresponding `make` target locally.

@@ -2993,7 +2993,6 @@ impl TikvConfig {
                 );
             }
             self.embedded_sql
-                .tpcc
                 .validate_local_transaction(local_transaction)?;
         }
         if self.readpool.unified.keyspace_fairness.enabled
@@ -5242,6 +5241,19 @@ mod tests {
         cfg
     }
 
+    fn enabled_sysbench_sql_config() -> TikvConfig {
+        let mut cfg = enabled_embedded_sql_config();
+        cfg.embedded_sql.max_connections = 33;
+        cfg.embedded_sql.max_prepared_statements = 512;
+        cfg.embedded_sql.max_sql_bytes = ReadableSize::mb(2);
+        cfg.embedded_sql.max_parameters = 64;
+        cfg.embedded_sql.max_parameter_bytes = ReadableSize::mb(1);
+        cfg.embedded_sql.sysbench.enabled = true;
+        cfg.storage.local_transaction.max_concurrent_transactions = 32;
+        cfg.storage.local_transaction.max_mutations = 4096;
+        cfg
+    }
+
     #[test]
     fn test_embedded_sql_tikv_config_dependencies() {
         let mut cfg = enabled_embedded_sql_config();
@@ -5286,6 +5298,21 @@ mod tests {
         cfg.storage.local_transaction.max_mutation_bytes = ReadableSize::kb(512);
         let error = cfg.validate().unwrap_err().to_string();
         assert!(error.contains("max-mutation-bytes"));
+    }
+
+    #[test]
+    fn test_sysbench_tikv_config_requires_32_local_transactions() {
+        enabled_sysbench_sql_config().validate().unwrap();
+
+        let mut cfg = enabled_sysbench_sql_config();
+        cfg.storage.local_transaction.max_concurrent_transactions = 31;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("workload concurrency"));
+
+        let mut cfg = enabled_sysbench_sql_config();
+        cfg.storage.local_transaction.max_concurrent_transactions = 33;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("max-concurrent-transactions"));
     }
 
     #[test]

@@ -1829,7 +1829,10 @@ mod tests {
             },
             tpcc::schema::{TPCC_TABLES, table_schema},
         },
-        storage::config::{LocalTransactionConfig, MAX_LOCAL_TRANSACTION_CONCURRENCY},
+        storage::config::{
+            DEFAULT_LOCAL_TRANSACTION_CONCURRENCY, LocalTransactionConfig,
+            MAX_LOCAL_TRANSACTION_CONCURRENCY,
+        },
     };
 
     #[test]
@@ -2045,7 +2048,8 @@ mod tests {
         assert!(usize::from(maximum_transaction_mutations) <= REQUIRED_TPCC_MUTATIONS);
         assert_eq!(REQUIRED_TPCC_MUTATIONS, 4_096);
         assert_eq!(REQUIRED_TPCC_MUTATION_BYTES, 16 * 1024 * 1024);
-        assert_eq!(MAX_LOCAL_TRANSACTION_CONCURRENCY, TPCC_WORKLOAD_THREADS);
+        assert_eq!(DEFAULT_LOCAL_TRANSACTION_CONCURRENCY, TPCC_WORKLOAD_THREADS);
+        const { assert!(TPCC_WORKLOAD_THREADS <= MAX_LOCAL_TRANSACTION_CONCURRENCY) };
 
         let tpcc = TpccConfig::default();
         let mut local_transaction = LocalTransactionConfig::default();

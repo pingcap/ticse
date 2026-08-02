@@ -776,6 +776,7 @@ fn test_serde_custom_tikv_config() {
             ddl_phase_timeout: ReadableDuration::secs(15),
             recovery_timeout: ReadableDuration::secs(30),
         },
+        sysbench: Default::default(),
     };
     value.coprocessor = CopConfig {
         split_region_on_table: false,

@@ -30,6 +30,7 @@ const DATABASE_DIGEST: [u8; 32] =
 pub(crate) const TPCC_DATABASE_NAME: &str = "tpcc";
 pub(crate) const TPCC_TABLE_COUNT: usize = 9;
 pub(crate) const TPCC_COLUMN_COUNT: usize = 92;
+#[cfg(test)]
 pub(crate) const TPCC_SECONDARY_INDEX_COUNT: usize = 4;
 
 #[cfg(test)]
@@ -116,7 +117,7 @@ pub(crate) struct ColumnTemplate {
 }
 
 impl ColumnTemplate {
-    const fn int(name: &'static str, nullable: bool) -> Self {
+    pub(crate) const fn int(name: &'static str, nullable: bool) -> Self {
         Self {
             name,
             sql_type: SqlType::Int,
@@ -140,7 +141,7 @@ impl ColumnTemplate {
         }
     }
 
-    const fn char(name: &'static str, length: u16, nullable: bool) -> Self {
+    pub(crate) const fn char(name: &'static str, length: u16, nullable: bool) -> Self {
         Self {
             name,
             sql_type: SqlType::Char { length },
@@ -189,6 +190,7 @@ pub(crate) struct MysqlColumnMetadata {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct TableSchema {
+    pub(crate) database_name: &'static str,
     pub(crate) name: &'static str,
     pub(crate) partition_id: u64,
     pub(crate) columns: &'static [ColumnTemplate],
@@ -200,6 +202,27 @@ pub(crate) struct TableSchema {
 }
 
 impl TableSchema {
+    pub(crate) const fn new(
+        database_name: &'static str,
+        name: &'static str,
+        columns: &'static [ColumnTemplate],
+        primary_handle: PrimaryHandleTemplate,
+        secondary_indexes: &'static [SecondaryIndexTemplate],
+        load_columns: &'static [&'static str],
+    ) -> Self {
+        Self {
+            database_name,
+            name,
+            partition_id: 0,
+            columns,
+            primary_handle,
+            secondary_indexes,
+            load_columns,
+            expected_ddl_digest: [0; 32],
+            expected_load_digest: [0; 32],
+        }
+    }
+
     pub(crate) fn ddl_digest(self) -> [u8; 32] {
         digest_table(self)
     }
@@ -313,23 +336,30 @@ pub(crate) enum DdlCandidate<'a> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ValidatedDdl {
-    Database,
+    Database(&'static str),
     Table(&'static TableSchema),
 }
 
 impl std::fmt::Debug for ValidatedDdl {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database => formatter.write_str("ValidatedDdl::Database"),
+            Self::Database(_) => formatter.write_str("ValidatedDdl::Database(<redacted>)"),
             Self::Table(_) => formatter.write_str("ValidatedDdl::Table(<redacted>)"),
         }
     }
 }
 
 impl ValidatedDdl {
+    pub(crate) fn database_name(self) -> &'static str {
+        match self {
+            Self::Database(name) => name,
+            Self::Table(table) => table.database_name,
+        }
+    }
+
     pub(crate) fn semantic_digest(self) -> [u8; 32] {
         match self {
-            Self::Database => digest_database(),
+            Self::Database(name) => digest_database(name),
             Self::Table(table) => table.ddl_digest(),
         }
     }
@@ -357,16 +387,29 @@ pub(crate) fn table_schema(name: &str) -> Option<&'static TableSchema> {
     TPCC_TABLES.iter().find(|table| table.name == name)
 }
 
+pub(crate) fn supported_table_schema(name: &str) -> Option<&'static TableSchema> {
+    TPCC_TABLES
+        .iter()
+        .chain(crate::embedded_sql::sysbench::schema::SYSBENCH_TABLES.iter())
+        .find(|table| table.name.eq_ignore_ascii_case(name))
+}
+
 fn validate_database(database: ParsedDatabase<'_>) -> Result<ValidatedDdl> {
-    if database.name != TPCC_DATABASE_NAME || database.if_not_exists || database.option_count != 0 {
+    let name = match database.name {
+        TPCC_DATABASE_NAME => TPCC_DATABASE_NAME,
+        crate::embedded_sql::sysbench::schema::SYSBENCH_DATABASE_NAME => {
+            crate::embedded_sql::sysbench::schema::SYSBENCH_DATABASE_NAME
+        }
+        _ => return Err(ddl_error(DdlErrorKind::Unsupported)),
+    };
+    if database.if_not_exists || database.option_count != 0 {
         return Err(ddl_error(DdlErrorKind::Unsupported));
     }
-    Ok(ValidatedDdl::Database)
+    Ok(ValidatedDdl::Database(name))
 }
 
 fn validate_table(table: ParsedTable<'_>) -> Result<ValidatedDdl> {
-    if table.database != TPCC_DATABASE_NAME
-        || !table.if_not_exists
+    if !table.if_not_exists
         || table.partition_count != 0
         || table.foreign_key_count != 0
         || table.unsupported_constraint_count != 0
@@ -376,8 +419,10 @@ fn validate_table(table: ParsedTable<'_>) -> Result<ValidatedDdl> {
         return Err(ddl_error(DdlErrorKind::Unsupported));
     }
 
-    let expected = table_schema(table.name).ok_or_else(|| ddl_error(DdlErrorKind::Unsupported))?;
-    if !columns_match(table.columns, expected.columns)
+    let expected =
+        supported_table_schema(table.name).ok_or_else(|| ddl_error(DdlErrorKind::Unsupported))?;
+    if table.database != expected.database_name
+        || !columns_match(table.columns, expected.columns)
         || !primary_key_matches(table.primary_key, *expected)
         || !secondary_indexes_match(table.secondary_indexes, *expected)
     {
@@ -431,11 +476,11 @@ fn ddl_error(kind: DdlErrorKind) -> Error {
     Error::Ddl { kind }
 }
 
-fn digest_database() -> [u8; 32] {
+fn digest_database(name: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(DDL_DIGEST_FORMAT);
     digest.update([0]);
-    update_string(&mut digest, TPCC_DATABASE_NAME);
+    update_string(&mut digest, name);
     digest.update([0]);
     digest.finalize().into()
 }
@@ -444,7 +489,7 @@ fn digest_table(table: TableSchema) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(DDL_DIGEST_FORMAT);
     digest.update([1]);
-    update_string(&mut digest, TPCC_DATABASE_NAME);
+    update_string(&mut digest, table.database_name);
     update_string(&mut digest, table.name);
     digest.update([1]);
     digest.update(table.partition_id.to_be_bytes());
@@ -479,7 +524,7 @@ fn digest_table(table: TableSchema) -> [u8; 32] {
 fn digest_load(table: TableSchema) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(LOAD_DIGEST_FORMAT);
-    update_string(&mut digest, TPCC_DATABASE_NAME);
+    update_string(&mut digest, table.database_name);
     update_string(&mut digest, table.name);
     update_len(&mut digest, table.load_columns.len());
     for column in table.load_columns {
@@ -758,6 +803,7 @@ const ITEM_LOAD_COLUMNS: &[&str] = &["i_id", "i_im_id", "i_name", "i_price", "i_
 
 pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "warehouse",
         partition_id: 0,
         columns: WAREHOUSE_COLUMNS,
@@ -772,6 +818,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "district",
         partition_id: 0,
         columns: DISTRICT_COLUMNS,
@@ -786,6 +833,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "customer",
         partition_id: 0,
         columns: CUSTOMER_COLUMNS,
@@ -800,6 +848,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "history",
         partition_id: 0,
         columns: HISTORY_COLUMNS,
@@ -817,6 +866,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "new_order",
         partition_id: 0,
         columns: NEW_ORDER_COLUMNS,
@@ -831,6 +881,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "orders",
         partition_id: 0,
         columns: ORDERS_COLUMNS,
@@ -845,6 +896,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "order_line",
         partition_id: 0,
         columns: ORDER_LINE_COLUMNS,
@@ -859,6 +911,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "stock",
         partition_id: 0,
         columns: STOCK_COLUMNS,
@@ -873,6 +926,7 @@ pub(crate) const TPCC_TABLES: &[TableSchema; TPCC_TABLE_COUNT] = &[
         ),
     },
     TableSchema {
+        database_name: TPCC_DATABASE_NAME,
         name: "item",
         partition_id: 0,
         columns: ITEM_COLUMNS,
@@ -1145,14 +1199,15 @@ mod tests {
 
     #[test]
     fn ddl_semantic_digests_match_the_frozen_golden() {
-        let actual = std::iter::once(("database", hex::encode(digest_database())))
-            .chain(TPCC_TABLES.iter().flat_map(|table| {
-                [
-                    (table.name, hex::encode(table.ddl_digest())),
-                    (table.name, hex::encode(table.load_digest())),
-                ]
-            }))
-            .collect::<Vec<_>>();
+        let actual =
+            std::iter::once(("database", hex::encode(digest_database(TPCC_DATABASE_NAME))))
+                .chain(TPCC_TABLES.iter().flat_map(|table| {
+                    [
+                        (table.name, hex::encode(table.ddl_digest())),
+                        (table.name, hex::encode(table.load_digest())),
+                    ]
+                }))
+                .collect::<Vec<_>>();
         let expected = std::iter::once(("database", hex::encode(DATABASE_DIGEST)))
             .chain(TPCC_TABLES.iter().flat_map(|table| {
                 [
@@ -1172,7 +1227,7 @@ mod tests {
             option_count: 0,
         }))
         .unwrap();
-        assert_eq!(database, ValidatedDdl::Database);
+        assert_eq!(database, ValidatedDdl::Database(TPCC_DATABASE_NAME));
 
         let columns = WAREHOUSE_COLUMNS
             .iter()

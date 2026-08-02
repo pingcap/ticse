@@ -18,6 +18,7 @@ use super::{
     metrics::{EMBEDDED_SQL_DURATION_SECONDS, EMBEDDED_SQL_OPERATION_TOTAL, EvidenceRecorder},
     plan::{ParameterKind, ParameterMetadata, ResultColumn, ResultColumnKind},
     session::{Session, StatementId, TransactionState},
+    sysbench::inventory::SysbenchParameterType,
     tpcc::{
         check::MAX_TPCC_WAREHOUSE_ID,
         run::inventory::{MAX_TPCC_RUN_RESULT_ROWS, ParameterType as RunParameterType},
@@ -383,6 +384,14 @@ fn own_parameters<'a>(
             (ParameterKind::TpccRun(kind), value) if run_parameter_type_matches(kind, value) => {
                 run_parameter_retained_bytes(kind, value)?
             }
+            (
+                ParameterKind::Sysbench(SysbenchParameterType::SignedInt),
+                ValueInner::Int(_) | ValueInner::UInt(_),
+            ) => 8,
+            (
+                ParameterKind::Sysbench(SysbenchParameterType::Text { .. }),
+                ValueInner::Bytes(value),
+            ) => u64::try_from(value.len()).map_err(|_| resource_limit())?,
             _ => return Err(invalid_parameter()),
         };
         if retained_bytes > parameter.max_bytes {
@@ -467,6 +476,10 @@ fn parameter_column(metadata: &ParameterMetadata) -> Column {
         }
         ParameterKind::TpccRun(RunParameterType::DateTime) => ColumnType::MYSQL_TYPE_DATETIME,
         ParameterKind::TpccRun(RunParameterType::Text { .. }) => ColumnType::MYSQL_TYPE_VAR_STRING,
+        ParameterKind::Sysbench(SysbenchParameterType::SignedInt) => ColumnType::MYSQL_TYPE_LONG,
+        ParameterKind::Sysbench(SysbenchParameterType::Text { .. }) => {
+            ColumnType::MYSQL_TYPE_STRING
+        }
     };
     Column {
         table: String::new(),
@@ -932,6 +945,63 @@ mod tests {
             vec![ValueInner::Bytes(b"key")],
         ] {
             own_parameters(values, &metadata, 6).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn sysbench_binary_int_and_char_parameters_are_typed_and_bounded() {
+        let metadata = [
+            ParameterMetadata {
+                kind: ParameterKind::Sysbench(SysbenchParameterType::SignedInt),
+                nullable: false,
+                max_bytes: 8,
+            },
+            ParameterMetadata {
+                kind: ParameterKind::Sysbench(SysbenchParameterType::Text { max_bytes: 4 }),
+                nullable: false,
+                max_bytes: 4,
+            },
+        ];
+
+        assert_eq!(
+            own_parameters(
+                [ValueInner::Int(-7), ValueInner::Bytes(b"text")],
+                &metadata,
+                12,
+            )
+            .unwrap(),
+            vec![
+                ParameterValue::Signed(-7),
+                ParameterValue::Bytes(b"text".to_vec()),
+            ]
+        );
+        assert_eq!(
+            parameter_column(&metadata[0]).coltype,
+            ColumnType::MYSQL_TYPE_LONG
+        );
+        assert_eq!(
+            parameter_column(&metadata[1]).coltype,
+            ColumnType::MYSQL_TYPE_STRING
+        );
+
+        for values in [
+            vec![ValueInner::Bytes(b"7"), ValueInner::Bytes(b"text")],
+            vec![ValueInner::Int(7), ValueInner::Int(1)],
+            vec![ValueInner::Int(7), ValueInner::Bytes(b"large")],
+            vec![ValueInner::NULL, ValueInner::Bytes(b"text")],
+        ] {
+            let expected = if values
+                .iter()
+                .any(|value| matches!(value, ValueInner::Bytes(value) if value.len() > 4))
+            {
+                ErrorClass::ResourceLimit
+            } else {
+                ErrorClass::InvalidParameter
+            };
+            assert_eq!(
+                own_parameters(values, &metadata, 12).unwrap_err().class(),
+                expected
+            );
         }
     }
 
