@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use super::{Arena, SkipList};
+use super::{Arena, MemTableImplementation, SkipList};
 use crate::{
     EXTRA_CF, NUM_CFS, WRITE_CF,
     table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
@@ -38,14 +38,32 @@ impl Default for CfTable {
 
 impl CfTable {
     pub fn new() -> Self {
+        Self::with_implementation(MemTableImplementation::Arena)
+    }
+
+    pub(crate) fn with_implementation(implementation: MemTableImplementation) -> Self {
         Self {
-            core: Arc::new(CfTableCore::new()),
+            core: Arc::new(CfTableCore::with_implementation(implementation)),
         }
+    }
+
+    /// Creates a table with the requested backend for tests and benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn with_crossbeam_memtable_for_test(enabled: bool) -> Self {
+        Self::with_implementation(MemTableImplementation::from_crossbeam_enabled(enabled))
+    }
+
+    pub(crate) fn new_empty_like(&self) -> Self {
+        Self::with_implementation(self.core.implementation)
+    }
+
+    pub(crate) fn implementation(&self) -> MemTableImplementation {
+        self.core.implementation
     }
 
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -53,7 +71,7 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
+                implementation: self.core.implementation,
                 snap_ver,
                 force_switch,
                 props,
@@ -66,7 +84,6 @@ impl CfTable {
     pub fn add_write_cf_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         let mut tbls = self.core.tbls.clone();
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_files(txn_files);
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -74,7 +91,7 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
+                implementation: self.core.implementation,
                 snap_ver,
                 force_switch,
                 props,
@@ -86,7 +103,7 @@ impl CfTable {
 
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
-    arena: Arc<Arena>,
+    implementation: MemTableImplementation,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
@@ -101,14 +118,19 @@ impl Default for CfTableCore {
 
 impl CfTableCore {
     pub fn new() -> Self {
-        let arena = Arc::new(Arena::new());
+        Self::with_implementation(MemTableImplementation::Arena)
+    }
+
+    fn with_implementation(implementation: MemTableImplementation) -> Self {
+        let arena =
+            (implementation == MemTableImplementation::Arena).then(|| Arc::new(Arena::new()));
         Self {
             tbls: [
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena)),
             ],
-            arena,
+            implementation,
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -131,6 +153,11 @@ impl CfTableCore {
 
     pub fn size(&self) -> u64 {
         self.tbls.iter().map(|t| t.size() as u64).sum()
+    }
+
+    /// Returns estimated memory usage across all column families.
+    pub fn memory_usage(&self) -> u64 {
+        self.tbls.iter().map(|t| t.memory_usage() as u64).sum()
     }
 
     pub fn skip_list_entries(&self) -> usize {
@@ -217,6 +244,26 @@ impl CfTableCore {
 mod tests {
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
+
+    #[test]
+    fn test_memtable_implementation_selection_and_split() {
+        let arena = CfTable::new();
+        assert_eq!(arena.implementation(), MemTableImplementation::Arena);
+
+        let crossbeam = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        assert_eq!(
+            crossbeam.implementation(),
+            MemTableImplementation::Crossbeam
+        );
+        assert_eq!(
+            crossbeam.new_empty_like().implementation(),
+            MemTableImplementation::Crossbeam
+        );
+        assert_eq!(
+            crossbeam.new_split().implementation(),
+            MemTableImplementation::Crossbeam
+        );
+    }
 
     /// Test basic operations on an empty CfTable
     #[test]
