@@ -40,11 +40,16 @@ impl SimulatorReadPool {
 
         let fair_global_cpu_admission_controller =
             build_fair_global_cpu_admission_controller(&config.fair_global_cpu_admission)?;
+        let fairness_slice_precharge_us =
+            Arc::new(AtomicU64::new(config.keyspace_fairness.slice_precharge_us));
         let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
             let controller = fair_global_cpu_admission_controller
                 .as_ref()
                 .map(|controller| controller.clone() as Arc<dyn FairQueueAdmissionController>);
-            let (pool, queue) = builder.build_keyspace_fair_pool(controller);
+            let (pool, queue) = builder.build_keyspace_fair_pool_with_precharge(
+                controller,
+                fairness_slice_precharge_us.clone(),
+            );
             (pool, Some(queue))
         } else {
             ensure!(
@@ -71,9 +76,7 @@ impl SimulatorReadPool {
             fairness_use_wall_time: Arc::new(AtomicBool::new(
                 config.keyspace_fairness.use_wall_time,
             )),
-            fairness_slice_precharge_us: Arc::new(AtomicU64::new(
-                config.keyspace_fairness.slice_precharge_us,
-            )),
+            fairness_slice_precharge_us,
             keyspace_metrics: Some(keyspace_metrics),
             running_tasks,
             running_threads,
