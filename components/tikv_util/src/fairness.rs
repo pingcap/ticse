@@ -5,7 +5,7 @@ use std::{
     hash::Hash,
     marker::PhantomData,
     sync::{
-        RwLock, atomic,
+        Mutex, RwLock, atomic,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -158,6 +158,16 @@ where
     /// returns, later [`MultiGroupFairQueue::pop`] calls are expected to
     /// observe that task, unless another pop has already taken it.
     pub fn pop(&self) -> Option<T> {
+        self.pop_and_reserve(0)
+    }
+
+    /// Pops one task from the currently fairest non-empty group and atomically
+    /// reserves virtual time for the selected group.
+    ///
+    /// The reservation closes the gap between selection and later execution
+    /// accounting. It lets concurrent workers observe the reservation before
+    /// selecting their next group.
+    pub(crate) fn pop_and_reserve(&self, reservation: u64) -> Option<T> {
         if self.is_empty() {
             return None;
         }
@@ -173,8 +183,9 @@ where
         // publishes its task, while ready tasks in other groups are not tried.
         let mut skip_list = vec![];
         loop {
-            let popped = self.registry.operate_min_vt_entry(
+            let popped = self.registry.operate_min_vt_entry_and_reserve(
                 |key, g| !g.is_empty() && !skip_list.contains(&key),
+                reservation,
                 |key, g| g.pop().ok_or(key),
             )?;
             match popped {
@@ -415,6 +426,13 @@ impl<T, Q: GroupInnerQueue<T>> FairGroup<T, Q> {
 pub struct FairRegistry<K, V> {
     /// Registered entries.
     entries: RwLock<HashMap<K, FairRegistryEntry<K, V>>>,
+    /// Serializes fair selections that also reserve virtual time.
+    ///
+    /// The registry read lock intentionally allows normal selections to run
+    /// concurrently. A reservation must instead serialize selection and its
+    /// virtual-time update, otherwise concurrent workers could select the same
+    /// stale minimum before either publishes its reservation.
+    reservation_selection_lock: Mutex<()>,
     /// Highest virtual time observed across all entries.
     max_vt: AtomicU64,
     /// Maximum distance a new or lagging entry may stay behind `max_vt`.
@@ -436,6 +454,7 @@ where
         FairRegistry {
             max_vt_lag,
             entries: RwLock::new(HashMap::new()),
+            reservation_selection_lock: Mutex::new(()),
             max_vt: AtomicU64::new(0),
         }
     }
@@ -534,6 +553,23 @@ where
             self.ensure_entry_min_vt(entry);
             operate(entry.key, &entry.val)
         })
+    }
+
+    fn operate_min_vt_entry_and_reserve<R, E>(
+        &self,
+        cond: impl Fn(K, &V) -> bool,
+        reservation: u64,
+        operate: impl FnOnce(K, &V) -> Result<R, E>,
+    ) -> Option<Result<R, E>> {
+        let _reservation_selection_guard = self.reservation_selection_lock.lock().unwrap();
+        let guard = self.entries.read().unwrap();
+        let entry = Self::find_entry_with_min_vt(&guard, &cond)?;
+        self.ensure_entry_min_vt(entry);
+        let result = operate(entry.key, &entry.val);
+        if result.is_ok() && reservation > 0 {
+            self.increase_entry_ref_vt(entry, reservation);
+        }
+        Some(result)
     }
 
     /// Increases an entry's virtual time.

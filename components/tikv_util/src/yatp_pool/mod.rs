@@ -644,11 +644,25 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
         &mut self,
         admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
+        self.build_keyspace_fair_pool_with_precharge(
+            admission_controller,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// Builds a keyspace fair pool that reads its per-dispatch virtual-time
+    /// reservation from `fairness_slice_precharge_us`.
+    pub fn build_keyspace_fair_pool_with_precharge(
+        &mut self,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+        fairness_slice_precharge_us: Arc<AtomicU64>,
+    ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
-        let queue = Arc::new(YatpKeyspaceFairQueue::new(
+        let queue = Arc::new(YatpKeyspaceFairQueue::new_with_slice_precharge(
             self.keyspace_metrics.clone(),
             admission_controller,
+            fairness_slice_precharge_us,
         ));
         let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
@@ -1112,12 +1126,11 @@ fn now_coarse_secs() -> u64 {
 /// adapter; the generic fairness and bounded consistency rules are documented
 /// on [`MultiGroupFairQueue`].
 ///
-/// Virtual time is accounted in microseconds. This queue does not charge
-/// virtual time by itself. Instead,
-/// [`YatpKeyspaceFairQueue::get_fairness_recorder`] returns a
-/// [`FairnessRecorder`] to the read pool, and `ObserveReadPoolTaskFuture`
-/// charges configured precharge plus measured CPU time or wall time in
-/// microseconds.
+/// Virtual time is accounted in microseconds. When this queue selects a task,
+/// it reserves the configured slice budget for that keyspace before another
+/// worker can select. [`YatpKeyspaceFairQueue::get_fairness_recorder`] returns
+/// a [`FairnessRecorder`] to the read pool, and `ObserveReadPoolTaskFuture`
+/// corrects that reservation with measured CPU time or wall time.
 /// `KEYSPACE_FAIR_MAX_VT_LAG` is therefore a microsecond lag window.
 ///
 /// The queue owns the lifecycle of per-keyspace queues. Periodic maintenance
@@ -1135,6 +1148,8 @@ pub struct YatpKeyspaceFairQueue {
     /// Last second when periodic queue maintenance was attempted.
     last_maintenance_secs: AtomicU64,
     admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+    /// Shared online-configurable reservation applied when a task is selected.
+    fairness_slice_precharge_us: Arc<AtomicU64>,
     /// Last second when inactive-keyspace cleanup was attempted.
     last_inactive_cleanup_secs: AtomicU64,
 }
@@ -1146,9 +1161,22 @@ impl YatpKeyspaceFairQueue {
     const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
     const KEYSPACE_GROUP_COUNT_WARN_THRESHOLD: usize = 1000;
 
+    #[cfg(test)]
     fn new(
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
         admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+    ) -> Self {
+        Self::new_with_slice_precharge(
+            keyspace_metrics,
+            admission_controller,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    fn new_with_slice_precharge(
+        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+        fairness_slice_precharge_us: Arc<AtomicU64>,
     ) -> Self {
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
@@ -1175,6 +1203,7 @@ impl YatpKeyspaceFairQueue {
             last_maintenance_secs: AtomicU64::new(now_secs),
             last_inactive_cleanup_secs: AtomicU64::new(now_secs),
             admission_controller,
+            fairness_slice_precharge_us,
         }
     }
 
@@ -1282,10 +1311,12 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
                 return PopResult::Pending { retry_at };
             }
         }
-        match self.inner.pop() {
+        let fairness_precharge_us = self.fairness_slice_precharge_us.load(Ordering::Relaxed);
+        match self.inner.pop_and_reserve(fairness_precharge_us) {
             Some(task) => {
                 YatpDispatchContext::prepare(YatpDispatchPrepareContext {
                     fair_queue_waited_task_slices: task.current_pop_waits,
+                    fairness_precharge_us,
                 });
                 let mut task_cell = task.into_task_cell();
                 self.admit_popped_task(&mut task_cell);
@@ -1979,6 +2010,20 @@ mod tests {
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
         assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_reserves_precharge_before_next_pop() {
+        let slice_precharge_us = Arc::new(AtomicU64::new(10));
+        let queue = YatpKeyspaceFairQueue::new_with_slice_precharge(None, None, slice_precharge_us);
+
+        queue.push(new_test_task(1, Some(1)));
+        queue.push(new_test_task(2, Some(2)));
+        queue.push(new_test_task(3, Some(1)));
+
+        let (_, first_keyspace_id) = pop_task_id_and_keyspace(&queue);
+        let (_, second_keyspace_id) = pop_task_id_and_keyspace(&queue);
+        assert_ne!(first_keyspace_id, second_keyspace_id);
     }
 
     #[test]
