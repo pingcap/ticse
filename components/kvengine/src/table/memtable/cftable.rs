@@ -17,6 +17,11 @@ use crate::{
     table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
 };
 
+/// One memtable generation across all column families.
+///
+/// Arena-backed column families share one arena. Crossbeam-backed column
+/// families own independently reclaimable maps. New generations, splits, and
+/// derived tables must preserve the selected implementation.
 #[derive(Clone)]
 pub struct CfTable {
     pub core: Arc<CfTableCore>,
@@ -54,6 +59,7 @@ impl CfTable {
         Self::with_implementation(MemTableImplementation::from_crossbeam_enabled(enabled))
     }
 
+    /// Creates an empty successor with the same memtable implementation.
     pub(crate) fn new_empty_like(&self) -> Self {
         Self::with_implementation(self.core.implementation)
     }
@@ -151,11 +157,12 @@ impl CfTableCore {
         true
     }
 
+    /// Returns deterministic cumulative submitted bytes across all CFs.
     pub fn size(&self) -> u64 {
         self.tbls.iter().map(|t| t.size() as u64).sum()
     }
 
-    /// Returns estimated memory usage across all column families.
+    /// Returns retained-memory charges across all column families.
     pub fn memory_usage(&self) -> u64 {
         self.tbls.iter().map(|t| t.memory_usage() as u64).sum()
     }

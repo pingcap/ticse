@@ -337,7 +337,7 @@ impl SnapAccess {
                 &row.value,
             );
         }
-        // A Crossbeam-enabled TiKV can send a large in-memory row to a remote
+        // A Crossbeam-enabled CSE can send a large in-memory row to a remote
         // reader. Select the only backend capable of reconstructing it; small
         // remote memtables retain the default Arena implementation.
         if mem_tbl.implementation() == MemTableImplementation::Arena

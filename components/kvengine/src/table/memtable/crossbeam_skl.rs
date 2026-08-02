@@ -1,5 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
 
+//! Crossbeam-backed memtable ordered map.
+//!
+//! `SkipMap` stores one entry per inner key. Each entry owns a `VersionChain`
+//! whose immutable `ValueNode`s run newest to oldest from an `ArcSwap` head.
+//! Writes are serialized per skiplist; point reads and iterators remain
+//! concurrent and own the nodes backing any returned raw `Value` view.
+//!
+//! `size()` preserves deterministic submitted-work accounting for memtable
+//! switching. `memory_usage()` separately tracks retained objects until active
+//! readers and Crossbeam epoch reclamation release them.
+
 use std::{
     mem::{self, size_of},
     ops::{Bound::Included, Deref},
@@ -22,8 +33,14 @@ use crate::{
     },
 };
 
+// Keep submitted-size accounting aligned with the Arena implementation. For
+// retained-memory accounting this is also the estimated average Crossbeam
+// tower/node cost; allocator metadata and size-class rounding are excluded.
 const AVG_NODE_SIZE: usize = 56;
 
+// One immutable MVCC version. `encoded` always owns metadata and owns ordinary
+// payloads. Oversized payloads stay in `separate_value` so the write batch and
+// this node can share one `Bytes` allocation. `older` retains the chain suffix.
 struct ValueNode {
     encoded: Bytes,
     separate_value: Option<Box<Bytes>>,
@@ -37,6 +54,9 @@ const VALUE_NODE_OVERHEAD: usize = size_of::<ValueNode>() + ARC_ALLOCATION_OVERH
 const MAP_ENTRY_OVERHEAD: usize = AVG_NODE_SIZE + size_of::<Bytes>() + size_of::<VersionChain>();
 
 #[derive(Default)]
+// Shared by the map and value nodes so charges remain valid when readers
+// outlive a removed key. Relaxed atomics suffice because this is accounting,
+// not a publication or lifetime synchronization primitive.
 struct MemoryTracker(AtomicU64);
 
 impl MemoryTracker {
@@ -56,6 +76,8 @@ impl MemoryTracker {
 impl Drop for ValueNode {
     fn drop(&mut self) {
         self.memory_tracker.remove(self.allocation_size());
+        // Detach uniquely owned tails iteratively to avoid recursive `Arc`
+        // drops. A tail held by another reader continues reclamation later.
         let mut older = self.older.take();
         while let Some(node) = older {
             match Arc::try_unwrap(node) {
@@ -109,6 +131,9 @@ impl ValueNode {
     }
 }
 
+// Per-key MVCC state. The single writer publishes an immutable head while
+// readers retain whichever head or suffix they observed. `map_entry_size`
+// remains charged until Crossbeam actually destroys this map value.
 struct VersionChain {
     head: ArcSwap<ValueNode>,
     map_entry_size: usize,
@@ -159,6 +184,8 @@ impl Drop for VersionChain {
     }
 }
 
+// `Value` is a borrowed raw view; `_node` owns its backing until the caller
+// materializes the value into an outer owner or drops this guard.
 pub(super) struct ValueGuard {
     _node: Option<Arc<ValueNode>>,
     value: Value,
@@ -198,6 +225,8 @@ impl ValueGuard {
 type MapEntry = Entry<'static, Bytes, VersionChain>;
 type ValueHeadGuard = Guard<Arc<ValueNode>>;
 
+// Owns the map entry together with the map that its forged lifetime refers to.
+// Its narrow API prevents the embedded `'static` references from escaping.
 struct OwnedEntry {
     entry: Option<MapEntry>,
     _list: SkipList,
@@ -299,12 +328,15 @@ impl SkipList {
 
 pub struct SkipListCore {
     data: SkipMap<Bytes, VersionChain>,
+    // Monotonic upper bound used to reject `get_newer` without a map lookup.
     data_max_ts: AtomicU64,
     // Writes are serialized so publishing a new version needs one atomic swap.
     write_lock: Mutex<()>,
     // Estimated memory retained by the map, active readers, and epoch-retired
     // nodes. Allocator metadata and allocator caches are not included.
     memory_tracker: Arc<MemoryTracker>,
+    // Deterministic cumulative submitted-work counters. They intentionally do
+    // not decrease on removal and stay aligned with Arena switch accounting.
     user_data_size: AtomicU64,
     user_data_entries: AtomicUsize,
 }
@@ -328,8 +360,10 @@ impl SkipListCore {
         for entry in &batch.entries {
             if is_deleted(entry.meta) {
                 let key = entry.key(&batch.buf);
-                // Do not call contains_in_older_table for async tables because it is
-                // expensive and requires async execution.
+                // Retain a tombstone when an older source may contain the key;
+                // otherwise remove it because there is nothing left to mask.
+                // Async tables conservatively retain it because checking older
+                // tables here would require expensive asynchronous execution.
                 if snap
                     .map(|snap| {
                         !snap.is_cf_sync(cf)
@@ -375,6 +409,8 @@ impl SkipListCore {
     }
 
     fn delete(&self, key: &[u8]) -> bool {
+        // Removing the map's ownership does not invalidate readers. Their entry
+        // and value guards keep data and memory charges alive until reclamation.
         let Some(_entry) = self.data.remove(key) else {
             return false;
         };
@@ -404,15 +440,23 @@ impl SkipListCore {
         self.data.is_empty()
     }
 
+    /// Returns deterministic cumulative submitted bytes used for switching.
+    ///
+    /// This does not decrease on removal; use `memory_usage()` for retained
+    /// allocation accounting.
     pub fn size(&self) -> u64 {
         self.user_data_size.load(Ordering::Acquire)
     }
 
-    /// Returns estimated bytes retained by the map and active readers.
+    /// Returns estimated retained bytes charged to local memory limiters.
+    ///
+    /// Charges remain until readers and epoch reclamation release objects.
+    /// Allocator metadata, caches, and retained RSS pages are excluded.
     pub fn memory_usage(&self) -> u64 {
         self.memory_tracker.usage()
     }
 
+    /// Returns cumulative submitted entries, not current map cardinality.
     pub fn entries(&self) -> usize {
         self.user_data_entries.load(Ordering::Acquire)
     }
@@ -422,6 +466,9 @@ impl SkipListCore {
     }
 }
 
+// Owns all backing for the current key and value. The latest version uses an
+// `ArcSwap` guard to avoid an Arc clone per key; older-version traversal holds
+// an Arc for the selected suffix. Value guards must drop before `OwnedEntry`.
 pub struct SkIterator {
     entry: Option<OwnedEntry>,
     value_head: Option<ValueHeadGuard>,
@@ -432,6 +479,7 @@ pub struct SkIterator {
 
 impl Drop for SkIterator {
     fn drop(&mut self) {
+        // Release value views before the entry and map that provide backing.
         self.older_value_node.take();
         self.value_head.take();
         self.entry.take();

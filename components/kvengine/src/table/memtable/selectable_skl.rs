@@ -36,10 +36,14 @@ impl MemTableImplementation {
 }
 
 #[derive(Clone)]
+/// Backend-neutral memtable skiplist facade.
 pub struct SkipList {
     inner: SkipListInner,
 }
 
+// Arena returns a raw view tied to its skiplist, while Crossbeam owns an
+// Arc-backed guard. PhantomData preserves the stricter Arena lifetime for
+// callers of either backend.
 pub(crate) struct ValueGuard<'a> {
     inner: ValueGuardInner,
     _list: PhantomData<&'a SkipListInner>,
@@ -182,6 +186,7 @@ impl SkipList {
         }
     }
 
+    /// Returns deterministic cumulative submitted bytes used for switching.
     pub fn size(&self) -> u64 {
         match &self.inner {
             SkipListInner::Arena(list) => list.size(),
@@ -196,7 +201,10 @@ impl SkipList {
         }
     }
 
-    /// Returns the bytes charged to memory limiters for this skiplist.
+    /// Returns the retained bytes charged to memory limiters for this skiplist.
+    ///
+    /// Arena memory cannot be reclaimed before the whole skiplist is dropped,
+    /// so its submitted size remains the corresponding memory charge.
     pub fn memory_usage(&self) -> u64 {
         match &self.inner {
             SkipListInner::Arena(list) => list.size(),

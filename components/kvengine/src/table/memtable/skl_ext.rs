@@ -47,6 +47,7 @@ impl SkipListExt {
     }
 
     #[inline]
+    /// Returns deterministic submitted bytes, including transaction files.
     pub fn size(&self) -> usize {
         self.skl_size() + self.txn_files_size()
     }
