@@ -296,6 +296,8 @@ make_static_metric! {
         fallback_bucket,
         // CPU fallback could not find a usable split boundary.
         fallback_no_candidate,
+        // CPU range fallback was dropped before candidate selection.
+        fallback_dispatch_failed,
     }
 
     pub struct HibernatedPeerStateGauge: IntGauge {

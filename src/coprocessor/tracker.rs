@@ -379,11 +379,7 @@ impl<E: Engine> Tracker<E> {
         // select/index requests. Transient scans such as analyze and checksum
         // must not feed PD flow accounting or load-based split sampling.
         // Ported from tikv#15406.
-        if self.req_tag == ReqTag::select
-            || self.req_tag == ReqTag::index
-            || self.req_tag == ReqTag::db9_select
-            || self.req_tag == ReqTag::db9_index
-        {
+        if is_user_read_req(self.req_tag) {
             let region_id = self.req_ctx.context.get_region_id();
             let start_key = Key::from_raw(&self.req_ctx.lower_bound);
             let end_key = Key::from_raw(&self.req_ctx.upper_bound);

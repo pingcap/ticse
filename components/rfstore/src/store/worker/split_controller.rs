@@ -536,27 +536,33 @@ impl AutoSplitController {
         let mut collect_interval_ms = 0;
         let mut region_key_range_cpu_time_map = HashMap::default();
         cpu_stats_vec.iter().for_each(|cpu_stats| {
-            cpu_stats.records.iter().for_each(|(tag, record)| {
-                // Calculate the Region ID -> CPU Time.
-                region_cpu_map
-                    .entry(RegionId(tag.region_id))
-                    .and_modify(|(cpu_time, _)| cpu_time.0 += record.unified_read_cpu_time as f64)
-                    .or_insert_with(|| (CpuUsage(record.unified_read_cpu_time as f64), None));
-                // Calculate the (Region ID, Key Range) -> Unified Read CPU Time.
-                // Adds the full unified-read CPU time to every key range in the tag.
-                // For multi-range requests (e.g. batch_get, coprocessor) this might
-                // overestimate each range.
-                // Such over-estimation is consistent with classical TiKV.
-                // One possible alternative is to divide the CPU time by the number of ranges.
-                tag.raw_key_ranges.iter().for_each(|raw_key_range| {
-                    region_key_range_cpu_time_map
-                        .entry((RegionId(tag.region_id), raw_key_range))
-                        .and_modify(|cpu_time: &mut CpuTime| {
-                            cpu_time.0 += record.unified_read_cpu_time
+            cpu_stats
+                .records
+                .iter()
+                .filter(|(tag, _)| !tag.raw_key_ranges.is_empty())
+                .for_each(|(tag, record)| {
+                    // Calculate the Region ID -> CPU Time.
+                    region_cpu_map
+                        .entry(RegionId(tag.region_id))
+                        .and_modify(|(cpu_time, _)| {
+                            cpu_time.0 += record.unified_read_cpu_time as f64
                         })
-                        .or_insert_with(|| CpuTime(record.unified_read_cpu_time));
-                })
-            });
+                        .or_insert_with(|| (CpuUsage(record.unified_read_cpu_time as f64), None));
+                    // Calculate the (Region ID, Key Range) -> Unified Read CPU Time.
+                    // Adds the full unified-read CPU time to every key range in the tag.
+                    // For multi-range requests (e.g. batch_get, coprocessor) this might
+                    // overestimate each range.
+                    // Such over-estimation is consistent with classical TiKV.
+                    // One possible alternative is to divide the CPU time by the number of ranges.
+                    tag.raw_key_ranges.iter().for_each(|raw_key_range| {
+                        region_key_range_cpu_time_map
+                            .entry((RegionId(tag.region_id), raw_key_range))
+                            .and_modify(|cpu_time: &mut CpuTime| {
+                                cpu_time.0 += record.unified_read_cpu_time
+                            })
+                            .or_insert_with(|| CpuTime(record.unified_read_cpu_time));
+                    })
+                });
             collect_interval_ms += cpu_stats.duration.as_millis();
         });
         // Calculate the Region CPU usage.
@@ -802,12 +808,7 @@ impl AutoSplitController {
                 if let Some(key_range) = recorder.hottest_key_range.as_ref() {
                     split_infos.push(SplitInfo::with_key_range(region_id, key_range.clone()));
                     LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
-                    info!("load base split region";
-                        "region_id" => region_id.0,
-                        "start_key" => log_wrappers::Value::key(key_range.get_start_key()),
-                        "end_key" => log_wrappers::Value::key(key_range.get_end_key()),
-                        "cpu_usage" => recorder.cpu_usage.0,
-                    );
+                    info!("load base split CPU range"; "region_id" => region_id.0);
                 } else {
                     LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                 }
@@ -1936,7 +1937,7 @@ mod tests {
             );
             assert_eq!(
                 region_cpu_map.get(&RegionId(1)).unwrap().0,
-                CpuUsage((test_case.0 + test_case.1 + test_case.2 + test_case.3) as f64 / 100.0),
+                CpuUsage((test_case.0 + test_case.1 + test_case.2) as f64 / 100.0),
                 "test_collect_cpu_stats case: {}",
                 i
             );

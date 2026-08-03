@@ -1087,7 +1087,10 @@ Flow stats reporting.
   the PD Region refresh. The peer revalidates leadership and epoch, converts
   the recorded raw outer-key range to Region encoding, intersects it with the
   current Region, and uses a current bucket boundary strictly inside that
-  range. A range without such a boundary is skipped.
+  range. A range without such a boundary is skipped. Analyze and checksum
+  requests carry no ranges in their resource-metering tags, and the load-split
+  CPU collector ignores records without ranges. Dispatch failures before
+  candidate selection are counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

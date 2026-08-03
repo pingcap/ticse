@@ -96,6 +96,13 @@ make_auto_flush_static_metric! {
     }
 }
 
+pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
+    matches!(
+        req_tag,
+        ReqTag::select | ReqTag::index | ReqTag::db9_select | ReqTag::db9_index
+    )
+}
+
 lazy_static! {
     pub static ref COPR_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_duration_seconds",

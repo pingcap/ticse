@@ -831,10 +831,14 @@ impl StoreStatsReporter for WrappedScheduler {
             .iter()
             .filter(|split_info| split_info.is_split_key())
             .count() as u64;
+        let key_range_candidate_count = candidate_count - split_key_candidate_count;
         if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
             LOAD_BASE_SPLIT_EVENT
                 .split_failed
                 .inc_by(split_key_candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .fallback_dispatch_failed
+                .inc_by(key_range_candidate_count);
             warn!(
                 "failed to send auto split candidates to pd worker";
                 "candidate_count" => candidate_count,
@@ -2970,6 +2974,8 @@ impl Runnable for PdRunner {
                             Ok(None) => {
                                 if is_split_key {
                                     LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
                                 }
                                 warn!(
                                     "region disappeared before auto split dispatch";
@@ -2980,6 +2986,8 @@ impl Runnable for PdRunner {
                             Err(e) => {
                                 if is_split_key {
                                     LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
                                 }
                                 warn!(
                                     "failed to load region before auto split dispatch";
@@ -3002,8 +3010,12 @@ impl Runnable for PdRunner {
                                 }),
                             ),
                         };
-                        if !dispatched && is_split_key {
-                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        if !dispatched {
+                            if is_split_key {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                            } else {
+                                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                            }
                         }
                     }
                 };
@@ -3763,7 +3775,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_split_schedule_failure_only_records_split_key_candidate() {
+    fn test_auto_split_schedule_failure_records_candidate_stage() {
         let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3793,14 +3805,23 @@ mod tests {
         drop(receiver);
 
         let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+        let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
         reporter.auto_split(vec![SplitInfo::KeyRange {
             region_id,
             key_range: Default::default(),
         }]);
         assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
 
         reporter.auto_split(vec![split_key_candidate]);
         assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
     }
 
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
