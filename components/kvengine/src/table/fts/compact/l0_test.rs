@@ -1,10 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
-use kvenginepb::fts::FullTextIndexDef;
+use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
 use tidb_query_datatype::FieldTypeTp;
 
 use super::{ColumnarToFtsL0Opts, columnar_to_fts_l0};
@@ -15,6 +15,41 @@ use crate::table::{
         test_util::{SchemaBuilder, new_columnar, new_schema_file},
     },
 };
+
+fn legacy_index_layouts(
+    index_pairs: &[(i64, i64)],
+) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
+    index_pairs
+        .iter()
+        .map(|&(table_id, index_id)| {
+            let meta = crate::table::fts::new_legacy_tracked_index_meta(table_id, index_id);
+            (
+                (table_id, index_id),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn col_id_string_index_layouts(
+    entries: &[((i64, i64), Vec<i64>)],
+) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
+    entries
+        .iter()
+        .map(|&((table_id, index_id), ref col_ids)| {
+            let meta = crate::table::fts::new_tracked_index_meta(
+                table_id,
+                index_id,
+                col_ids.clone(),
+                FtsFieldLayout::FtsFieldLayoutColIdString,
+            );
+            (
+                (table_id, index_id),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta).unwrap(),
+            )
+        })
+        .collect()
+}
 
 #[tokio::test]
 async fn test_columnar_l0_to_fts_basic() -> Result<()> {
@@ -49,10 +84,13 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         .finish_as_file();
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)], // Specify the explicit index_id from fts_index definition
+        index_pairs, // Specify the explicit index_id from fts_index definition
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -134,6 +172,77 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -> Result<()> {
+    let table_id = 31;
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 2,
+            col_id: 7,
+            col_ids: vec![8, 7],
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("alpha");
+                datum("target");
+            });
+            row(1, 990, false, |datum| {
+                datum("target");
+                datum("beta");
+            });
+        })
+        .finish_as_file();
+
+    let index_pairs = &[(table_id, 2)];
+    let index_layouts = col_id_string_index_layouts(&[((table_id, 2), vec![8, 7])]);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs,
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, 2))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "target".to_string(),
+        column_id: 8,
+        index_id: 2,
+        ..Default::default()
+    });
+    let query = clara_fts::Query::new_with_single_field_layout(
+        query.info().clone(),
+        &index_layouts
+            .get(&(table_id, 2))
+            .unwrap()
+            .select_field_layout(8)?,
+    )?;
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].doc_id, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_columnar_l0_to_fts_invalid_utf8_should_not_fail() -> Result<()> {
     let table_id = 30;
 
@@ -162,10 +271,13 @@ async fn test_columnar_l0_to_fts_invalid_utf8_should_not_fail() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -219,10 +331,13 @@ async fn test_columnar_l0_to_fts_not_null_text_column() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -260,10 +375,13 @@ async fn test_edge_cases() -> Result<()> {
         .finish_as_file();
 
     // Edge Case 1: Empty index pairs list (no indexes to process)
+    let empty_index_pairs = &[];
+    let empty_index_layouts = legacy_index_layouts(empty_index_pairs);
     let opts_empty = ColumnarToFtsL0Opts {
         columnar_files: std::slice::from_ref(&columnar_file),
         schema_file: schema_file.clone(),
-        index_pairs: &[], // Empty index pairs list
+        index_pairs: empty_index_pairs, // Empty index pairs list
+        index_layouts: &empty_index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -275,10 +393,13 @@ async fn test_edge_cases() -> Result<()> {
     );
 
     // Edge Case 2: Index pairs that don't exist in schema
+    let nonexistent_index_pairs = &[(999, 1)];
+    let nonexistent_index_layouts = legacy_index_layouts(nonexistent_index_pairs);
     let opts_nonexistent = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(999, 1)], // Non-existent table ID
+        index_pairs: nonexistent_index_pairs, // Non-existent table ID
+        index_layouts: &nonexistent_index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -341,10 +462,13 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         .finish_as_file();
 
     // Convert both tables to FTS L0
+    let index_pairs = &[(table_id_1, 1), (table_id_2, 2)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file_1, columnar_file_2],
         schema_file,
-        index_pairs: &[(table_id_1, 1), (table_id_2, 2)], // Specify both (table, index) pairs
+        index_pairs, // Specify both (table, index) pairs
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -437,10 +561,13 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         .finish_as_file();
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1), (table_id, 3)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1), (table_id, 3)], // Specify both index IDs for the same table
+        index_pairs, // Specify both index IDs for the same table
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -567,10 +694,13 @@ async fn test_multiple_columnar_files() -> Result<()> {
     ];
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &columnar_files,
         schema_file,
-        index_pairs: &[(table_id, 1)], // Specify the explicit index_id
+        index_pairs, // Specify the explicit index_id
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -741,10 +871,13 @@ async fn test_index_id_filtering() -> Result<()> {
         .finish_as_file();
 
     // KEY TEST: Only specify index_id=2, even though schema has indexes 1, 2, 3
+    let index_pairs = &[(table_id, 2)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 2)], // Only index_id=2, NOT 1 or 3
+        index_pairs, // Only index_id=2, NOT 1 or 3
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -842,10 +975,13 @@ async fn test_columnar_to_fts_splits_l0_files() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1), (table_id, 2), (table_id, 3)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1), (table_id, 2), (table_id, 3)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 1, // Force split at every LP boundary.

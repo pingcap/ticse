@@ -3252,11 +3252,7 @@ pub mod v1x {
         spawn_blocking(
             move || match get_latest_archive_date(dfs.as_ref(), &start_date) {
                 Ok(date) => Ok(Some(date)),
-                Err(NativeBrError::ArchiveError(msg))
-                    if msg.starts_with("No archives have been found since that day") =>
-                {
-                    Ok(None)
-                }
+                Err(NativeBrError::NoArchiveFoundSince(_)) => Ok(None),
                 Err(err) => Err(err.into()),
             },
         )

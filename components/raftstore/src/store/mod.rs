@@ -37,6 +37,6 @@ pub use self::{
     worker::{
         FlowStatistics, FlowStatsReporter, REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats,
         RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager, WriteStats, get_sample_num,
-        metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
+        is_load_based_split_enabled, metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
     },
 };

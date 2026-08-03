@@ -30,7 +30,8 @@ use tikv_util::{
 use tokio::task::JoinHandle;
 
 use crate::{
-    Error, MAX_EPOCH_BACKWARD, NotifyOnDrop, Result, WalChunkMeta,
+    Error, MAX_EPOCH_BACKWARD, MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, NotifyOnDrop, Result,
+    WalChunkMeta,
     bg_service_worker::CompactTask,
     compress_lz4, decompress_lz4, decompress_lz4_to_buffer,
     engine::get_delayed_to_epoch_id,
@@ -43,7 +44,8 @@ use crate::{
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
-pub(crate) const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize =
+    MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE as usize;
 
 /// DFS request statistics meter.
 /// Used to observe the uploaded bytes and request count.

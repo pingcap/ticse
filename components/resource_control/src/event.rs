@@ -50,24 +50,6 @@ impl SeverityThreshold {
     }
 }
 
-impl Severity {
-    pub(crate) fn get_severity(ratio: f64, severity_threshold: SeverityThreshold) -> Severity {
-        let mut severity = Severity::Normal;
-        if ratio >= severity_threshold.exhausted {
-            severity = Severity::Exhausted;
-        } else if ratio >= severity_threshold.critical {
-            severity = Severity::Critical;
-        } else if ratio >= severity_threshold.stressed {
-            severity = Severity::Stressed;
-        }
-        severity
-    }
-
-    pub(crate) fn is_abnormal(&self) -> bool {
-        !self.eq(&Severity::Normal)
-    }
-}
-
 impl Display for Severity {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {

@@ -91,6 +91,7 @@ rusoto_mock = { workspace = true }
 rusoto_s3 = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
+seize = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
