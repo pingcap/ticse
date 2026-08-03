@@ -339,6 +339,7 @@ pub(crate) fn spawn_restore_keyspace(
     dfs: Arc<dyn Dfs>,
     br_mode_lock: Arc<AsyncRwLock<()>>,
     tolerate_err: usize,
+    enable_cmek: bool,
     timeout: Duration,
 ) -> JoinHandle<()> {
     let dfs = dfs.clone();
@@ -383,6 +384,7 @@ pub(crate) fn spawn_restore_keyspace(
                     dfs.as_ref(),
                     0,
                     0.0,
+                    enable_cmek,
                     true,
                 ));
                 assert!(lock_guard.is_some());

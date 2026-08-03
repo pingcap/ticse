@@ -60,7 +60,7 @@ fn test_random_upgrade() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     let upgrade_switches = UpgradeTestSwitches::from_env();
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 
@@ -324,7 +324,7 @@ fn prepare_cluster(
     tikv_workers.start_all(cluster.tikv_worker_configs());
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);

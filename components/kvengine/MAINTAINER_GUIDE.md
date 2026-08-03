@@ -359,6 +359,9 @@ Invariant:
 - Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
+- CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
+  encryption key. If the key is unavailable, the flush worker delays retry
+  instead of failing before the task reaches the retry queue.
 
 Why:
 
@@ -395,7 +398,34 @@ The read order is deterministic:
 
 Ensures the latest visible version is returned.
 
-### 8.4 Blob Reference Resolution
+### 8.4 Timestamp-Pruned EXTRA_CF Scans
+
+- EXTRA_CF conflict scans may prune immutable memtables, L0 tables, and
+  level tables whose max timestamp cannot contain a conflicting write.
+- The writable memtable must always be included even if its current
+  `data_max_ts` is below the pruning threshold, because writers insert entries
+  before publishing the updated max timestamp.
+- Key-bound pruning for EXTRA_CF uses the timestamp-free raw key prefix so all
+  status records for the same user key remain visible.
+- `storage.extra-cf-scan-mode = "legacy"` restores the pre-pruning conflict
+  check: one ordered scan over all sources, with self-rollback detection inline.
+  `pruned` and the test-only `both` mode use the physical-gap strategy heuristic.
+  When a scan is needed, `both` runs full-source and pruned-source scans with
+  identical conflict parameters and compares their results.
+- The runtime scan mode is owned by each Storage scheduler, captured once per
+  command, and passed explicitly to readers that perform EXTRA_CF conflict
+  checks. It must not use process-global state because tests and embedded users
+  can run multiple Storage instances with different modes concurrently.
+
+Why:
+
+- Dataset pruning reduces conflict-check scan cost without changing MVCC
+  visibility.
+- The writable-memtable exception avoids a read/write race where a concurrent
+  reader could observe a stale max timestamp and skip a newly inserted status
+  record.
+
+### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
@@ -406,7 +436,7 @@ Why:
 - Blob separation reduces large-value write amplification;
 - Also allows different storage classes for large values.
 
-### 8.5 Value Cache
+### 8.6 Value Cache
 
 - Optional cache stores latest visible values per (shard, keyspace, key).
 - Cache entries include a valid SnapVersion.
@@ -417,9 +447,11 @@ Why:
 - Avoids repeated L0/L1+ traversals for hot keys;
 - Validation prevents stale reads after memtable or L0 changes.
 
-### 8.6 Snapshot Construction For Remote Reads
+### 8.7 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Remote ChangeSet snapshots carry storage-class properties so worker-side
+  preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
@@ -454,11 +486,17 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- WRITE_CF delta scans group memtable and L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with stable-level
+  iterators in the outer async merge.
 
 Why:
 
 - Async is needed when reads can block on remote fetches;
 - Dual-mode traits reuse the same logic in both paths.
+- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
+  by the number of stable levels plus one, instead of the number of memtables,
+  L0s, and stable levels combined.
 
 ## 10. LSM Layout And File Types
 
@@ -641,6 +679,9 @@ Why:
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
 - Flush emits a ChangeSet with L0Create entries and properties.
+- For CMEK/keyspace-aware shards, builders may run only after the task resolves
+  to a Ready key or Disabled state. Pending state must not be treated as
+  Disabled, because that would write plaintext files for encrypted shards.
 
 Property handling during flush:
 
@@ -799,6 +840,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -809,6 +852,9 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
@@ -949,6 +995,22 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - New tracked indexes choose their field layout when tracked metadata is first
+    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
+    keeps the legacy single-field `"body"` layout for rolling-upgrade
+    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
+    `col_ids`. This switch is online configurable because it only affects
+    future tracked-index metadata.
+  - After tracked metadata is written, that recorded layout becomes the source
+    of truth for both read and write paths. Changing the config later only
+    affects future tracked indexes.
+  - Remote compaction requests from older binaries may omit tracked-layout
+    metadata entirely. In that compatibility path, the worker must reconstruct
+    legacy single-field `"body"` layout from schema definitions so old
+    requests continue to build the same physical index format.
+  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
+    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
+    and Tantivy field ids are the positions in that sorted `col_ids` list.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1174,6 +1236,8 @@ Why:
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
 - S3 multipart upload uses the same AWS CRC32 checksum representation as
   single-object uploads. Uploaded part metadata carries the optional checksum
   through to the complete request.
@@ -1255,6 +1319,10 @@ Why:
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
+- Block-cache lookup and miss counters cover data blocks, filters, and indexes.
+  Quick-cache probes increment lookup once, backing initialization increments
+  miss once, and disabled caches increment neither, so interval deltas preserve
+  `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.

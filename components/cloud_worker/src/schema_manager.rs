@@ -24,28 +24,18 @@ use kvengine::{
     dfs::{self, Dfs},
     table::{
         ChecksumType, NO_COMPRESSION,
-        columnar::{
-            ColumnarMetaCache, VectorIndexDef, new_common_handle_column_info,
-            new_int_handle_column_info, new_version_column_info,
-        },
+        columnar::ColumnarMetaCache,
         file::{File, LocalFile},
         schema_file,
-        schema_file::{Schema, SchemaBufBuilder, SchemaFile},
+        schema_file::{Schema, SchemaFile, schema_from_table_info},
     },
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
-use schema::{
-    DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult,
-    schema::{
-        ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
-        convert_column_infos_to_tipb,
-    },
-};
+use schema::{DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult, schema::TableInfo};
 use security::{SecurityConfig, SecurityManager};
-use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
@@ -1508,66 +1498,6 @@ impl SchemaManager {
     }
 }
 
-fn table_info_to_partition_sc_spec(ti: &TableInfo) -> Option<Vec<(i64, StorageClassSpec)>> {
-    ti.partition.as_ref().map(|p| {
-        p.definitions
-            .iter()
-            .map(|d| (d.id, d.storage_class_spec()))
-            .collect::<Vec<_>>()
-    })
-}
-
-fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
-    let mut builder = SchemaBufBuilder::new(ti.id);
-    builder
-        .storage_class_spec(ti.storage_class_spec())
-        .partitions(table_info_to_partition_sc_spec(ti));
-
-    if ti.with_columnar() {
-        let ti_cols = ti.cols.as_ref().unwrap();
-        let mut ti_pk_cols = vec![];
-        if let Some(idx_info) = ti.index_info.as_ref() {
-            let pk_idx = idx_info.iter().find(|idx| idx.is_primary);
-            if let Some(pk_idx) = pk_idx {
-                for idx_col in &pk_idx.idx_cols {
-                    ti_pk_cols.push(ti_cols[idx_col.offset as usize].clone());
-                }
-            }
-        }
-        let pk_col_ids: Vec<i64> = ti_pk_cols.iter().map(|c| c.id).collect();
-        let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle)?;
-        let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle)?;
-        columns.retain(|c| !pk_col_ids.contains(&c.get_column_id()));
-        if !ti.pk_is_handle {
-            // make sure the common handle columns are ordered by offset.
-            columns.extend_from_slice(&pk_cols);
-        }
-        let handle_column = if ti.is_common_handle {
-            new_common_handle_column_info()
-        } else if ti.pk_is_handle {
-            let pk_handle_col = columns.iter().find(|c| c.get_pk_handle()).unwrap().clone();
-            columns.retain(|c| !c.get_pk_handle());
-            pk_handle_col
-        } else {
-            new_int_handle_column_info()
-        };
-        let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
-        let fulltext_indexes = parse_fulltext_indexes(ti_cols, ti.index_info.as_ref());
-
-        builder.columns(
-            handle_column,
-            new_version_column_info(),
-            columns,
-            pk_col_ids,
-            ti.max_col_id,
-            vector_indexes,
-            fulltext_indexes,
-        );
-    }
-
-    Ok(builder.build().into())
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct BlacklistKeyspace {
@@ -1755,70 +1685,6 @@ impl schema::KvGetter for SchemaManager {
     }
 }
 
-fn parse_vector_indexes(
-    ti_cols: &[ColumnInfo],
-    idx_infos: Option<&Vec<IndexInfo>>,
-) -> Vec<VectorIndexDef> {
-    let mut vec_idxes = vec![];
-    for col in ti_cols {
-        if let Some(vec_idx_info) = &col.vector_index {
-            vec_idxes.push(new_vec_idx_def(vec_idx_info, 0, col.id));
-        }
-    }
-    if let Some(idx_infos) = idx_infos {
-        for idx_info in idx_infos {
-            if let Some(vec_idx_info) = &idx_info.vector_index {
-                let column_offset = idx_info.idx_cols[0].offset as usize;
-                let col_id = ti_cols[column_offset].id;
-                vec_idxes.push(new_vec_idx_def(vec_idx_info, idx_info.id, col_id));
-            }
-        }
-    }
-    vec_idxes
-}
-
-fn parse_fulltext_indexes(
-    ti_cols: &[ColumnInfo],
-    idx_infos: Option<&Vec<IndexInfo>>,
-) -> Vec<kvenginepb::fts::FullTextIndexDef> {
-    let mut idxes = vec![];
-    if let Some(idx_infos) = idx_infos {
-        for idx_info in idx_infos {
-            if let Some(fts_info) = &idx_info.full_text_index {
-                if idx_info.idx_cols.is_empty() {
-                    continue;
-                }
-                let col_ids: Vec<i64> = idx_info
-                    .idx_cols
-                    .iter()
-                    .map(|idx_col| ti_cols[idx_col.offset as usize].id)
-                    .collect();
-                idxes.push(kvenginepb::fts::FullTextIndexDef {
-                    index_id: idx_info.id,
-                    col_id: col_ids[0],
-                    col_ids,
-                    parser_type: fts_info.parser_type.clone(),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-    idxes
-}
-
-fn new_vec_idx_def(info: &VectorIndexInfo, index_id: i64, col_id: i64) -> VectorIndexDef {
-    let mut vec_idx_def = VectorIndexDef::default();
-    vec_idx_def.index_id = index_id;
-    vec_idx_def.col_id = col_id;
-    vec_idx_def.dimension = info.dimension as usize;
-    vec_idx_def.index_kind = info.kind.clone();
-    vec_idx_def.specs.insert(
-        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
-        info.distance_metric.as_bytes().to_vec(),
-    );
-    vec_idx_def
-}
-
 fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>> {
     let mut latest_file: Option<String> = None;
     info!(
@@ -1899,7 +1765,7 @@ fn build_new_schema(
             to_be_removed.insert(ti.id);
             continue;
         }
-        schemas.push(table_info_to_schema(&ti).map_err(|err| {
+        schemas.push(schema_from_table_info(&ti).map_err(|err| {
             error!("convert table info to schema failed"; "err" => ?err, "table" => ?ti);
             SchemaError(format!("{err:?}"))
         })?);

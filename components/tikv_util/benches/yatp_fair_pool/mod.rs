@@ -19,13 +19,17 @@ use std::{
 };
 
 use cpu_time::ThreadTime;
-use futures::{channel::oneshot, executor::block_on, future::join_all};
+use futures::{executor::block_on, future::join_all};
 use kvproto::kvrpcpb::CommandPri;
 use prometheus::{CounterVec, HistogramVec, IntGauge};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use test::Bencher;
 use tikv::read_pool::{ReadPool, ReadPoolHandle};
 use tikv_util::yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, get_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
 const ENV_FAIRNESS: &str = "TIKV_UTIL_YATP_BENCH_FAIRNESS";
 const ENV_WORKERS: &str = "TIKV_UTIL_YATP_BENCH_WORKERS";
@@ -90,7 +94,7 @@ impl BenchPool {
             .after_start(move || register_thread_cpu.register_current_thread());
 
         let (pool, keyspace_fair_queue) = if config.fairness {
-            let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool();
+            let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(None);
             (pool, Some(keyspace_fair_queue))
         } else {
             (builder.build_multi_level_pool(), None)
@@ -98,6 +102,7 @@ impl BenchPool {
         let read_pool = ReadPool::Yatp {
             pool,
             keyspace_fair_queue,
+            fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics,
@@ -112,6 +117,7 @@ impl BenchPool {
             )
             .unwrap(),
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
         };
         let handle = read_pool.handle();
@@ -607,6 +613,7 @@ async fn run_client(
     task_receiver: async_channel::Receiver<ReadTask>,
     completion_sender: mpsc::Sender<()>,
 ) {
+    let tracker_token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
     while let Ok(task) = task_receiver.recv().await {
         let keyspace_id = task.keyspace_index as u32;
         spawn_read_pool_task(
@@ -615,12 +622,17 @@ async fn run_client(
             CommandPri::Normal,
             keyspace_id,
             task.task_id,
+            tracker_token,
         )
         .await;
         completion_sender
             .send(())
             .expect("benchmark completion receiver should stay open");
     }
+    let tracker = GLOBAL_TRACKERS
+        .remove(tracker_token)
+        .expect("benchmark tracker should remain registered until its client finishes");
+    assert_eq!(tracker.metrics.read_pool.poll_count > 0, config.fairness);
 }
 
 fn spawn_read_pool_task<F>(
@@ -629,24 +641,17 @@ fn spawn_read_pool_task<F>(
     priority: CommandPri,
     keyspace_id: u32,
     task_id: u64,
+    tracker_token: TrackerToken,
 ) -> impl Future<Output = ()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = oneshot::channel::<()>();
-    handle
-        .spawn(
-            async move {
-                f.await;
-                let _ = tx.send(());
-            },
-            priority,
-            keyspace_id,
-            task_id,
-        )
-        .expect("benchmark read pool spawn should succeed");
+    let previous_tracker = get_tls_tracker_token();
+    set_tls_tracker_token(tracker_token);
+    let task = handle.spawn_handle(f, priority, keyspace_id, task_id);
+    set_tls_tracker_token(previous_tracker);
     async move {
-        rx.await
+        task.await
             .expect("benchmark read pool task should complete normally");
     }
 }

@@ -13,6 +13,7 @@ use tidb_query_common::{
     Result, execute_stats::ExecSummaryCollectorEnabled, storage::IntervalRange,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+pub(crate) use tikv_util::cooperative_checkpoint;
 use tipb::FieldType;
 
 /// Combines an `ExecSummaryCollector` with another type. This inner type `T`
@@ -30,13 +31,6 @@ impl<C: ExecSummaryCollector, T> WithSummaryCollector<C, T> {
     pub fn into_inner(self) -> T {
         self.inner
     }
-}
-
-/// Applies rate limiting for scan executors on a per-batch basis.
-#[async_trait]
-pub trait ScanLimiter: Send + Sync {
-    /// Called after a batch is produced with the batch's raw KV byte size.
-    async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
 }
 
 /// Reports coprocessor runtime CPU usage at batch boundaries.
@@ -141,7 +135,11 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        (**self).next_batch(scan_rows).await
+        let result = (**self).next_batch(scan_rows).await;
+        // Production executor trees connect every parent and child through a
+        // boxed executor, making this the common post-next_batch checkpoint.
+        cooperative_checkpoint().await;
+        result
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {

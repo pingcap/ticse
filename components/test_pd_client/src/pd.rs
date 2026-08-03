@@ -2417,6 +2417,15 @@ impl PdClient for TestPdClient {
         self.keyspace_meta_from_info(keyspace)
     }
 
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let info = self
+            .cluster
+            .rl()
+            .get_keyspace_info(keyspace_id)
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
+        self.keyspace_meta_from_info(info)
+    }
+
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,
@@ -2448,9 +2457,7 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
-            return Box::pin(err(Error::Other(
-                format!("keyspace not found: {}", keyspace_id).into(),
-            )));
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
         }
 
         {
