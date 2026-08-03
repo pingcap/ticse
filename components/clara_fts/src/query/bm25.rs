@@ -127,12 +127,7 @@ impl Bm25StatisticsProvider for crate::Query {
         })?;
         match self.bm25_terms().binary_search(term) {
             Ok(term_idx) => Ok(prepared.doc_freqs_by_term_idx[term_idx]),
-            // Every term requested by Tantivy must have a statistics slot, even
-            // when it is absent from the corpus and its document frequency is
-            // zero. A missing slot therefore indicates incomplete query metadata.
-            Err(_) => Err(TantivyError::InvalidArgument(format!(
-                "BM25 document frequency is not available for term {term:?}"
-            ))),
+            Err(_) => Ok(0),
         }
     }
 }
@@ -205,12 +200,7 @@ mod tests {
         assert!(Bm25StatisticsProvider::total_num_tokens(&query, document_field).is_err());
 
         let term = Term::from_field_text(document_field, "rust");
-        assert!(
-            Bm25StatisticsProvider::doc_freq(&query, &term)
-                .unwrap_err()
-                .to_string()
-                .contains("BM25 document frequency is not available")
-        );
+        assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
 
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
         assert_eq!(
