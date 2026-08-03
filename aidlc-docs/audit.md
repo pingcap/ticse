@@ -407,3 +407,269 @@ U0 live qualification remains an explicit later integration gate.
 - Live Web3 Q1/Q2 qualification remains open and no 10x result is claimed.
 
 ---
+
+## U1 Transaction Protocol Functional Design
+
+**Timestamp**: 2026-08-03T11:24:00Z
+
+- Resumed U1 after the signed-off U0 push and loaded the requirements,
+  application/unit dependency artifacts, current local transaction API,
+  TiKV MVCC bounds, TiDB ownership map, and relevant maintainer constraints.
+- Created the U1 functional-design plan, business logic model, business rules,
+  and domain entities under
+  `aidlc-docs/construction/u1-transaction-protocol/functional-design/`.
+- Defined version negotiation and unknown-version rejection before mutation,
+  stable transaction/request identities, logical participants separate from
+  refreshable Region/leader routes, bounded command payloads, typed outcome and
+  retry certainty, replay receipts, and append-only recovery record meaning.
+- Preserved the existing local strict apply-complete 1PC path with no wire
+  serialization or CSE-to-CSE execution RPC, and preserved single-row client
+  mutation semantics.
+- Corrected the model for TiKV `CheckTxnStatus` conditional writes and for
+  optimistic/strict-1PC state transitions before advancing the stage.
+- Pinned the observed compatibility baseline for design fixtures: TiDB
+  `release-8.5` commit `4d35e566a461bb4747afcd03e7f09bbc138be22c`, client-go
+  `a2b634d170d9`, dbsid/kvproto `b69b6b2956e3e2ef121072a28f21120882ad1993`,
+  and Rust TiKV client `dda06dbf58f34e9c7633b8a55dc7a1141683cafe`.
+- Functional Design is complete under the standing autonomous continuation
+  instruction; the next stage is U1 NFR Requirements.
+
+---
+
+## U1 Transaction Protocol NFR Requirements
+
+**Timestamp**: 2026-08-03T11:28:32Z
+
+- Defined measurable U1 correctness, local-path performance, codec throughput,
+  allocation/copy, payload, participant, replay, availability, security,
+  compatibility, maintainability, property-test, and fuzz requirements.
+- Kept the project hard non-regression gate at 5% for pinned TPCC/Sysbench and
+  set a 1% U1 target; neither value is recorded as achieved before benchmarks.
+- Selected a focused `src/storage/txn_protocol/` Rust domain module, the pinned
+  rust-protobuf/kvproto stack, streaming SHA-256 identities, CRC32C corruption
+  checks, raw 16-byte UUIDs, fixed-enum errors/metrics, proptest, and the
+  existing libFuzzer harness.
+- Rejected bincode/JSON wire formats, using `tikv-client::Transaction` as the
+  hidden coordinator, repurposing trace/resource tags for idempotency, and
+  adding ignorable fields to old mutation RPCs.
+- Required a dedicated participant capability/RPC whose old-store behavior is
+  a definitive pre-mutation rejection; its kvproto and dependency commits must
+  be independently pinned and signed off.
+- NFR Requirements is complete under the standing autonomous continuation
+  instruction; the next stage is U1 NFR Design.
+
+---
+
+## U1 Transaction Protocol NFR Design
+
+**Timestamp**: 2026-08-03T11:31:39Z
+
+- Mapped U1 NFRs to functional-core/adapters, header-first fail-closed
+  admission, stable logical identity with refreshable routes, streaming
+  canonical digests, typestate transitions, replay guard, certainty/retry
+  algebra, bounded builders, sequenced record frames, redaction firewall, and
+  fixed-cardinality telemetry patterns.
+- Defined logical version, negotiation, header decode, identity, context,
+  digest, command, transition, replay, outcome, record, wire, local/storage
+  participant, remote client, recovery, and telemetry components with explicit
+  U1/U2/U3 ownership.
+- Defined separate remote and local pipelines. The local path bypasses
+  protobuf and network adapters and retains current Table Group pin/apply
+  evidence.
+- Defined failure ownership and test seams so timeout, callback loss, old
+  versions, duplicate IDs, route changes, storage conflicts, and terminal
+  record conflicts cannot be handled by generic string/retry logic.
+- NFR Design is complete under the standing autonomous continuation
+  instruction; the next stage is U1 Infrastructure Design.
+
+---
+
+## U1 Transaction Protocol Infrastructure Design
+
+**Timestamp**: 2026-08-03T11:34:13Z
+
+- Mapped U1 to the dedicated CSE worktree, separately pinned dbsid/kvproto and
+  Rust client dependency sequence, i4i-test-4 serial Linux build/evidence host,
+  and existing four-host private-VPC validation topology.
+- Kept negotiation/participant traffic on private CSE port 20160 with no new
+  public ingress, TiProxy participant path, queue, or external metadata store.
+- Defined old-store `UNIMPLEMENTED` as a definitive zero-mutation rejection,
+  version/capability negotiation keyed by process identity, and separate
+  disabled rollout gates for U1, U2, and U3.
+- Defined deterministic checked-in fixtures and new immutable mode-0700 remote
+  evidence roots with source, binary, test, codec, mixed-version, workload,
+  profile, health, and raw-evidence hashes.
+- Defined local matched TPCC/Sysbench non-regression, three-profile, store
+  health, cgroup, secret, and zero-remote-RPC gates while explicitly excluding
+  distributed atomicity claims before U3.
+- Infrastructure Design is complete under the standing autonomous continuation
+  instruction; the next stage is U1 Code Planning.
+
+---
+
+## U1 Transaction Protocol Code Planning
+
+**Timestamp**: 2026-08-03T11:39:56Z
+
+- Created the 16-step U1 code-generation plan covering the separate kvproto
+  schema worktree/commit, CSE domain types, checked limits, negotiation,
+  commands/states/outcomes/errors, canonical digests, record framing, pinned
+  wire codec, replay/local seams, fixtures/property/fuzz tests, benchmarks,
+  maintainer docs, local/Linux/mixed-version verification, and local workload
+  non-regression.
+- The plan separates one signed kvproto commit
+  `proto: add versioned transaction participant protocol` from one signed CSE
+  commit `txn: add versioned participant protocol`.
+- The plan explicitly excludes U2 routing/client retry, U3 coordinator/recovery,
+  client SQL rewrites, production security claims, Web3 10x claims, and remote
+  mutation enablement.
+- The previously recorded standing instruction, "Approve & Continue ... 后续
+  自行推进，不需要在经过我 approve", approves the complete plan and advances
+  U1 to Code Generation Step 1.
+
+### U1 Code Generation Step 1
+
+**Timestamp**: 2026-08-03T11:41:30Z
+
+- Reused the existing clean
+  `/Users/chenhuansheng/Documents/GitHub/db9-ai/table-group-m1-kvproto`
+  repository rather than editing Cargo's checkout.
+- Preserved its prior `codex/table-group-m1` branch at `23b066c`; no
+  uncommitted changes existed.
+- Created `codex/table-group-m1-txn-protocol-v1` from the exact current CSE
+  dependency `b69b6b2956e3e2ef121072a28f21120882ad1993`.
+- Loaded its AGENTS instructions and verified protoc 34.1, Go 1.26.2, Rust
+  1.94.1, Cargo 1.94.1, clean status, and configured dbsid fork remote.
+
+### U1 Code Generation Step 2
+
+**Timestamp**: 2026-08-03T11:44:30Z
+
+- Added a dedicated kvproto negotiation and participant RPC instead of
+  extending existing mutating RPCs that old stores could ignore.
+- Added closed version/capability, command, effect, certainty, retry, error,
+  decision, transaction-state, and participant-state enums; bounded opaque
+  command/response envelopes; and version-one transaction, participant, and
+  replay record schemas.
+- Added the command-to-existing-kvrpcpb mapping and compatibility/field policy
+  documentation. Static diff/whitespace checks pass; protocol generation and
+  compatibility checks are Step 3.
+
+---
+
+### U1 Code Generation Step 3
+
+**Timestamp**: 2026-08-03T12:06:17Z
+
+- Reconstructed an isolated kvproto worktree on `i4i-test-4` from exact base
+  `b69b6b2956e3e2ef121072a28f21120882ad1993`; all six changed-file hashes
+  matched the local worktree before verification.
+- Passed `make check`, default `cargo check`, prost-codec `cargo check
+  --no-default-features --features prost-codec`, and `make go` on Linux. The
+  Go target completed generation, module tidy, and `go build ./pkg/...`.
+- Inspected both Rust codec outputs: each exposes
+  `txn_protocol_negotiate`, `txn_participant`, and the version-one transaction,
+  participant, and replay record types. Both Rust server traits default to
+  `grpcio::unimplemented_call!`; generated Go `UnimplementedTikvServer`
+  methods return `codes.Unimplemented`.
+- Passed local and Linux `git diff --check`; generated Go and protocol files
+  had identical SHA-256 values on both hosts.
+- Created the signed-off kvproto commit
+  `8a3d9d56c2bb32a24e858af8a2628a6f152e9e79` with subject
+  `proto: add versioned transaction participant protocol` and pushed
+  `dbsid/kvproto:codex/table-group-m1-txn-protocol-v1`.
+- Relevant security checks remain fail closed: an old server rejects both new
+  RPCs as unimplemented before mutation, protocol inputs are closed enums plus
+  bounded opaque envelopes, and no credential-shaped evidence was retained.
+
+---
+
+### U1 Code Generation Step 4
+
+**Timestamp**: 2026-08-03T12:09:30Z
+
+- Loaded the complete root maintainer guide before changing `src/storage` and
+  preserved the existing Storage scheduler, MVCC, Raft, local transaction, and
+  future routing ownership boundaries.
+- Added the public `storage::txn_protocol` domain entry plus private focused
+  identity, version, context, command, state, outcome, error, digest, codec,
+  record, replay, and local adapter modules.
+- Exported no protocol type or runtime behavior yet. The skeleton cannot route,
+  coordinate, recover, decode a wire payload, or mutate storage.
+- `cargo fmt --all -- --check` and `git diff --check` pass.
+
+---
+
+## Goal Scope Change
+
+**Timestamp**: 2026-08-03T12:10:46Z
+
+**User input (verbatim)**:
+
+> 调整任务目标，专注完成 hbx-web3
+
+- Paused U1 after completed Step 4 without discarding its isolated kvproto
+  commit or uncommitted CSE artifacts.
+- Resumed U0 live qualification as the sole active scope: materialize the
+  pinned Web3 dataset, run matched baseline/candidate queries, retain CPU and
+  locality evidence, and prove or reject the 10x threshold from raw results.
+
+---
+
+## U0 Web3 Code Generation Step 2
+
+**Timestamp**: 2026-08-03T12:43:01Z
+
+- Completed the hbx-web3 matched runner changes on
+  `codex/table-group-m1-evidence-v1`: per-connection prepared statement reuse,
+  deterministic 4,096-entry parameter cycle, bounded typed row evidence,
+  redacted correctness output, immutable publication, and explicit driver,
+  projection, fixed-parameter, pool, and cycle metadata.
+- Added focused tests for profile visibility, raw configuration redaction,
+  parameter evidence, deterministic partitioning, and immutable output.
+- Passed `go test ./...`, `go test -race ./cmd/web3lake`, `go vet
+  ./cmd/web3lake`, `gofmt`, and `git diff --check`.
+- Built with Go 1.26.2 using pinned Linux/amd64 flags. Two builds were byte
+  identical; the current binary SHA-256 is
+  `97f8f96b48abde5948a13c2e662de11eeee659f26368d18b58c178d1d0fc1b57`.
+- No 10x performance result is claimed; live qualification remains pending
+  valid dataset access and matched four-host execution.
+
+---
+
+## U0 Web3 Code Generation Steps 3-4
+
+**Timestamp**: 2026-08-03T12:52:41Z
+
+- Published hbx-web3 signed-off commit `9fafe03124065d870afc4bb8fc5c7ca9577b0148`
+  on `dbsid/hbx-web3:codex/table-group-m1-evidence-v1`.
+- Pinned that commit, the six required source-file SHA-256 values, and the
+  reproducible Linux/amd64 binary SHA-256 in the CSE Web3 manifest.
+- Pinned and validated the prepared-per-connection statement mode, MySQL
+  driver, `all` projection, disabled fixed parameters, 200-entry pool, and
+  deterministic 4,096-entry cycle for both measurement and correctness
+  evidence.
+- Updated the contract README and U0 design artifacts to the published source
+  and binary identities.
+- `verify-contract` and real `verify-source` both passed. Contract SHA-256:
+  `546698f52bf03320bf26eed77e0232b23eccb4e622d7fb4cb502da67dabc2dd5`.
+- No 10x performance result is claimed; dataset access and matched live
+  baseline/candidate execution remain open.
+
+---
+
+## U0 Web3 Publication And Dataset Access Check
+
+**Timestamp**: 2026-08-03T12:59:49Z
+
+- Created and pushed signed-off CSE contract commit
+  `4be65f0bba` to `codex/table-group-m1`; paused U1 artifacts were excluded.
+- Rechecked the authorized local short-lived AWS credential without printing
+  values or raw errors. The expected three-variable shape is present, but STS
+  authentication reports unavailable or expired.
+- Checked `i4i-test-4` for an instance identity without exposing raw errors;
+  no usable instance identity is available.
+- Dataset materialization and live qualification therefore remain open. No
+  evidence or 10x result was fabricated.
+
+---
