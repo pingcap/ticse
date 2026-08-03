@@ -580,9 +580,10 @@ fn prefix_terms_query(
 
     // Tantivy applies the phrase-prefix expansion limit to the segment term
     // dictionary during indexed search, but single-document evaluation can
-    // only apply it to terms in the current document. Results may therefore
-    // differ when more than `max_expansions` terms share the prefix. This
-    // difference is accepted by the FTS fallback contract.
+    // only apply it to terms in the current document. For example, if the
+    // segment's first 50 `c*` terms exclude `cb`, indexed search for `"x c*"`
+    // will not match `"x cb"`, while fallback sees `cb` in that document and
+    // may match it. This difference is accepted by the FTS fallback contract.
     Box::new(PhrasePrefixQuery::new(
         terms
             .into_iter()
