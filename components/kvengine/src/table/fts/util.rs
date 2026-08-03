@@ -2,10 +2,6 @@
 
 use std::borrow::Cow;
 
-use anyhow::Context;
-use clara_fts::PhysicalFieldType;
-use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef};
-use tantivy::schema::OwnedValue;
 use tidb_query_datatype::{
     Collation, FieldTypeAccessor,
     codec::collation::{Encoding, encoding::*},
@@ -78,38 +74,6 @@ pub fn build_stringify_fn(col_info: &ColumnInfo) -> Result<StringifyFn> {
             "FTS stringify does not support binary collation".to_string(),
         )),
     }
-}
-
-/// Converts one non-null column value into the value written to Tantivy.
-///
-/// Raw-tokenized exact text must preserve the empty string because it is a
-/// valid literal term. Other text analyzers keep the historical behavior of
-/// treating empty or undecodable text as non-searchable content.
-pub fn column_buffer_to_fts_value(
-    col_info: &ColumnInfo,
-    index_field: &FullTextIndexFieldDef,
-    field_type: PhysicalFieldType,
-    stringify: &StringifyFn,
-    raw: &[u8],
-) -> anyhow::Result<Option<OwnedValue>> {
-    if field_type != PhysicalFieldType::Text {
-        return clara_fts::exact_value_from_column_buffer(col_info, raw)
-            .with_context(|| {
-                format!(
-                    "failed to decode exact FTS column {}",
-                    col_info.get_column_id()
-                )
-            })
-            .map(Some);
-    }
-
-    let preserve_empty = index_field.has_index_field_option()
-        && index_field.get_index_field_option().get_analyzer_type()
-            == FullTextAnalyzerType::FtsAnalyzerExactValueV1;
-    Ok(match stringify(raw) {
-        Ok(text) if preserve_empty || !text.is_empty() => Some(OwnedValue::Str(text.into_owned())),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

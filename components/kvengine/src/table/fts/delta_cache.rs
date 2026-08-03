@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{IndexReader as ClaraIndexReader, TantivyIndexWriter};
 use quick_cache::{Weighter, sync::Cache};
+use tantivy::schema::OwnedValue;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
     sys::SysQuota,
 };
 
-use super::util::{build_stringify_fn, column_buffer_to_fts_value, empty_stringify_fn};
+use super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::blobtable::BlobTable,
@@ -434,23 +435,26 @@ async fn build_delta_index(
             Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
             document_fields.clear();
-            for ((&col_pos, field_layout), index_field) in resolved_col_positions
+            for (&col_pos, field_layout) in resolved_col_positions
                 .iter()
                 .zip(tracked_index_layout.index_layout.fields().iter())
-                .zip(tracked_index_fields.iter())
             {
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                let Some(value) = column_buffer_to_fts_value(
-                    &schema.columns[col_pos],
-                    index_field,
-                    field_layout.field_type(),
-                    &stringifiers[col_pos],
-                    raw,
-                )?
-                else {
-                    continue;
+                let value = if field_layout.field_type() == clara_fts::PhysicalFieldType::Text {
+                    match (stringifiers[col_pos])(raw) {
+                        Ok(text) => OwnedValue::Str(text.into_owned()),
+                        _ => continue,
+                    }
+                } else {
+                    clara_fts::exact_value_from_column_buffer(&schema.columns[col_pos], raw)
+                        .with_context(|| {
+                            format!(
+                                "failed to decode exact FTS column {}",
+                                schema.columns[col_pos].get_column_id()
+                            )
+                        })?
                 };
                 document_fields.push((field_layout.field(), value));
             }

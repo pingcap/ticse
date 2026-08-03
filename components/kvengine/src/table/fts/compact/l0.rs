@@ -9,9 +9,9 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
-use tantivy::directory::RamDirectory;
+use tantivy::{directory::RamDirectory, schema::OwnedValue};
 
-use super::super::util::{build_stringify_fn, column_buffer_to_fts_value, empty_stringify_fn};
+use super::super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -194,7 +194,6 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                 ordered_indexes.push(FullTextIndexDefWithPos {
                     inner: (*idx).clone(),
                     tracked_layout,
-                    tracked_index_fields,
                     resolved_col_positions,
                 });
             }
@@ -335,8 +334,12 @@ async fn build_fts_dirs_for_table(
     let mut indexers = ordered_indexes
         .iter()
         .map(|index_def| {
+            let tracked_index_fields = tracked_index_fields_from_layout_or_index_def(
+                &index_def.tracked_layout,
+                &index_def.inner,
+            )?;
             TantivyIndexWriter::new_in_memory_with_index_fields(
-                &index_def.tracked_index_fields,
+                &tracked_index_fields,
                 &index_def.tracked_layout.index_layout,
             )
         })
@@ -400,15 +403,22 @@ async fn build_fts_dirs_for_table(
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    let Some(value) = column_buffer_to_fts_value(
-                        &schema.columns[col_pos],
-                        &index.tracked_index_fields[field_i],
-                        field_layout.field_type(),
-                        &stringifiers[index_i][field_i],
-                        value_ref,
-                    )?
-                    else {
-                        continue;
+                    let value = if field_layout.field_type() == clara_fts::PhysicalFieldType::Text {
+                        match (stringifiers[index_i][field_i])(value_ref) {
+                            Ok(text) => OwnedValue::Str(text.into_owned()),
+                            _ => continue,
+                        }
+                    } else {
+                        clara_fts::exact_value_from_column_buffer(
+                            &schema.columns[col_pos],
+                            value_ref,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "failed to decode exact FTS column {}",
+                                schema.columns[col_pos].get_column_id()
+                            )
+                        })?
                     };
                     document_fields.push((field_layout.field(), value));
                 }
@@ -460,8 +470,6 @@ struct FullTextIndexDefWithPos {
     pub inner: kvenginepb::fts::FullTextIndexDef,
     /// The physical tracked layout used by the writer.
     pub tracked_layout: crate::table::fts::TrackedIndexLayout,
-    /// Field definitions in the same order as the physical layout.
-    pub tracked_index_fields: Vec<kvenginepb::fts::FullTextIndexFieldDef>,
     /// The resolved positions of indexed columns in schema order matching the
     /// tracked Tantivy field order.
     pub resolved_col_positions: Vec<usize>,
