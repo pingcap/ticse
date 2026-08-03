@@ -77,9 +77,13 @@ impl TxnSstWriter {
 
         let commit_ts = TimeStamp::new(batch.get_commit_ts());
         for m in batch.get_pairs().iter() {
-            dispatch_api_version!(self.api_version, {
-                self.check_api_version::<API>(m.get_key())?;
-            });
+            dispatch_api_version!(
+                self.api_version,
+                {
+                    self.check_api_version::<API>(m.get_key())?;
+                },
+                return Err(Error::IncompatibleApiVersion)
+            );
             let k = Key::from_raw(m.get_key()).append_ts(commit_ts);
             self.put(k.as_encoded(), m.get_value(), m.get_op())?;
         }
