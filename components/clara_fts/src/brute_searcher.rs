@@ -100,12 +100,9 @@ impl Bm25StatisticsProvider for BatchBm25Statistics<'_> {
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
         match self.terms.binary_search(term) {
             Ok(term_idx) => Ok(self.doc_freqs_by_term_idx[term_idx].min(self.total_docs.max(1))),
-            // Every term requested by Tantivy must have a statistics slot, even
-            // when it is absent from the corpus and its document frequency is
-            // zero. A missing slot therefore indicates incomplete query metadata.
-            Err(_) => Err(TantivyError::InvalidArgument(format!(
-                "BM25 document frequency is not available for term {term:?}"
-            ))),
+            // Match Query's prepared-statistics provider: a term without a
+            // collected slot is treated as absent from the corpus.
+            Err(_) => Ok(0),
         }
     }
 }
@@ -381,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_bm25_doc_freq_distinguishes_absent_term_from_missing_metadata() -> Result<()> {
+    fn batch_bm25_doc_freq_returns_zero_for_uncollected_term() -> Result<()> {
         let query = make_scored_query(&PlainFtsQueryInfo {
             query: "rust".to_string(),
             ..Default::default()
@@ -401,11 +398,9 @@ mod tests {
             0
         );
         let uncollected_term = Term::from_field_text(field, "search");
-        assert!(
-            Bm25StatisticsProvider::doc_freq(&statistics, &uncollected_term)
-                .unwrap_err()
-                .to_string()
-                .contains("BM25 document frequency is not available")
+        assert_eq!(
+            Bm25StatisticsProvider::doc_freq(&statistics, &uncollected_term)?,
+            0
         );
         Ok(())
     }
