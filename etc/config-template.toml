@@ -105,6 +105,10 @@
 ## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
 
+## Whether to use Tokio instead of YATP for the unified read pool.
+## YATP is the default; set this to true to switch back to Tokio.
+# use-tokio = false
+
 ## Whether to enable keyspace-level metrics for the YATP read pool.
 # enable-yatp-keyspace-metrics = false
 
@@ -259,6 +263,18 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
+## Number of range-scan keys between reschedule checks. Set to 0 to disable checkpoints owned by
+## the range-scan caller.
+# range-scan-reschedule-check-keys = 32
+
+## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
+## the BatchGet loop.
+# batch-get-fairness-checkpoint-keys = 32
+
+## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
+## checkpoints owned by CloudStore.
+# cloud-store-fair-cpu-checkpoint-entries = 512
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
@@ -269,6 +285,10 @@
 ## higher value. More specifically, you can run `top -H -p tikv-pid` to check whether the threads
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
+
+## Whether to run transactional point-get value reads on the storage read pool. Enabling this
+## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+# enable-get-in-read-pool = false
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
@@ -289,6 +309,11 @@
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
 ## existing txn-file locks.
 # max-txn-file-locks-per-region = 32
+
+## EXTRA_CF conflict scan mode. `pruned` skips immutable datasets whose max timestamp cannot
+## contain a conflicting write and uses the physical-gap strategy heuristic. Set to `legacy`
+## to restore the pre-pruning ordered full scan and conflict-selection behavior.
+# extra-cf-scan-mode = "pruned"
 
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.
@@ -1367,7 +1392,15 @@
 # enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# refill-interval = "100ms"
+# A shorter interval reduces token-wait latency while burst-window keeps the
+# maximum accumulated tokens independent of the refill cadence.
+# Restart required.
+# refill-interval = "10ms"
+
+## Maximum duration of CPU tokens retained by a bucket.
+## Must be greater than or equal to refill-interval.
+## Restart required.
+# burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
 ## Hot update supported.

@@ -5572,6 +5572,7 @@ dependencies = [
  "rusoto_s3",
  "schema",
  "security",
+ "seize",
  "serde",
  "serde_derive",
  "serde_json",
@@ -5614,7 +5615,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=b41e86365ce0e0fba482005c0dfa5e2ca967d74c#b41e86365ce0e0fba482005c0dfa5e2ca967d74c"
+source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -11095,7 +11096,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -13018,6 +13018,7 @@ dependencies = [
  "clap 3.2.22",
  "cpu-time",
  "kvproto",
+ "libc",
  "prometheus",
  "rand 0.8.5",
  "resource_control",

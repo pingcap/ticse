@@ -1038,6 +1038,23 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Read statistics carry the wall-clock interval covered by each TLS reporting
+  window. Load-based split normalizes query counts and read bytes to per-second
+  rates, while PD heartbeat accounting keeps the original cumulative counters.
+- Synchronous point gets collect query and flow data on the same execution TLS
+  and report directly through `FlowStatsReporter`; they must not be merged into
+  a read-pool TLS observation with a different reporting window.
+- When load-based split is enabled, cloud reads defer query samples until their
+  final async read, next to flow accounting and without another yield, so both
+  parts enter the same read-pool TLS window. When it is disabled, producers use
+  the original direct accounting path and do not construct the deferred guard.
+- Point gets create the deferred guard only when their actual read task starts
+  and borrow the request key until recording, so queued or in-flight reads do
+  not retain another encoded point range. Snapshot errors are recorded directly;
+  tasks rejected before execution do not enter load-split sampling.
+- The producer enable check is a lock-free projection published by
+  `SplitConfigManager`; read requests capture it once and never lock the split
+  config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and
@@ -1045,6 +1062,28 @@ Flow stats reporting.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
+- The same always-on resource-metering collector feeds heartbeat observability
+  and load-based split. Load split must not register or toggle a second
+  collector. Its region and hottest-range calculations use unified-read CPU
+  time, and disabling or semantically reconfiguring detection discards queued
+  samples and prior recorder history.
+- A load-split config or read-pool-size change drains observations already in
+  the bounded channels, primes a new thread-CPU baseline, and skips that
+  detection tick. A TLS or resource-metering window already in progress can
+  still arrive after the drain; the boundary is best effort until producers
+  carry a configuration generation.
+- Normal load-split candidates carry only the Region id and split key. The PD
+  worker refreshes the Region epoch, then routes the request through the
+  current local peer FSM; that peer revalidates leadership, epoch, key range,
+  and supplies its current peer identity before asking PD for split ids.
+- Candidate dispatch is store local. A hotspot observed only through follower
+  reads is rejected by the local leadership check; forwarding such candidates
+  to the Region leader is not implemented. Region refreshes are also performed
+  sequentially within one candidate batch, so one slow PD lookup delays later
+  candidates in that batch.
+- CPU-range half split candidates are not emitted by this path. They are added
+  together with the load split checker that consumes the recorded hottest key
+  range.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1107,6 +1146,13 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
+- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
+  core reserved for sidecar components before applying their original
+  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+  without promoting arbitrary fractional CPU quotas to the next tier.
+- The flattened `apply-*` and `store-*` sections merge explicit values into
+  rfstore's outer defaults. Omitting one of these keys must not fall back to the
+  independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
@@ -1137,6 +1183,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
