@@ -11,7 +11,7 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
-use super::super::util::{build_stringify_fn, empty_stringify_fn};
+use super::super::util::build_fts_value_fn;
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -345,17 +345,16 @@ async fn build_fts_dirs_for_table(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Build stringify functions once per indexed column.
-    // Callers may choose to treat unsupported collations as non-searchable.
-    let stringifiers = ordered_indexes
+    // Build value converters once per physical index field.
+    let value_converters = ordered_indexes
         .iter()
         .map(|index| {
             index
                 .resolved_col_positions
                 .iter()
-                .map(|&col_pos| {
-                    let col_info = &schema.columns[col_pos];
-                    build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+                .zip(index.tracked_layout.index_layout.fields())
+                .map(|(&col_pos, field_layout)| {
+                    build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
                 })
                 .collect::<Vec<_>>()
         })
@@ -390,36 +389,28 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
-        let mut text_fields = vec![];
+        let mut document_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                text_fields.truncate(0);
-                text_fields.reserve(index.resolved_col_positions.len());
+                document_fields.clear();
+                document_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    // Filter analyzers intentionally share the same UTF-8
-                    // decoding path as full-text analyzers. This is search
-                    // analyzer semantics, not TiDB collation semantics.
-                    let text = match (stringifiers[index_i][field_i])(value_ref) {
-                        Ok(text) if !text.is_empty() => text,
-                        _ => continue,
+                    let Some(value) = (value_converters[index_i][field_i])(value_ref)? else {
+                        continue;
                     };
-                    text_fields.push((field_layout.field(), text));
+                    document_fields.push((field_layout.field(), value));
                 }
-                if text_fields.is_empty() {
+                if document_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
-                    indexers[index_i].add_document_fields(
-                        text_fields
-                            .iter()
-                            .map(|(field, text)| (*field, text.as_ref())),
-                    )?;
+                    indexers[index_i].add_document_values(document_fields.drain(..))?;
                 }
             }
         }

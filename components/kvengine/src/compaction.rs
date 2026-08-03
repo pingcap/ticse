@@ -271,7 +271,16 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
                 table_id,
                 index_id,
             )?;
-            tracked_index_layout_from_tracked_meta(&pb_meta)
+            let schema = schema_file.get_table(table_id).ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing schema for tracked FTS index ({}, {})",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+            tracked_index_layout_from_tracked_meta(&pb_meta, &schema.columns)
                 .map(|layout| ((table_id, index_id), layout))
                 .map_err(|e| Error::Other(e.to_string().into()))
         })

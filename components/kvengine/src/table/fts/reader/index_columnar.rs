@@ -301,7 +301,11 @@ impl ColumnarReader for FtsIndexColumnarReader {
 mod tests {
     use std::sync::Arc;
 
-    use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query};
+    use clara_fts::{
+        PhysicalFieldType,
+        test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query},
+    };
+    use kvenginepb::fts::{FtsFieldLayout, FullTextAnalyzerType, FullTextIndexFieldDef};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::FtsIndexColumnarReader;
@@ -310,8 +314,10 @@ mod tests {
         fts::{
             FtsDeltaCache, IntPk,
             level::FtsLevels,
+            new_tracked_index_meta,
             reader::FtsIndexReader,
             test_util::{SchemaBuilder, new_block, new_packed},
+            tracked_index_layout_from_tracked_meta,
         },
     };
 
@@ -375,5 +381,61 @@ mod tests {
             });
         });
         assert!(block.eq(&expected));
+    }
+    #[test]
+    fn index_columnar_uses_resolved_physical_layout() {
+        let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::String)
+            .fts_score_column(true)
+            .schema();
+        let delta_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
+            .schema();
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(TEXT_COL_ID);
+        index_field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        index_field.mut_index_field_option().set_enable_bm25(false);
+        let tracked_meta = new_tracked_index_meta(
+            TABLE_ID,
+            INDEX_ID,
+            vec![index_field],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let tracked_layout =
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &delta_schema.columns).unwrap();
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            column_id: TEXT_COL_ID,
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+
+        let reader = FtsIndexColumnarReader::new_with_layout(
+            output_schema,
+            query,
+            tracked_layout,
+            delta_schema,
+            TABLE_ID,
+            20,
+            Arc::new(FtsLevels::default()),
+            vec![],
+            vec![],
+            FtsDeltaCache::disabled(),
+            Arc::new(std::collections::HashMap::new()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            reader
+                .tracked_index_layout
+                .index_layout
+                .first_field()
+                .field_type(),
+            PhysicalFieldType::I64
+        );
     }
 }
