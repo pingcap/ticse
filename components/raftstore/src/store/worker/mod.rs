@@ -10,6 +10,7 @@ pub use self::{
     pd::{FlowStatistics, FlowStatsReporter},
     split_config::{
         REGION_CPU_OVERLOAD_THRESHOLD_RATIO, SplitConfig, SplitConfigManager, get_sample_num,
+        is_load_based_split_enabled,
     },
     split_controller::{ReadStats, RegionInfo, SplitConfigChange, WriteStats},
 };

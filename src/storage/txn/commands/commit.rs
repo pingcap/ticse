@@ -184,6 +184,7 @@ mod tests {
                     lock_mgr: &lock_mgr,
                     concurrency_manager: ConcurrencyManager::new(lock_ts.into()),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut statistics,
                     async_apply_prewrite: false,
                     txn_status_cache: &txn_status_cache,

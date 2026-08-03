@@ -24,8 +24,9 @@ use raft_proto::eraftpb::MessageType;
 use raftstore::store::{
     local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
     metrics::{
-        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
-        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        LOAD_BASE_SPLIT_EVENT, STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM,
+        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
+        STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
     },
     util,
 };
@@ -656,6 +657,13 @@ impl RaftWorker {
             PeerMsg::Tick => {}
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                source: SplitSource::Load,
+                ..
+            }) => {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                warn!("load split target peer is missing"; "region_id" => region_id);
+            }
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
             PeerMsg::GenerateEngineChangeSet(_, cb) => {

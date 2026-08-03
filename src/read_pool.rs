@@ -28,6 +28,7 @@ use thiserror::Error;
 use tikv_util::{
     fairness::FairnessRecorder,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
+    task_reschedule::PollRescheduleContextGuard,
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{
@@ -284,6 +285,9 @@ pub enum FairCpuTaskType {
     DagSelect = 1,
     DagIndex = 2,
     KvBatchGet = 3,
+    KvGet = 4,
+    KvBatchGetCommand = 5,
+    KvScan = 6,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
@@ -496,6 +500,10 @@ impl TaskDispatchProfile {
 
 #[derive(Clone)]
 struct TrackerMetricsObserverState {
+    #[cfg(feature = "testexport")]
+    spawn_task_id: u64,
+    #[cfg(feature = "testexport")]
+    tracker_sync_sequence: Arc<AtomicU64>,
     metrics: PoolTaskMetrics,
     task_start_time: StdInstant,
     last_dispatch_id: Option<StdInstant>,
@@ -507,6 +515,10 @@ struct TrackerMetricsObserverState {
 impl Default for TrackerMetricsObserverState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "testexport")]
+            spawn_task_id: 0,
+            #[cfg(feature = "testexport")]
+            tracker_sync_sequence: Arc::new(AtomicU64::new(0)),
             metrics: PoolTaskMetrics::default(),
             task_start_time: StdInstant::now(),
             last_dispatch_id: None,
@@ -542,6 +554,17 @@ impl TrackerMetricsObserverState {
     #[inline]
     fn sync_to_current_tracker(&self) {
         with_tls_tracker(|tracker| {
+            #[cfg(feature = "testexport")]
+            {
+                let tracker_sync_sequence =
+                    self.tracker_sync_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                test_util::observe_pool_task_metrics_sync(
+                    self.spawn_task_id,
+                    tracker_sync_sequence,
+                    &tracker.req_info,
+                    &self.metrics,
+                );
+            }
             tracker.metrics.read_pool.clone_from(&self.metrics);
         });
     }
@@ -617,6 +640,98 @@ impl TrackerMetricsObserverState {
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
         }
+    }
+}
+
+#[cfg(feature = "testexport")]
+pub mod test_util {
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use tracker::{PoolTaskMetrics, RequestInfo};
+
+    type PoolTaskMetricsSyncObserver =
+        Arc<dyn Fn(u64, u64, &RequestInfo, &PoolTaskMetrics) + Send + Sync>;
+    type SpawnIdMock = Arc<dyn Fn(&[u8], u64) -> Option<u64> + Send + Sync>;
+
+    lazy_static::lazy_static! {
+        static ref POOL_TASK_METRICS_SYNC_OBSERVER: RwLock<Option<PoolTaskMetricsSyncObserver>> =
+            RwLock::new(None);
+        static ref SPAWN_TASK_ID_MOCK: RwLock<Option<SpawnIdMock>> = RwLock::new(None);
+    }
+
+    /// Keeps a process-wide read-pool metrics sync observer installed until
+    /// the guard is dropped.
+    pub struct PoolTaskMetricsSyncObserverGuard;
+
+    impl Drop for PoolTaskMetricsSyncObserverGuard {
+        fn drop(&mut self) {
+            *POOL_TASK_METRICS_SYNC_OBSERVER.write() = None;
+        }
+    }
+
+    /// Installs an observer at the boundary where one read-pool task copies
+    /// its metrics into the tracker selected by the current TLS token.
+    ///
+    /// `spawn_task_id` belongs to the read-pool future and is captured before
+    /// dispatch. `tracker_sync_sequence` identifies a publication to a tracker
+    /// from a shared task, such as one child in `batch_get_command`.
+    /// `request_info` belongs to the destination tracker, so tests can detect
+    /// both selecting the wrong tracker and syncing the right task metrics into
+    /// the wrong tracker.
+    pub fn set_pool_task_metrics_sync_observer<F>(observer: F) -> PoolTaskMetricsSyncObserverGuard
+    where
+        F: Fn(u64, u64, &RequestInfo, &PoolTaskMetrics) + Send + Sync + 'static,
+    {
+        let mut current = POOL_TASK_METRICS_SYNC_OBSERVER.write();
+        assert!(
+            current.is_none(),
+            "read-pool task metrics sync observer already set"
+        );
+        *current = Some(Arc::new(observer));
+        PoolTaskMetricsSyncObserverGuard
+    }
+
+    pub(super) fn observe_pool_task_metrics_sync(
+        spawn_task_id: u64,
+        tracker_sync_sequence: u64,
+        request_info: &RequestInfo,
+        metrics: &PoolTaskMetrics,
+    ) {
+        let observer = POOL_TASK_METRICS_SYNC_OBSERVER.read().clone();
+        if let Some(observer) = observer {
+            observer(spawn_task_id, tracker_sync_sequence, request_info, metrics);
+        }
+    }
+
+    /// Keeps a process-wide read-pool spawn ID mock installed until the guard
+    /// is dropped.
+    pub struct SpawnIdMockGuard;
+
+    impl Drop for SpawnIdMockGuard {
+        fn drop(&mut self) {
+            *SPAWN_TASK_ID_MOCK.write() = None;
+        }
+    }
+
+    /// Installs a mock that can provide the ID passed to a read-pool spawn.
+    ///
+    /// The callback receives a request's resource-group tag and region ID.
+    /// Returning `None` leaves that request's original spawn ID unchanged.
+    pub fn set_spawn_task_id_mock<F>(mock_spawn_task_id: F) -> SpawnIdMockGuard
+    where
+        F: Fn(&[u8], u64) -> Option<u64> + Send + Sync + 'static,
+    {
+        let mut current = SPAWN_TASK_ID_MOCK.write();
+        assert!(current.is_none(), "read-pool spawn ID mock already set");
+        *current = Some(Arc::new(mock_spawn_task_id));
+        SpawnIdMockGuard
+    }
+
+    pub(crate) fn mock_spawn_task_id(resource_group_tag: &[u8], region_id: u64) -> Option<u64> {
+        let mock_spawn_task_id = SPAWN_TASK_ID_MOCK.read().clone();
+        mock_spawn_task_id
+            .and_then(|mock_spawn_task_id| mock_spawn_task_id(resource_group_tag, region_id))
     }
 }
 
@@ -819,6 +934,16 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     }
 
     #[inline]
+    #[cfg(feature = "testexport")]
+    fn set_req_tracker_spawn_task_id(&mut self, spawn_task_id: u64) {
+        self.req_tracker_observer
+            .state
+            .as_mut()
+            .expect("read-pool tracker metrics state must exist before polling")
+            .spawn_task_id = spawn_task_id;
+    }
+
+    #[inline]
     fn set_extra_tracker_observer(
         &mut self,
         observer: Option<Box<dyn YatpPollEventTracker + Send>>,
@@ -827,17 +952,32 @@ impl<F> ObserveReadPoolTaskFuture<F> {
     }
 
     #[inline]
+    fn poll_delegate<D: Future>(
+        delegate: Pin<&mut D>,
+        cx: &mut Context<'_>,
+        poll_started_at: StdInstant,
+        install_reschedule_context: bool,
+    ) -> Poll<D::Output> {
+        let reschedule_context_guard =
+            install_reschedule_context.then(|| PollRescheduleContextGuard::new(poll_started_at));
+        let result = delegate.poll(cx);
+        drop(reschedule_context_guard);
+        result
+    }
+
+    #[inline]
     fn poll_with_profile<D: Future>(
         delegate: Pin<&mut D>,
         cx: &mut Context<'_>,
         req_tracker_observer: &mut TrackerMetricsObserver,
+        install_reschedule_context: bool,
         on_start: impl FnOnce(&mut TrackerMetricsObserver, ThreadTime, StdInstant),
         on_end: impl FnOnce(&mut TrackerMetricsObserver, bool, TaskPollProfile),
     ) -> Poll<D::Output> {
         let cpu_timer = ThreadTime::now();
         let wall_timer = StdInstant::now();
         on_start(req_tracker_observer, cpu_timer, wall_timer);
-        let result = delegate.poll(cx);
+        let result = Self::poll_delegate(delegate, cx, wall_timer, install_reschedule_context);
         on_end(
             req_tracker_observer,
             result.is_ready(),
@@ -860,13 +1000,18 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             && this.keyspace_inner_metrics.is_none()
             && !this.req_tracker_observer.enabled()
         {
+            // No observer means keyspace fairness is disabled. Preserve the
+            // legacy poll path without installing the new reschedule context.
             return this.delegate.poll(cx);
         }
 
         // Charge this poll to the keyspace's virtual time. The resulting charge
         // affects which keyspace the fair queue dispatches next.
         let fairness_recorder = this.fairness_recorder.as_ref();
-        fairness_recorder.inspect(|r| r.precharge());
+        // Keep the compatibility policy at the read-pool boundary: the new
+        // wall-time reschedule behavior is enabled only with keyspace
+        // fairness. Read-path helpers only inspect whether the context exists.
+        let install_reschedule_context = fairness_recorder.is_some();
 
         // Accumulate actual poll CPU time for CPU-token reconciliation and
         // keyspace resource-usage publishing when the task finishes.
@@ -882,7 +1027,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.delegate.as_mut(),
             cx,
             this.req_tracker_observer,
+            install_reschedule_context,
             |req_tracker_observer, cpu_timer, wall_timer| {
+                fairness_recorder.inspect(|r| r.precharge());
                 // Capture the request's queue, wake, and poll breakdown in TLS-backed
                 // RequestMetrics for per-request diagnostics.
                 if req_tracker_observer.enabled() {
@@ -1049,6 +1196,8 @@ impl ReadPoolHandle {
             poll_tracker_observer,
         } = options;
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
+        #[cfg(feature = "testexport")]
+        f.set_req_tracker_spawn_task_id(task_id);
         f.set_poll_cpu_recorder(poll_cpu_recorder);
         f.set_extra_tracker_observer(poll_tracker_observer);
         match self {
@@ -1149,7 +1298,7 @@ impl ReadPoolHandle {
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         let _keyspace_task_permit = keyspace_task_permit;
-                        f.await;
+                        tikv_util::init_task_local(f).await;
                         running_tasks.dec();
                     }),
                     extras,
@@ -2247,6 +2396,80 @@ mod tests {
     }
 
     #[test]
+    fn test_yatp_tasks_have_isolated_current_regions() {
+        const FIRST_REGION_ID: u64 = 11;
+        const SECOND_REGION_ID: u64 = 22;
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            use_tokio: false,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (resume_first_tx, resume_first_rx) = oneshot::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+
+        let first_observed_tx = observed_tx.clone();
+        handle
+            .spawn(
+                async move {
+                    assert_eq!(tikv_util::get_current_region(), 0);
+                    tikv_util::set_current_region(FIRST_REGION_ID);
+                    first_started_tx.send(()).unwrap();
+                    resume_first_rx.await.unwrap();
+                    first_observed_tx
+                        .send(("first", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
+                1,
+            )
+            .unwrap();
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        handle
+            .spawn(
+                async move {
+                    observed_tx
+                        .send(("second_initial", tikv_util::get_current_region()))
+                        .unwrap();
+                    tikv_util::set_current_region(SECOND_REGION_ID);
+                    observed_tx
+                        .send(("second", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second_initial", 0)
+        );
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second", SECOND_REGION_ID)
+        );
+
+        resume_first_tx.send(()).unwrap();
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("first", FIRST_REGION_ID)
+        );
+    }
+
+    #[test]
     fn test_keyspace_task_limiter_lazy_cleanup_races_with_acquire_and_drop() {
         const WORKERS: usize = 8;
         const ITERS: usize = 512;
@@ -3129,6 +3352,110 @@ mod tests {
     }
 
     #[test]
+    fn test_reschedule_context_resets_at_pending_boundaries() {
+        // Isolate yatp's reschedule-action TLS from other tests that may run on
+        // this harness thread.
+        thread::spawn(|| {
+            use tikv_util::{
+                task_reschedule::{
+                    is_reschedule_context_active, reschedule_if_time_slice_exhausted,
+                },
+                time::LazyInstant,
+            };
+
+            assert!(!is_reschedule_context_active());
+            let poll_count = Arc::new(AtomicUsize::new(0));
+            let delegate = async {
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+
+                // The reschedule above returned Pending. Reaching this point
+                // requires a new outer poll with a fresh context.
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+                WakeOnce::default().await;
+
+                // An unrelated Pending boundary also gets a fresh context.
+                assert!(is_reschedule_context_active());
+                let mut now = LazyInstant::default();
+                reschedule_if_time_slice_exhausted(&mut now).await;
+            };
+            let mut delegate = Box::pin(delegate);
+            let wrapper_poll_count = poll_count.clone();
+            let wrapper = std::future::poll_fn(move |cx| {
+                assert!(!is_reschedule_context_active());
+                let poll_index = wrapper_poll_count.fetch_add(1, Ordering::SeqCst);
+                let poll_started_at = if poll_index == 0 {
+                    StdInstant::now()
+                        .checked_sub(Duration::from_millis(4))
+                        .unwrap()
+                } else {
+                    // Use a synthetic future start to make the assertion
+                    // deterministic even if this test thread is descheduled
+                    // for longer than the production time slice.
+                    StdInstant::now() + Duration::from_secs(1)
+                };
+                let result = ObserveReadPoolTaskFuture::<std::future::Ready<()>>::poll_delegate(
+                    delegate.as_mut(),
+                    cx,
+                    poll_started_at,
+                    true,
+                );
+                assert!(!is_reschedule_context_active());
+                result
+            });
+
+            block_on(wrapper);
+
+            assert_eq!(poll_count.load(Ordering::SeqCst), 3);
+            assert!(!is_reschedule_context_active());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_fairness_recorder_controls_reschedule_context() {
+        use tikv_util::task_reschedule::is_reschedule_context_active;
+
+        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut fair_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Wall-time rescheduling follows the fairness rollout policy,
+                // even without an active fair-CPU permit.
+                assert!(is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        fair_future.set_fairness_recorder(
+            Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            0,
+        );
+        block_on(fair_future);
+
+        let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut legacy_future = ObserveReadPoolTaskFuture::new(
+            async {
+                // Other observers do not implicitly enable the new behavior.
+                assert!(!is_reschedule_context_active());
+            },
+            DEFAULT_KEYSPACE_ID,
+        );
+        legacy_future.set_poll_cpu_recorder(Some(
+            poll_cpu_recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>,
+        ));
+        block_on(legacy_future);
+
+        assert!(!is_reschedule_context_active());
+    }
+
+    #[test]
     fn test_read_pool_task_fairness_recorder_observes_precharge_and_cpu_time() {
         const KEYSPACE_ID: u32 = 42;
         const SLICE_PRECHARGE_US: u64 = 7;
@@ -3371,6 +3698,64 @@ mod tests {
     }
 
     #[test]
+    fn test_yatp_fairness_installs_reschedule_context() {
+        use tikv_util::task_reschedule::is_reschedule_context_active;
+
+        const KEYSPACE_ID: u32 = 12;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, _manager) = fair_global_cpu_read_limiter(1_000_000);
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            Some(read_limiter),
+        );
+        let handle = pool.handle();
+
+        let (release_tx, release_rx) = oneshot::channel();
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        handle
+            .spawn_with_options(
+                async move {
+                    admitted_tx.send(is_reschedule_context_active()).unwrap();
+                    release_rx.await.unwrap();
+                    admitted_tx.send(is_reschedule_context_active()).unwrap();
+                },
+                CommandPri::Normal,
+                KEYSPACE_ID,
+                1,
+                ReadPoolTaskOptions::default()
+                    .with_fair_cpu_admission(FairCpuTaskType::DagSelect, None),
+            )
+            .unwrap();
+        assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+
+        let (without_admission_tx, without_admission_rx) = mpsc::channel();
+        handle
+            .spawn(
+                async move {
+                    without_admission_tx
+                        .send(is_reschedule_context_active())
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                KEYSPACE_ID,
+                2,
+            )
+            .unwrap();
+        // Wall-time rescheduling follows keyspace fairness independently of
+        // fair-CPU admission.
+        assert!(
+            without_admission_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(admitted_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
     fn test_yatp_read_pool_fair_global_cpu_gate_releases_unmarked_tasks() {
         const KEYSPACE_ID: u32 = 14;
         let engine = TestEngineBuilder::new().build().unwrap();
@@ -3575,6 +3960,16 @@ mod tests {
         assert_eq!(manager.global_available(), 1_000_000);
         assert_eq!(permit.consume(100), FairCpuBudgetAction::Continue);
         assert_eq!(manager.global_available(), 999_900);
+    }
+
+    #[test]
+    fn test_fair_cpu_task_type_ids_are_stable() {
+        assert_eq!(FairCpuTaskType::DagSelect as u8, 1);
+        assert_eq!(FairCpuTaskType::DagIndex as u8, 2);
+        assert_eq!(FairCpuTaskType::KvBatchGet as u8, 3);
+        assert_eq!(FairCpuTaskType::KvGet as u8, 4);
+        assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
+        assert_eq!(FairCpuTaskType::KvScan as u8, 6);
     }
 
     #[test]
