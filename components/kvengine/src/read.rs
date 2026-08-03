@@ -2117,25 +2117,18 @@ impl SnapAccessCore {
             return Ok(None);
         };
         let query = if query.uses_match_expr() {
-            query
-                .resolve_with_index_layout(
-                    &tracked_index_layout.index_fields,
-                    &tracked_index_layout.index_layout,
-                )
-                .map_err(|e| Error::Other(e.to_string().into()))?
-        } else {
-            let selected_field_layout = match tracked_index_layout
-                .select_field_layout(query.info().get_columns()[0].get_column_id())
-            {
-                Ok(layout) => layout,
-                Err(_) => return Ok(None),
-            };
-            clara_fts::Query::new_with_single_field_layout(
-                query.info().clone(),
-                &selected_field_layout,
+            query.resolve_with_index_layout(
+                &tracked_index_layout.index_fields,
+                &tracked_index_layout.index_layout,
             )
-            .map_err(|e| Error::Other(e.to_string().into()))?
-        };
+        } else {
+            clara_fts::Query::new_with_index_layout(
+                query.info().clone(),
+                &tracked_index_layout.index_fields,
+                &tracked_index_layout.index_layout,
+            )
+        }
+        .map_err(|e| Error::Other(e.to_string().into()))?;
         let Some(delta_index_schema) = self.new_fts_delta_index_schema(
             table_id,
             query.info().get_index_id(),

@@ -272,12 +272,11 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
         index_id: 2,
         ..Default::default()
     });
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let tracked_index_layout = index_layouts.get(&(table_id, 2)).unwrap();
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
-        &index_layouts
-            .get(&(table_id, 2))
-            .unwrap()
-            .select_field_layout(8)?,
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
     )?;
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
@@ -343,8 +342,8 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         .unwrap();
     let lp = lp.as_int_lp().unwrap();
     let reader = lp.cached_read_index()?;
+    let tracked_index_layout = index_layouts.get(&(table_id, 3)).unwrap();
 
-    let tracked_layout = index_layouts.get(&(table_id, 3)).unwrap();
     let query = make_unscored_query(&PlainFtsQueryInfo {
         query: "hello".to_string(),
         column_id: 7,
@@ -352,10 +351,10 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "STANDARD_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = tracked_layout.select_field_layout(7)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
-        &selected_field_layout,
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
     )?;
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
@@ -368,10 +367,10 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = tracked_layout.select_field_layout(8)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
-        &selected_field_layout,
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
     )?;
     results.clear();
     reader.search(&query, &mut results)?;
@@ -384,10 +383,10 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         tokenizer: "EXACT_VALUE_V1".to_string(),
         ..Default::default()
     });
-    let selected_field_layout = tracked_layout.select_field_layout(8)?;
-    let query = clara_fts::Query::new_with_single_field_layout(
+    let query = clara_fts::Query::new_with_index_layout(
         query.info().clone(),
-        &selected_field_layout,
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
     )?;
     results.clear();
     reader.search(&query, &mut results)?;
