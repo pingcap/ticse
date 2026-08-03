@@ -2134,6 +2134,7 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64 0.13.0",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
@@ -2150,6 +2151,7 @@ dependencies = [
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tidb_query_datatype",
  "tipb",
  "workspace-hack",
 ]
@@ -12887,7 +12889,6 @@ dependencies = [
  "proc-macro2",
  "prost 0.11.9",
  "protobuf 2.8.0",
- "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.4",
  "regex",

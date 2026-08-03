@@ -1,19 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use anyhow::{Result, bail};
-use kvenginepb::fts::FullTextIndexFieldDef;
+use anyhow::{Result, anyhow, bail};
+use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef};
 use tantivy::schema::{BytesOptions, NumericOptions, Schema, TextOptions};
+use tipb::ColumnInfo;
 
 use crate::{
-    IndexLayout, PhysicalFieldType,
+    IndexLayout, PhysicalFieldType, SingleFieldLayout,
     physical_index_analysis::{text_field_indexing, text_tokenizer_name, validate_index_fields},
 };
 
 /// Tantivy schema built from an already-resolved physical field layout.
 ///
-/// Existing layout constructors produce text fields, preserving current FTS
-/// behavior. Callers that explicitly select a native field type must also
-/// provide values of that type when writing documents.
+/// Callers resolve that layout from the current table `ColumnInfo` before
+/// constructing readers or writers. Clara then uses the same layout for schema
+/// creation, value encoding and query lowering.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhysicalIndexSchema {
     tantivy_schema: Schema,
@@ -26,6 +27,7 @@ impl PhysicalIndexSchema {
         index_layout: &IndexLayout,
     ) -> Result<Self> {
         validate_index_fields(index_fields, index_layout)?;
+        crate::physical_index_analysis::validate_resolved_field_types(index_fields, index_layout)?;
         Self::build_validated(index_fields, index_layout)
     }
 
@@ -110,13 +112,56 @@ fn native_bytes_options(enable_bm25: bool) -> BytesOptions {
     }
 }
 
+/// Resolves the physical field types expected by query and reader paths.
+///
+/// This does not build a Tantivy schema. Writers use [`PhysicalIndexSchema`]
+/// when creating a new index; readers only need this layout to lower exact
+/// values and validate the schema embedded in each existing index.
+pub fn resolve_physical_index_layout(
+    index_fields: &[FullTextIndexFieldDef],
+    columns: &[ColumnInfo],
+    index_layout: &IndexLayout,
+) -> Result<IndexLayout> {
+    validate_index_fields(index_fields, index_layout)?;
+    let fields = index_layout
+        .fields()
+        .iter()
+        .zip(index_fields)
+        .map(|(field_layout, index_field)| {
+            let field_type = if index_field.get_index_field_option().get_analyzer_type()
+                == FullTextAnalyzerType::FtsAnalyzerExactValueV1
+            {
+                let column = columns
+                    .iter()
+                    .find(|column| column.get_column_id() == index_field.get_col_id())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "missing ColumnInfo for exact FTS field with col_id {}",
+                            index_field.get_col_id()
+                        )
+                    })?;
+                crate::exact_physical_field_type(column)?
+            } else {
+                PhysicalFieldType::Text
+            };
+            Ok(SingleFieldLayout::new_with_field_type_and_bm25(
+                field_layout.field(),
+                field_layout.field_name(),
+                field_type,
+                field_layout.enable_bm25(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(IndexLayout::new(fields))
+}
+
 #[cfg(test)]
 mod tests {
-    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
+    use kvenginepb::fts::FullTextIndexFieldOption;
     use tantivy::schema::{Field, FieldType};
+    use tidb_query_datatype::{Collation, FieldTypeFlag, FieldTypeTp};
 
     use super::*;
-    use crate::SingleFieldLayout;
 
     fn index_field(
         analyzer_type: FullTextAnalyzerType,
@@ -128,6 +173,110 @@ mod tests {
         option.set_enable_bm25(enable_bm25);
         field.set_index_field_option(option);
         field
+    }
+
+    fn exact_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut field = index_field(FullTextAnalyzerType::FtsAnalyzerExactValueV1, enable_bm25);
+        field.set_col_id(col_id);
+        field
+    }
+
+    fn column(
+        col_id: i64,
+        field_type: FieldTypeTp,
+        unsigned: bool,
+        collation: Collation,
+    ) -> ColumnInfo {
+        let mut column = ColumnInfo::new();
+        column.set_column_id(col_id);
+        column.set_tp(field_type as i32);
+        column.set_collation(collation as i32);
+        if unsigned {
+            column.set_flag(FieldTypeFlag::UNSIGNED.bits() as i32);
+        }
+        column
+    }
+
+    #[test]
+    fn test_exact_physical_type_and_bm25_are_independent() {
+        let cases = [
+            (
+                FieldTypeTp::LongLong,
+                false,
+                Collation::Binary,
+                PhysicalFieldType::I64,
+            ),
+            (
+                FieldTypeTp::LongLong,
+                true,
+                Collation::Binary,
+                PhysicalFieldType::U64,
+            ),
+            (
+                FieldTypeTp::Double,
+                false,
+                Collation::Binary,
+                PhysicalFieldType::F64,
+            ),
+            (
+                FieldTypeTp::VarString,
+                false,
+                Collation::Utf8Mb4GeneralCi,
+                PhysicalFieldType::Text,
+            ),
+        ];
+
+        for enable_bm25 in [false, true] {
+            for (field_type, unsigned, collation, expected) in cases {
+                let fields = vec![exact_field(1, enable_bm25)];
+                let columns = vec![column(1, field_type, unsigned, collation)];
+                let layout = IndexLayout::new(vec![SingleFieldLayout::new_with_field_and_bm25(
+                    Field::from_field_id(0),
+                    "0",
+                    enable_bm25,
+                )]);
+
+                let layout = resolve_physical_index_layout(&fields, &columns, &layout).unwrap();
+                let schema = PhysicalIndexSchema::build(&fields, &layout).unwrap();
+                assert_eq!(schema.index_layout().fields()[0].field_type(), expected);
+                schema
+                    .index_layout()
+                    .validate_schema(schema.tantivy_schema())
+                    .unwrap();
+
+                let actual = schema
+                    .tantivy_schema()
+                    .get_field_entry(Field::from_field_id(0))
+                    .field_type();
+                let fieldnorms = match (expected, actual) {
+                    (PhysicalFieldType::Text, FieldType::Str(options)) => options
+                        .get_indexing_options()
+                        .expect("exact text field must be indexed")
+                        .fieldnorms(),
+                    (PhysicalFieldType::I64, FieldType::I64(options))
+                    | (PhysicalFieldType::U64, FieldType::U64(options))
+                    | (PhysicalFieldType::F64, FieldType::F64(options)) => {
+                        assert!(options.is_indexed());
+                        options.fieldnorms()
+                    }
+                    (PhysicalFieldType::Bytes, FieldType::Bytes(options)) => {
+                        assert!(options.is_indexed());
+                        options.fieldnorms()
+                    }
+                    _ => panic!("unexpected Tantivy field type {actual:?} for {expected:?}"),
+                };
+                assert_eq!(fieldnorms, enable_bm25);
+            }
+        }
+    }
+
+    #[test]
+    fn test_exact_binary_string_is_rejected() {
+        let fields = vec![exact_field(1, false)];
+        let columns = vec![column(1, FieldTypeTp::VarString, false, Collation::Binary)];
+        let layout = IndexLayout::from_field_names(["0"]);
+
+        assert!(resolve_physical_index_layout(&fields, &columns, &layout).is_err());
     }
 
     #[test]

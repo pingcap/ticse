@@ -1134,7 +1134,7 @@ mod tests {
         match_expr.set_val(
             serde_json::to_vec(&serde_json::json!({
                 "version": clara_fts::FTS_MATCH_EXPR_METADATA_VERSION,
-                "query_text": "rust",
+                "query": "rust",
                 "fields": [{
                     "col_id": 101,
                     "index_field": "STANDARD_V1",

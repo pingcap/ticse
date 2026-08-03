@@ -14,7 +14,7 @@ use serde::Deserialize;
 /// {
 ///   "version": 1,
 ///   "score_mode": "filter",
-///   "query_text": "/src",
+///   "query": "/src",
 ///   "fields": [
 ///     {
 ///       "col_id": 4,
@@ -54,7 +54,7 @@ struct FtsExprMetadataV1 {
     version: u32,
     #[serde(default)]
     score_mode: FtsScoreMode,
-    query_text: Option<String>,
+    query: Option<serde_json::Value>,
     fields: Option<Vec<FtsMatchFieldRef>>,
 }
 
@@ -82,8 +82,12 @@ pub struct FtsMatchFieldRef {
 pub struct FtsMatchPredicate {
     /// The matching operation requested by TiDB.
     pub match_type: FtsMatchType,
-    /// UTF-8 query text supplied to the matching operation.
-    pub query_text: String,
+    /// Query payload supplied to the matching operation.
+    ///
+    /// Text fields interpret a string as literal UTF-8 analyzer input. Native
+    /// numeric exact fields require a JSON number; exact bytes fields require
+    /// a Base64 string containing the final term key.
+    pub query: serde_json::Value,
     /// Logical fields, in producer order and without duplicate
     /// `(col_id, index_field)` pairs.
     pub fields: Vec<FtsMatchFieldRef>,
@@ -261,7 +265,7 @@ fn parse_match_expr(
 }
 
 fn validate_logical_node_metadata(expr: &tipb::Expr, metadata: &FtsExprMetadataV1) -> Result<()> {
-    if metadata.query_text.is_some() || metadata.fields.is_some() {
+    if metadata.query.is_some() || metadata.fields.is_some() {
         bail!(
             "FTS match_expr node {:?} contains leaf-only metadata",
             expr.get_sig()
@@ -275,9 +279,9 @@ fn parse_match_predicate(
     function_name: &str,
     metadata: FtsExprMetadataV1,
 ) -> Result<FtsMatchPredicate> {
-    let query_text = metadata
-        .query_text
-        .ok_or_else(|| anyhow!("{} requires query_text metadata", function_name))?;
+    let query = metadata
+        .query
+        .ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
     let fields = metadata
         .fields
         .ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
@@ -305,7 +309,7 @@ fn parse_match_predicate(
 
     Ok(FtsMatchPredicate {
         match_type,
-        query_text,
+        query,
         fields,
     })
 }
@@ -375,11 +379,11 @@ mod tests {
         }
     }
 
-    fn match_expr(sig: tipb::ScalarFuncSig, query_text: &str, column_ids: &[i64]) -> tipb::Expr {
+    fn match_expr(sig: tipb::ScalarFuncSig, query: &str, column_ids: &[i64]) -> tipb::Expr {
         let mut expr = tipb::Expr::new();
         expr.set_tp(tipb::ExprType::ScalarFunc);
         expr.set_sig(sig);
-        expr.mut_children().push(string_expr(query_text.as_bytes()));
+        expr.mut_children().push(string_expr(query.as_bytes()));
         for column_id in column_ids {
             expr.mut_children()
                 .push(string_expr(format!("column_{column_id}").into_bytes()));
@@ -396,7 +400,7 @@ mod tests {
         expr.set_val(
             serde_json::to_vec(&serde_json::json!({
                 "version": FTS_MATCH_EXPR_METADATA_VERSION,
-                "query_text": query_text,
+                "query": query,
                 "fields": fields,
             }))
             .unwrap(),
@@ -443,10 +447,10 @@ mod tests {
         }
     }
 
-    fn predicate(match_type: FtsMatchType, query_text: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
+    fn predicate(match_type: FtsMatchType, query: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
-            query_text: query_text.to_owned(),
+            query: serde_json::Value::String(query.to_owned()),
             fields: column_ids
                 .into_iter()
                 .map(|column_id| field_ref(column_id, default_index_field(column_id)))
@@ -542,11 +546,11 @@ mod tests {
                 "README.md",
                 &[TITLE_COL_ID],
             ),
-            r#"{"version":1,"score_mode":"filter","query_text":"README.md","fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
+            r#"{"version":1,"score_mode":"filter","query":"README.md","fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
         );
         let path_prefix = with_metadata(
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "/src", &[BODY_COL_ID]),
-            r#"{"version":1,"score_mode":"filter","query_text":"/src","fields":[{"col_id":202,"index_field":"PATH_HIERARCHY_V1"}]}"#,
+            r#"{"version":1,"score_mode":"filter","query":"/src","fields":[{"col_id":202,"index_field":"PATH_HIERARCHY_V1"}]}"#,
         );
 
         assert_eq!(
@@ -555,12 +559,12 @@ mod tests {
             node(FtsMatchExprKind::And(vec![
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
-                    query_text: "README.md".to_owned(),
+                    query: serde_json::Value::String("README.md".to_owned()),
                     fields: vec![field_ref(TITLE_COL_ID, "EXACT_VALUE_V1")],
                 })),
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
-                    query_text: "/src".to_owned(),
+                    query: serde_json::Value::String("/src".to_owned()),
                     fields: vec![field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1")],
                 })),
             ]))
@@ -575,14 +579,14 @@ mod tests {
                 "database systems",
                 &[BODY_COL_ID],
             ),
-            r#"{"version":1,"query_text":"database systems","fields":[{"col_id":202,"index_field":"NGRAM_V1"}]}"#,
+            r#"{"version":1,"query":"database systems","fields":[{"col_id":202,"index_field":"NGRAM_V1"}]}"#,
         );
 
         assert_eq!(
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query_text: "database systems".to_owned(),
+                query: serde_json::Value::String("database systems".to_owned()),
                 fields: vec![field_ref(BODY_COL_ID, "NGRAM_V1")],
             }))
         );
@@ -596,14 +600,14 @@ mod tests {
                 "/src",
                 &[BODY_COL_ID, BODY_COL_ID],
             ),
-            r#"{"version":1,"query_text":"/src","fields":[{"col_id":202,"index_field":"EXACT_VALUE_V1"},{"col_id":202,"index_field":"PATH_HIERARCHY_V1"}]}"#,
+            r#"{"version":1,"query":"/src","fields":[{"col_id":202,"index_field":"EXACT_VALUE_V1"},{"col_id":202,"index_field":"PATH_HIERARCHY_V1"}]}"#,
         );
 
         assert_eq!(
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query_text: "/src".to_owned(),
+                query: serde_json::Value::String("/src".to_owned()),
                 fields: vec![
                     field_ref(BODY_COL_ID, "EXACT_VALUE_V1"),
                     field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1"),
@@ -620,14 +624,14 @@ mod tests {
                 "ignored child query",
                 &[BODY_COL_ID],
             ),
-            r#"{"version":1,"query_text":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
+            r#"{"version":1,"query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
         );
 
         assert_eq!(
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
-                query_text: "rust".to_owned(),
+                query: serde_json::Value::String("rust".to_owned()),
                 fields: vec![field_ref(TITLE_COL_ID, "STANDARD_V1")],
             }))
         );
@@ -663,7 +667,7 @@ mod tests {
 
         let empty_fields = with_metadata(
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
-            r#"{"version":1,"query_text":"rust","fields":[]}"#,
+            r#"{"version":1,"query":"rust","fields":[]}"#,
         );
         assert!(
             parse_match_exprs(&[empty_fields])
@@ -674,7 +678,7 @@ mod tests {
 
         let empty_index_field = with_metadata(
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "/src/", &[BODY_COL_ID]),
-            r#"{"version":1,"query_text":"/src/","fields":[{"col_id":202,"index_field":""}]}"#,
+            r#"{"version":1,"query":"/src/","fields":[{"col_id":202,"index_field":""}]}"#,
         );
         assert!(
             parse_match_exprs(&[empty_index_field])
@@ -699,7 +703,7 @@ mod tests {
         assert!(err.contains("invalid FTS match_expr metadata"));
 
         let err = parse_match_exprs(&[make_expression(
-            r#"{"version":1,"query_text":"rust","fields":null}"#,
+            r#"{"version":1,"query":"rust","fields":null}"#,
         )])
         .unwrap_err()
         .to_string();
@@ -710,9 +714,9 @@ mod tests {
         )])
         .unwrap_err()
         .to_string();
-        assert!(err.contains("requires query_text metadata"));
+        assert!(err.contains("requires query metadata"));
 
-        let err = parse_match_exprs(&[make_expression(r#"{"version":1,"query_text":"rust"}"#)])
+        let err = parse_match_exprs(&[make_expression(r#"{"version":1,"query":"rust"}"#)])
             .unwrap_err()
             .to_string();
         assert!(err.contains("requires fields metadata"));
@@ -723,32 +727,99 @@ mod tests {
         assert!(err.contains("unsupported FTS match_expr metadata version 2"));
 
         let err = parse_match_exprs(&[make_expression(
-            r#"{"version":1,"score_mode":"filter","query_text":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}],"boost":2}"#,
+            r#"{"version":1,"score_mode":"filter","query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}],"boost":2}"#,
         )])
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown field `boost`"));
 
         let err = parse_match_exprs(&[make_expression(
-            r#"{"version":1,"score_mode":"constant","query_text":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
+            r#"{"version":1,"score_mode":"constant","query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
         )])
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown variant `constant`"));
 
         let err = parse_match_exprs(&[make_expression(
-            r#"{"version":1,"score_mode":"score","query_text":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
+            r#"{"version":1,"score_mode":"score","query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
         )])
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown variant `score`"));
 
         let err = parse_match_exprs(&[make_expression(
-            r#"{"version":1,"query_text":"rust","fields":[{"col_id":101,"index_field":{"analyzer_type":"EXACT_VALUE_V1"}}]}"#,
+            r#"{"version":1,"query":"rust","fields":[{"col_id":101,"index_field":{"analyzer_type":"EXACT_VALUE_V1"}}]}"#,
         )])
         .unwrap_err()
         .to_string();
         assert!(err.contains("expected a string"));
+    }
+
+    #[test]
+    fn keeps_query_payload_uninterpreted_until_field_resolution() {
+        let encoded_query = base64::encode([1, 2, 3]);
+        let expression = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "", &[TITLE_COL_ID]),
+            &serde_json::json!({
+                "version": 1,
+                "score_mode": "filter",
+                "query": encoded_query,
+                "fields": [{"col_id": TITLE_COL_ID, "index_field": "EXACT_VALUE_V1"}],
+            })
+            .to_string(),
+        );
+
+        let parsed = parse_match_exprs(&[expression]).unwrap();
+        let FtsMatchExprKind::Match(predicate) = parsed.kind else {
+            panic!("expected match predicate");
+        };
+        assert_eq!(predicate.query, serde_json::Value::String(encoded_query));
+    }
+
+    #[test]
+    fn preserves_u64_query_payload_until_field_resolution() {
+        let expression = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "", &[TITLE_COL_ID]),
+            &serde_json::json!({
+                "version": 1,
+                "score_mode": "filter",
+                "query": u64::MAX,
+                "fields": [{"col_id": TITLE_COL_ID, "index_field": "EXACT_VALUE_V1"}],
+            })
+            .to_string(),
+        );
+
+        let parsed = parse_match_exprs(&[expression]).unwrap();
+        let FtsMatchExprKind::Match(predicate) = parsed.kind else {
+            panic!("expected match predicate");
+        };
+        assert_eq!(
+            predicate.query,
+            serde_json::Value::Number(serde_json::Number::from(u64::MAX))
+        );
+    }
+
+    #[test]
+    fn leaves_exact_constraints_for_physical_lowering() {
+        let expression = with_metadata(
+            match_expr(
+                tipb::ScalarFuncSig::FtsMatchPrefix,
+                "not-base64",
+                &[TITLE_COL_ID, BODY_COL_ID],
+            ),
+            r#"{"version":1,"query":"not-base64","fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"},{"col_id":202,"index_field":"EXACT_VALUE_V1"}]}"#,
+        );
+
+        let parsed = parse_match_exprs(&[expression]).unwrap();
+        let FtsMatchExprKind::Match(predicate) = parsed.kind else {
+            panic!("expected match predicate");
+        };
+        assert_eq!(predicate.match_type, FtsMatchType::Prefix);
+        assert_eq!(
+            predicate.query,
+            serde_json::Value::String("not-base64".to_owned())
+        );
+        assert_eq!(predicate.fields.len(), 2);
     }
 
     #[test]

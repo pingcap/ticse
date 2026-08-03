@@ -33,9 +33,12 @@ mod field_layout;
 pub use field_layout::*;
 
 mod physical_index_analysis;
-
 mod physical_index_schema;
 pub use physical_index_schema::*;
+
+mod exact_value;
+pub(crate) use exact_value::exact_physical_field_type;
+pub use exact_value::exact_value_from_column_buffer;
 
 mod directory;
 pub use directory::*;
