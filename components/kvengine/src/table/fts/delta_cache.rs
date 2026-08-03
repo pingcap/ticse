@@ -6,13 +6,12 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{IndexReader as ClaraIndexReader, TantivyIndexWriter};
 use quick_cache::{Weighter, sync::Cache};
-use tantivy::schema::OwnedValue;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
     sys::SysQuota,
 };
 
-use super::util::{build_stringify_fn, empty_stringify_fn};
+use super::util::build_fts_value_fn;
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::blobtable::BlobTable,
@@ -372,10 +371,12 @@ async fn build_delta_index(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let stringifiers = schema
-        .columns
+    let value_converters = resolved_col_positions
         .iter()
-        .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
+        .zip(tracked_index_layout.index_layout.fields())
+        .map(|(&col_pos, field_layout)| {
+            build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
+        })
         .collect::<Vec<_>>();
     let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
         &tracked_index_fields,
@@ -435,26 +436,16 @@ async fn build_delta_index(
             Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
             document_fields.clear();
-            for (&col_pos, field_layout) in resolved_col_positions
+            for (field_i, (&col_pos, field_layout)) in resolved_col_positions
                 .iter()
                 .zip(tracked_index_layout.index_layout.fields().iter())
+                .enumerate()
             {
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                let value = if field_layout.field_type() == clara_fts::PhysicalFieldType::Text {
-                    match (stringifiers[col_pos])(raw) {
-                        Ok(text) => OwnedValue::Str(text.into_owned()),
-                        _ => continue,
-                    }
-                } else {
-                    clara_fts::exact_value_from_column_buffer(&schema.columns[col_pos], raw)
-                        .with_context(|| {
-                            format!(
-                                "failed to decode exact FTS column {}",
-                                schema.columns[col_pos].get_column_id()
-                            )
-                        })?
+                let Some(value) = (value_converters[field_i])(raw)? else {
+                    continue;
                 };
                 document_fields.push((field_layout.field(), value));
             }

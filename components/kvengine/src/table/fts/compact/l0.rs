@@ -9,9 +9,9 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
-use tantivy::{directory::RamDirectory, schema::OwnedValue};
+use tantivy::directory::RamDirectory;
 
-use super::super::util::{build_stringify_fn, empty_stringify_fn};
+use super::super::util::build_fts_value_fn;
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -345,17 +345,16 @@ async fn build_fts_dirs_for_table(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Build stringify functions once per indexed column.
-    // Callers may choose to treat unsupported collations as non-searchable.
-    let stringifiers = ordered_indexes
+    // Build value converters once per physical index field.
+    let value_converters = ordered_indexes
         .iter()
         .map(|index| {
             index
                 .resolved_col_positions
                 .iter()
-                .map(|&col_pos| {
-                    let col_info = &schema.columns[col_pos];
-                    build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+                .zip(index.tracked_layout.index_layout.fields())
+                .map(|(&col_pos, field_layout)| {
+                    build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
                 })
                 .collect::<Vec<_>>()
         })
@@ -403,22 +402,8 @@ async fn build_fts_dirs_for_table(
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    let value = if field_layout.field_type() == clara_fts::PhysicalFieldType::Text {
-                        match (stringifiers[index_i][field_i])(value_ref) {
-                            Ok(text) => OwnedValue::Str(text.into_owned()),
-                            _ => continue,
-                        }
-                    } else {
-                        clara_fts::exact_value_from_column_buffer(
-                            &schema.columns[col_pos],
-                            value_ref,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "failed to decode exact FTS column {}",
-                                schema.columns[col_pos].get_column_id()
-                            )
-                        })?
+                    let Some(value) = (value_converters[index_i][field_i])(value_ref)? else {
+                        continue;
                     };
                     document_fields.push((field_layout.field(), value));
                 }
