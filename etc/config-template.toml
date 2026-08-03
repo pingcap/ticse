@@ -126,6 +126,10 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+## Whether to use Tokio instead of YATP for the unified read pool.
+## YATP is the default; set this to true to switch back to Tokio.
+# use-tokio = false
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
