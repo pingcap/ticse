@@ -109,7 +109,8 @@ impl Bm25StatisticsProvider for crate::Query {
             .copied()
             .ok_or_else(|| {
                 TantivyError::InvalidArgument(format!(
-                    "BM25 token statistics are not available for field {field:?}"
+                    "BM25 token statistics are not prepared for field {:?}",
+                    field
                 ))
             })
     }
