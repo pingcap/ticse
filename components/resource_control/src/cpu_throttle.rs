@@ -25,9 +25,9 @@ use crate::{
         CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO,
-        CPU_THROTTLE_TENANT_CAP_QUOTA_US,
-        CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
+        CPU_THROTTLE_TENANT_CAP_QUOTA_US, CPU_THROTTLE_TENANT_CAP_RATIO,
+        CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label,
+        remove_keyspace_label,
     },
 };
 
@@ -181,8 +181,29 @@ pub(crate) fn fair_charge_scale_from_ratios(base_ratio: f64, effective_ratio: f6
     (scale.round() as u64).max(1)
 }
 
-/// Apply a fixed-point charge scale to a measured CPU amount, carrying the
-/// fractional part forward in `residue_q`.
+/// Bits reserved for the carried remainder in the packed charge state. The
+/// remainder is always less than [`FAIR_CHARGE_SCALE_ONE`], so 16 bits suffice.
+const FAIR_CHARGE_RESIDUE_BITS: u32 = 16;
+const FAIR_CHARGE_RESIDUE_MASK: u64 = (1 << FAIR_CHARGE_RESIDUE_BITS) - 1;
+
+/// Pack a scale and its carried remainder into one word.
+///
+/// Keeping them in a single atomic makes an exchange-rate change and the
+/// remainder that belongs to it a single transition. A charge cannot then read
+/// one scale, be preempted, and commit a remainder that belongs to another.
+const fn pack_fair_charge_state(scale: u64, residue_q: u64) -> u64 {
+    (scale << FAIR_CHARGE_RESIDUE_BITS) | (residue_q & FAIR_CHARGE_RESIDUE_MASK)
+}
+
+const fn unpack_fair_charge_state(state: u64) -> (u64, u64) {
+    (
+        state >> FAIR_CHARGE_RESIDUE_BITS,
+        state & FAIR_CHARGE_RESIDUE_MASK,
+    )
+}
+
+/// Apply the current charge scale to a measured CPU amount, carrying the
+/// fractional part forward.
 ///
 /// Rounding each delta independently is wrong here. The fair gate charges at
 /// every poll checkpoint, so deltas are often a handful of microseconds, and a
@@ -194,24 +215,37 @@ pub(crate) fn fair_charge_scale_from_ratios(base_ratio: f64, effective_ratio: f6
 ///   dispatches consumes nothing at all.
 ///
 /// Instead accumulate the exact scaled amount in fixed point, charge only whole
-/// tokens, and keep the sub-token remainder for the next call. The total charged
-/// then tracks the exact product to within one token regardless of how the CPU
-/// time is split across calls.
-fn accumulate_fair_charge(cpu_delta_us: u64, scale: u64, residue_q: &AtomicU64) -> u64 {
-    if scale == FAIR_CHARGE_SCALE_ONE {
-        return cpu_delta_us;
-    }
+/// tokens, and keep the sub-token remainder for the next call. The total
+/// charged then tracks the exact product to within one token regardless of how
+/// the CPU time is split across calls.
+///
+/// The scale is read from the same word as the remainder it is combined with,
+/// so a concurrent scale change either loses this CAS (and the charge retries
+/// under the new scale) or happens entirely after it. A remainder is therefore
+/// never applied to a scale it was not produced under.
+fn accumulate_fair_charge(cpu_delta_us: u64, state: &AtomicU64) -> u64 {
     let one = u128::from(FAIR_CHARGE_SCALE_ONE);
-    let scaled_q = u128::from(cpu_delta_us) * u128::from(scale);
 
     loop {
-        let residue = residue_q.load(Ordering::Acquire);
-        let total_q = scaled_q + u128::from(residue);
+        let packed = state.load(Ordering::Acquire);
+        let (scale, residue) = unpack_fair_charge_state(packed);
+        if scale == FAIR_CHARGE_SCALE_ONE {
+            // No override in force. There is no remainder to keep, so skip the
+            // CAS entirely and leave the state untouched.
+            return cpu_delta_us;
+        }
+
+        let total_q = u128::from(cpu_delta_us) * u128::from(scale) + u128::from(residue);
         let tokens = total_q / one;
-        // The remainder is always < FAIR_CHARGE_SCALE_ONE, so it fits in u64.
+        // The remainder is always < FAIR_CHARGE_SCALE_ONE, so it fits the field.
         let new_residue = (total_q % one) as u64;
-        if residue_q
-            .compare_exchange(residue, new_residue, Ordering::AcqRel, Ordering::Acquire)
+        if state
+            .compare_exchange(
+                packed,
+                pack_fair_charge_state(scale, new_residue),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
             return tokens.min(u128::from(u64::MAX)) as u64;
@@ -1650,16 +1684,26 @@ pub struct CpuThrottleManager {
     global_bucket: Arc<CpuTokenBucket>,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
     fair_global_cpu_gate_registered: AtomicBool,
-    /// Fixed-point multiplier applied to fair-gate CPU charges, scaled by
-    /// [`FAIR_CHARGE_SCALE_ONE`]. `FAIR_CHARGE_SCALE_ONE` means 1.0 (no
-    /// override). Larger values make each microsecond of measured CPU cost
-    /// more tokens, which lowers the effective CPU ratio without resizing the
-    /// bucket. See [`CpuThrottleManager::update_fair_charge_scale`].
-    fair_charge_scale: AtomicU64,
-    /// Sub-token remainder carried between scaled fair-gate charges, in the
-    /// same fixed-point unit as `fair_charge_scale`. Always less than
-    /// [`FAIR_CHARGE_SCALE_ONE`].
-    fair_charge_residue_q: AtomicU64,
+    /// Packed fair-gate charge state: the fixed-point scale in the high bits
+    /// and the carried sub-token remainder in the low
+    /// [`FAIR_CHARGE_RESIDUE_BITS`].
+    ///
+    /// A scale of [`FAIR_CHARGE_SCALE_ONE`] means 1.0 (no override). Larger
+    /// values make each microsecond of measured CPU cost more tokens, which
+    /// lowers the effective CPU ratio without resizing the bucket.
+    ///
+    /// The two live in one word so that changing the exchange rate and
+    /// discarding the remainder that belonged to the old rate is a single
+    /// atomic transition. See
+    /// [`CpuThrottleManager::update_fair_charge_scale`].
+    fair_charge_state: AtomicU64,
+    /// Read CPU ratio config is asking for (f64 bits), whether or not the fair
+    /// gate can enforce it. Metrics only.
+    requested_max_read_cpu_ratio_bits: AtomicU64,
+    /// Read CPU ratio the global bucket was sized from at startup (f64 bits).
+    /// The enforced ratio is derived from this and the charge scale, so it is
+    /// the anchor for the effective gauge. Metrics only.
+    startup_max_read_cpu_ratio_bits: AtomicU64,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -1962,8 +2006,9 @@ impl CpuThrottleManager {
         CpuThrottleManager {
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
-            fair_charge_scale: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
-            fair_charge_residue_q: AtomicU64::new(0),
+            fair_charge_state: AtomicU64::new(pack_fair_charge_state(FAIR_CHARGE_SCALE_ONE, 0)),
+            requested_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            startup_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -2354,9 +2399,8 @@ impl CpuThrottleManager {
         self.fair_global_cpu_gate_registered
             .store(true, Ordering::Release);
         // The effective-ratio gauge depends on whether a gate exists, and
-        // registration can happen after the scale was published.
-        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO
-            .set(CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.get());
+        // registration can happen after the ratios were published.
+        self.publish_read_cpu_ratio_metrics();
     }
 
     /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
@@ -2377,9 +2421,7 @@ impl CpuThrottleManager {
     pub fn consume_fair_global_cpu(&self, cpu_delta_us: u64) -> bool {
         self.global_bucket.refill();
         if cpu_delta_us > 0 {
-            let scale = self.fair_charge_scale.load(Ordering::Relaxed);
-            let tokens =
-                accumulate_fair_charge(cpu_delta_us, scale, &self.fair_charge_residue_q);
+            let tokens = accumulate_fair_charge(cpu_delta_us, &self.fair_charge_state);
             if tokens > 0 {
                 self.global_bucket.allocate_with_debt(tokens);
             }
@@ -2406,34 +2448,35 @@ impl CpuThrottleManager {
     ///
     /// Tokens already in the bucket keep their token value, so an outstanding
     /// balance or debt is retroactively reinterpreted at the new rate. Existing
-    /// debt is not bounded by one bucket capacity: `allocate_with_debt` lets the
-    /// balance go arbitrarily negative, so a deeply indebted bucket needs
-    /// proportionally more refill intervals to recover. Reinterpretation does
-    /// not create debt, it only rescales what is already owed.
+    /// debt is not bounded by one bucket capacity: `allocate_with_debt` lets
+    /// the balance go arbitrarily negative, so a deeply indebted bucket
+    /// needs proportionally more refill intervals to recover.
+    /// Reinterpretation does not create debt, it only rescales what is
+    /// already owed.
     ///
     /// This only affects the fair gate. The legacy DAG admission path compares
     /// token counts against measured CPU in several places and still requires a
     /// restart to change its ratio.
     pub fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
         let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
-        let previous = self.fair_charge_scale.swap(scale, Ordering::Release);
-        if previous != scale {
-            // A remainder accumulated under the old scale has no meaning under
-            // the new one; carrying it over would misprice the next charge.
-            self.fair_charge_residue_q.store(0, Ordering::Release);
-        }
+        // One store publishes the new rate and discards the remainder that
+        // belonged to the old one. A remainder accumulated under the old scale
+        // has no meaning under the new one, and splitting this into two writes
+        // would let a concurrent charge commit a remainder across the boundary.
+        let previous_state = self
+            .fair_charge_state
+            .swap(pack_fair_charge_state(scale, 0), Ordering::AcqRel);
+        let (previous_scale, _) = unpack_fair_charge_state(previous_state);
+
+        self.startup_max_read_cpu_ratio_bits
+            .store(base_ratio.to_bits(), Ordering::Release);
+        self.requested_max_read_cpu_ratio_bits
+            .store(effective_ratio.to_bits(), Ordering::Release);
+        self.publish_read_cpu_ratio_metrics();
         CPU_THROTTLE_FAIR_CHARGE_SCALE.set(scale as f64 / FAIR_CHARGE_SCALE_ONE as f64);
-        CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.set(effective_ratio);
-        // Report what the gate will actually enforce. Without a registered fair
-        // gate the override changes nothing, so publishing the requested ratio
-        // would claim a throttle that is not in force.
+
         let gate_registered = self.fair_global_cpu_gate_registered.load(Ordering::Acquire);
-        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(if gate_registered {
-            effective_ratio
-        } else {
-            base_ratio
-        });
-        if previous != scale {
+        if previous_scale != scale {
             info!(
                 "[CPU throttle] Fair gate charge scale updated";
                 "base_max_read_cpu_ratio" => base_ratio,
@@ -2447,12 +2490,73 @@ impl CpuThrottleManager {
 
     /// Current fair-gate charge scale as a float. Test and metrics helper.
     pub fn fair_charge_scale(&self) -> f64 {
-        self.fair_charge_scale.load(Ordering::Acquire) as f64 / FAIR_CHARGE_SCALE_ONE as f64
+        let (scale, _) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        scale as f64 / FAIR_CHARGE_SCALE_ONE as f64
+    }
+
+    /// Record the read CPU ratio config is asking for, whether or not the fair
+    /// gate can enforce it.
+    ///
+    /// The subscriber calls this for any change to the requested ratio,
+    /// including a `max-read-cpu-ratio` edit that deliberately does not move
+    /// the charge scale. Without it the requested gauge would silently keep
+    /// reporting the last value that happened to change the scale, hiding the
+    /// very restart-only gap the gauge exists to expose.
+    pub fn set_requested_max_read_cpu_ratio(&self, requested_ratio: f64) {
+        self.requested_max_read_cpu_ratio_bits
+            .store(requested_ratio.to_bits(), Ordering::Release);
+        self.publish_read_cpu_ratio_metrics();
+    }
+
+    /// Publish both ratio gauges from stored state.
+    ///
+    /// The effective gauge reports what is actually in force: without a
+    /// registered fair gate the override enforces nothing, so publishing the
+    /// requested value there would claim a throttle that does not exist.
+    fn publish_read_cpu_ratio_metrics(&self) {
+        CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.set(f64::from_bits(
+            self.requested_max_read_cpu_ratio_bits
+                .load(Ordering::Acquire),
+        ));
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(self.enforced_max_read_cpu_ratio());
+    }
+
+    /// The read CPU ratio the fair gate actually enforces.
+    ///
+    /// Derived from the startup ratio and the live charge scale rather than
+    /// from the requested value, so a requested ratio that never reached
+    /// the scale (a restart-only `max-read-cpu-ratio` edit) does not
+    /// misreport as enforced. Without a registered fair gate nothing is
+    /// enforced through the scale, so this reports the startup ratio.
+    pub fn enforced_max_read_cpu_ratio(&self) -> f64 {
+        let startup = f64::from_bits(self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire));
+        if !self.fair_global_cpu_gate_registered.load(Ordering::Acquire) {
+            return startup;
+        }
+        let scale = self.fair_charge_scale();
+        if scale <= 0.0 {
+            return startup;
+        }
+        startup / scale
+    }
+
+    /// The read CPU ratio config asked for, as published to the requested
+    /// gauge.
+    ///
+    /// Reads the stored value rather than the gauge: Prometheus gauges are
+    /// process-global, so asserting on them would be order-dependent across
+    /// tests running in parallel.
+    pub fn requested_max_read_cpu_ratio(&self) -> f64 {
+        f64::from_bits(
+            self.requested_max_read_cpu_ratio_bits
+                .load(Ordering::Acquire),
+        )
     }
 
     #[cfg(test)]
     fn fair_charge_residue_q(&self) -> u64 {
-        self.fair_charge_residue_q.load(Ordering::Acquire)
+        let (_, residue) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        residue
     }
 
     /// Discard simulated fair-gate debt before leaving dry-run mode.
@@ -3745,7 +3849,7 @@ impl CpuThrottleManager {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{sync::Barrier, thread, time::Duration};
 
     use tikv_util::sys::SysQuota;
 
@@ -4369,13 +4473,29 @@ mod tests {
         );
 
         // 1000us of CPU at ratio 0.6 -> 0.9 costs ~667 tokens.
-        let residue = AtomicU64::new(0);
-        let scale = fair_charge_scale_from_ratios(0.6, 0.9);
-        assert_eq!(accumulate_fair_charge(1_000, scale, &residue), 666);
+        let state = fair_charge_state_for(0.6, 0.9);
+        assert_eq!(accumulate_fair_charge(1_000, &state), 666);
         // And the inverse direction doubles the cost.
-        let residue = AtomicU64::new(0);
-        let scale = fair_charge_scale_from_ratios(0.6, 0.3);
-        assert_eq!(accumulate_fair_charge(1_000, scale, &residue), 2_000);
+        let state = fair_charge_state_for(0.6, 0.3);
+        assert_eq!(accumulate_fair_charge(1_000, &state), 2_000);
+    }
+
+    /// A packed charge state at the scale implied by the given ratios, with no
+    /// carried remainder.
+    fn fair_charge_state_for(base_ratio: f64, effective_ratio: f64) -> AtomicU64 {
+        let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
+        AtomicU64::new(pack_fair_charge_state(scale, 0))
+    }
+
+    #[test]
+    fn test_fair_charge_state_packing_roundtrip() {
+        for scale in [1, FAIR_CHARGE_SCALE_ONE, 99 * FAIR_CHARGE_SCALE_ONE] {
+            for residue in [0, 1, FAIR_CHARGE_SCALE_ONE - 1] {
+                let (got_scale, got_residue) =
+                    unpack_fair_charge_state(pack_fair_charge_state(scale, residue));
+                assert_eq!((got_scale, got_residue), (scale, residue));
+            }
+        }
     }
 
     #[test]
@@ -4383,11 +4503,8 @@ mod tests {
         // Rounding each delta independently would charge 1 token per 1us delta
         // here, ignoring the override entirely. Carrying the remainder keeps the
         // total on the exact product.
-        let scale = fair_charge_scale_from_ratios(0.6, 0.9);
-        let residue = AtomicU64::new(0);
-        let charged: u64 = (0..1_000)
-            .map(|_| accumulate_fair_charge(1, scale, &residue))
-            .sum();
+        let state = fair_charge_state_for(0.6, 0.9);
+        let charged: u64 = (0..1_000).map(|_| accumulate_fair_charge(1, &state)).sum();
         assert!(
             (666..=667).contains(&charged),
             "1000 x 1us at scale 2/3 should total ~667 tokens, got {charged}"
@@ -4395,12 +4512,10 @@ mod tests {
 
         // A scale below 0.5 would round every 1us delta to zero, letting short
         // dispatches run free forever.
-        let scale = fair_charge_scale_from_ratios(0.3, 0.9);
+        let state = fair_charge_state_for(0.3, 0.9);
+        let (scale, _) = unpack_fair_charge_state(state.load(Ordering::Acquire));
         assert!(scale < FAIR_CHARGE_SCALE_ONE / 2);
-        let residue = AtomicU64::new(0);
-        let charged: u64 = (0..300)
-            .map(|_| accumulate_fair_charge(1, scale, &residue))
-            .sum();
+        let charged: u64 = (0..300).map(|_| accumulate_fair_charge(1, &state)).sum();
         assert!(
             (99..=101).contains(&charged),
             "300 x 1us at scale 1/3 should total ~100 tokens, got {charged}"
@@ -4411,20 +4526,67 @@ mod tests {
     fn test_fair_charge_split_matches_single_charge() {
         // Splitting the same CPU time across many calls must not change the
         // total charged, beyond a single token of rounding.
-        let scale = fair_charge_scale_from_ratios(0.6, 0.7);
+        let state = fair_charge_state_for(0.6, 0.7);
+        let single = accumulate_fair_charge(10_000, &state);
 
-        let residue = AtomicU64::new(0);
-        let single = accumulate_fair_charge(10_000, scale, &residue);
-
-        let residue = AtomicU64::new(0);
-        let split: u64 = (0..10_000)
-            .map(|_| accumulate_fair_charge(1, scale, &residue))
-            .sum();
+        let state = fair_charge_state_for(0.6, 0.7);
+        let split: u64 = (0..10_000).map(|_| accumulate_fair_charge(1, &state)).sum();
 
         assert!(
             single.abs_diff(split) <= 1,
             "single={single} split={split} must agree within one token"
         );
+    }
+
+    #[test]
+    fn test_fair_charge_state_never_mixes_scale_and_residue() {
+        // Hammer the charge path while flipping the scale underneath it. Because
+        // scale and remainder share one word, every observed state must be a
+        // scale that was actually published together with a remainder produced
+        // under it -- never a remainder carried across a scale boundary.
+        const WORKERS: usize = 4;
+        const ITERATIONS: usize = 20_000;
+
+        let scale_a = fair_charge_scale_from_ratios(0.6, 0.9);
+        let scale_b = fair_charge_scale_from_ratios(0.6, 0.3);
+        let state = Arc::new(AtomicU64::new(pack_fair_charge_state(scale_a, 0)));
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let state = state.clone();
+                let start = start.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..ITERATIONS {
+                        accumulate_fair_charge(1, &state);
+                        let (scale, residue) =
+                            unpack_fair_charge_state(state.load(Ordering::Acquire));
+                        assert!(
+                            scale == scale_a || scale == scale_b,
+                            "observed unpublished scale {scale}"
+                        );
+                        assert!(
+                            residue < FAIR_CHARGE_SCALE_ONE,
+                            "remainder {residue} escaped its field"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        start.wait();
+        for i in 0..ITERATIONS {
+            let scale = if i % 2 == 0 { scale_b } else { scale_a };
+            // Mirrors update_fair_charge_scale: one store publishes the new rate
+            // and drops the remainder that belonged to the old one.
+            state.store(pack_fair_charge_state(scale, 0), Ordering::Release);
+            thread::yield_now();
+        }
+
+        for worker in workers {
+            worker.join().unwrap();
+        }
     }
 
     #[test]

@@ -46,8 +46,8 @@ impl ReadSubscriberData {
     ///
     /// The override is honored as given, but with the override off this returns
     /// the startup ratio rather than the config's current `max_read_cpu_ratio`:
-    /// the bucket was sized from the startup value and is never resized, so that
-    /// is what the gate actually enforces.
+    /// the bucket was sized from the startup value and is never resized, so
+    /// that is what the gate actually enforces.
     fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
         if config.emergency_max_read_cpu_ratio > 0.0 {
             config.emergency_max_read_cpu_ratio
@@ -96,9 +96,7 @@ impl ReadSubscriberData {
             // reconciling. `max_read_cpu_ratio` itself still needs a restart:
             // it defines the bucket's token space, and the legacy admission
             // path compares those tokens against measured CPU directly.
-            if self.config.emergency_max_read_cpu_ratio
-                != new_config.emergency_max_read_cpu_ratio
-            {
+            if self.config.emergency_max_read_cpu_ratio != new_config.emergency_max_read_cpu_ratio {
                 // Both arguments come from startup state or the override alone.
                 // An online `max_read_cpu_ratio` edit must not reach here: the
                 // bucket is never resized, so feeding a new base ratio in would
@@ -110,14 +108,27 @@ impl ReadSubscriberData {
                 );
             }
 
+            // Republish the requested ratio for any change to it, including a
+            // `max_read_cpu_ratio` edit that deliberately leaves the scale
+            // alone. Otherwise the requested gauge keeps reporting the last
+            // value that moved the scale, hiding the restart-only gap that the
+            // requested-vs-effective comparison exists to surface.
+            if self.config.requested_max_read_cpu_ratio()
+                != new_config.requested_max_read_cpu_ratio()
+            {
+                manager.set_requested_max_read_cpu_ratio(new_config.requested_max_read_cpu_ratio());
+            }
+
             if self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
                 warn!(
-                    "[CPU throttle] max-read-cpu-ratio change requires restart to resize the \
-                     global CPU bucket and has no online effect; use \
-                     emergency-max-read-cpu-ratio instead";
+                    "[CPU throttle] max-read-cpu-ratio change does not resize the global CPU \
+                     bucket and does not change the fair-gate CPU budget; a restart is required. \
+                     It does take effect immediately as the CPU usage denominator, so on the \
+                     legacy admission path it shifts when burst and fair-share throttling engage. \
+                     Use emergency-max-read-cpu-ratio to change the enforced ratio online";
                     "old" => self.config.max_read_cpu_ratio,
                     "new" => new_config.max_read_cpu_ratio,
-                    "enforced" => self.startup_max_read_cpu_ratio,
+                    "enforced_by_fair_gate" => self.startup_max_read_cpu_ratio,
                 );
             }
 
@@ -728,6 +739,26 @@ mod tests {
         let mut raised = config;
         raised.max_read_cpu_ratio = 0.9;
         data.update_config(&raised);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+    }
+
+    #[test]
+    fn test_requested_gauge_tracks_max_read_cpu_ratio_edit_that_does_not_take_effect() {
+        let (manager, mut data, config) = emergency_ratio_test_data();
+        assert_eq!(manager.requested_max_read_cpu_ratio(), 0.6);
+        assert_eq!(manager.enforced_max_read_cpu_ratio(), 0.6);
+
+        // A restart-only edit must still move the requested gauge, otherwise the
+        // requested-vs-effective gap it exists to expose stays invisible.
+        let mut new_config = config;
+        new_config.max_read_cpu_ratio = 0.9;
+        data.update_config(&new_config);
+
+        assert_eq!(manager.requested_max_read_cpu_ratio(), 0.9);
+        // The gate still enforces the startup ratio, so the two now disagree.
+        // That gap is the signal an operator needs.
+        assert_eq!(manager.enforced_max_read_cpu_ratio(), 0.6);
+        // And the enforced budget is untouched.
         assert_eq!(manager.fair_charge_scale(), 1.0);
     }
 

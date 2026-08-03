@@ -147,9 +147,9 @@ pub struct Config {
     pub max_read_cpu_ratio: f64,
     /// Emergency override for the effective read CPU ratio.
     ///
-    /// `0` (default) disables the override, leaving the ratio the CPU bucket was
-    /// sized from at startup in force. When set, the fair global CPU gate
-    /// charges measured CPU scaled by
+    /// `0` (default) disables the override, leaving the ratio the CPU bucket
+    /// was sized from at startup in force. When set, the fair global CPU
+    /// gate charges measured CPU scaled by
     /// `startup_max_read_cpu_ratio / emergency_max_read_cpu_ratio`, so the
     /// effective sustained rate and burst depth both follow this ratio without
     /// resizing the token bucket.

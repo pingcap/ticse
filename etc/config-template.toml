@@ -1303,9 +1303,13 @@
 # ignore-keyspace-ids = "[]"
 
 ## Maximum CPU ratio for read operations.
-## Changing this online resizes nothing: the CPU token bucket is sized from this
-## value at startup, so a restart is required for it to take effect. Use
-## emergency-max-read-cpu-ratio below to change the effective ratio online.
+## The CPU token bucket is sized from this value at startup and is never resized,
+## so changing it online does not change the CPU budget; a restart is required
+## for that. It does take effect immediately as the denominator of the CPU usage
+## ratio, so on the legacy admission path it shifts when burst admission and
+## fair-share enforcement engage, and it feeds dynamic-adjustment watermarks when
+## cpu-throttle.enable-dynamic-adjustment is true.
+## To change the enforced ratio online, use emergency-max-read-cpu-ratio below.
 # max-read-cpu-ratio = 0.6
 
 ## Emergency override for the effective read CPU ratio. 0 disables the override,
