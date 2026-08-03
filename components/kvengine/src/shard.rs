@@ -28,7 +28,7 @@ use slog_global::*;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::HandyRwLock;
 use tikv_util::{box_err, box_try, time::Instant};
-use txn_types::{Key, TimeStamp};
+use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
@@ -1082,17 +1082,6 @@ impl Shard {
         }
         split_keys.dedup();
         Some(split_keys)
-    }
-
-    pub fn bucket_split(&self, bucket_size: u64, start_key: &[u8], end_key: &[u8]) -> Option<Key> {
-        let in_range: Vec<_> = self
-            .get_candidate_inner_keys(bucket_size)
-            .into_iter()
-            .map(|k| self.to_outer_key(k.as_ref()))
-            .filter(|k| k > start_key && (end_key.is_empty() || k < end_key))
-            .collect();
-        let mid = in_range.len() / 2;
-        in_range.into_iter().nth(mid).map(|k| Key::from_raw(&k))
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {

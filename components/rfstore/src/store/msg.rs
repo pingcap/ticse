@@ -732,14 +732,7 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::HalfSplitRegion { source, .. } => {
                 write!(fmt, "Half Split from {}", source)
             }
-            CasualMessage::HalfSplitKeyRange { key_range, .. } => {
-                write!(
-                    fmt,
-                    "Half Split Key Range [{}, {})",
-                    log_wrappers::Value::key(&key_range.start_key),
-                    log_wrappers::Value::key(&key_range.end_key),
-                )
-            }
+            CasualMessage::HalfSplitKeyRange { .. } => write!(fmt, "Half Split Key Range"),
             CasualMessage::DeletePrefix { prefix, .. } => {
                 write!(fmt, "delete prefix {:?}", prefix)
             }

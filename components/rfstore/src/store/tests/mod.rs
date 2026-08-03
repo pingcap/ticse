@@ -179,9 +179,6 @@ fn new_test_raft_ctx(
 
     let background_worker = tikv_util::worker::Worker::new("test-background-worker");
 
-    let split_check_runner = SplitCheckRunner::new(router.clone());
-    let split_check_scheduler = background_worker.start("split-check", split_check_runner);
-
     // Create schedulers for inspecting latency jitters of disk I/O operations.
     // Since under testing env, the mount path for kvengine and rfengine should
     // be same root path, it's no need to inspect latency jitters of kvengine.
@@ -212,7 +209,6 @@ fn new_test_raft_ctx(
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
-        split_check_scheduler,
         read_scheduler,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),

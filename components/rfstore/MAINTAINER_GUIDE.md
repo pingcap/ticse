@@ -1084,9 +1084,10 @@ Flow stats reporting.
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
 - CPU-range fallback candidates are routed through the current peer FSM after
-  the PD Region refresh. The peer revalidates leadership and epoch, then the
-  split-check worker asks kvengine for a bucket split within the recorded raw
-  outer-key range.
+  the PD Region refresh. The peer revalidates leadership and epoch, converts
+  the recorded raw outer-key range to Region encoding, intersects it with the
+  current Region, and uses a current bucket boundary strictly inside that
+  range. A range without such a boundary is skipped.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
