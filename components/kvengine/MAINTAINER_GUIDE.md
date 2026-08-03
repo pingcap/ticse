@@ -423,8 +423,11 @@ Why:
 ### 8.6 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
-- Remote ChangeSet snapshots carry storage-class properties so worker-side
-  preparation preserves IA/Auto-IA read and throttling policy.
+- Remote ChangeSet snapshots always carry a storage-class property, including
+  an empty marker for the default local class, so worker-side preparation
+  preserves IA/Auto-IA read and throttling policy. Workers treat a missing
+  property as a legacy snapshot and conservatively apply IA remote-read
+  throttling during rolling upgrades.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.

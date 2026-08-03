@@ -1490,6 +1490,20 @@ impl FilePrepareType {
         ))
     }
 
+    /// Returns whether remote reads reconstructed from the snapshot should use
+    /// the IA remote-read limiter.
+    ///
+    /// Provenance-aware senders always include `STORAGE_CLASS_KEY`, including
+    /// for the default local storage class. A missing property therefore means
+    /// the snapshot came from a legacy sender, which must be charged
+    /// conservatively during rolling upgrades.
+    pub fn charge_ia_remote_read_from_snapshot(snap: &kvenginepb::Snapshot) -> bool {
+        match get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()) {
+            Some(value) => StorageClassSpec::unmarshal(Some(&value)).can_be_ia(),
+            None => true,
+        }
+    }
+
     pub fn not_local(&self) -> bool {
         !self.is_local()
     }
