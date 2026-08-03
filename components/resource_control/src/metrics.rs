@@ -129,9 +129,21 @@ lazy_static! {
     )
     .unwrap();
 
+    /// The ratio actually enforced. Equals the requested ratio only when a fair
+    /// global CPU gate is registered; otherwise the override is inert and this
+    /// reports the startup ratio.
     pub static ref CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
         "tikv_cpu_throttle_effective_max_read_cpu_ratio",
-        "Read CPU ratio currently in force, honoring the emergency override"
+        "Read CPU ratio currently in force on the fair gate"
+    )
+    .unwrap();
+
+    /// The ratio requested by config, whether or not it is in force. Compare
+    /// against the effective gauge to spot an override set on a node whose fair
+    /// gate is disabled.
+    pub static ref CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_requested_max_read_cpu_ratio",
+        "Read CPU ratio requested by config, honoring the emergency override"
     )
     .unwrap();
 

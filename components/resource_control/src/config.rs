@@ -147,12 +147,16 @@ pub struct Config {
     pub max_read_cpu_ratio: f64,
     /// Emergency override for the effective read CPU ratio.
     ///
-    /// `0` (default) disables the override and `max_read_cpu_ratio` applies.
-    /// When set, the fair global CPU gate charges measured CPU scaled by
-    /// `max_read_cpu_ratio / emergency_max_read_cpu_ratio`, so the effective
-    /// sustained rate and burst depth both follow this ratio without resizing
-    /// the token bucket. Only the keyspace-fair read pool path honors this;
-    /// the legacy DAG admission path still requires a restart.
+    /// `0` (default) disables the override, leaving the ratio the CPU bucket was
+    /// sized from at startup in force. When set, the fair global CPU gate
+    /// charges measured CPU scaled by
+    /// `startup_max_read_cpu_ratio / emergency_max_read_cpu_ratio`, so the
+    /// effective sustained rate and burst depth both follow this ratio without
+    /// resizing the token bucket.
+    ///
+    /// Only the keyspace-fair read pool path honors this. The legacy DAG
+    /// admission path, and any change to `max_read_cpu_ratio` itself, still
+    /// require a restart.
     pub emergency_max_read_cpu_ratio: f64,
     #[online_config(skip)]
     #[doc(hidden)]
@@ -214,8 +218,14 @@ impl Default for Config {
 pub const MIN_EMERGENCY_MAX_READ_CPU_RATIO: f64 = 0.01;
 
 impl Config {
-    /// The read CPU ratio actually in force, honoring the emergency override.
-    pub fn effective_max_read_cpu_ratio(&self) -> f64 {
+    /// The read CPU ratio requested by this config, honoring the emergency
+    /// override.
+    ///
+    /// This is the *requested* value. What the fair gate enforces when the
+    /// override is off is the ratio the bucket was sized from at startup, which
+    /// only the subscriber knows, so prefer its startup-anchored equivalent for
+    /// anything that drives the gate.
+    pub fn requested_max_read_cpu_ratio(&self) -> f64 {
         if self.emergency_max_read_cpu_ratio > 0.0 {
             self.emergency_max_read_cpu_ratio
         } else {
@@ -513,14 +523,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_emergency_max_read_cpu_ratio_validation_and_effective_ratio() {
+    fn test_emergency_max_read_cpu_ratio_validation_and_requested_ratio() {
         let mut config = Config::default();
         assert_eq!(config.emergency_max_read_cpu_ratio, 0.0);
-        assert_eq!(config.effective_max_read_cpu_ratio(), 0.6);
+        assert_eq!(config.requested_max_read_cpu_ratio(), 0.6);
         config.validate().unwrap();
 
         config.emergency_max_read_cpu_ratio = 0.3;
-        assert_eq!(config.effective_max_read_cpu_ratio(), 0.3);
+        assert_eq!(config.requested_max_read_cpu_ratio(), 0.3);
         config.validate().unwrap();
 
         // Too small a ratio would inflate the charge scale without bound.

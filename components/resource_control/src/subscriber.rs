@@ -42,13 +42,27 @@ impl ReadSubscriberData {
         subscriber
     }
 
+    /// The ratio the fair gate should enforce for `config`.
+    ///
+    /// The override is honored as given, but with the override off this returns
+    /// the startup ratio rather than the config's current `max_read_cpu_ratio`:
+    /// the bucket was sized from the startup value and is never resized, so that
+    /// is what the gate actually enforces.
+    fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
+        if config.emergency_max_read_cpu_ratio > 0.0 {
+            config.emergency_max_read_cpu_ratio
+        } else {
+            self.startup_max_read_cpu_ratio
+        }
+    }
+
     pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
         // The manager is injected after `new`, so publish the current scale
         // here. This also covers a config that already has the emergency
         // override set at startup.
         manager.update_fair_charge_scale(
             self.startup_max_read_cpu_ratio,
-            self.config.effective_max_read_cpu_ratio(),
+            self.effective_max_read_cpu_ratio(&self.config),
         );
         self.cpu_throttle_manager = Some(manager);
     }
@@ -84,22 +98,27 @@ impl ReadSubscriberData {
             // path compares those tokens against measured CPU directly.
             if self.config.emergency_max_read_cpu_ratio
                 != new_config.emergency_max_read_cpu_ratio
-                || self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio
             {
-                // Always scale relative to the startup ratio: the bucket was
-                // sized from it and is never resized.
+                // Both arguments come from startup state or the override alone.
+                // An online `max_read_cpu_ratio` edit must not reach here: the
+                // bucket is never resized, so feeding a new base ratio in would
+                // silently retarget the gate to a ratio we documented as
+                // restart-only.
                 manager.update_fair_charge_scale(
                     self.startup_max_read_cpu_ratio,
-                    new_config.effective_max_read_cpu_ratio(),
+                    self.effective_max_read_cpu_ratio(new_config),
                 );
-                if self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
-                    warn!(
-                        "[CPU throttle] max-read-cpu-ratio change requires restart to resize the \
-                         global CPU bucket; use emergency-max-read-cpu-ratio for online changes";
-                        "old" => self.config.max_read_cpu_ratio,
-                        "new" => new_config.max_read_cpu_ratio,
-                    );
-                }
+            }
+
+            if self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
+                warn!(
+                    "[CPU throttle] max-read-cpu-ratio change requires restart to resize the \
+                     global CPU bucket and has no online effect; use \
+                     emergency-max-read-cpu-ratio instead";
+                    "old" => self.config.max_read_cpu_ratio,
+                    "new" => new_config.max_read_cpu_ratio,
+                    "enforced" => self.startup_max_read_cpu_ratio,
+                );
             }
 
             if old_tenant_cap_enabled && !new_tenant_cap_enabled {
@@ -689,6 +708,43 @@ mod tests {
         new_config.emergency_max_read_cpu_ratio = 0.3;
         data.update_config(&new_config);
 
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+    }
+
+    #[test]
+    fn test_max_read_cpu_ratio_change_alone_does_not_retarget_fair_gate() {
+        let (manager, mut data, config) = emergency_ratio_test_data();
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+
+        // `max-read-cpu-ratio` is documented as restart-only because the bucket
+        // is never resized. Editing it online must leave the gate enforcing the
+        // startup ratio rather than quietly scaling to the new one.
+        let mut new_config = config.clone();
+        new_config.max_read_cpu_ratio = 0.3;
+        data.update_config(&new_config);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+
+        // The same holds when raising it.
+        let mut raised = config;
+        raised.max_read_cpu_ratio = 0.9;
+        data.update_config(&raised);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+    }
+
+    #[test]
+    fn test_emergency_ratio_survives_unrelated_max_read_cpu_ratio_edit() {
+        let (manager, mut data, config) = emergency_ratio_test_data();
+
+        let mut with_override = config.clone();
+        with_override.emergency_max_read_cpu_ratio = 0.3;
+        data.update_config(&with_override);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+
+        // An unrelated max_read_cpu_ratio edit must not disturb the active
+        // override, which stays interpreted against the startup ratio.
+        let mut also_edits_base = with_override;
+        also_edits_base.max_read_cpu_ratio = 0.9;
+        data.update_config(&also_edits_base);
         assert_eq!(manager.fair_charge_scale(), 2.0);
     }
 

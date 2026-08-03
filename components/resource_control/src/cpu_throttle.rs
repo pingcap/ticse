@@ -24,7 +24,8 @@ use crate::{
         CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
-        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
+        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO,
+        CPU_THROTTLE_TENANT_CAP_QUOTA_US,
         CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
         CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
     },
@@ -180,18 +181,42 @@ pub(crate) fn fair_charge_scale_from_ratios(base_ratio: f64, effective_ratio: f6
     (scale.round() as u64).max(1)
 }
 
-/// Apply a fixed-point charge scale to a measured CPU amount.
+/// Apply a fixed-point charge scale to a measured CPU amount, carrying the
+/// fractional part forward in `residue_q`.
 ///
-/// Rounds to nearest rather than truncating: the fair gate charges on every
-/// poll checkpoint, so a systematic sub-microsecond bias would accumulate over
-/// a long-running task.
-fn scale_fair_charge(cpu_delta_us: u64, scale: u64) -> u64 {
+/// Rounding each delta independently is wrong here. The fair gate charges at
+/// every poll checkpoint, so deltas are often a handful of microseconds, and a
+/// per-delta rounding error is a fixed fraction of a tiny number:
+///
+/// - scale 0.667, delta 1us: rounds to 1 token, so a stream of 1us deltas is
+///   charged 1:1 and the override is silently ignored.
+/// - scale below 0.5, delta 1us: rounds to 0 tokens, so a stream of short
+///   dispatches consumes nothing at all.
+///
+/// Instead accumulate the exact scaled amount in fixed point, charge only whole
+/// tokens, and keep the sub-token remainder for the next call. The total charged
+/// then tracks the exact product to within one token regardless of how the CPU
+/// time is split across calls.
+fn accumulate_fair_charge(cpu_delta_us: u64, scale: u64, residue_q: &AtomicU64) -> u64 {
     if scale == FAIR_CHARGE_SCALE_ONE {
         return cpu_delta_us;
     }
     let one = u128::from(FAIR_CHARGE_SCALE_ONE);
-    let scaled = (u128::from(cpu_delta_us) * u128::from(scale) + one / 2) / one;
-    scaled.min(u128::from(u64::MAX)) as u64
+    let scaled_q = u128::from(cpu_delta_us) * u128::from(scale);
+
+    loop {
+        let residue = residue_q.load(Ordering::Acquire);
+        let total_q = scaled_q + u128::from(residue);
+        let tokens = total_q / one;
+        // The remainder is always < FAIR_CHARGE_SCALE_ONE, so it fits in u64.
+        let new_residue = (total_q % one) as u64;
+        if residue_q
+            .compare_exchange(residue, new_residue, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return tokens.min(u128::from(u64::MAX)) as u64;
+        }
+    }
 }
 
 fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u64 {
@@ -1631,6 +1656,10 @@ pub struct CpuThrottleManager {
     /// more tokens, which lowers the effective CPU ratio without resizing the
     /// bucket. See [`CpuThrottleManager::update_fair_charge_scale`].
     fair_charge_scale: AtomicU64,
+    /// Sub-token remainder carried between scaled fair-gate charges, in the
+    /// same fixed-point unit as `fair_charge_scale`. Always less than
+    /// [`FAIR_CHARGE_SCALE_ONE`].
+    fair_charge_residue_q: AtomicU64,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -1934,6 +1963,7 @@ impl CpuThrottleManager {
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
             fair_charge_scale: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
+            fair_charge_residue_q: AtomicU64::new(0),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -2323,6 +2353,10 @@ impl CpuThrottleManager {
     pub fn register_fair_global_cpu_gate(&self) {
         self.fair_global_cpu_gate_registered
             .store(true, Ordering::Release);
+        // The effective-ratio gauge depends on whether a gate exists, and
+        // registration can happen after the scale was published.
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO
+            .set(CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.get());
     }
 
     /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
@@ -2344,8 +2378,11 @@ impl CpuThrottleManager {
         self.global_bucket.refill();
         if cpu_delta_us > 0 {
             let scale = self.fair_charge_scale.load(Ordering::Relaxed);
-            self.global_bucket
-                .allocate_with_debt(scale_fair_charge(cpu_delta_us, scale));
+            let tokens =
+                accumulate_fair_charge(cpu_delta_us, scale, &self.fair_charge_residue_q);
+            if tokens > 0 {
+                self.global_bucket.allocate_with_debt(tokens);
+            }
         }
         update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.debt() > 0
@@ -2368,8 +2405,11 @@ impl CpuThrottleManager {
     /// in-flight state.
     ///
     /// Tokens already in the bucket keep their token value, so an outstanding
-    /// balance or debt is retroactively reinterpreted at the new rate. That is
-    /// bounded by one bucket capacity and settles within a refill interval.
+    /// balance or debt is retroactively reinterpreted at the new rate. Existing
+    /// debt is not bounded by one bucket capacity: `allocate_with_debt` lets the
+    /// balance go arbitrarily negative, so a deeply indebted bucket needs
+    /// proportionally more refill intervals to recover. Reinterpretation does
+    /// not create debt, it only rescales what is already owed.
     ///
     /// This only affects the fair gate. The legacy DAG admission path compares
     /// token counts against measured CPU in several places and still requires a
@@ -2377,16 +2417,30 @@ impl CpuThrottleManager {
     pub fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
         let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
         let previous = self.fair_charge_scale.swap(scale, Ordering::Release);
+        if previous != scale {
+            // A remainder accumulated under the old scale has no meaning under
+            // the new one; carrying it over would misprice the next charge.
+            self.fair_charge_residue_q.store(0, Ordering::Release);
+        }
         CPU_THROTTLE_FAIR_CHARGE_SCALE.set(scale as f64 / FAIR_CHARGE_SCALE_ONE as f64);
-        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(effective_ratio);
+        CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO.set(effective_ratio);
+        // Report what the gate will actually enforce. Without a registered fair
+        // gate the override changes nothing, so publishing the requested ratio
+        // would claim a throttle that is not in force.
+        let gate_registered = self.fair_global_cpu_gate_registered.load(Ordering::Acquire);
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(if gate_registered {
+            effective_ratio
+        } else {
+            base_ratio
+        });
         if previous != scale {
             info!(
                 "[CPU throttle] Fair gate charge scale updated";
                 "base_max_read_cpu_ratio" => base_ratio,
                 "effective_max_read_cpu_ratio" => effective_ratio,
                 "scale" => scale as f64 / FAIR_CHARGE_SCALE_ONE as f64,
-                "fair_gate_registered" =>
-                    self.fair_global_cpu_gate_registered.load(Ordering::Acquire),
+                "fair_gate_registered" => gate_registered,
+                "in_force" => gate_registered,
             );
         }
     }
@@ -2394,6 +2448,11 @@ impl CpuThrottleManager {
     /// Current fair-gate charge scale as a float. Test and metrics helper.
     pub fn fair_charge_scale(&self) -> f64 {
         self.fair_charge_scale.load(Ordering::Acquire) as f64 / FAIR_CHARGE_SCALE_ONE as f64
+    }
+
+    #[cfg(test)]
+    fn fair_charge_residue_q(&self) -> u64 {
+        self.fair_charge_residue_q.load(Ordering::Acquire)
     }
 
     /// Discard simulated fair-gate debt before leaving dry-run mode.
@@ -4310,11 +4369,76 @@ mod tests {
         );
 
         // 1000us of CPU at ratio 0.6 -> 0.9 costs ~667 tokens.
+        let residue = AtomicU64::new(0);
         let scale = fair_charge_scale_from_ratios(0.6, 0.9);
-        assert_eq!(scale_fair_charge(1_000, scale), 667);
+        assert_eq!(accumulate_fair_charge(1_000, scale, &residue), 666);
         // And the inverse direction doubles the cost.
+        let residue = AtomicU64::new(0);
         let scale = fair_charge_scale_from_ratios(0.6, 0.3);
-        assert_eq!(scale_fair_charge(1_000, scale), 2_000);
+        assert_eq!(accumulate_fair_charge(1_000, scale, &residue), 2_000);
+    }
+
+    #[test]
+    fn test_fair_charge_accumulates_fraction_across_small_deltas() {
+        // Rounding each delta independently would charge 1 token per 1us delta
+        // here, ignoring the override entirely. Carrying the remainder keeps the
+        // total on the exact product.
+        let scale = fair_charge_scale_from_ratios(0.6, 0.9);
+        let residue = AtomicU64::new(0);
+        let charged: u64 = (0..1_000)
+            .map(|_| accumulate_fair_charge(1, scale, &residue))
+            .sum();
+        assert!(
+            (666..=667).contains(&charged),
+            "1000 x 1us at scale 2/3 should total ~667 tokens, got {charged}"
+        );
+
+        // A scale below 0.5 would round every 1us delta to zero, letting short
+        // dispatches run free forever.
+        let scale = fair_charge_scale_from_ratios(0.3, 0.9);
+        assert!(scale < FAIR_CHARGE_SCALE_ONE / 2);
+        let residue = AtomicU64::new(0);
+        let charged: u64 = (0..300)
+            .map(|_| accumulate_fair_charge(1, scale, &residue))
+            .sum();
+        assert!(
+            (99..=101).contains(&charged),
+            "300 x 1us at scale 1/3 should total ~100 tokens, got {charged}"
+        );
+    }
+
+    #[test]
+    fn test_fair_charge_split_matches_single_charge() {
+        // Splitting the same CPU time across many calls must not change the
+        // total charged, beyond a single token of rounding.
+        let scale = fair_charge_scale_from_ratios(0.6, 0.7);
+
+        let residue = AtomicU64::new(0);
+        let single = accumulate_fair_charge(10_000, scale, &residue);
+
+        let residue = AtomicU64::new(0);
+        let split: u64 = (0..10_000)
+            .map(|_| accumulate_fair_charge(1, scale, &residue))
+            .sum();
+
+        assert!(
+            single.abs_diff(split) <= 1,
+            "single={single} split={split} must agree within one token"
+        );
+    }
+
+    #[test]
+    fn test_fair_charge_scale_change_clears_stale_residue() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_charge_scale(0.6, 0.9);
+        // Leave a partial remainder behind.
+        assert!(!manager.consume_fair_global_cpu(1));
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_residue_q(), 0);
     }
 
     #[test]
