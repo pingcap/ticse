@@ -1379,6 +1379,13 @@
 ## Hot update supported.
 # low-priority-dag-global-ratio = 0.6
 
+## Maximum number of local low-priority DAG requests executing concurrently.
+## Normal/high-priority, remote, and streaming requests bypass this limiter.
+## The default is half the detected CPU core quota, rounded down, with a minimum of 2.
+## Set to 0 to disable. Hot update supported.
+## The example below is the resulting default for an 8-core quota.
+# low-priority-dag-max-concurrency = 4
+
 ## Keyspace-specific estimated CPU time per request in microseconds.
 ## When adaptive estimation is enabled, these values are used as initial estimates.
 ## Format: "keyspace_id:cpu_us,..."

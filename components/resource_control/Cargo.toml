@@ -6,6 +6,7 @@ edition = "2021"
 
 [dependencies]
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 cpu-time = { workspace = true }

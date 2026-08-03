@@ -9,11 +9,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tikv_util::info;
+use arc_swap::ArcSwapOption;
+use futures_util::{
+    compat::Future01CompatExt,
+    future::{self, Either},
+};
+use tikv_util::{info, timer::GLOBAL_TIMER_HANDLE};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     AtomicDuration, AtomicTime, Config, CpuThrottleConfig, CpuThrottleManager, ServiceLimitFetcher,
     ThrottleError, TimeUnit,
+    metrics::{
+        LOW_PRIORITY_DAG_CONCURRENCY_ADMISSION_TOTAL, LOW_PRIORITY_DAG_CONCURRENCY_IN_USE,
+        LOW_PRIORITY_DAG_CONCURRENCY_LIMIT, LOW_PRIORITY_DAG_CONCURRENCY_WAIT_DURATION,
+        LOW_PRIORITY_DAG_CONCURRENCY_WAITING,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +45,7 @@ pub struct ReadLimiterCore {
     pub(crate) dry_run: AtomicBool,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
     pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
+    low_priority_dag_concurrency_limiter: ArcSwapOption<LowPriorityDagConcurrencyLimiter>,
 }
 
 impl Deref for ReadLimiter {
@@ -46,11 +58,111 @@ impl Deref for ReadLimiter {
 
 impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
+        let max_concurrency = config.cpu_throttle.low_priority_dag_max_concurrency;
+        LOW_PRIORITY_DAG_CONCURRENCY_LIMIT.set(i64::try_from(max_concurrency).unwrap_or(i64::MAX));
         Self {
             dry_run: AtomicBool::from(config.dry_run),
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
+            low_priority_dag_concurrency_limiter: ArcSwapOption::from(
+                LowPriorityDagConcurrencyLimiter::from_max_concurrency(max_concurrency),
+            ),
         }
+    }
+}
+
+struct LowPriorityDagConcurrencyLimiter {
+    max_concurrency: usize,
+    semaphore: Arc<Semaphore>,
+}
+
+impl LowPriorityDagConcurrencyLimiter {
+    fn from_max_concurrency(max_concurrency: usize) -> Option<Arc<Self>> {
+        if max_concurrency == 0 {
+            None
+        } else {
+            Some(Arc::new(Self {
+                max_concurrency,
+                semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            }))
+        }
+    }
+
+    async fn acquire(
+        &self,
+        deadline: Instant,
+    ) -> Result<LowPriorityDagConcurrencyPermit, LowPriorityDagConcurrencyTimeout> {
+        let mut wait_metrics = LowPriorityDagConcurrencyWaitMetrics::new();
+        if Instant::now() >= deadline {
+            wait_metrics.finish("timeout");
+            return Err(LowPriorityDagConcurrencyTimeout);
+        }
+
+        let semaphore = self.semaphore.clone();
+        let acquire = Box::pin(semaphore.acquire_owned());
+        let timeout = Box::pin(GLOBAL_TIMER_HANDLE.delay(deadline).compat());
+        let permit = match future::select(acquire, timeout).await {
+            Either::Left((permit, _)) => {
+                permit.expect("low-priority DAG concurrency semaphore is never closed")
+            }
+            Either::Right((_timer_result, _)) => {
+                wait_metrics.finish("timeout");
+                return Err(LowPriorityDagConcurrencyTimeout);
+            }
+        };
+        wait_metrics.finish("success");
+        LOW_PRIORITY_DAG_CONCURRENCY_IN_USE.inc();
+        Ok(LowPriorityDagConcurrencyPermit { _permit: permit })
+    }
+}
+
+struct LowPriorityDagConcurrencyWaitMetrics {
+    started_at: Instant,
+    finished: bool,
+}
+
+impl LowPriorityDagConcurrencyWaitMetrics {
+    fn new() -> Self {
+        LOW_PRIORITY_DAG_CONCURRENCY_WAITING.inc();
+        Self {
+            started_at: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, result: &'static str) {
+        LOW_PRIORITY_DAG_CONCURRENCY_WAITING.dec();
+        LOW_PRIORITY_DAG_CONCURRENCY_ADMISSION_TOTAL
+            .with_label_values(&[result])
+            .inc();
+        LOW_PRIORITY_DAG_CONCURRENCY_WAIT_DURATION
+            .with_label_values(&[result])
+            .observe(self.started_at.elapsed().as_secs_f64());
+        self.finished = true;
+    }
+}
+
+impl Drop for LowPriorityDagConcurrencyWaitMetrics {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish("cancelled");
+        }
+    }
+}
+
+/// A permit for one executing local low-priority DAG request.
+pub struct LowPriorityDagConcurrencyPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+/// The request deadline expired while waiting for a LOW-priority DAG
+/// concurrency permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowPriorityDagConcurrencyTimeout;
+
+impl Drop for LowPriorityDagConcurrencyPermit {
+    fn drop(&mut self) {
+        LOW_PRIORITY_DAG_CONCURRENCY_IN_USE.dec();
     }
 }
 
@@ -63,6 +175,46 @@ impl ReadLimiter {
 
     pub(crate) fn update_dry_run(&self, dry_run: bool) {
         self.dry_run.store(dry_run, Relaxed);
+    }
+
+    pub(crate) fn low_priority_dag_max_concurrency(&self) -> usize {
+        self.low_priority_dag_concurrency_limiter
+            .load()
+            .as_ref()
+            .map_or(0, |limiter| limiter.max_concurrency)
+    }
+
+    /// Synchronizes the runtime limiter and its gauge with the desired value.
+    ///
+    /// Returns whether either runtime state or the gauge needed repair.
+    pub(crate) fn update_low_priority_dag_max_concurrency(&self, max_concurrency: usize) -> bool {
+        let gauge_value = i64::try_from(max_concurrency).unwrap_or(i64::MAX);
+        let gauge_changed = LOW_PRIORITY_DAG_CONCURRENCY_LIMIT.get() != gauge_value;
+
+        let runtime_changed = self.low_priority_dag_max_concurrency() != max_concurrency;
+        if runtime_changed {
+            self.low_priority_dag_concurrency_limiter.store(
+                LowPriorityDagConcurrencyLimiter::from_max_concurrency(max_concurrency),
+            );
+        }
+        LOW_PRIORITY_DAG_CONCURRENCY_LIMIT.set(gauge_value);
+
+        runtime_changed || gauge_changed
+    }
+
+    /// Acquires a concurrency permit for a local low-priority DAG request.
+    ///
+    /// Returns `Ok(None)` when the limiter is disabled. A deadline error means
+    /// the request expired while waiting for a permit.
+    pub async fn acquire_low_priority_dag_concurrency_permit(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<LowPriorityDagConcurrencyPermit>, LowPriorityDagConcurrencyTimeout> {
+        let limiter = self.low_priority_dag_concurrency_limiter.load_full();
+        match limiter {
+            Some(limiter) => limiter.acquire(deadline).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Returns whether resource control is running without enforcement.
@@ -436,5 +588,79 @@ mod tests {
             assert!(limiter.allow(i));
             sleep(Duration::from_millis(i));
         }
+    }
+
+    #[tokio::test]
+    async fn test_low_priority_dag_concurrency_limiter() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 1;
+        let limiter = ReadLimiter::new(config);
+
+        let first = limiter
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = limiter
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_millis(20))
+            .await;
+        assert!(second.is_err());
+
+        drop(first);
+        let next = limiter
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(next.is_some());
+        drop(next);
+
+        limiter.update_low_priority_dag_max_concurrency(0);
+        let disabled = limiter
+            .acquire_low_priority_dag_concurrency_permit(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(disabled.is_none());
+    }
+
+    #[test]
+    fn test_low_priority_dag_hot_update_does_not_wait_for_reader_snapshot() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 0;
+        let limiter = ReadLimiter::new(config);
+        let reader_snapshot = limiter.low_priority_dag_concurrency_limiter.load();
+        assert!(reader_snapshot.is_none());
+
+        assert!(limiter.update_low_priority_dag_max_concurrency(8));
+        assert_eq!(limiter.low_priority_dag_max_concurrency(), 8);
+
+        // The old snapshot remains valid without blocking the runtime switch.
+        assert!(reader_snapshot.is_none());
+    }
+
+    #[test]
+    fn test_low_priority_dag_concurrency_wait_without_tokio_runtime() {
+        let mut config = Config::default();
+        config.cpu_throttle.low_priority_dag_max_concurrency = 1;
+        let limiter = ReadLimiter::new(config);
+
+        let first = tikv_util::future::block_on_timeout(
+            limiter.acquire_low_priority_dag_concurrency_permit(
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+        let second = tikv_util::future::block_on_timeout(
+            limiter.acquire_low_priority_dag_concurrency_permit(
+                Instant::now() + Duration::from_millis(20),
+            ),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(second.is_err());
+        drop(first);
     }
 }

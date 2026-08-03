@@ -892,9 +892,14 @@ impl TikvServer {
             Box::new(cfg_manager),
         );
 
+        let resource_control_read_limiter = self
+            .resource_controller
+            .get_read_limiter()
+            .expect("resource controller must initialize its read limiter");
         let resource_control_cfg_manager = resource_control::ConfigManager::new(
             self.resource_controller.publisher(),
             self.config.resource_control.clone(),
+            resource_control_read_limiter,
         );
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
