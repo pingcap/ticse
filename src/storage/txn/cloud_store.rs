@@ -1034,12 +1034,28 @@ impl super::Scanner for CloudStoreScanner {
 
     #[maybe_async]
     async fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
-        Ok(self.next_inner().await?.map(|(key, user_meta, value)| {
+        let result = self.next_inner().await?.map(|(key, user_meta, value)| {
             let commit_ts = self
                 .load_commit_ts
                 .then(|| TimeStamp::new(user_meta.commit_ts));
             (key, ValueEntry::new(value, commit_ts))
-        }))
+        });
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStoreScanner::next_entry";
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
+            "region_id" => self.snap.get_id(),
+            "result" => ?result.as_ref().map(|(key, entry)| {
+                (
+                    key,
+                    log_wrappers::Value::value(&entry.value),
+                    entry.commit_ts,
+                )
+            })
+        );
+
+        Ok(result)
     }
 
     fn is_snapshot_sync(&self) -> bool {
@@ -1382,7 +1398,7 @@ mod tests {
             Some(Key::from_raw(&active_key)),
             Some(Key::from_raw(&kb.i_to_outer_key(106))),
             false,
-            false
+            false,
         )
         .unwrap();
         assert!(scanner.next().unwrap().is_none());

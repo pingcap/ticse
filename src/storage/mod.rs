@@ -3914,7 +3914,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let scanner = snap_store.scanner(false, false, false, false, None, None).unwrap();
+        let scanner = snap_store
+            .scanner(false, false, false, false, None, None)
+            .unwrap();
         let (result_tx, result_rx) = channel();
 
         // The upper scan loop owns this one-next cadence, so it must yield
