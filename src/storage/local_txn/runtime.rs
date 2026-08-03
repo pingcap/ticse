@@ -40,7 +40,7 @@ use super::{
     PostApplyPinStatus, RegionPin, Result, RuntimeState, Savepoint, ShutdownReport,
     TransactionMode, TransactionOperation, TransactionState,
     journal::{
-        FrozenMutations, MutationJournal, PessimisticLockObligations,
+        FrozenMutations, JournalLookup, MutationJournal, PessimisticLockObligations,
         project_pessimistic_lock_capacity,
     },
     lease::LeaseManager,
@@ -1528,7 +1528,7 @@ where
             .collect::<Vec<_>>();
         let new_intents = self
             .pessimistic_locks
-            .prepare_new_intents(&command_intents)?;
+            .prepare_new_intents(&command_intents, &self.journal)?;
         let refresh_existing = request.for_update_ts > self.pessimistic_for_update_ts
             || request.lock_ttl_millis > self.pessimistic_lock_ttl_millis;
         if new_intents.is_empty()
@@ -1796,9 +1796,17 @@ where
             let control = control.clone();
             let key = intent.key.clone();
             let evaluate_key = intent.need_value || intent.should_not_exist;
+            let buffered_value = match self.journal.lookup(&intent.key) {
+                JournalLookup::Unmodified => None,
+                JournalLookup::Value(value) => Some(Some(value.clone())),
+                JournalLookup::Deleted => Some(None),
+            };
             async move {
                 if !evaluate_key {
                     return Ok(None);
+                }
+                if let Some(value) = buffered_value {
+                    return Ok(value);
                 }
                 loop {
                     let result = storage
@@ -4958,6 +4966,97 @@ mod tests {
             block_on(reader.get_value(counter_key)).unwrap(),
             Some(b"12".to_vec())
         );
+    }
+
+    #[test]
+    fn prototype_local_lock_reads_buffered_mutations() {
+        let runtime = prototype_local_lock_runtime(4, Some(1));
+        block_on(runtime.prefetch_leases()).unwrap();
+        prewrite(&runtime, &[(b"prototype-row", b"old-row")], true);
+        let row_key = key(b"prototype-row");
+        let index_key = key(b"prototype-index");
+
+        let mut transaction = block_on(runtime.begin_transaction(pessimistic_request())).unwrap();
+        let start_ts = transaction.start_ts();
+        let row = block_on(
+            transaction.acquire_pessimistic_locks(
+                PessimisticLockRequest::with_existing_intents(
+                    vec![PessimisticLockIntent::new(row_key.clone(), false, true).unwrap()],
+                    row_key.clone(),
+                    start_ts,
+                    3_000,
+                    Some(100),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(row.values(), &[Some(b"old-row".to_vec())]);
+        transaction
+            .put(row_key.clone(), b"buffered-row".to_vec())
+            .unwrap();
+
+        let current_row = block_on(
+            transaction.acquire_pessimistic_locks(
+                PessimisticLockRequest::with_existing_intents(
+                    vec![PessimisticLockIntent::new(row_key.clone(), false, true).unwrap()],
+                    row_key.clone(),
+                    transaction.pessimistic_for_update_ts,
+                    3_000,
+                    Some(100),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(current_row.values(), &[Some(b"buffered-row".to_vec())]);
+
+        block_on(
+            transaction.acquire_pessimistic_locks(
+                PessimisticLockRequest::with_intents(
+                    vec![PessimisticLockIntent::new(index_key.clone(), true, false).unwrap()],
+                    row_key.clone(),
+                    transaction.pessimistic_for_update_ts,
+                    3_000,
+                    Some(100),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        transaction
+            .insert(index_key.clone(), b"buffered-index".to_vec())
+            .unwrap();
+
+        let current = block_on(
+            transaction.acquire_pessimistic_locks(
+                PessimisticLockRequest::with_existing_intents(
+                    vec![PessimisticLockIntent::new(index_key.clone(), false, true).unwrap()],
+                    row_key.clone(),
+                    transaction.pessimistic_for_update_ts,
+                    3_000,
+                    Some(100),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(current.values(), &[Some(b"buffered-index".to_vec())]);
+
+        transaction.delete(index_key.clone()).unwrap();
+        assert!(
+            block_on(transaction.commit_transaction())
+                .unwrap()
+                .used_one_pc()
+        );
+
+        let mut reader = block_on(runtime.begin_transaction(request())).unwrap();
+        assert_eq!(
+            block_on(reader.get_value(row_key)).unwrap(),
+            Some(b"buffered-row".to_vec())
+        );
+        assert_eq!(block_on(reader.get_value(index_key)).unwrap(), None);
+        block_on(reader.commit_transaction()).unwrap();
     }
 
     #[test]

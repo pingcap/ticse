@@ -31,9 +31,9 @@
     "select_random_ranges.lua": "select_random_ranges.patch"
   },
   "generated_sha256": {
-    "bulk_insert.lua": "fc085e16d7ab2cfd17f217bcd51b037d14df3a29c0bed2e2e56eafc0fe90e0b0",
+    "bulk_insert.lua": "dfc429aa91de235692243efdea3d683c3f184d807c479f13e595b5eb68f15771",
     "oltp_common.lua": "d449c7bd594adccf83a647d7b33519a31148d844a8bf00815c0873cd4409cdb5",
-    "oltp_insert.lua": "04211cbc3cd27c329f7600f7aa9312015553b144e51f8b08ad0f3daaf9b55997",
+    "oltp_insert.lua": "b1368d2129eb6b9f5d926601fb5167d43409640896b0ceeb1455db30279d3c93",
     "oltp_point_select.lua": "ffd9a921aac15b2e7031502e39d83b9d155190bde3e537fe66a3b7bb36dfd737",
     "oltp_read_only.lua": "fceacbc1f33fed843dd6e266d3459814d1bf4301f27c7ab89da0407942c8e380",
     "oltp_read_write.lua": "09620dd1aa3168444b9cb738e3ab0c049ecff1aa003ffba6e416f7ae59254ae4",

@@ -239,8 +239,10 @@ pub const DEFAULT_LOCAL_TRANSACTION_CONCURRENCY: usize = 16;
 pub const MAX_LOCAL_TRANSACTION_CONCURRENCY: usize = 32;
 const MAX_LOCAL_TRANSACTION_LEASE_WINDOWS: usize = 64;
 const MAX_TIMESTAMP_LEASE_COUNT: u32 = ((1u64 << TSO_PHYSICAL_SHIFT_BITS) - 2) as u32;
+const MAX_TIMESTAMP_LEASE_WINDOWS: usize = 256;
 const MAX_ID_LEASE_COUNT: u32 = 1024 * 1024;
-const MAX_PREFETCHED_TIMESTAMP_COUNT: u64 = 16 * 1024 * 1024;
+const MAX_PREFETCHED_TIMESTAMP_COUNT: u64 =
+    MAX_TIMESTAMP_LEASE_WINDOWS as u64 * MAX_TIMESTAMP_LEASE_COUNT as u64;
 const MAX_PREFETCHED_ID_COUNT: u64 = 4 * 1024 * 1024;
 const MAX_LOCAL_TRANSACTION_MUTATIONS: usize = 4096;
 const MAX_LOCAL_TRANSACTION_BYTES: u64 = 64 * 1024 * 1024;
@@ -606,7 +608,7 @@ impl LocalTransactionConfig {
         validate_bounded_local_transaction_value(
             "timestamp-lease-windows",
             timestamp_windows,
-            MAX_LOCAL_TRANSACTION_LEASE_WINDOWS as u64,
+            MAX_TIMESTAMP_LEASE_WINDOWS as u64,
         )?;
         validate_bounded_local_transaction_value(
             "timestamp-lease-count",
@@ -1144,7 +1146,7 @@ mod tests {
         let mut maximum_timestamp_budget = valid.clone();
         maximum_timestamp_budget
             .local_transaction
-            .timestamp_lease_windows = 64;
+            .timestamp_lease_windows = MAX_TIMESTAMP_LEASE_WINDOWS;
         maximum_timestamp_budget
             .local_transaction
             .timestamp_lease_count = MAX_TIMESTAMP_LEASE_COUNT;
@@ -1164,7 +1166,7 @@ mod tests {
         config.local_transaction.timestamp_lease_count = 1 << TSO_PHYSICAL_SHIFT_BITS;
         invalid.push(config);
         let mut config = valid.clone();
-        config.local_transaction.timestamp_lease_windows = 65;
+        config.local_transaction.timestamp_lease_windows = MAX_TIMESTAMP_LEASE_WINDOWS + 1;
         invalid.push(config);
         let mut config = valid.clone();
         config.local_transaction.timestamp_lease_windows = usize::MAX;

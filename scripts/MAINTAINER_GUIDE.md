@@ -76,6 +76,32 @@ Non-goals:
    - `scripts/table-group-m1/sysbench/` — materializes a hash-verified Sysbench
      1.0.20 Lua workload set without changing measured SQL order, parameters,
      transaction boundaries, or single-row UPDATE semantics.
+   - The distributed Sysbench baseline is TiUP playground nightly with one PD,
+     one TiProxy, three TiDB, three TiKV, and three replicas. Candidate runs use
+     one PD, one TiProxy, and three CSE with no TiDB. Both sides run through
+     TiProxy with the same pinned Sysbench binary and generated Lua files.
+   - Populated Sysbench preparation is fixed at 32 tables, 10 million rows per
+     table, and 32 loader threads. The nightly baseline pre-splits each primary
+     and secondary-index key range into eight Regions before loading, waits for
+     zero pending/missing/down peers and operators, and includes pre-split time
+     in its prepare result. Candidate tables keep their primary and secondary
+     keys together in one unsplittable Table Group fragment.
+   - Formal populated scenarios restart their topology, freeze PD scheduling,
+     warm up for 300 seconds, and measure for 600 seconds at exactly 16 or 32
+     threads. `bulk_insert.lua` uses a separate empty database for every
+     topology and thread count. The candidate creates a fresh PD and three-CSE
+     runtime per bulk scenario because its bounded SQL profile deliberately
+     excludes destructive catalog DDL.
+   - Bulk warm-up and measurement use fixed primary-key offsets 0 and
+     1,000,000,000 because they are separate Sysbench processes. The runner
+     rejects a warm-up that reaches the measurement range. This keeps the
+     compared SQL and table mapping identical while preventing duplicate-key
+     replay at the phase boundary.
+   - Insert-only Sysbench uses four fixed negative primary-key ranges for
+     16/32-thread warm-up and measurement. The canonical schema has no
+     `AUTO_INCREMENT`, so forwarding upstream's repeated `id=0` would fail on
+     the second event. Both topologies use the same client-generated ranges,
+     and range exhaustion is a hard runner failure.
 
 ### Key design patterns
 

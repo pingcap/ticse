@@ -185,6 +185,9 @@ pub struct InspectArgs {
     keyspace_id: u32,
     #[clap(long)]
     table_group_id: u64,
+    /// Canonical database name expected in the catalog.
+    #[clap(long, default_value = "tpcc")]
+    expected_database: String,
     /// Maximum key/value pairs retained by one scan page.
     #[clap(long, default_value_t = DEFAULT_SCAN_PAGE_KEYS)]
     scan_page_keys: u32,
@@ -325,6 +328,9 @@ fn execute_inspect(args: InspectArgs) -> Result<(), String> {
     if args.scan_page_keys == 0 || args.scan_page_keys > DEFAULT_SCAN_PAGE_KEYS {
         return Err("scan-page-keys must be between 1 and 4096".to_owned());
     }
+    if args.expected_database.is_empty() || args.expected_database.len() > 64 {
+        return Err("expected-database must be between 1 and 64 bytes".to_owned());
+    }
     let config = CommandConfig::from_args(&args.config, args.pd.as_deref())?;
     let pd = pd_client(&config);
     let group = load_group(&*pd, args.keyspace_id, args.table_group_id)?;
@@ -332,7 +338,13 @@ fn execute_inspect(args: InspectArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let inspection = runtime.block_on(inspect_group(&config, &*pd, &group, args.scan_page_keys))?;
+    let inspection = runtime.block_on(inspect_group(
+        &config,
+        &*pd,
+        &group,
+        args.scan_page_keys,
+        &args.expected_database,
+    ))?;
     println!("{}", serde_json::to_string_pretty(&inspection).unwrap());
     Ok(())
 }
@@ -585,7 +597,12 @@ struct CatalogInspection {
 }
 
 impl CatalogInspection {
-    fn observe(&mut self, key: &CatalogKey, value: &[u8]) -> Result<(), String> {
+    fn observe(
+        &mut self,
+        key: &CatalogKey,
+        value: &[u8],
+        expected_database: &str,
+    ) -> Result<(), String> {
         let mut parsed: Value = serde_json::from_slice(value).map_err(|error| error.to_string())?;
         canonicalize_json(&mut parsed);
         if serde_json::to_vec(&parsed).map_err(|error| error.to_string())? != value {
@@ -602,7 +619,7 @@ impl CatalogInspection {
                 }
             }
             CatalogKey::Database { .. } => {
-                if parsed.get("name").and_then(Value::as_str) != Some("tpcc")
+                if parsed.get("name").and_then(Value::as_str) != Some(expected_database)
                     || parsed.get("visibility").and_then(Value::as_str) != Some("public")
                     || self.database_record.replace(value.to_vec()).is_some()
                 {
@@ -919,6 +936,7 @@ async fn inspect_group(
     pd: &dyn PdClient,
     group: &TableGroup,
     page_keys: u32,
+    expected_database: &str,
 ) -> Result<Value, String> {
     if group.get_state() != TableGroupState::TableGroupStateActive {
         return Err("Table Group is not ACTIVE".to_owned());
@@ -964,7 +982,9 @@ async fn inspect_group(
                 .decode_owner(&Key::from_raw(raw_key))
                 .map_err(|error| error.to_string())?;
             match owner.into_kind() {
-                KeyOwnerKind::Catalog(key) => catalog.observe(&key, pair.value())?,
+                KeyOwnerKind::Catalog(key) => {
+                    catalog.observe(&key, pair.value(), expected_database)?
+                }
                 KeyOwnerKind::Row { .. } | KeyOwnerKind::SecondaryIndex { .. } => {
                     return Err("catalog range contains a non-catalog key".to_owned());
                 }
@@ -1464,9 +1484,24 @@ mod tests {
         let mut inspection = CatalogInspection::default();
         assert!(
             inspection
-                .observe(&CatalogKey::Root, br#"{"z":0,"format_version":1}"#)
+                .observe(&CatalogKey::Root, br#"{"z":0,"format_version":1}"#, "tpcc",)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn catalog_database_validation_uses_the_expected_name() {
+        let value = br#"{"format_version":1,"name":"sbtest","visibility":"public"}"#;
+        let key = CatalogKey::Database { object_id: 1 };
+        let mut inspection = CatalogInspection::default();
+
+        inspection.observe(&key, value, "sbtest").unwrap();
+        assert_eq!(inspection.databases, 1);
+
+        let error = CatalogInspection::default()
+            .observe(&key, value, "tpcc")
+            .unwrap_err();
+        assert_eq!(error, "catalog database record is invalid or duplicated");
     }
 
     #[test]

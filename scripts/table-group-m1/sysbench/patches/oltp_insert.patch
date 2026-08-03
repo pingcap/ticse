@@ -1,6 +1,17 @@
 --- oltp_insert.lua
 +++ oltp_insert.lua
-@@ -41,7 +41,7 @@
+@@ -21,6 +21,10 @@
+ 
+ require("oltp_common")
+ 
++insert_sequence=0
++sysbench.cmdline.options.oltp_insert_id_offset =
++   {"First generated primary key minus one", 0}
++
+ sysbench.cmdline.commands.prepare = {
+    function ()
+       if (not sysbench.opt.auto_inc) then
+@@ -41,7 +45,7 @@
  end
  
  function event()
@@ -9,3 +20,18 @@
     local k_val = sysbench.rand.default(1, sysbench.opt.table_size)
     local c_val = get_c_value()
     local pad_val = get_pad_value()
+@@ -51,12 +55,8 @@
+                                  "(%d, '%s', '%s')",
+                               table_name, k_val, c_val, pad_val))
+    else
+-      if (sysbench.opt.auto_inc) then
+-         i = 0
+-      else
+-         -- Convert a uint32_t value to SQL INT
+-         i = sysbench.rand.unique() - 2147483648
+-      end
++      insert_sequence = insert_sequence + 1
++      i = sysbench.opt.oltp_insert_id_offset + insert_sequence
+ 
+       con:query(string.format("INSERT INTO %s (id, k, c, pad) VALUES " ..
+                                  "(%d, %d, '%s', '%s')",

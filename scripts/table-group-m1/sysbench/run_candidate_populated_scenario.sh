@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+set -euo pipefail
+
+readonly CONTROL_HOST="${CONTROL_HOST:-i4i-test-4}"
+readonly CANDIDATE_ROOT="${CANDIDATE_ROOT:-/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1}"
+readonly RESTART_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/restart_candidate_cluster.sh"
+
+if [[ $# != 2 ]]; then
+  echo "usage: $0 WORKLOAD THREADS" >&2
+  exit 2
+fi
+
+readonly workload=$1
+readonly threads=$2
+case "${workload}" in
+  oltp_read_write.lua | oltp_read_only.lua | oltp_write_only.lua | \
+    oltp_point_select.lua | select_random_points.lua | \
+    select_random_ranges.lua | oltp_insert.lua | oltp_update_index.lua | \
+    oltp_update_non_index.lua) ;;
+  *)
+    echo "unsupported populated workload: ${workload}" >&2
+    exit 2
+    ;;
+esac
+case "${threads}" in
+  16 | 32) ;;
+  *)
+    echo "threads must be exactly 16 or 32" >&2
+    exit 2
+    ;;
+esac
+
+readonly stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+readonly stem="${workload%.lua}"
+readonly unit="tg-m1-sb-${stem//_/-}-t${threads}-${stamp}"
+readonly control_dir="${CANDIDATE_ROOT}/evidence/control-${stem}-t${threads}-${stamp}"
+readonly runner_log="${control_dir}/runner.log"
+
+bash "${RESTART_SCRIPT}"
+ssh "${CONTROL_HOST}" mkdir -p "${control_dir}"
+
+remote_command=(
+  sudo systemd-run
+  "--unit=${unit}"
+  "--description=formal-candidate-${stem}-t${threads}"
+  --property=User=ec2-user
+  --property=Group=ec2-user
+  "--property=WorkingDirectory=${CANDIDATE_ROOT}/harness"
+  --property=LimitNOFILE=1048576
+  "--property=StandardOutput=append:${runner_log}"
+  "--property=StandardError=append:${runner_log}"
+  /usr/bin/python3
+  "${CANDIDATE_ROOT}/harness/sysbench_runner.py"
+  --topology candidate
+  --sysbench-binary /mnt/nvme/src/sysbench-v1.0.20/src/sysbench
+  --harness-dir "${CANDIDATE_ROOT}/harness"
+  --evidence-root "${CANDIDATE_ROOT}/evidence/populated-matrix"
+  --mysql-host 127.0.0.1
+  --mysql-port 6000
+  --mysql-db sbtest
+  --routing on
+  --pd-config-url http://127.0.0.1:2379/pd/api/v1/config
+  --workload "${workload}"
+  --threads "${threads}"
+  --profile-endpoint cse1=http://172.31.37.44:20180
+  --profile-endpoint cse2=http://172.31.40.73:20180
+  --profile-endpoint cse3=http://172.31.35.208:20180
+  --snapshot-endpoint cse1-metrics=http://172.31.37.44:20180/metrics
+  --snapshot-endpoint cse2-metrics=http://172.31.40.73:20180/metrics
+  --snapshot-endpoint cse3-metrics=http://172.31.35.208:20180/metrics
+  --snapshot-endpoint pd-stores=http://127.0.0.1:2379/pd/api/v1/stores
+  --snapshot-endpoint pd-pending=http://127.0.0.1:2379/pd/api/v1/regions/check/pending-peer
+  --snapshot-endpoint pd-missing=http://127.0.0.1:2379/pd/api/v1/regions/check/miss-peer
+  --snapshot-endpoint pd-down=http://127.0.0.1:2379/pd/api/v1/regions/check/down-peer
+  --snapshot-endpoint tiproxy-health=http://127.0.0.1:3080/api/debug/health
+  --snapshot-endpoint pd-regions=http://127.0.0.1:2379/pd/api/v1/regions
+)
+ssh "${CONTROL_HOST}" "${remote_command[@]}"
+
+while true; do
+  state=$(ssh "${CONTROL_HOST}" \
+    "systemctl show ${unit}.service --value --property=ActiveState")
+  case "${state}" in
+    active | activating | deactivating)
+      sleep 10
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+result=$(ssh "${CONTROL_HOST}" \
+  "systemctl show ${unit}.service --value --property=Result")
+if [[ "${result}" != success ]]; then
+  ssh "${CONTROL_HOST}" "tail -80 ${runner_log}" >&2
+  echo "candidate scenario failed: unit=${unit} result=${result}" >&2
+  exit 1
+fi
+
+ssh "${CONTROL_HOST}" "tail -20 ${runner_log}"
+echo "candidate scenario passed: unit=${unit} log=${runner_log}"

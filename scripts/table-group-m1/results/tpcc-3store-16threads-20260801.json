@@ -1,0 +1,70 @@
+{
+  "candidate": {
+    "binaries": {
+      "cse_sha256": "a2163454220315a4231e4ba6ce3dc54415f18be9f8fabea51aba315886c7330d",
+      "go_tpc_sha256": "85af6cc9bab4d48ec210253daa7390b47a54315934634d5c139f2631dfe1c7ae"
+    },
+    "measurement": {
+      "duration_seconds": 120,
+      "p99_ms": {
+        "delivery": 32.5,
+        "new_order": 15.2,
+        "order_status": 4.7,
+        "payment": 7.3,
+        "stock_level": 9.4
+      },
+      "transaction_counts": {
+        "delivery": 10925,
+        "new_order": 122217,
+        "order_status": 10657,
+        "payment": 117226,
+        "stock_level": 10818
+      },
+      "tpmc": 61118.6
+    },
+    "source": {
+      "cse_head": "37287bf66a0e95dc07f30eddce2c68219f2ee233",
+      "go_tpc_embedded_vcs_revision": "a9ca4818625deef91ff80f6c395a575ccae22b7c",
+      "go_tpc_embedded_vcs_modified": true
+    },
+    "topology": {
+      "cse_count": 3,
+      "keyspace_id": 7,
+      "pd_count": 1,
+      "replicas": 3,
+      "table_group_fragments": 9,
+      "table_group_id": 60000007,
+      "tidb_count": 0,
+      "tiproxy_count": 1
+    },
+    "warmup": {
+      "duration_seconds": 60,
+      "tpmc": 62463.7
+    }
+  },
+  "correctness": {
+    "down_peers": 0,
+    "missing_peers": 0,
+    "pending_peers": 0,
+    "workload_errors": 0,
+    "workers_drained_at_deadline": 16
+  },
+  "evidence": {
+    "candidate_remote_bundle": "/mnt/nvme/table-group-m1-compare/candidate/evidence/profile/session-route-cse-profile-16threads-20260801T142518Z"
+  },
+  "kind": "distributed-tpcc-supplemental-result-summary",
+  "profile": {
+    "client_entry": "TiProxy",
+    "measurement_seconds": 120,
+    "threads": 16,
+    "warehouses": 100,
+    "warmup_seconds": 60
+  },
+  "schema_version": "1.0",
+  "validation": {
+    "controlled_short_result": true,
+    "formal_long_duration_result": false,
+    "valid": true,
+    "violations": []
+  }
+}

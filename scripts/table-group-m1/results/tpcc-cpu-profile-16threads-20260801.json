@@ -1,0 +1,67 @@
+{
+  "conclusions": {
+    "cumulative_percentages_overlap": true,
+    "instance_plan_cache_priority": "not-primary",
+    "next_optimization_order": [
+      "separate or reduce foreground overlap from ZSTD compression and compaction",
+      "remove repeated point reads from the local pessimistic-lock path",
+      "specialize point and short-range access below the CloudStore scanner",
+      "reuse row-codec and result buffers after the storage-path work is reduced"
+    ],
+    "planner_or_parser_in_top_flat_symbols": false
+  },
+  "evidence": {
+    "cse_binary_sha256": "a2163454220315a4231e4ba6ce3dc54415f18be9f8fabea51aba315886c7330d",
+    "remote_bundle": "/mnt/nvme/table-group-m1-compare/candidate/evidence/profile/session-route-cse-profile-16threads-20260801T142518Z",
+    "source_head": "37287bf66a0e95dc07f30eddce2c68219f2ee233"
+  },
+  "hotspots": [
+    {
+      "cumulative_percent": 10.48,
+      "flat_percent": 0.2,
+      "symbol": "kvengine::table::compression::zstd_compress_append"
+    },
+    {
+      "cumulative_percent": 7.58,
+      "flat_percent": 7.58,
+      "symbol": "ZSTD_buildSeqStore"
+    },
+    {
+      "cumulative_percent": 15.22,
+      "flat_percent": 0.21,
+      "symbol": "kvengine::compaction::local_compact"
+    },
+    {
+      "cumulative_percent": 14.73,
+      "flat_percent": 0.92,
+      "symbol": "RegionTransaction::acquire_pessimistic_locks"
+    },
+    {
+      "cumulative_percent": 13.98,
+      "flat_percent": 1.5,
+      "symbol": "Storage<ApiV2>::get"
+    },
+    {
+      "cumulative_percent": 9.25,
+      "flat_percent": 1.44,
+      "symbol": "CloudStoreScanner::next_inner"
+    },
+    {
+      "cumulative_percent": 2.57,
+      "flat_percent": 0.87,
+      "symbol": "DecodedRow::decode"
+    }
+  ],
+  "kind": "distributed-tpcc-cse-cpu-profile-summary",
+  "profile": {
+    "client_entry": "TiProxy",
+    "profile_seconds_per_store": 90,
+    "sampled_cpu_percent": 73.46,
+    "store_count": 3,
+    "threads": 16,
+    "total_profile_wall_seconds": 269.98,
+    "total_sample_seconds": 198.32,
+    "warehouses": 100
+  },
+  "schema_version": "1.0"
+}

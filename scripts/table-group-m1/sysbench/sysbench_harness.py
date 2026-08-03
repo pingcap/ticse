@@ -92,6 +92,28 @@ def normalize_insert_table_assignment(source: str) -> str:
     return normalized
 
 
+def normalize_insert_id_assignment(source: str) -> str:
+    """Normalize the pinned and client-generated oltp_insert ID assignments."""
+    upstream = re.compile(
+        r"(?m)^      if \(sysbench\.opt\.auto_inc\) then\n"
+        r"         i = 0\n"
+        r"      else\n"
+        r"         -- Convert a uint32_t value to SQL INT\n"
+        r"         i = sysbench\.rand\.unique\(\) - 2147483648\n"
+        r"      end$"
+    )
+    generated = re.compile(
+        r"(?m)^      insert_sequence = insert_sequence \+ 1\n"
+        r"      i = sysbench\.opt\.oltp_insert_id_offset \+ insert_sequence$"
+    )
+    upstream_matches = len(upstream.findall(source))
+    generated_matches = len(generated.findall(source))
+    if upstream_matches + generated_matches != 1:
+        raise HarnessError("oltp_insert must contain one recognized ID assignment")
+    normalized = upstream.sub("      <INSERT_ID_ASSIGNMENT>", source)
+    return generated.sub("      <INSERT_ID_ASSIGNMENT>", normalized)
+
+
 def connection_calls(source: str) -> list[str]:
     """Return ordered connection method calls in a Lua source fragment."""
     return re.findall(r"\bcon:([a-z_]+)\s*\(", source)
@@ -118,14 +140,26 @@ def verify_equivalence(upstream: Path, generated: Path, manifest: dict[str, Any]
         if upstream_event != generated_event:
             raise HarnessError(f"measured event body drifted: {name}")
 
-    upstream_insert = normalize_insert_table_assignment(
-        suffix_from((upstream / "oltp_insert.lua").read_text(), "function event()")
+    upstream_insert = normalize_insert_id_assignment(
+        normalize_insert_table_assignment(
+            suffix_from((upstream / "oltp_insert.lua").read_text(), "function event()")
+        )
     )
-    generated_insert = normalize_insert_table_assignment(
-        suffix_from((generated / "oltp_insert.lua").read_text(), "function event()")
+    generated_insert = normalize_insert_id_assignment(
+        normalize_insert_table_assignment(
+            suffix_from((generated / "oltp_insert.lua").read_text(), "function event()")
+        )
     )
     if upstream_insert != generated_insert:
-        raise HarnessError("oltp_insert changed beyond worker-local table selection")
+        raise HarnessError(
+            "oltp_insert changed beyond worker-local table and ID selection"
+        )
+    generated_insert_source = (generated / "oltp_insert.lua").read_text()
+    if (
+        "sysbench.cmdline.options.oltp_insert_id_offset" not in generated_insert_source
+        or "insert_sequence=0" not in generated_insert_source
+    ):
+        raise HarnessError("oltp_insert compatibility bounds drifted")
 
     upstream_bulk = suffix_from(
         (upstream / "bulk_insert.lua").read_text(), "function event()"
@@ -137,9 +171,13 @@ def verify_equivalence(upstream: Path, generated: Path, manifest: dict[str, Any]
         raise HarnessError("unexpected pinned bulk_insert event call order")
     if connection_calls(generated_bulk) != ["bulk_insert_init", "bulk_insert_next"]:
         raise HarnessError("compatibility bulk_insert event call order drifted")
-    if "con:query" in generated_bulk or "row_padding=string.rep(\"x\", 600)" not in (
-        generated / "bulk_insert.lua"
-    ).read_text():
+    generated_bulk_source = (generated / "bulk_insert.lua").read_text()
+    if (
+        "con:query" in generated_bulk
+        or "row_padding=string.rep(\"x\", 600)" not in generated_bulk_source
+        or "cursize = sysbench.opt.bulk_insert_id_offset" not in generated_bulk_source
+        or "bulk_insert_started = true" not in generated_bulk
+    ):
         raise HarnessError("bulk_insert compatibility bounds drifted")
 
     contracts = manifest["event_sql_contract"]

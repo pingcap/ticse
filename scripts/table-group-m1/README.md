@@ -136,7 +136,235 @@ The immutable remote evidence is retained at:
 - Baseline:
   `/mnt/nvme/table-group-m1-compare/baseline/evidence/tpcc-32threads-20260801T145911Z`
 
-## Distributed Three-Store Result: An Epic Architecture Milestone
+## Supplemental 16-Thread Three-Store Result
+
+The same 100-warehouse candidate topology sustained **61,118.6 tpmC** at 16
+threads after a **62,463.7 tpmC** warm-up. New Order P99 was 15.2 ms. All 16
+workers drained, the workload emitted no errors, and PD ended with zero missing,
+down, or pending peers. This result is supplemental because no matched
+16-thread nightly baseline was run; it is not used to calculate the 2.505x
+comparison above.
+
+| Metric | Table Group M1 |
+| --- | ---: |
+| Measurement tpmC | **61,118.6** |
+| Warm-up tpmC | 62,463.7 |
+| Delivery P99 | 32.5 ms |
+| New Order P99 | 15.2 ms |
+| Order Status P99 | 4.7 ms |
+| Payment P99 | 7.3 ms |
+| Stock Level P99 | 9.4 ms |
+
+The machine-readable result is
+[`results/tpcc-3store-16threads-20260801.json`](results/tpcc-3store-16threads-20260801.json),
+and immutable remote evidence is retained at
+`/mnt/nvme/table-group-m1-compare/candidate/evidence/profile/session-route-cse-profile-16threads-20260801T142518Z`.
+
+## Distributed Sysbench Matrix
+
+The Sysbench comparison uses the TiUP playground nightly component set as its
+baseline, expanded to the fixed distributed topology below. It is not a
+single-TiDB baseline.
+
+| Host | Nightly baseline | Table Group M1 |
+| --- | --- | --- |
+| `i4i-test-1` | TiDB 1 + TiKV 1 | CSE 1 |
+| `i4i-test-2` | TiDB 2 + TiKV 2 | CSE 2 |
+| `i4i-test-3` | TiDB 3 + TiKV 3 | CSE 3 |
+| `i4i-test-4` | PD + TiProxy + Sysbench | PD + TiProxy + Sysbench |
+
+Both sides use three replicas and the same four i4i.2xlarge machines, private
+VPC network, TiProxy SQL entry point, patched Sysbench 1.0.20 binary, generated
+Lua inventory, random seed, and scenario definitions. The baseline has exactly three
+TiDB and three TiKV processes. The candidate has exactly three CSE processes
+and no TiDB process.
+
+The populated dataset contains 32 tables with 10,000,000 rows per table and
+one secondary index. Each candidate table and its secondary index remain in
+one unsplittable Table Group fragment. The nightly TiKV baseline retains its
+normal multi-Region layout; its primary-key and secondary-index ranges are
+pre-split into eight Regions each before loading so a 32-thread prepare cannot
+race dynamic Region splits. Pre-split time is included in the reported
+baseline prepare time.
+
+Every populated workload runs at exactly 16 and 32 threads, with a 300-second
+warm-up followed by a 600-second measurement:
+
+```text
+oltp_read_write.lua       oltp_read_only.lua
+oltp_write_only.lua       oltp_point_select.lua
+select_random_points.lua  select_random_ranges.lua
+oltp_insert.lua           oltp_update_index.lua
+oltp_update_non_index.lua
+```
+
+`bulk_insert.lua` is run separately for each topology and thread count against
+an isolated empty 32-table database. The compared topologies use identical
+transaction boundaries, SQL order, parameters, and single-row UPDATE
+statements; single-row updates are never converted to batch updates.
+
+### Measured results
+
+Table Group M1 won all **20 of 20** matched throughput comparisons. The
+geometric-mean speedup is **2.624x**, with individual results ranging from
+**1.845x** to **4.021x**. Every accepted run completed the full 300-second
+warm-up and 600-second measurement with zero fatal workload lines, ignored
+errors, or reconnects, retained three non-empty CPU profiles, and ended with
+all three stores `Up`.
+
+| Workload | Threads | Nightly TPS | Table Group M1 TPS | Speedup | Nightly P99 | M1 P99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `oltp_read_write.lua` | 16 | 764.82 | **1,837.17** | **2.402x** | 28.67 ms | **11.45 ms** |
+| `oltp_read_write.lua` | 32 | 991.84 | **3,122.42** | **3.148x** | 49.21 ms | **13.95 ms** |
+| `oltp_read_only.lua` | 16 | 1,205.83 | **2,586.04** | **2.145x** | 18.61 ms | **8.13 ms** |
+| `oltp_read_only.lua` | 32 | 1,704.44 | **4,456.11** | **2.614x** | 27.66 ms | **9.56 ms** |
+| `oltp_write_only.lua` | 16 | 2,394.87 | **6,374.75** | **2.662x** | 10.84 ms | **3.30 ms** |
+| `oltp_write_only.lua` | 32 | 3,159.93 | **10,729.15** | **3.395x** | 18.28 ms | **4.49 ms** |
+| `oltp_point_select.lua` | 16 | 22,532.20 | **49,567.21** | **2.200x** | 0.94 ms | **0.51 ms** |
+| `oltp_point_select.lua` | 32 | 41,533.02 | **87,687.98** | **2.111x** | 1.18 ms | **0.61 ms** |
+| `select_random_points.lua` | 16 | 9,353.30 | **17,402.01** | **1.861x** | 3.13 ms | **1.42 ms** |
+| `select_random_points.lua` | 32 | 13,593.55 | **27,911.71** | **2.053x** | 4.91 ms | **1.79 ms** |
+| `select_random_ranges.lua` | 16 | 10,095.54 | **18,626.39** | **1.845x** | 2.30 ms | **1.23 ms** |
+| `select_random_ranges.lua` | 32 | 14,670.99 | **31,403.42** | **2.141x** | 4.03 ms | **1.50 ms** |
+| `oltp_insert.lua` | 16 | 5,909.70 | **18,201.92** | **3.080x** | 4.25 ms | **1.14 ms** |
+| `oltp_insert.lua` | 32 | 7,943.36 | **29,688.42** | **3.738x** | 7.17 ms | **1.58 ms** |
+| `oltp_update_index.lua` | 16 | 4,897.50 | **16,260.09** | **3.320x** | 5.09 ms | **1.39 ms** |
+| `oltp_update_index.lua` | 32 | 6,063.39 | **24,380.85** | **4.021x** | 9.73 ms | **2.39 ms** |
+| `oltp_update_non_index.lua` | 16 | 7,366.31 | **18,489.26** | **2.510x** | 3.02 ms | **1.18 ms** |
+| `oltp_update_non_index.lua` | 32 | 11,848.85 | **30,316.70** | **2.559x** | 4.25 ms | **1.70 ms** |
+| `bulk_insert.lua` | 16 | 105,491.26 | **286,596.99** | **2.717x** | 0.00 ms | 0.00 ms |
+| `bulk_insert.lua` | 32 | 91,371.25 | **303,624.26** | **3.323x** | 0.00 ms | 0.00 ms |
+
+`bulk_insert.lua` reports one batched event as many transactions, so its
+Sysbench percentile histogram rounds P99 to 0.00 ms; TPS is the meaningful
+comparison for those two rows. The machine-readable report, including the
+selected summary path for every row, is
+[`results/sysbench-3store-20260803.json`](results/sysbench-3store-20260803.json).
+
+The 32-table, 10-million-row-per-table prepare comparison also favors Table
+Group M1:
+
+| Prepare result | Nightly baseline | Table Group M1 | Improvement |
+| --- | ---: | ---: | ---: |
+| Logical prepare time | 3,296.030 s | **2,416.324 s** | **1.364x faster** |
+| Wall time | 54.934 min | **40.272 min** | **26.69% less** |
+
+The baseline time includes database creation, DDL, explicit pre-splitting, and
+row loading. The candidate time includes Table Group DDL and row loading. Both
+accepted summaries report 32 tables and 320,000,000 rows with zero failed load
+batches or fatal lines.
+
+The fixed Table Group schema deliberately has no `AUTO_INCREMENT`, while the
+upstream insert-only workload otherwise sends `id=0` for every MySQL event.
+The harness therefore keeps one INSERT per event but generates primary keys
+from four disjoint negative INT ranges: 16-thread warm-up, 16-thread
+measurement, 32-thread warm-up, and 32-thread measurement begin at
+`-2147483648`, `-1610612736`, `-1073741824`, and `-536870912`. The runner uses
+the same ranges on both topologies and rejects a phase that exhausts its range.
+
+Because warm-up and measurement are separate Sysbench processes,
+`bulk_insert.lua` uses the fixed primary-key offset 0 for warm-up and
+1,000,000,000 for measurement. This prevents the second process from replaying
+warm-up primary keys. Both topologies use the same offsets, per-thread table
+mapping, row shape, and `bulk_insert_next` call sequence.
+
+Materialize and verify the pinned Lua harness before deployment:
+
+```bash
+python3 scripts/table-group-m1/sysbench/sysbench_harness.py \
+  --source-root /mnt/nvme/src/sysbench-v1.0.20 \
+  --binary /mnt/nvme/src/sysbench-v1.0.20/src/sysbench \
+  --output /mnt/nvme/table-group-m1-sysbench/harness
+```
+
+For the nightly `3 TiDB + 3 TiKV` baseline, start the pinned components, load
+the accepted 32x10M dataset, and run the populated matrix from the repository
+checkout:
+
+```bash
+scripts/table-group-m1/sysbench/restart_baseline_cluster.sh
+scripts/table-group-m1/sysbench/prepare_baseline_populated_dataset.sh
+scripts/table-group-m1/sysbench/run_baseline_populated_matrix.sh
+scripts/table-group-m1/sysbench/run_baseline_bulk_insert_matrix.sh
+```
+
+When repeating only `oltp_insert.lua` against an already-used populated
+baseline dataset, restore the accepted keyspace first, then run the two fixed
+thread counts. The reset happens before measurement and does not alter the
+measured SQL:
+
+```bash
+scripts/table-group-m1/sysbench/reset_baseline_oltp_insert_rows.sh
+scripts/table-group-m1/sysbench/run_baseline_populated_scenario.sh \
+  oltp_insert.lua 16
+scripts/table-group-m1/sysbench/run_baseline_populated_scenario.sh \
+  oltp_insert.lua 32
+```
+
+The prepare script requires the MariaDB command-line client on `i4i-test-4` for
+the explicit `SPLIT TABLE` statements. Each scenario restart freezes PD leader,
+Region, hot-Region, and merge scheduling only after all three TiDB, all three
+TiKV, TiProxy, replication health, and pending operators pass their gates.
+
+For the prepared Table Group dataset, stop the nightly components, restore the
+`pd-clean1` candidate authority and canonical fragment-leader layout, then run
+the candidate matrix:
+
+```bash
+scripts/table-group-m1/sysbench/activate_candidate_cluster.sh
+scripts/table-group-m1/sysbench/run_candidate_populated_matrix.sh
+scripts/table-group-m1/sysbench/run_candidate_bulk_insert_matrix.sh
+```
+
+The baseline bulk script creates a unique empty database for each thread count
+and verifies 32 tables with zero rows before warm-up. CSE intentionally supports
+neither arbitrary database names nor destructive `DROP`/`TRUNCATE` DDL, so each
+candidate bulk scenario bootstraps a separate fresh PD and three-CSE runtime,
+creates a new 32-fragment Table Group, and admits only `create_database` and
+`prepare_ddl` before warm-up. It applies the same leader-layout, timestamp-lease,
+replication, scheduler, and TiProxy gates as the populated candidate.
+
+Set `START_AT=workload.lua:threads` to resume either populated matrix at one
+uncompleted scenario. Every accepted scenario retains three simultaneous
+30-second CPU profiles, component metrics and status snapshots, PD peer state,
+TiProxy health, raw output, exact commands, hashes, TPS, P99, ignored errors,
+and reconnects. Evidence timestamps preserve the actual execution order; the
+report does not assume that separately completed baseline and candidate
+scenarios ran in the same order.
+
+Each scenario restart intentionally stops and starts PD, all three storage
+processes, the SQL processes, and TiProxy before it admits the runner. During
+that pre-run window, PD can temporarily display all three stores as
+`Disconnected`. This is expected restart sequencing, not 32-thread overload:
+the warm-up starts only after all stores return `Up`, peer/operator checks
+converge, and TiProxy is healthy. The accepted 32-thread `oltp_insert` run kept
+all stores `Up` with `slow_score=1`, zero process restarts, zero ignored errors,
+and zero reconnects throughout the measured workload.
+
+## TPCC CPU Profile and Next Optimization
+
+The merged 16-thread TPCC profiles cover 269.98 seconds of wall time and
+198.32 seconds of sampled CPU, or 73.46% sampled CPU across the three CSE
+stores. The dominant storage-path costs are:
+
+| Hot path | Flat CPU | Cumulative CPU |
+| --- | ---: | ---: |
+| `ZSTD_buildSeqStore` | 7.58% | 7.58% |
+| `kvengine::compaction::local_compact` | 0.21% | 15.22% |
+| `RegionTransaction::acquire_pessimistic_locks` | 0.92% | 14.73% |
+| `Storage<ApiV2>::get` | 1.50% | 13.98% |
+| `CloudStoreScanner::next_inner` | 1.44% | 9.25% |
+
+Cumulative samples overlap and must not be summed. Parser and planner symbols
+do not appear among the dominant flat hotspots, so an instance plan cache is
+not the first optimization priority. The evidence supports this order instead:
+reduce foreground ZSTD/compaction overlap, eliminate repeated point reads in
+local pessimistic locking, specialize point and short-range access below the
+CloudStore scanner, then consider row-codec/result-buffer reuse. The exact
+profile summary is
+[`results/tpcc-cpu-profile-16threads-20260801.json`](results/tpcc-cpu-profile-16threads-20260801.json).
+
+## Historical Nine-Warehouse Three-Store Result
 
 The clean distributed run on 2026-07-31 sustained **58,101.6 tpmC** for 300
 seconds after a **58,184.0 tpmC** 60-second warm-up. It used one PD, three CSE

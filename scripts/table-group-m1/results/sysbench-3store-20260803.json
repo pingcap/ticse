@@ -1,0 +1,444 @@
+{
+  "schema_version": "1.0",
+  "kind": "matched-distributed-sysbench-result-summary",
+  "profile": {
+    "client_entry": "TiProxy",
+    "threads": [
+      16,
+      32
+    ],
+    "warmup_seconds": 300,
+    "measurement_seconds": 600,
+    "replicas": 3,
+    "populated_dataset": {
+      "tables": 32,
+      "rows_per_table": 10000000,
+      "secondary_indexes_per_table": 1
+    },
+    "bulk_insert_dataset": {
+      "tables": 32,
+      "initial_rows_per_table": 0,
+      "isolated_database_per_topology_and_thread_count": true
+    }
+  },
+  "topologies": {
+    "baseline": {
+      "distribution": "tiup-playground-nightly",
+      "pd_count": 1,
+      "tiproxy_count": 1,
+      "tidb_count": 3,
+      "tikv_count": 3,
+      "cse_count": 0
+    },
+    "candidate": {
+      "distribution": "cloud-engine",
+      "pd_count": 1,
+      "tiproxy_count": 1,
+      "tidb_count": 0,
+      "tikv_count": 0,
+      "cse_count": 3,
+      "table_group_fragments": 32
+    }
+  },
+  "binaries": {
+    "sysbench": {
+      "source_commit": "ebf1c90da05dea94648165e4f149abc20c979557",
+      "sha256": "84373141a915b05c5542f719140481c5d21975b92124c8019e5ab63f7af9845c"
+    },
+    "candidate_cse": {
+      "source_commit": "b4a63615a39514cef0d691a18420eec22ad19a6e",
+      "sha256": "6d233352e318eaca6c025bf71965809fbea11923aa21fd5c263aef9df00fd56a"
+    },
+    "baseline": {
+      "pd_sha256": "a7e83706bf24eda04f3c982e40ea5ae99672f39f2b5614f2fa5e1de8ce2e7d92",
+      "tidb_sha256": "634426afa4080e520029e74298940360ecbe786c8cd47fc2094c5256f0cfac70",
+      "tikv_sha256": "3defe645d2241c3a969535e35fb832dd2a899896ccaf1dac31975b4259b4270a",
+      "tiproxy_sha256": "56252dd155030290e3c616a8fef9d271fe7d42f6d030fa3668480e1cf413131a"
+    }
+  },
+  "harness": {
+    "generated_oltp_insert_sha256": "b1368d2129eb6b9f5d926601fb5167d43409640896b0ceeb1455db30279d3c93",
+    "generated_bulk_insert_sha256": "dfc429aa91de235692243efdea3d683c3f184d807c479f13e595b5eb68f15771",
+    "final_runner_sha256": "dfea700bebe6b5a2b3381f0b03b079a2755e2346e8f18255f8540edf4bee2c72",
+    "single_row_updates_preserved": true,
+    "client_transaction_semantics_changed": false,
+    "fairness_reruns": [
+      "oltp_insert.lua:16",
+      "oltp_insert.lua:32",
+      "bulk_insert.lua:16",
+      "bulk_insert.lua:32"
+    ]
+  },
+  "preparation": {
+    "baseline": {
+      "logical_prepare_seconds": 3296.03,
+      "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/sysbench/prepare-20260802T120354Z/prepare-summary.json"
+    },
+    "candidate": {
+      "logical_prepare_seconds": 2416.324337,
+      "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-b4a63615a3/evidence/prepare-data-20260802T013641Z/prepare-summary.json"
+    },
+    "candidate_speedup": 1.364068,
+    "candidate_time_reduction_percent": 26.689856
+  },
+  "summary": {
+    "comparison_count": 20,
+    "candidate_throughput_wins": 20,
+    "minimum_throughput_multiple": 1.845012,
+    "maximum_throughput_multiple": 4.020993,
+    "geometric_mean_throughput_multiple": 2.623871
+  },
+  "comparisons": [
+    {
+      "workload": "oltp_read_write.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 764.82,
+        "p99_ms": 28.67,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T133859Z/oltp_read_write-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 1837.17,
+        "p99_ms": 11.45,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T223033Z/oltp_read_write-t16/summary.json"
+      },
+      "throughput_multiple": 2.402095,
+      "p99_multiple_lower": 2.50393
+    },
+    {
+      "workload": "oltp_read_write.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 991.84,
+        "p99_ms": 49.21,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T135629Z/oltp_read_write-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 3122.42,
+        "p99_ms": 13.95,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T224655Z/oltp_read_write-t32/summary.json"
+      },
+      "throughput_multiple": 3.148109,
+      "p99_multiple_lower": 3.527599
+    },
+    {
+      "workload": "oltp_read_only.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 1205.83,
+        "p99_ms": 18.61,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T141419Z/oltp_read_only-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 2586.04,
+        "p99_ms": 8.13,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T230502Z/oltp_read_only-t16/summary.json"
+      },
+      "throughput_multiple": 2.144614,
+      "p99_multiple_lower": 2.289053
+    },
+    {
+      "workload": "oltp_read_only.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 1704.44,
+        "p99_ms": 27.66,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T143131Z/oltp_read_only-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 4456.11,
+        "p99_ms": 9.56,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T232121Z/oltp_read_only-t32/summary.json"
+      },
+      "throughput_multiple": 2.614413,
+      "p99_multiple_lower": 2.893305
+    },
+    {
+      "workload": "oltp_write_only.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 2394.87,
+        "p99_ms": 10.84,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T130437Z/oltp_write_only-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 6374.75,
+        "p99_ms": 3.3,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T095633Z/oltp_write_only-t16/summary.json"
+      },
+      "throughput_multiple": 2.661836,
+      "p99_multiple_lower": 3.284848
+    },
+    {
+      "workload": "oltp_write_only.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 3159.93,
+        "p99_ms": 18.28,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T132152Z/oltp_write_only-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 10729.15,
+        "p99_ms": 4.49,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T103219Z/oltp_write_only-t32/summary.json"
+      },
+      "throughput_multiple": 3.395376,
+      "p99_multiple_lower": 4.071269
+    },
+    {
+      "workload": "oltp_point_select.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 22532.2,
+        "p99_ms": 0.94,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T144834Z/oltp_point_select-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 49567.21,
+        "p99_ms": 0.51,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T191300Z/oltp_point_select-t16/summary.json"
+      },
+      "throughput_multiple": 2.199839,
+      "p99_multiple_lower": 1.843137
+    },
+    {
+      "workload": "oltp_point_select.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 41533.02,
+        "p99_ms": 1.18,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T150617Z/oltp_point_select-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 87687.98,
+        "p99_ms": 0.61,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T192911Z/oltp_point_select-t32/summary.json"
+      },
+      "throughput_multiple": 2.111284,
+      "p99_multiple_lower": 1.934426
+    },
+    {
+      "workload": "select_random_points.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 9353.3,
+        "p99_ms": 3.13,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T152335Z/select_random_points-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 17402.01,
+        "p99_ms": 1.42,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T194520Z/select_random_points-t16/summary.json"
+      },
+      "throughput_multiple": 1.860521,
+      "p99_multiple_lower": 2.204225
+    },
+    {
+      "workload": "select_random_points.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 13593.55,
+        "p99_ms": 4.91,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T154038Z/select_random_points-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 27911.71,
+        "p99_ms": 1.79,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T200137Z/select_random_points-t32/summary.json"
+      },
+      "throughput_multiple": 2.053305,
+      "p99_multiple_lower": 2.743017
+    },
+    {
+      "workload": "select_random_ranges.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 10095.54,
+        "p99_ms": 2.3,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T155746Z/select_random_ranges-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 18626.39,
+        "p99_ms": 1.23,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T201755Z/select_random_ranges-t16/summary.json"
+      },
+      "throughput_multiple": 1.845012,
+      "p99_multiple_lower": 1.869919
+    },
+    {
+      "workload": "select_random_ranges.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 14670.99,
+        "p99_ms": 4.03,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T161448Z/select_random_ranges-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 31403.42,
+        "p99_ms": 1.5,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T203417Z/select_random_ranges-t32/summary.json"
+      },
+      "throughput_multiple": 2.140511,
+      "p99_multiple_lower": 2.686667
+    },
+    {
+      "workload": "oltp_insert.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 5909.7,
+        "p99_ms": 4.25,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260803T030842Z/oltp_insert-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 18201.92,
+        "p99_ms": 1.14,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T205034Z/oltp_insert-t16/summary.json"
+      },
+      "throughput_multiple": 3.080007,
+      "p99_multiple_lower": 3.72807
+    },
+    {
+      "workload": "oltp_insert.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 7943.36,
+        "p99_ms": 7.17,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260803T033100Z/oltp_insert-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 29688.42,
+        "p99_ms": 1.58,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T210643Z/oltp_insert-t32/summary.json"
+      },
+      "throughput_multiple": 3.737514,
+      "p99_multiple_lower": 4.537975
+    },
+    {
+      "workload": "oltp_update_index.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 4897.5,
+        "p99_ms": 5.09,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T171757Z/oltp_update_index-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 16260.09,
+        "p99_ms": 1.39,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T212301Z/oltp_update_index-t16/summary.json"
+      },
+      "throughput_multiple": 3.32008,
+      "p99_multiple_lower": 3.661871
+    },
+    {
+      "workload": "oltp_update_index.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 6063.39,
+        "p99_ms": 9.73,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T173513Z/oltp_update_index-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 24380.85,
+        "p99_ms": 2.39,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T213919Z/oltp_update_index-t32/summary.json"
+      },
+      "throughput_multiple": 4.020993,
+      "p99_multiple_lower": 4.07113
+    },
+    {
+      "workload": "oltp_update_non_index.lua",
+      "threads": 16,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 7366.31,
+        "p99_ms": 3.02,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T175220Z/oltp_update_non_index-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 18489.26,
+        "p99_ms": 1.18,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T215535Z/oltp_update_non_index-t16/summary.json"
+      },
+      "throughput_multiple": 2.509976,
+      "p99_multiple_lower": 2.559322
+    },
+    {
+      "workload": "oltp_update_non_index.lua",
+      "threads": 32,
+      "dataset_profile": "populated-10m",
+      "baseline": {
+        "tps": 11848.85,
+        "p99_ms": 4.25,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/populated-matrix/baseline-20260802T180941Z/oltp_update_non_index-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 30316.7,
+        "p99_ms": 1.7,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1/evidence/populated-matrix/candidate-20260802T221151Z/oltp_update_non_index-t32/summary.json"
+      },
+      "throughput_multiple": 2.55862,
+      "p99_multiple_lower": 2.5
+    },
+    {
+      "workload": "bulk_insert.lua",
+      "threads": 16,
+      "dataset_profile": "isolated-empty",
+      "baseline": {
+        "tps": 105491.26,
+        "p99_ms": 0.0,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/bulk-insert/baseline-20260803T034909Z/bulk_insert-t16/summary.json"
+      },
+      "candidate": {
+        "tps": 286596.99,
+        "p99_ms": 0.0,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/bulk-t16-20260803T020434Z/evidence/bulk-insert/candidate-20260803T021138Z/bulk_insert-t16/summary.json"
+      },
+      "throughput_multiple": 2.716784,
+      "p99_multiple_lower": null
+    },
+    {
+      "workload": "bulk_insert.lua",
+      "threads": 32,
+      "dataset_profile": "isolated-empty",
+      "baseline": {
+        "tps": 91371.25,
+        "p99_ms": 0.0,
+        "evidence": "/mnt/nvme/table-group-m1-compare/baseline/evidence/bulk-insert/baseline-20260803T040720Z/bulk_insert-t32/summary.json"
+      },
+      "candidate": {
+        "tps": 303624.26,
+        "p99_ms": 0.0,
+        "evidence": "/mnt/nvme/table-group-m1-sysbench/bulk-t32-20260803T022906Z/evidence/bulk-insert/candidate-20260803T023620Z/bulk_insert-t32/summary.json"
+      },
+      "throughput_multiple": 3.322974,
+      "p99_multiple_lower": null
+    }
+  ],
+  "validation": {
+    "valid": true,
+    "candidate_throughput_wins": 20,
+    "all_runs_completed": true,
+    "all_runs_fatal_line_count": 0,
+    "all_runs_ignored_errors": 0,
+    "all_runs_reconnects": 0,
+    "cpu_profiles_per_run": 3,
+    "stores_up_after_each_run": 3,
+    "violations": []
+  }
+}

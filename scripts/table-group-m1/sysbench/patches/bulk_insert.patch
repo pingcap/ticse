@@ -1,22 +1,26 @@
 --- bulk_insert.lua
 +++ bulk_insert.lua
-@@ -6,10 +6,26 @@
+@@ -6,10 +6,30 @@
  -- -------------------------------------------------------------------------- --
  
  cursize=0
 +row_padding=string.rep("x", 600)
-+
++bulk_insert_started=false
+ 
 +sysbench.cmdline.options = {
++   bulk_insert_id_offset =
++      {"First generated primary key minus one", 0},
 +   tables =
 +      {"Number of pre-created four-column tables", 32},
 +   table_group_routing =
 +      {"Set the Table Group fragment route for each worker connection",
 +       false}
 +}
- 
++
  function thread_init()
     drv = sysbench.sql.driver()
     con = drv:connect()
++   cursize = sysbench.opt.bulk_insert_id_offset
 +   worker_table_num = sysbench.tid % sysbench.opt.tables + 1
 +
 +   if sysbench.opt.table_group_routing then
@@ -27,13 +31,16 @@
  end
  
  function prepare()
-@@ -30,12 +46,14 @@
+@@ -29,13 +49,16 @@
+ end
  
  function event()
-    if (cursize == 0) then
+-   if (cursize == 0) then
 -      con:bulk_insert_init("INSERT INTO sbtest" .. thread_id+1 .. " VALUES")
++   if not bulk_insert_started then
 +      con:bulk_insert_init("INSERT INTO sbtest" .. worker_table_num ..
 +         " (id, k, c, pad) VALUES")
++      bulk_insert_started = true
     end
  
     cursize = cursize + 1

@@ -35,6 +35,7 @@ const MAX_SCAN_ROWS: usize = MAX_CATALOG_SCAN_PAGE_KEYS - 1;
 const LOCK_TTL_MILLIS: u64 = 3_000;
 const LOCK_WAIT_TIMEOUT_MILLIS: u64 = 3_000;
 const MAX_DELETED_ROWS: usize = 64;
+const MAX_EXISTING_INDEXES: usize = 64;
 
 pub(crate) struct SysbenchTransaction {
     start_ts: TimeStamp,
@@ -42,6 +43,7 @@ pub(crate) struct SysbenchTransaction {
     table_id: Option<u64>,
     primary_key: Option<Key>,
     deleted_indexes: BTreeMap<i64, Key>,
+    existing_indexes: BTreeSet<Key>,
 }
 
 impl SysbenchTransaction {
@@ -55,6 +57,7 @@ impl SysbenchTransaction {
             table_id: None,
             primary_key: None,
             deleted_indexes: BTreeMap::new(),
+            existing_indexes: BTreeSet::new(),
         })
     }
 
@@ -100,6 +103,20 @@ impl SysbenchTransaction {
 
     fn consume_delete(&mut self, id: i64) -> Option<Key> {
         self.deleted_indexes.remove(&id)
+    }
+
+    fn record_existing_index(&mut self, index: Key) -> Result<()> {
+        if self.existing_indexes.len() >= MAX_EXISTING_INDEXES
+            && !self.existing_indexes.contains(&index)
+        {
+            return Err(resource_limit());
+        }
+        self.existing_indexes.insert(index);
+        Ok(())
+    }
+
+    fn index_existed(&self, index: &Key) -> bool {
+        self.existing_indexes.contains(index)
     }
 }
 
@@ -404,11 +421,12 @@ async fn insert(
         {
             return Err(Error::RuntimeInvariant);
         }
-        if old_index != new_index {
+        let reuse_existing_index = old_index == new_index || state.index_existed(&new_index);
+        if !reuse_existing_index {
             lock_absent_key(transaction, state, new_index.clone()).await?;
         }
         for (key, value) in mutations {
-            if key == row_key || old_index == new_index {
+            if key == row_key || reuse_existing_index {
                 transaction.put(key, value)?;
             } else if key == new_index {
                 transaction.insert(key, value)?;
@@ -484,7 +502,8 @@ async fn lock_index_update(
 ) -> Result<()> {
     let primary = state.primary_key(&old_index);
     let intents = vec![
-        PessimisticLockIntent::new(old_index, false, true).map_err(|_| Error::RuntimeInvariant)?,
+        PessimisticLockIntent::new(old_index.clone(), false, true)
+            .map_err(|_| Error::RuntimeInvariant)?,
         PessimisticLockIntent::new(new_index, true, false).map_err(|_| Error::RuntimeInvariant)?,
     ];
     let request = PessimisticLockRequest::with_intents(
@@ -505,7 +524,8 @@ async fn lock_index_update(
     if values.next().flatten().is_some() || values.next().is_some() {
         return Err(Error::LocalTransactionInvariant);
     }
-    decode_index_value(&old_value).map_err(|_| corrupt_row())
+    decode_index_value(&old_value).map_err(|_| corrupt_row())?;
+    state.record_existing_index(old_index)
 }
 
 async fn lock_absent_key(
@@ -1206,6 +1226,57 @@ mod tests {
 
             block_on(Box::new(transaction).commit()).unwrap();
         }
+    }
+
+    #[test]
+    fn index_update_delete_insert_reuses_original_index_lock() {
+        let index_update = prepared(SysbenchStatementKind::IndexUpdate);
+        let non_index_update = prepared(SysbenchStatementKind::NonIndexUpdate);
+        let delete = prepared(SysbenchStatementKind::Delete);
+        let insert = prepared(SysbenchStatementKind::Insert);
+        let mut transaction = FakeTransaction::empty();
+        transaction.enforce_pessimistic_obligations = true;
+        transaction.seed_row(plan(&index_update), 7, 11);
+        let mut state = SysbenchTransaction::new(transaction.start_ts()).unwrap();
+
+        execute_statement(
+            &mut transaction,
+            &mut state,
+            &index_update,
+            &[ParameterValue::Signed(7)],
+        )
+        .unwrap();
+        execute_statement(
+            &mut transaction,
+            &mut state,
+            &non_index_update,
+            &[
+                ParameterValue::Bytes(b"updated".to_vec()),
+                ParameterValue::Signed(7),
+            ],
+        )
+        .unwrap();
+        execute_statement(
+            &mut transaction,
+            &mut state,
+            &delete,
+            &[ParameterValue::Signed(7)],
+        )
+        .unwrap();
+        execute_statement(
+            &mut transaction,
+            &mut state,
+            &insert,
+            &[
+                ParameterValue::Signed(7),
+                ParameterValue::Signed(11),
+                ParameterValue::Bytes(b"replacement".to_vec()),
+                ParameterValue::Bytes(b"pad".to_vec()),
+            ],
+        )
+        .unwrap();
+
+        block_on(Box::new(transaction).commit()).unwrap();
     }
 
     #[test]

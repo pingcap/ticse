@@ -26,6 +26,16 @@ enum JournalMutationKind {
     Lock,
 }
 
+/// The value visible from this transaction's buffered mutations.
+pub(super) enum JournalLookup<'a> {
+    /// The key has no value-changing mutation in this transaction.
+    Unmodified,
+    /// The transaction has buffered this value for the key.
+    Value(&'a Value),
+    /// The transaction has buffered a deletion for the key.
+    Deleted,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PessimisticLockIntentClass {
     LockOnly,
@@ -156,6 +166,7 @@ impl PessimisticLockObligations {
     pub(super) fn prepare_new_intents(
         &self,
         intents: &[PessimisticLockIntent],
+        journal: &MutationJournal,
     ) -> Result<Vec<PessimisticLockIntent>> {
         let mut new_intents: Vec<PessimisticLockIntent> = Vec::with_capacity(intents.len());
         let mut new_index: HashMap<u64, SmallVec<[usize; 1]>> = HashMap::default();
@@ -164,7 +175,11 @@ impl PessimisticLockObligations {
             let hash = key_hash(&intent.key);
             let intent_class = PessimisticLockIntentClass::from_intent(intent);
             if let Some(existing) = self.find_hashed(hash, &intent.key) {
-                if existing.intent_class != intent_class {
+                let reads_buffered_insert = existing.intent_class
+                    == PessimisticLockIntentClass::Insert
+                    && intent_class == PessimisticLockIntentClass::CurrentValue
+                    && matches!(journal.lookup(&intent.key), JournalLookup::Value(_));
+                if existing.intent_class != intent_class && !reads_buffered_insert {
                     return Err(Error::InvalidPessimisticLock {
                         reason: PessimisticLockValidation::ConflictingIntent,
                     });
@@ -248,7 +263,10 @@ impl PessimisticLockObligations {
         self.find_hashed(key_hash(key), key)
             .is_some_and(|obligation| match obligation.intent_class {
                 PessimisticLockIntentClass::Insert => {
-                    matches!(mutation, JournalMutationKind::Insert(_))
+                    matches!(
+                        mutation,
+                        JournalMutationKind::Insert(_) | JournalMutationKind::Delete
+                    )
                 }
                 PessimisticLockIntentClass::CurrentValue => {
                     matches!(
@@ -380,6 +398,20 @@ impl MutationJournal {
 
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns the transaction-local value change for `key`, if any.
+    pub(super) fn lookup(&self, key: &Key) -> JournalLookup<'_> {
+        let Some(entry_index) = self.find_entry(key_hash(key), key) else {
+            return JournalLookup::Unmodified;
+        };
+        match &self.entries[entry_index].kind {
+            JournalMutationKind::Put(value) | JournalMutationKind::Insert(value) => {
+                JournalLookup::Value(value)
+            }
+            JournalMutationKind::Delete => JournalLookup::Deleted,
+            JournalMutationKind::Lock => JournalLookup::Unmodified,
+        }
     }
 
     pub(super) fn obligations_match(&self, locks: &PessimisticLockObligations) -> bool {
@@ -885,27 +917,31 @@ mod tests {
         limits.max_mutations = 2;
         limits.max_mutation_bytes = ReadableSize(32);
         let mut obligations = PessimisticLockObligations::new(&limits);
+        let journal = MutationJournal::new(&limits, 100);
 
         let prepared = obligations
-            .prepare_new_intents(&[lock_only(b"a"), lock_only(b"a"), insert_intent(b"b")])
+            .prepare_new_intents(
+                &[lock_only(b"a"), lock_only(b"a"), insert_intent(b"b")],
+                &journal,
+            )
             .unwrap();
         assert_eq!(prepared.len(), 2);
         obligations.record(prepared);
         assert_eq!(obligations.len(), 2);
         assert!(
             obligations
-                .prepare_new_intents(&[lock_only(b"a"), insert_intent(b"b")])
+                .prepare_new_intents(&[lock_only(b"a"), insert_intent(b"b")], &journal)
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
-            obligations.prepare_new_intents(&[current_value_intent(b"a")]),
+            obligations.prepare_new_intents(&[current_value_intent(b"a")], &journal),
             Err(Error::InvalidPessimisticLock {
                 reason: PessimisticLockValidation::ConflictingIntent,
             })
         ));
         assert!(matches!(
-            obligations.prepare_new_intents(&[lock_only(b"c")]),
+            obligations.prepare_new_intents(&[lock_only(b"c")], &journal),
             Err(Error::LimitExceeded {
                 limit: LimitKind::PessimisticLockCount,
                 ..

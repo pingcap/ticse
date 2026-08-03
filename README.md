@@ -34,15 +34,32 @@ fragment complete and routed transactions through TiProxy to a CSE store,
 where the embedded SQL and local-transaction paths execute without TiDB.
 
 This is a controlled short comparison rather than the final long-duration
-qualification run. The earlier 16-thread, three-CSE architecture run remains
-58,101.6 tpmC on nine warehouses, but it is not mixed into the new 32-thread
-ratio.
+qualification run. A supplemental 16-thread run on the same 100-warehouse,
+three-CSE topology delivered **61,118.6 tpmC** with 15.2 ms New Order P99; it is
+reported independently and is not mixed into the 32-thread ratio.
 
 See the [benchmark procedure](scripts/table-group-m1/README.md), the
 [matched 32-thread result](scripts/table-group-m1/results/tpcc-3store-32threads-20260801.json),
-and the [distributed result](scripts/table-group-m1/results/distributed-3-store-clean6.json)
+and the [supplemental 16-thread result](scripts/table-group-m1/results/tpcc-3store-16threads-20260801.json)
 for the exact profiles, source and binary identities, latency results,
 ownership evidence, and reproduction commands.
+
+### Distributed Sysbench result
+
+The same three-store comparison was also run across the complete pinned
+Sysbench matrix: 10 workloads, exactly 16 and 32 client threads, 300-second
+warm-up, and 600-second measurement. Table Group M1 won **20 of 20** throughput
+comparisons, with a **2.624x geometric-mean speedup** and a range of
+**1.845x-4.021x**. The 32-table x 10-million-row prepare completed in
+**2,416.324 seconds** versus **3,296.030 seconds** for the nightly
+`3 TiDB + 3 TiKV` baseline, a **1.364x** speedup.
+
+Every accepted scenario ran through TiProxy with three replicas, zero fatal
+workload lines, zero ignored errors, zero reconnects, three CPU profiles, and
+all three stores `Up` after measurement. See the
+[full Sysbench table and reproduction steps](scripts/table-group-m1/README.md#measured-results)
+and the
+[machine-readable 20-row result](scripts/table-group-m1/results/sysbench-3store-20260803.json).
 
 > For the product-level overview of the managed architecture, see
 > [TiDB X Architecture](https://docs.pingcap.com/tidbcloud/tidb-x-architecture/).

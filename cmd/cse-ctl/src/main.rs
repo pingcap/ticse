@@ -403,6 +403,8 @@ mod tests {
             "7",
             "--table-group-id",
             "9",
+            "--expected-database",
+            "sbtest",
             "--scan-page-keys",
             "4096",
         ]);

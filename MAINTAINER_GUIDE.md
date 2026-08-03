@@ -475,7 +475,11 @@ process or a TiKV client loopback.
 - The Sysbench profile also admits at most 33 sockets and raises only the local
   transaction ceiling to 32 and the prepared-statement ceiling to 512. It is a
   successor benchmark profile: clients may measure exactly 16 or 32 workers,
-  but no 33rd local transaction can enter U4.
+  but no 33rd local transaction can enter U4. The distributed formal profile
+  prefetches 256 timestamp windows of 262,142 values on each CSE before
+  admission. Its runner rejects any refill, exhaustion, second installation,
+  or allocation that reaches the fixed ceiling. The default profile remains at
+  32 windows and standalone TPCC Gate U7 remains fixed at 64 windows.
 - Ordinary and TPCC-disabled profiles accept at most 64 parameters. Enabling
   TPCC requires the exact 128-prepared-statement, 135-parameter, and 1-MiB
   aggregate parameter profile; 136 parameters fail configuration validation
