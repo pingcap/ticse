@@ -10,11 +10,14 @@ use tantivy::{
         AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur,
         PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
     },
-    schema::IndexRecordOption,
+    schema::{Field, IndexRecordOption},
     tokenizer::{TextAnalyzer, TokenStream},
 };
 
-use super::{FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode};
+use super::{
+    FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode,
+    QueryDocumentField,
+};
 use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
 
 #[derive(Clone)]
@@ -25,11 +28,6 @@ struct ResolvedMatchField {
 
 struct MatchFieldResolver {
     fields: HashMap<(i64, String), ResolvedMatchField>,
-}
-
-pub(super) struct LoweredMatchExprQuery {
-    pub query: Box<dyn TantivyQuery + 'static>,
-    pub bm25_terms: Vec<Term>,
 }
 
 impl MatchFieldResolver {
@@ -103,6 +101,67 @@ impl LoweredQuery {
     }
 }
 
+/// Final result of lowering one logical match expression into Tantivy.
+///
+/// Unlike [`LoweringMetadata`], all metadata vectors are deduplicated and
+/// sorted by their physical Tantivy keys. This deterministic representation is
+/// stored in [`super::Query`] and shared by indexed search, external-document
+/// construction, and BM25 statistics collection.
+pub(crate) struct LoweredMatchExprQuery {
+    /// Executable Tantivy query tree.
+    pub(crate) query: Box<dyn TantivyQuery + 'static>,
+    /// Source-column bindings sorted by physical Tantivy field.
+    pub(crate) document_fields: Vec<QueryDocumentField>,
+    /// Scored terms sorted by Tantivy term order for direct binary lookup.
+    pub(crate) bm25_terms: Vec<Term>,
+    /// Physical fields whose token totals may be requested by Tantivy weights,
+    /// sorted and deduplicated.
+    pub(crate) bm25_fields: Vec<Field>,
+}
+
+/// Unordered metadata accumulated while recursively lowering a match
+/// expression.
+///
+/// Repeated leaves can reference the same physical field or scored term, so
+/// hash collections perform deduplication during traversal. Once lowering is
+/// complete, [`lower_match_expr_query`] converts these collections into the
+/// deterministic vectors exposed by [`LoweredMatchExprQuery`].
+struct LoweringMetadata {
+    /// Whether to retain terms recorded while lowering this query.
+    /// No-score queries never require BM25 statistics.
+    collect_bm25_terms: bool,
+    /// One logical source-column binding for each physical Tantivy field.
+    document_fields: HashMap<Field, QueryDocumentField>,
+    /// Terms whose document frequencies may be requested by BM25 scorers.
+    bm25_terms: HashSet<Term>,
+}
+
+impl LoweringMetadata {
+    fn new(collect_bm25_terms: bool) -> Self {
+        Self {
+            collect_bm25_terms,
+            document_fields: HashMap::new(),
+            bm25_terms: HashSet::new(),
+        }
+    }
+
+    fn record_document_field(&mut self, resolved: &ResolvedMatchField) {
+        let field = resolved.field_layout.field();
+        self.document_fields
+            .entry(field)
+            .or_insert(QueryDocumentField {
+                column_id: resolved.index_field.get_col_id(),
+                field,
+            });
+    }
+
+    fn record_bm25_term(&mut self, term: Term) {
+        if self.collect_bm25_terms {
+            self.bm25_terms.insert(term);
+        }
+    }
+}
+
 pub(crate) fn validate_scored_match_expr(
     info: &tipb::FtsQueryInfo,
     expr: &FtsMatchExpr,
@@ -123,18 +182,40 @@ pub(crate) fn lower_match_expr_query(
 ) -> Result<LoweredMatchExprQuery> {
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
-    let mut bm25_terms = Vec::new();
-    let query = lower_expr(
-        expr,
-        info.get_query_type(),
-        &resolver,
-        false,
-        &mut bm25_terms,
-    )?
-    .into_query();
+    let scoring_enabled = info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore;
+    let mut metadata = LoweringMetadata::new(scoring_enabled);
+    let query =
+        lower_expr(expr, info.get_query_type(), &resolver, false, &mut metadata)?.into_query();
+    let mut document_fields = metadata.document_fields.into_values().collect::<Vec<_>>();
+    document_fields.sort_unstable_by_key(QueryDocumentField::field);
+
+    let mut bm25_terms = metadata.bm25_terms.into_iter().collect::<Vec<_>>();
     bm25_terms.sort_unstable();
-    bm25_terms.dedup();
-    Ok(LoweredMatchExprQuery { query, bm25_terms })
+
+    // Tantivy's ConstScoreQuery currently forwards its scoring-enabled context
+    // to the child weight. A filter-only child may therefore request
+    // total_num_tokens for any field referenced by the query, even though its
+    // score is replaced by a constant. Use the complete, already deduplicated
+    // and sorted document field set instead of deriving fields from collected
+    // BM25 terms.
+    //
+    // TODO: Change Tantivy's ConstScoreQuery to construct its child weight with
+    // scoring disabled, then collect only fields that contribute BM25 scores.
+    let bm25_fields = if scoring_enabled {
+        document_fields
+            .iter()
+            .map(QueryDocumentField::field)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(LoweredMatchExprQuery {
+        query,
+        document_fields,
+        bm25_terms,
+        bm25_fields,
+    })
 }
 
 fn contains_positive_match(expr: &FtsMatchExpr) -> bool {
@@ -152,7 +233,7 @@ fn lower_expr(
     query_type: tipb::FtsQueryType,
     resolver: &MatchFieldResolver,
     inside_const_score: bool,
-    bm25_terms: &mut Vec<Term>,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let current_is_filter = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
         && expr.score_mode == FtsScoreMode::Filter;
@@ -163,7 +244,7 @@ fn lower_expr(
 
     let lowered = match &expr.kind {
         FtsMatchExprKind::Match(predicate) => {
-            lower_match(predicate, resolver, score_contributes, bm25_terms)?
+            lower_match(predicate, resolver, score_contributes, metadata)?
         }
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
@@ -174,7 +255,7 @@ fn lower_expr(
                         query_type,
                         resolver,
                         child_inside_const_score,
-                        bm25_terms,
+                        metadata,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -189,7 +270,7 @@ fn lower_expr(
                         query_type,
                         resolver,
                         child_inside_const_score,
-                        bm25_terms,
+                        metadata,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -200,7 +281,7 @@ fn lower_expr(
             query_type,
             resolver,
             child_inside_const_score,
-            bm25_terms,
+            metadata,
         )?),
     };
 
@@ -215,7 +296,7 @@ fn lower_match(
     predicate: &FtsMatchPredicate,
     resolver: &MatchFieldResolver,
     score_contributes: bool,
-    bm25_terms: &mut Vec<Term>,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let mut field_queries = Vec::with_capacity(predicate.fields.len());
     for field_ref in &predicate.fields {
@@ -224,7 +305,7 @@ fn lower_match(
             predicate,
             resolved,
             score_contributes,
-            bm25_terms,
+            metadata,
         )?);
     }
     Ok(lower_or(field_queries))
@@ -234,8 +315,9 @@ fn lower_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
     score_contributes: bool,
-    bm25_terms: &mut Vec<Term>,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
+    metadata.record_document_field(resolved);
     let analyzer_type = analyzer_type(&resolved.index_field)?;
     // Analyzer and physical type jointly determine how the wire `query` scalar
     // is interpreted. EXACT_VALUE_V1 uses a literal text term on text fields,
@@ -249,7 +331,6 @@ fn lower_field_match(
                 err,
             )
         })?;
-
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
             "FTS field {} for column {} is filter-only and cannot contribute score",
@@ -268,7 +349,7 @@ fn lower_field_match(
             resolved,
             field_type,
             score_contributes,
-            bm25_terms,
+            metadata,
         );
     }
     debug_assert_eq!(field_kind, ResolvedFieldKind::Text);
@@ -291,7 +372,7 @@ fn lower_field_match(
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
                     let term = Term::from_field_text(resolved.field_layout.field(), &term_text);
-                    bm25_terms.push(term.clone());
+                    metadata.record_bm25_term(term.clone());
                     Ok(LoweredQuery::Query(Box::new(TermQuery::new(
                         term,
                         record_option,
@@ -307,7 +388,7 @@ fn lower_field_match(
             analyzer_type,
             record_option,
             score_contributes,
-            bm25_terms,
+            metadata,
         ),
     }
 }
@@ -317,7 +398,7 @@ fn lower_exact_field_match(
     resolved: &ResolvedMatchField,
     field_type: crate::PhysicalFieldType,
     score_contributes: bool,
-    bm25_terms: &mut Vec<Term>,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     if predicate.fields.len() != 1 {
         bail!(
@@ -338,7 +419,7 @@ fn lower_exact_field_match(
         })?;
         let term = Term::from_field_text(field, text);
         if score_contributes {
-            bm25_terms.push(term.clone());
+            metadata.record_bm25_term(term.clone());
         }
         return Ok(LoweredQuery::Query(Box::new(TermQuery::new(
             term,
@@ -373,7 +454,7 @@ fn lower_exact_field_match(
     };
     let term = crate::exact_value::exact_term_from_value(field, value)?;
     if score_contributes {
-        bm25_terms.push(term.clone());
+        metadata.record_bm25_term(term.clone());
     }
     Ok(LoweredQuery::Query(Box::new(TermQuery::new(
         term,
@@ -449,7 +530,7 @@ fn lower_non_path_field_match(
     analyzer_type: FullTextAnalyzerType,
     record_option: IndexRecordOption,
     score_contributes: bool,
-    bm25_terms: &mut Vec<Term>,
+    metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
     let analyzed_terms = analyzed_terms(index_field, query_text)?;
     if analyzed_terms.is_empty() {
@@ -458,13 +539,13 @@ fn lower_non_path_field_match(
 
     match predicate.match_type {
         FtsMatchType::Word => {
-            let term_queries = analyzed_terms
+            let lowered_queries = analyzed_terms
                 .iter()
-                .map(|term_text| word_term_query(field, record_option, term_text, bm25_terms))
-                .collect::<Vec<_>>();
-            let lowered_queries = term_queries
-                .into_iter()
-                .map(LoweredQuery::Query)
+                .map(|term_text| {
+                    let term = Term::from_field_text(field, term_text);
+                    metadata.record_bm25_term(term.clone());
+                    LoweredQuery::Query(Box::new(TermQuery::new(term, record_option)))
+                })
                 .collect::<Vec<_>>();
             Ok(match analyzer_type {
                 FullTextAnalyzerType::FtsAnalyzerNgramV1 => lower_and(lowered_queries),
@@ -483,17 +564,6 @@ fn lower_non_path_field_match(
             )))
         }
     }
-}
-
-fn word_term_query(
-    field: tantivy::schema::Field,
-    record_option: IndexRecordOption,
-    term_text: &str,
-    bm25_terms: &mut Vec<Term>,
-) -> Box<dyn TantivyQuery + 'static> {
-    let term = Term::from_field_text(field, term_text);
-    bm25_terms.push(term.clone());
-    Box::new(TermQuery::new(term, record_option))
 }
 
 fn prefix_terms_query(
