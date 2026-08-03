@@ -871,10 +871,10 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             return this.delegate.poll(cx);
         }
 
-        // Correct this dispatch's fair-queue reservation with actual execution
-        // time. The resulting charge affects the next keyspace selection.
+        // The fair queue already reserved this dispatch's slice when it
+        // selected the keyspace. After the poll, that reservation is corrected
+        // with actual execution time, which affects the next selection.
         let fairness_recorder = this.fairness_recorder.as_ref();
-        fairness_recorder.inspect(|r| r.precharge());
         // Keep the compatibility policy at the read-pool boundary: the new
         // wall-time reschedule behavior is enabled only with keyspace
         // fairness. Read-path helpers only inspect whether the context exists.
