@@ -88,6 +88,15 @@ one-TiDB/one-TiKV nightly baseline at **24,949.1 tpmC**. That is **3.640x
 throughput (+264.0%)**. Across the five TPCC transaction types, P99 latency was
 **4.363x lower by geometric mean**, with every P99 reduced by 71.08%-83.33%.
 
+| Metric | Nightly baseline | Direct CSE | Improvement |
+| --- | ---: | ---: | ---: |
+| Measurement throughput | 24,949.1 tpmC | **90,826.7 tpmC** | **3.640x / +264.0%** |
+| Delivery P99 | 100.7 ms | **27.3 ms** | **3.689x lower / 72.89% less** |
+| New Order P99 | 37.7 ms | **8.9 ms** | **4.236x lower / 76.39% less** |
+| Order Status P99 | 25.2 ms | **4.2 ms** | **6.000x lower / 83.33% less** |
+| Payment P99 | 28.3 ms | **5.8 ms** | **4.879x lower / 79.51% less** |
+| Stock Level P99 | 32.5 ms | **9.4 ms** | **3.457x lower / 71.08% less** |
+
 The baseline used a 600-second warm-up and 1,800-second measurement; the
 candidate used a 60-second warm-up and 300-second measurement. It is therefore
 an independently validated single-store gate against the frozen baseline, not
@@ -112,6 +121,12 @@ Table Group M1's P99 was **2.831x lower by geometric mean**, with a range of
 because Sysbench rounds both sides' P99 to `0.00 ms`; their TPS comparison
 remains valid.
 
+| Benchmark result | Nightly `3 TiDB + 3 TiKV` | Table Group M1 | Improvement |
+| --- | ---: | ---: | ---: |
+| Matched throughput comparisons | Reference across 20 runs | **Won 20 of 20** | **2.624x geometric mean**, 1.845x-4.021x range |
+| Measurable P99 comparisons | Reference across 18 runs | **Lower in 18 of 18** | **2.831x lower geometric mean**, 1.843x-4.538x range |
+| 32 tables x 10,000,000 rows prepare | 3,296.030 s | **2,416.324 s** | **1.364x faster / 26.69% less time** |
+
 Every accepted scenario ran through TiProxy with three replicas, zero fatal
 workload lines, zero ignored errors, zero reconnects, three CPU profiles, and
 all three stores `Up` after measurement. See the
@@ -127,9 +142,6 @@ TiProxy, three replicas, and no TiDB. Start with the
 It covers branch checkout and build, per-store configuration, fresh keyspace
 and Table Group bootstrap, startup order, health gates, TiProxy verification,
 TPCC preparation, and the exact benchmark commands.
-
-> For the product-level overview of the managed architecture, see
-> [TiDB X Architecture](https://docs.pingcap.com/tidbcloud/tidb-x-architecture/).
 
 ## Why CSE exists
 
