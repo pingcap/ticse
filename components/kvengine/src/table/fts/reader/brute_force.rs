@@ -210,10 +210,10 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
                 .document_builder
                 .build(block, row)
                 .map_err(|error| Error::Other(error.to_string()))?;
-            if let DocumentEvaluation::Match(_) = self
-                .brute_searcher
-                .evaluate_document(&document)
-                .map_err(|error| Error::Other(error.to_string()))?
+            if let DocumentEvaluation::Match(_) =
+                self.brute_searcher
+                    .evaluate_document(&document)
+                    .map_err(|error| Error::Other(error.to_string()))?
             {
                 self.matched_buffer[row] = true;
             }
@@ -483,7 +483,12 @@ mod tests {
             .fts_score_column(false)
             .schema();
         let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema_with_source(
+            &query_schema,
+            &table_schema,
+            &query,
+        )
+        .unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {

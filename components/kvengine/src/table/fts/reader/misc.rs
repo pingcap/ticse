@@ -450,6 +450,7 @@ mod tests {
         test_util::PlainFtsQueryInfo,
     };
     use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
+    use tantivy::query::DocumentEvaluation;
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 
     use super::{BruteDocumentBuilder, FtsDropScoreNullableReader};
@@ -531,20 +532,14 @@ mod tests {
 
         let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
         let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+        let mut matched_rows = Vec::new();
         for row in 0..block.length() {
-            searcher
-                .add_document(&builder.build(&block, row).unwrap())
-                .unwrap();
+            let document = builder.build(&block, row).unwrap();
+            if let DocumentEvaluation::Match(_) = searcher.evaluate_document(&document).unwrap() {
+                matched_rows.push(row as u32);
+            }
         }
-        let mut results = Vec::new();
-        searcher.search(&mut results).unwrap();
-        assert_eq!(
-            results
-                .iter()
-                .map(|result| result.doc_id)
-                .collect::<Vec<_>>(),
-            vec![0]
-        );
+        assert_eq!(matched_rows, vec![0]);
     }
 
     #[tokio::test]

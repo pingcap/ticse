@@ -24,8 +24,8 @@ use crate::table::{
 const TOPK_BUFFER_LIMIT: u32 = 50_000;
 
 /// A conditional brute force reader that only performs brute force FTS on rows
-/// whose score column is NULL using the query's source columns. Rows that remain NULL
-/// because the query did not match are filtered out.
+/// whose score column is NULL using the query's source columns. Rows that
+/// remain NULL because the query did not match are filtered out.
 ///
 /// This reader has the same output schema as the inner reader's schema. It
 /// requires the inner reader schema to contain one nullable text column per
