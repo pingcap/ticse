@@ -2754,6 +2754,7 @@ fn test_online_lowering_ratio_enables_finder_candidate() {
         Arc::new(VersionTrack::new(cfg.clone())),
         IaCtx::disabled(&cfg.ia),
         engine.opts.clone(),
+        engine.dfs_load_concurrency_manager(),
     );
     manager.dispatch(change).unwrap();
     assert_eq!(engine.opts.file_gc_compaction_ratio(), 0.3);
@@ -2800,6 +2801,7 @@ fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
         Arc::new(VersionTrack::new(cfg.clone())),
         IaCtx::disabled(&cfg.ia),
         engine.opts.clone(),
+        engine.dfs_load_concurrency_manager(),
     );
     manager.dispatch(change).unwrap();
     assert!(engine.opts.file_gc_compaction_allow_l3());

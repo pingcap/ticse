@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::TryFrom,
     error::Error,
 };
 
@@ -205,7 +206,6 @@ pub struct Config {
     pub txn_file_worker_pool_size: Option<usize>,
 
     /// Concurrency per core for loading dfs files.
-    #[online_config(skip)]
     pub dfs_load_concurrency_per_core: usize,
     /// Concurrency per request (e.g. prepare change set) for loading dfs files.
     #[online_config(skip)]
@@ -348,6 +348,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.dfs_load_concurrency()?;
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -436,6 +437,20 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn dfs_load_concurrency(&self) -> Result<usize, Box<dyn Error>> {
+        let cores = tikv_util::sys::SysQuota::cpu_cores_quota().max(1.0) as usize;
+        let concurrency = cores
+            .checked_mul(self.dfs_load_concurrency_per_core)
+            .ok_or("kvengine.dfs-load-concurrency-per-core overflows the global concurrency")?;
+        if concurrency == 0 {
+            return Err("kvengine.dfs-load-concurrency-per-core should be >= 1".into());
+        }
+        i64::try_from(concurrency).map_err(
+            |_| "kvengine.dfs-load-concurrency-per-core exceeds the observable concurrency range",
+        )?;
+        Ok(concurrency)
+    }
+
     pub fn get_per_keyspace_configs(&self) -> HashMap<u32, PerKeyspaceConfig> {
         let mut map = HashMap::new();
         for cfg in &self.per_keyspace_configs {
@@ -504,6 +519,7 @@ mod tests {
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
+        new_cfg.dfs_load_concurrency_per_core += 1;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -516,6 +532,7 @@ mod tests {
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
             "file_gc_compaction_max_overlap_ratio",
+            "dfs_load_concurrency_per_core",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -534,6 +551,18 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_dfs_load_concurrency() {
+        let mut cfg = Config::default();
+        cfg.dfs_load_concurrency_per_core = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dfs-load-concurrency-per-core"));
+
+        cfg.dfs_load_concurrency_per_core = usize::MAX;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dfs-load-concurrency-per-core"));
     }
 
     #[test]

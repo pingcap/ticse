@@ -1286,7 +1286,12 @@ Why:
 
 ### 25.2 DFS Load Limiter
 
-- DFS loading is bounded by a global semaphore.
+- DFS loading is bounded by a process-wide concurrency limiter.
+- `kvengine.dfs-load-concurrency-per-core` is online configurable. The active
+  process limit is the configured value multiplied by the current CPU quota.
+  Increasing it wakes blocked loads immediately. Decreasing it keeps existing
+  loads alive and admits new loads only after in-flight work falls below the
+  new limit.
 - Per-request concurrency also limits file load parallelism.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
   body streaming loops).

@@ -1030,6 +1030,7 @@ impl TikvServer {
             kvengine_config,
             self.raw_engines.kv.ia_ctx().clone(),
             self.raw_engines.kv.opts.clone(),
+            self.raw_engines.kv.dfs_load_concurrency_manager(),
         ));
 
         // Create server

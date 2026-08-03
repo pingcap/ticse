@@ -139,12 +139,24 @@ fn test_dispatch_change() {
 
 #[test]
 fn test_dispatch_change_kvengine() {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use kvengine::{
         KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+        limiter::DfsLoadConcurrencyManager,
     };
     use tikv_util::config::VersionTrack;
+
+    struct TestDfsLoadConcurrencyManager(Arc<AtomicUsize>);
+
+    impl DfsLoadConcurrencyManager for TestDfsLoadConcurrencyManager {
+        fn update_max_concurrency(&self, max_concurrency: usize) {
+            self.0.store(max_concurrency, Ordering::Release);
+        }
+    }
 
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
     cfg.validate().unwrap();
@@ -154,7 +166,13 @@ fn test_dispatch_change_kvengine() {
     let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
     let track = Arc::new(VersionTrack::new(kvengine_config));
     let opts = Arc::new(Options::default());
-    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
+    let dfs_load_concurrency = Arc::new(AtomicUsize::new(0));
+    let mgr = KvEngineConfigManager::new(
+        track.clone(),
+        ia_ctx,
+        opts.clone(),
+        Box::new(TestDfsLoadConcurrencyManager(dfs_load_concurrency.clone())),
+    );
     cfg_controller.register(Module::Kvengine, Box::new(mgr));
 
     // Each top-level kvengine online field routes through `/config`
@@ -204,6 +222,26 @@ fn test_dispatch_change_kvengine() {
         .unwrap();
     assert_eq!(track.value().compaction_old_data_size.0, 128 * 1024 * 1024);
     assert_eq!(opts.compaction_old_data_size(), 128 * 1024 * 1024);
+
+    cfg_controller
+        .update(change("kvengine.dfs-load-concurrency-per-core", "23"))
+        .unwrap();
+    assert_eq!(track.value().dfs_load_concurrency_per_core, 23);
+    let cores = tikv_util::sys::SysQuota::cpu_cores_quota().max(1.0) as usize;
+    assert_eq!(dfs_load_concurrency.load(Ordering::Acquire), cores * 23);
+
+    let snapshot_before = track.value().clone();
+    let concurrency_before = dfs_load_concurrency.load(Ordering::Acquire);
+    for invalid in ["0".to_owned(), "-1".to_owned(), usize::MAX.to_string()] {
+        cfg_controller
+            .update(change("kvengine.dfs-load-concurrency-per-core", &invalid))
+            .unwrap_err();
+        assert_eq!(track.value().clone(), snapshot_before);
+        assert_eq!(
+            dfs_load_concurrency.load(Ordering::Acquire),
+            concurrency_before
+        );
+    }
 
     // Skip-attributed fields are rejected at the ConfigController layer.
     let snapshot_before = track.value().clone();

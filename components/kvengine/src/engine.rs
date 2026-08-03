@@ -1430,6 +1430,13 @@ impl EngineCore {
         self.ia_ctx.transition_limiter()
     }
 
+    /// Returns an updater connected to this engine's active DFS load limiter.
+    pub fn dfs_load_concurrency_manager(
+        &self,
+    ) -> Box<dyn crate::limiter::DfsLoadConcurrencyManager> {
+        self.dfs_load_limiter.concurrency_manager()
+    }
+
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
     }

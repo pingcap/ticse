@@ -13,13 +13,14 @@ use tikv_util::{
 
 use crate::{
     config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
-    options::Options,
+    limiter::DfsLoadConcurrencyManager, options::Options,
 };
 
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
     ia_ctx: IaCtx,
     opts: Arc<Options>,
+    dfs_load_concurrency_manager: Box<dyn DfsLoadConcurrencyManager>,
 }
 
 #[derive(Default)]
@@ -36,11 +37,13 @@ impl KvEngineConfigManager {
         config: Arc<VersionTrack<KvEngineConfig>>,
         ia_ctx: IaCtx,
         opts: Arc<Options>,
+        dfs_load_concurrency_manager: Box<dyn DfsLoadConcurrencyManager>,
     ) -> Self {
         Self {
             config,
             ia_ctx,
             opts,
+            dfs_load_concurrency_manager,
         }
     }
 
@@ -153,10 +156,18 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
         let update_fts_field_layout_opt =
             change.contains_key("fts_new_index_use_legacy_field_layout");
+        let update_dfs_load_concurrency = change.contains_key("dfs_load_concurrency_per_core");
+        let mut dfs_load_concurrency = None;
         self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
             updated.validate()?;
+            if update_dfs_load_concurrency {
+                // Compute the absolute limit before committing the snapshot so
+                // a CPU-quota or overflow error cannot leave config and the
+                // active limiter out of sync.
+                dfs_load_concurrency = Some(updated.dfs_load_concurrency()?);
+            }
             *c = updated;
             Ok::<(), Box<dyn std::error::Error>>(())
         })?;
@@ -172,6 +183,10 @@ impl ConfigManager for KvEngineConfigManager {
             self.opts.set_fts_new_index_use_legacy_field_layout(
                 cfg.fts_new_index_use_legacy_field_layout,
             );
+        }
+        if let Some(max_concurrency) = dfs_load_concurrency {
+            self.dfs_load_concurrency_manager
+                .update_max_concurrency(max_concurrency);
         }
         if update_file_gc_ratio_opts {
             let cfg = self.config.value();
@@ -204,10 +219,24 @@ impl ConfigManager for KvEngineConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use online_config::{ConfigChange, ConfigValue, OnlineConfig};
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+
+    struct TestDfsLoadConcurrencyManager(Arc<AtomicUsize>);
+
+    impl DfsLoadConcurrencyManager for TestDfsLoadConcurrencyManager {
+        fn update_max_concurrency(&self, max_concurrency: usize) {
+            self.0.store(max_concurrency, Ordering::Release);
+        }
+    }
+
+    fn test_dfs_load_concurrency_manager() -> Box<dyn DfsLoadConcurrencyManager> {
+        Box::new(TestDfsLoadConcurrencyManager(Arc::new(AtomicUsize::new(0))))
+    }
 
     fn new_manager(
         cfg: KvEngineConfig,
@@ -219,7 +248,12 @@ mod tests {
         let ia_ctx = IaCtx::disabled(&cfg.ia);
         let track = Arc::new(VersionTrack::new(cfg));
         let opts = Arc::new(Options::default());
-        let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
+        let mgr = KvEngineConfigManager::new(
+            track.clone(),
+            ia_ctx,
+            opts.clone(),
+            test_dfs_load_concurrency_manager(),
+        );
         (track, opts, mgr)
     }
 
@@ -359,7 +393,12 @@ mod tests {
         let limiter = ia_ctx.transition_limiter();
         let track = Arc::new(VersionTrack::new(cfg));
         let opts = Arc::new(Options::default());
-        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
+        let mut manager = KvEngineConfigManager::new(
+            track.clone(),
+            ia_ctx,
+            opts,
+            test_dfs_load_concurrency_manager(),
+        );
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
