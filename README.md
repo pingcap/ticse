@@ -127,10 +127,33 @@ remains valid.
 | Measurable P99 comparisons | Reference across 18 runs | **Lower in 18 of 18** | **2.831x lower geometric mean**, 1.843x-4.538x range |
 | 32 tables x 10,000,000 rows prepare | 3,296.030 s | **2,416.324 s** | **1.364x faster / 26.69% less time** |
 
+| Workload | Threads | Nightly TPS | M1 TPS | TPS speedup | Nightly P99 | M1 P99 | P99 improvement |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `oltp_read_write.lua` | 16 | 764.82 | **1,837.17** | **2.402x** | 28.67 ms | **11.45 ms** | **2.504x / 60.06% less** |
+| `oltp_read_write.lua` | 32 | 991.84 | **3,122.42** | **3.148x** | 49.21 ms | **13.95 ms** | **3.528x / 71.65% less** |
+| `oltp_read_only.lua` | 16 | 1,205.83 | **2,586.04** | **2.145x** | 18.61 ms | **8.13 ms** | **2.289x / 56.31% less** |
+| `oltp_read_only.lua` | 32 | 1,704.44 | **4,456.11** | **2.614x** | 27.66 ms | **9.56 ms** | **2.893x / 65.44% less** |
+| `oltp_write_only.lua` | 16 | 2,394.87 | **6,374.75** | **2.662x** | 10.84 ms | **3.30 ms** | **3.285x / 69.56% less** |
+| `oltp_write_only.lua` | 32 | 3,159.93 | **10,729.15** | **3.395x** | 18.28 ms | **4.49 ms** | **4.071x / 75.44% less** |
+| `oltp_point_select.lua` | 16 | 22,532.20 | **49,567.21** | **2.200x** | 0.94 ms | **0.51 ms** | **1.843x / 45.74% less** |
+| `oltp_point_select.lua` | 32 | 41,533.02 | **87,687.98** | **2.111x** | 1.18 ms | **0.61 ms** | **1.934x / 48.31% less** |
+| `select_random_points.lua` | 16 | 9,353.30 | **17,402.01** | **1.861x** | 3.13 ms | **1.42 ms** | **2.204x / 54.63% less** |
+| `select_random_points.lua` | 32 | 13,593.55 | **27,911.71** | **2.053x** | 4.91 ms | **1.79 ms** | **2.743x / 63.54% less** |
+| `select_random_ranges.lua` | 16 | 10,095.54 | **18,626.39** | **1.845x** | 2.30 ms | **1.23 ms** | **1.870x / 46.52% less** |
+| `select_random_ranges.lua` | 32 | 14,670.99 | **31,403.42** | **2.141x** | 4.03 ms | **1.50 ms** | **2.687x / 62.78% less** |
+| `oltp_insert.lua` | 16 | 5,909.70 | **18,201.92** | **3.080x** | 4.25 ms | **1.14 ms** | **3.728x / 73.18% less** |
+| `oltp_insert.lua` | 32 | 7,943.36 | **29,688.42** | **3.738x** | 7.17 ms | **1.58 ms** | **4.538x / 77.96% less** |
+| `oltp_update_index.lua` | 16 | 4,897.50 | **16,260.09** | **3.320x** | 5.09 ms | **1.39 ms** | **3.662x / 72.69% less** |
+| `oltp_update_index.lua` | 32 | 6,063.39 | **24,380.85** | **4.021x** | 9.73 ms | **2.39 ms** | **4.071x / 75.44% less** |
+| `oltp_update_non_index.lua` | 16 | 7,366.31 | **18,489.26** | **2.510x** | 3.02 ms | **1.18 ms** | **2.559x / 60.93% less** |
+| `oltp_update_non_index.lua` | 32 | 11,848.85 | **30,316.70** | **2.559x** | 4.25 ms | **1.70 ms** | **2.500x / 60.00% less** |
+| `bulk_insert.lua` | 16 | 105,491.26 | **286,596.99** | **2.717x** | 0.00 ms | 0.00 ms | n/a: both round to 0.00 ms |
+| `bulk_insert.lua` | 32 | 91,371.25 | **303,624.26** | **3.323x** | 0.00 ms | 0.00 ms | n/a: both round to 0.00 ms |
+
 Every accepted scenario ran through TiProxy with three replicas, zero fatal
 workload lines, zero ignored errors, zero reconnects, three CPU profiles, and
 all three stores `Up` after measurement. See the
-[full Sysbench table and reproduction steps](scripts/table-group-m1/README.md#measured-results)
+[detailed evidence and reproduction steps](scripts/table-group-m1/README.md#measured-results)
 and the
 [machine-readable 20-row result](scripts/table-group-m1/results/sysbench-3store-20260803.json).
 
