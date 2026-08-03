@@ -1,0 +1,212 @@
+{
+  "schema_version": "1.0",
+  "kind": "table-group-m1-web3-benchmark-contract",
+  "contract_id": "web3-q1-q2-flex-c16-l100-v1",
+  "compatibility_oracle": {
+    "repository": "pingcap/tidb",
+    "branch": "release-8.5",
+    "commit": "9731cf7fc26b39a7a3aefa054b78da867b80909e"
+  },
+  "source": {
+    "repository": "dbsid/hbx-web3",
+    "commit": "a511cf98079594833ad88d475138d661d55aedb7",
+    "required_files": {
+      "cmd/web3lake/main.go": "9b4998401b635ebbd48ed9fefaf9bcba98a04bb8c664a81ed6e7d3f9d31f9165",
+      "cmd/web3lake/main_test.go": "c5fdd2bce8ea5c3e36222efdd4f9232f344e1ff356a7317197e77b8dbafabecb",
+      "cmd/web3lake/params/token_addresses.txt": "c2de3b803958dfc1305b2a9de01016c9a13e1eddc6d029cf0ac09deab16ffec2",
+      "cmd/web3lake/params/wallet_addresses.txt": "235baf27c2c41f28a9dd200e9897537144182e9a6541c54dbfff6548929263e5",
+      "go.mod": "9a4d74f314c1b05da6293342dfad3f19ffeff605c01c55755b53e17b26ba4725",
+      "go.sum": "382786c36b583827749dd51dbfcb3c5e4b2650e6ffe9fdfef9b6dfdda04ade8a"
+    },
+    "parameter_pools": {
+      "token": {
+        "path": "cmd/web3lake/params/token_addresses.txt",
+        "count": 200,
+        "unique": true,
+        "format": "lowercase-0x-40-hex"
+      },
+      "wallet": {
+        "path": "cmd/web3lake/params/wallet_addresses.txt",
+        "count": 200,
+        "unique": true,
+        "format": "lowercase-0x-40-hex"
+      }
+    },
+    "query_source": "cmd/web3lake/main.go",
+    "query_templates": {
+      "flex": {
+        "constant": "flexFilterTemplate",
+        "sql": "SELECT %s FROM %s WHERE token_address = ? AND platform_id = ? AND tag_black_hole IS NULL AND balance > 0 AND tag_whale > 0 AND tag_sniper IS NULL AND tag_lp_contract IS NULL ORDER BY balance DESC, last_active_time ASC LIMIT ?",
+        "parameters": [
+          "token_address",
+          "platform_id",
+          "limit"
+        ]
+      },
+      "q1": {
+        "constant": "q1Template",
+        "sql": "SELECT %s FROM %s WHERE platform_id = ? AND wallet_address = ? AND balance > 0 AND tag_black_hole IS NULL ORDER BY last_active_time DESC LIMIT ?",
+        "parameters": [
+          "platform_id",
+          "wallet_address",
+          "limit"
+        ]
+      },
+      "q2": {
+        "constant": "q2Template",
+        "sql": "SELECT %s FROM %s WHERE token_address = ? AND platform_id = ? AND tag_black_hole IS NULL AND balance > 0 AND tag_whale > 0 AND tag_sniper IS NULL AND tag_lp_contract IS NULL ORDER BY balance DESC LIMIT ?",
+        "parameters": [
+          "token_address",
+          "platform_id",
+          "limit"
+        ]
+      }
+    }
+  },
+  "binary": {
+    "go_version": "go1.26.2",
+    "goos": "linux",
+    "goarch": "amd64",
+    "cgo_enabled": false,
+    "build_argv": [
+      "go",
+      "build",
+      "-trimpath",
+      "-buildvcs=false",
+      "-ldflags=-buildid=",
+      "-o",
+      "web3lake-linux-amd64",
+      "./cmd/web3lake"
+    ],
+    "sha256": "29bbeb9008b0ad5017d0d92a18569320c3327984ca6482b77c9ef5ac8dba7ba3"
+  },
+  "dataset": {
+    "bucket": "pr20031-web3-copy-154343023214-20260802",
+    "prefix": "lake_export/web3_test_01/",
+    "expected_objects": 303,
+    "expected_bytes": 21250837292,
+    "expected_rows": 100000000,
+    "maximum_manifest_bytes": 67108864,
+    "maximum_objects": 100000,
+    "maximum_key_bytes": 4096,
+    "maximum_integrity_bytes": 1024
+  },
+  "schema": {
+    "database": "web3_test_01",
+    "table": "web3_test_01",
+    "contract_path": "schema-contract.sql",
+    "contract_sha256": "c5d4d33b27bb59171d7f6e49e0d70ba733712ea43083eb667550eb75b392c12b",
+    "visible_columns": 50,
+    "hidden_handle": true,
+    "secondary_indexes": [
+      "idx_web3_q1_wallet_recent",
+      "idx_web3_q2_token_balance",
+      "idx_web3_flex_token_balance_recent"
+    ],
+    "matched_baseline_candidate": true,
+    "statistics_generation_matched": true,
+    "candidate_placement": {
+      "fragment_count": 1,
+      "region_count": 1,
+      "replicas": 3,
+      "table_and_local_indexes_same_fragment": true,
+      "region_unsplittable": true
+    }
+  },
+  "profile": {
+    "driver": "mysql",
+    "client_entry": "TiProxy",
+    "database": "web3_test_01",
+    "projection": "all",
+    "platform_id": 14,
+    "limit": 100,
+    "concurrency": 16,
+    "seed": 20260803,
+    "warmup_per_worker": 20,
+    "duration_seconds": 600,
+    "query_timeout_seconds": 120,
+    "queries": [
+      {
+        "name": "q1",
+        "table": "web3_test_01",
+        "authoritative": true
+      },
+      {
+        "name": "q2",
+        "table": "web3_test_01",
+        "authoritative": true
+      },
+      {
+        "name": "flex",
+        "table": "web3_test_01",
+        "authoritative": false,
+        "required": true
+      }
+    ],
+    "authoritative_queries_run_separately": true,
+    "fixed_parameters_allowed": false
+  },
+  "topologies": {
+    "baseline": {
+      "distribution": "tiup-playground-nightly",
+      "pd_count": 1,
+      "tiproxy_count": 1,
+      "tidb_count": 3,
+      "tikv_count": 3,
+      "cse_count": 0,
+      "replicas": 3
+    },
+    "candidate": {
+      "distribution": "cloud-engine",
+      "pd_count": 1,
+      "tiproxy_count": 1,
+      "tidb_count": 0,
+      "tikv_count": 0,
+      "cse_count": 3,
+      "replicas": 3
+    }
+  },
+  "correctness": {
+    "full_ordered_rows": true,
+    "compare_values": true,
+    "compare_types": true,
+    "compare_nulls": true,
+    "compare_collation": true,
+    "compare_errors": true,
+    "maximum_mismatches": 0,
+    "maximum_errors": 0
+  },
+  "locality": {
+    "required_counters": [
+      "index_entries_scanned",
+      "table_rows_looked_up",
+      "rows_returned",
+      "local_cache_hits",
+      "local_cache_misses",
+      "participants",
+      "regions_contacted",
+      "execution_rpcs",
+      "remote_row_lookup_rpcs",
+      "remote_execution_fallbacks",
+      "retries"
+    ],
+    "candidate_maximum_remote_row_lookup_rpcs": 0,
+    "candidate_maximum_remote_execution_fallbacks": 0
+  },
+  "thresholds": {
+    "minimum_qps_multiple": 10.0,
+    "maximum_candidate_to_baseline_p99_ratio": 1.0,
+    "maximum_workload_errors": 0,
+    "maximum_reconnects": 0,
+    "require_all_stores_up_after_measurement": true,
+    "require_zero_missing_down_pending_peers": true,
+    "require_cpu_profile_per_sql_process": true,
+    "require_rss_samples": true
+  },
+  "evidence_limits": {
+    "maximum_contract_bytes": 1048576,
+    "maximum_summary_bytes": 1048576,
+    "maximum_issues": 100,
+    "hash_chunk_bytes": 1048576
+  }
+}

@@ -40,6 +40,130 @@ general unrestricted SQL surface.
 The source SVG is [`diagram/table-group-m1-architecture.svg`](diagram/table-group-m1-architecture.svg),
 with a [2560x1720 PNG rendering](diagram/table-group-m1-architecture@2x.png).
 
+## Web3 Q1/Q2 Locality Gate
+
+The Web3 gate is currently an implemented, tested measuring instrument, not a
+completed performance result. A successful `verify-contract` or
+`verify-source` command proves only that the frozen inputs have not drifted.
+It does **not** prove the requested 10x QPS result. Qualification still requires
+the exact dataset and matched live evidence from both three-replica topologies.
+
+The immutable contract is [`web3/manifest.json`](web3/manifest.json), its
+50-column MySQL/TiDB schema is
+[`web3/schema-contract.sql`](web3/schema-contract.sql), and the offline
+validator is [`web3/web3_harness.py`](web3/web3_harness.py). The profile pins:
+
+| Input | Frozen value |
+| --- | --- |
+| hbx-web3 source | commit `a511cf98079594833ad88d475138d661d55aedb7` |
+| Linux/amd64 binary | SHA-256 `29bbeb9008b0ad5017d0d92a18569320c3327984ca6482b77c9ef5ac8dba7ba3` |
+| Dataset | bucket `pr20031-web3-copy-154343023214-20260802`, prefix `lake_export/web3_test_01/` |
+| Dataset identity | 303 objects, 21,250,837,292 bytes, 100,000,000 rows |
+| Client profile | MySQL through TiProxy, C16, seed `20260803`, platform 14, `LIMIT 100` |
+| Timing | 20 warm-up queries per worker, then 600 seconds per query, 120-second query timeout |
+| Query execution | Q1 and Q2 are separate authoritative runs; flex is required additional evidence |
+| Result semantics | prepared parameters and `SELECT *`; complete ordered rows, types, NULLs, collation, and errors compared |
+| Baseline | one PD, one TiProxy, three TiDB, three TiKV, three replicas |
+| Candidate | one PD, one TiProxy, three CSE, no TiDB/TiKV, three replicas |
+
+### Verify the contract, source, and binary
+
+Use Go `1.26.2`. Untracked historical hbx-web3 results are allowed, but any
+tracked source modification fails verification. Build arguments and the
+resulting binary bytes are part of the contract:
+
+```bash
+export CSE_ROOT=/mnt/nvme/src/table-group-m1-cloud-storage-engine
+export WEB3_SOURCE=/mnt/nvme/src/hbx-web3
+export WEB3_BINARY=/mnt/nvme/table-group-m1-web3/source/web3lake-linux-amd64
+export WEB3_RUN=/mnt/nvme/table-group-m1-web3/runs/<new-run-id>
+export WEB3_HARNESS="$CSE_ROOT/scripts/table-group-m1/web3/web3_harness.py"
+export WEB3_CONTRACT="$CSE_ROOT/scripts/table-group-m1/web3/manifest.json"
+
+python3 "$WEB3_HARNESS" --contract "$WEB3_CONTRACT" verify-contract
+
+cd "$WEB3_SOURCE"
+test "$(git rev-parse HEAD)" = a511cf98079594833ad88d475138d661d55aedb7
+test -z "$(git status --porcelain --untracked-files=no)"
+test "$(go version | awk '{print $3}')" = go1.26.2
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+  go build -trimpath -buildvcs=false -ldflags=-buildid= \
+  -o "$WEB3_BINARY" ./cmd/web3lake
+
+install -d -m 700 "$WEB3_RUN/safe"
+python3 "$WEB3_HARNESS" --contract "$WEB3_CONTRACT" verify-source \
+  --source-root "$WEB3_SOURCE" \
+  --binary "$WEB3_BINARY" \
+  --output "$WEB3_RUN/safe/source-verification.json"
+```
+
+Every output path must be new. The harness publishes canonical JSON
+exclusively and refuses to replace an existing file or symlink.
+
+### Verify the dataset listing before import
+
+AWS credentials remain outside this repository and outside command metadata.
+Use a short-lived, prefix-scoped read identity. Keep raw output and stderr in a
+mode-0700 protected run directory; do not print or check in AWS errors because
+they can contain credential material.
+
+```bash
+umask 077
+install -d -m 700 "$WEB3_RUN/raw" "$WEB3_RUN/safe"
+
+aws s3api list-objects-v2 \
+  --bucket pr20031-web3-copy-154343023214-20260802 \
+  --prefix lake_export/web3_test_01/ \
+  --no-cli-pager --output json \
+  >"$WEB3_RUN/raw/s3-listing.json" \
+  2>"$WEB3_RUN/raw/s3-listing.stderr"
+
+python3 "$WEB3_HARNESS" --contract "$WEB3_CONTRACT" dataset-manifest \
+  --input "$WEB3_RUN/raw/s3-listing.json" \
+  --output "$WEB3_RUN/safe/dataset-manifest.json"
+```
+
+Import must not start unless the sanitizer accepts an explicit
+`IsTruncated=false`, exactly 303 unique traversal-safe keys, the exact total
+bytes, bounded integrity identities, and no credential-shaped fields. Bind the
+resulting `manifest_sha256` to every import, correctness, and measurement
+artifact.
+
+### Qualify matched live evidence
+
+Collect Q1, Q2, and flex independently for each topology. Every run must carry
+the contract/dataset/schema identities, exact profile, QPS and latency
+percentiles, rows/errors, required locality counters, pre/post store and peer
+health, one CPU profile per SQL process, RSS samples, and zero reconnects.
+Correctness evidence must carry the exact parameter-stream hash, equal
+baseline/candidate ordered-row hashes, and one match for every iteration.
+The `raw_evidence_sha256` field in every run and correctness artifact must be
+the lowercase SHA-256 of that artifact's complete protected raw evidence; a
+shared summary hash or a hash reconstructed from selected fields is rejected.
+
+```bash
+python3 "$WEB3_HARNESS" --contract "$WEB3_CONTRACT" qualify \
+  --baseline-q1 "$WEB3_RUN/safe/baseline-q1.json" \
+  --baseline-q2 "$WEB3_RUN/safe/baseline-q2.json" \
+  --baseline-flex "$WEB3_RUN/safe/baseline-flex.json" \
+  --candidate-q1 "$WEB3_RUN/safe/candidate-q1.json" \
+  --candidate-q2 "$WEB3_RUN/safe/candidate-q2.json" \
+  --candidate-flex "$WEB3_RUN/safe/candidate-flex.json" \
+  --correctness-q1 "$WEB3_RUN/safe/correctness-q1.json" \
+  --correctness-q2 "$WEB3_RUN/safe/correctness-q2.json" \
+  --correctness-flex "$WEB3_RUN/safe/correctness-flex.json" \
+  --output "$WEB3_RUN/safe/qualification.json"
+```
+
+The validator ignores supplied pass flags and ratios. It recomputes every
+comparison and passes only when Q1 and Q2 each reach at least 10x baseline QPS,
+neither primary P99 regresses, ordered correctness is exact, candidate remote
+row-lookup RPCs and execution fallbacks are zero, and all evidence/health gates
+pass. Current CSE support for this general schema and SQL shape remains a
+capability gap assigned to the parser/optimizer/executor units; no alternate
+projection, rewritten query, or direct single-store result can satisfy this
+gate.
+
 ## Step-by-Step Three-Store Deployment
 
 This procedure deploys the tested candidate topology: one PD, three CSE stores,
