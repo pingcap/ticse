@@ -22,6 +22,10 @@ pub struct ReadSubscriberData {
     pub(crate) global_cpu_ratio: f64,
     pub(crate) read_limiter: ReadLimiter,
     pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
+    /// The `max_read_cpu_ratio` the global CPU bucket was sized from at
+    /// startup. The fair-gate charge scale is always relative to this value,
+    /// never to a later config's ratio, because the bucket is never resized.
+    startup_max_read_cpu_ratio: f64,
 }
 
 impl ReadSubscriberData {
@@ -32,12 +36,20 @@ impl ReadSubscriberData {
             global_cpu_ratio: 0.0,
             read_limiter,
             cpu_throttle_manager: None,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
         };
         subscriber.update_config(&config);
         subscriber
     }
 
     pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        // The manager is injected after `new`, so publish the current scale
+        // here. This also covers a config that already has the emergency
+        // override set at startup.
+        manager.update_fair_charge_scale(
+            self.startup_max_read_cpu_ratio,
+            self.config.effective_max_read_cpu_ratio(),
+        );
         self.cpu_throttle_manager = Some(manager);
     }
 
@@ -62,6 +74,32 @@ impl ReadSubscriberData {
 
             if self.config.debug != new_config.debug {
                 manager.update_debug(new_config.debug);
+            }
+
+            // Emergency read-CPU-ratio override. This changes what each
+            // microsecond of measured CPU costs on the fair gate instead of
+            // resizing the global bucket, so no in-flight state needs
+            // reconciling. `max_read_cpu_ratio` itself still needs a restart:
+            // it defines the bucket's token space, and the legacy admission
+            // path compares those tokens against measured CPU directly.
+            if self.config.emergency_max_read_cpu_ratio
+                != new_config.emergency_max_read_cpu_ratio
+                || self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio
+            {
+                // Always scale relative to the startup ratio: the bucket was
+                // sized from it and is never resized.
+                manager.update_fair_charge_scale(
+                    self.startup_max_read_cpu_ratio,
+                    new_config.effective_max_read_cpu_ratio(),
+                );
+                if self.config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
+                    warn!(
+                        "[CPU throttle] max-read-cpu-ratio change requires restart to resize the \
+                         global CPU bucket; use emergency-max-read-cpu-ratio for online changes";
+                        "old" => self.config.max_read_cpu_ratio,
+                        "new" => new_config.max_read_cpu_ratio,
+                    );
+                }
             }
 
             if old_tenant_cap_enabled && !new_tenant_cap_enabled {
@@ -586,5 +624,87 @@ mod tests {
             manager.keyspace_available(keyspace_id),
             Some(expected_quota)
         );
+    }
+
+    fn manager_refill_interval_ms(config: &Config) -> u64 {
+        config.to_cpu_throttle_config().refill_interval_ms
+    }
+
+    fn emergency_ratio_config(emergency_max_read_cpu_ratio: f64) -> Config {
+        let cpu_throttle = crate::config::CpuThrottleSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        Config {
+            enabled: true,
+            max_read_cpu_ratio: 0.6,
+            emergency_max_read_cpu_ratio,
+            cpu_throttle,
+            ..Config::default()
+        }
+    }
+
+    fn emergency_ratio_test_data() -> (Arc<CpuThrottleManager>, ReadSubscriberData, Config) {
+        let config = emergency_ratio_config(0.0);
+
+        let refill_interval_ms = manager_refill_interval_ms(&config);
+        let read_limiter = ReadLimiter::new(config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(refill_interval_ms),
+            std::collections::HashMap::new(),
+        ));
+        manager.register_fair_global_cpu_gate();
+        let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        data.set_cpu_throttle_manager(manager.clone());
+        (manager, data, config)
+    }
+
+    #[test]
+    fn test_emergency_max_read_cpu_ratio_hot_update_scales_fair_charges() {
+        let (manager, mut data, config) = emergency_ratio_test_data();
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+
+        let mut new_config = config.clone();
+        new_config.emergency_max_read_cpu_ratio = 0.3;
+        data.update_config(&new_config);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+
+        // Disabling the override returns exactly to the startup rate.
+        let mut restored = config.clone();
+        restored.emergency_max_read_cpu_ratio = 0.0;
+        data.update_config(&restored);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+    }
+
+    #[test]
+    fn test_emergency_ratio_scale_is_relative_to_startup_ratio() {
+        let (manager, mut data, config) = emergency_ratio_test_data();
+
+        // A later max_read_cpu_ratio change cannot resize the bucket, so the
+        // scale must stay anchored to the startup ratio (0.6) rather than
+        // following the new value.
+        let mut new_config = config;
+        new_config.max_read_cpu_ratio = 0.9;
+        new_config.emergency_max_read_cpu_ratio = 0.3;
+        data.update_config(&new_config);
+
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+    }
+
+    #[test]
+    fn test_emergency_ratio_applied_when_set_before_manager_injection() {
+        let config = emergency_ratio_config(0.2);
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(manager_refill_interval_ms(&config)),
+            std::collections::HashMap::new(),
+        ));
+        let mut data = ReadSubscriberData::new(read_limiter, config);
+        data.set_cpu_throttle_manager(manager.clone());
+
+        assert_eq!(manager.fair_charge_scale(), 3.0);
     }
 }

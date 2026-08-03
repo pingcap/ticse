@@ -119,6 +119,22 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Multiplier applied to measured CPU before charging the global bucket on
+    /// the fair gate path. 1.0 means no emergency override. Global bucket
+    /// gauges are in token space, so divide them by this value to read them as
+    /// microseconds of CPU.
+    pub static ref CPU_THROTTLE_FAIR_CHARGE_SCALE: Gauge = register_gauge!(
+        "tikv_cpu_throttle_fair_charge_scale",
+        "Fair-gate CPU charge scale (1.0 means no emergency read CPU ratio override)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_effective_max_read_cpu_ratio",
+        "Read CPU ratio currently in force, honoring the emergency override"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_TENANT_CAP_QUOTA_US: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_tenant_cap_quota_us",
         "Computed uniform per-tenant CPU cap quota in microseconds per refill interval"

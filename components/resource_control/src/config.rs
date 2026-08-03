@@ -7,6 +7,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
 };
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
@@ -144,6 +145,15 @@ pub struct Config {
     #[serde(skip_serializing)]
     pub read_enabled: bool,
     pub max_read_cpu_ratio: f64,
+    /// Emergency override for the effective read CPU ratio.
+    ///
+    /// `0` (default) disables the override and `max_read_cpu_ratio` applies.
+    /// When set, the fair global CPU gate charges measured CPU scaled by
+    /// `max_read_cpu_ratio / emergency_max_read_cpu_ratio`, so the effective
+    /// sustained rate and burst depth both follow this ratio without resizing
+    /// the token bucket. Only the keyspace-fair read pool path honors this;
+    /// the legacy DAG admission path still requires a restart.
+    pub emergency_max_read_cpu_ratio: f64,
     #[online_config(skip)]
     #[doc(hidden)]
     #[serde(skip_serializing)]
@@ -188,6 +198,7 @@ impl Default for Config {
             ignore_keyspace_ids: "[]".to_string(),
             read_enabled: false,
             max_read_cpu_ratio: 0.6,
+            emergency_max_read_cpu_ratio: 0.0,
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(50),
@@ -199,7 +210,35 @@ impl Default for Config {
     }
 }
 
+/// Lower bound for `emergency_max_read_cpu_ratio` when the override is active.
+pub const MIN_EMERGENCY_MAX_READ_CPU_RATIO: f64 = 0.01;
+
 impl Config {
+    /// The read CPU ratio actually in force, honoring the emergency override.
+    pub fn effective_max_read_cpu_ratio(&self) -> f64 {
+        if self.emergency_max_read_cpu_ratio > 0.0 {
+            self.emergency_max_read_cpu_ratio
+        } else {
+            self.max_read_cpu_ratio
+        }
+    }
+
+    /// Startup global CPU budget in microseconds per refill interval.
+    ///
+    /// This is the token-space budget the global bucket is built from. It is
+    /// intentionally derived from `max_read_cpu_ratio` only: the emergency
+    /// override never resizes the bucket, it scales what each charge costs.
+    pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
+        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
+    }
+
+    /// Shared formula used by both startup and online paths so they cannot
+    /// drift apart.
+    pub fn global_cpu_us_per_interval_for(ratio: f64, refill_interval_ms: u64) -> u64 {
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        (cpu_cores * ratio * refill_interval_ms as f64 * 1000.0) as u64
+    }
+
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.window_size.0 < Duration::from_millis(1) {
@@ -228,6 +267,18 @@ impl Config {
         }
         if self.max_read_cpu_ratio <= 0.0 || self.max_read_cpu_ratio >= 1.0 {
             return Err("max-read-cpu-ratio must be a float in the range (0.0, 1.0).".into());
+        }
+        // A tiny emergency ratio inflates the charge scale without bound, so a
+        // single request could consume the whole bucket. Keep a floor that is
+        // still aggressive enough for emergency throttling.
+        if self.emergency_max_read_cpu_ratio != 0.0
+            && !(MIN_EMERGENCY_MAX_READ_CPU_RATIO..1.0).contains(&self.emergency_max_read_cpu_ratio)
+        {
+            return Err(format!(
+                "emergency-max-read-cpu-ratio must be 0 (disabled) or a float in the range [{}, 1.0).",
+                MIN_EMERGENCY_MAX_READ_CPU_RATIO
+            )
+            .into());
         }
         if self.max_read_bytes_per_core_per_second.0 == 0 {
             return Err("max-read-bytes-per-core-per-second cannot be 0".into());
@@ -460,6 +511,38 @@ impl online_config::ConfigManager for ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_emergency_max_read_cpu_ratio_validation_and_effective_ratio() {
+        let mut config = Config::default();
+        assert_eq!(config.emergency_max_read_cpu_ratio, 0.0);
+        assert_eq!(config.effective_max_read_cpu_ratio(), 0.6);
+        config.validate().unwrap();
+
+        config.emergency_max_read_cpu_ratio = 0.3;
+        assert_eq!(config.effective_max_read_cpu_ratio(), 0.3);
+        config.validate().unwrap();
+
+        // Too small a ratio would inflate the charge scale without bound.
+        config.emergency_max_read_cpu_ratio = 0.001;
+        assert!(config.validate().is_err());
+
+        config.emergency_max_read_cpu_ratio = 1.0;
+        assert!(config.validate().is_err());
+
+        config.emergency_max_read_cpu_ratio = -0.1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_global_cpu_us_ignores_emergency_ratio() {
+        let mut config = Config::default();
+        let baseline = config.global_cpu_us_per_interval(100);
+        // The bucket is sized from max_read_cpu_ratio only; the override never
+        // resizes it.
+        config.emergency_max_read_cpu_ratio = 0.1;
+        assert_eq!(config.global_cpu_us_per_interval(100), baseline);
+    }
 
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {

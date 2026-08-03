@@ -16,7 +16,8 @@ use crate::{
     cpu_config::CpuThrottleConfig,
     metrics::{
         CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
-        CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO, CPU_THROTTLE_FAIR_ALLOCATIONS,
+        CPU_THROTTLE_FAIR_CHARGE_SCALE, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
         CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US,
         CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
@@ -156,6 +157,41 @@ fn throttle_error_label(err: &ThrottleError) -> &'static str {
         ThrottleError::KeyspaceCpuExhaustedNoBurst { .. } => "keyspace_exhausted_no_burst",
         ThrottleError::RequestTimeout => "request_timeout",
     }
+}
+
+/// Fixed-point unit for the fair-gate charge scale. Using fixed point keeps
+/// the per-poll charge path free of floating-point work.
+pub(crate) const FAIR_CHARGE_SCALE_ONE: u64 = 1 << 16;
+
+/// Convert a base/effective ratio pair into a fixed-point charge scale.
+///
+/// `effective_ratio <= 0` means the override is disabled and returns
+/// [`FAIR_CHARGE_SCALE_ONE`]. Otherwise the scale is
+/// `base_ratio / effective_ratio`: a lower effective ratio yields a scale above
+/// 1.0, so the same measured CPU consumes proportionally more tokens.
+pub(crate) fn fair_charge_scale_from_ratios(base_ratio: f64, effective_ratio: f64) -> u64 {
+    if base_ratio <= 0.0 || effective_ratio <= 0.0 || base_ratio == effective_ratio {
+        return FAIR_CHARGE_SCALE_ONE;
+    }
+    let scale = (base_ratio / effective_ratio) * FAIR_CHARGE_SCALE_ONE as f64;
+    if !scale.is_finite() || scale <= 0.0 {
+        return FAIR_CHARGE_SCALE_ONE;
+    }
+    (scale.round() as u64).max(1)
+}
+
+/// Apply a fixed-point charge scale to a measured CPU amount.
+///
+/// Rounds to nearest rather than truncating: the fair gate charges on every
+/// poll checkpoint, so a systematic sub-microsecond bias would accumulate over
+/// a long-running task.
+fn scale_fair_charge(cpu_delta_us: u64, scale: u64) -> u64 {
+    if scale == FAIR_CHARGE_SCALE_ONE {
+        return cpu_delta_us;
+    }
+    let one = u128::from(FAIR_CHARGE_SCALE_ONE);
+    let scaled = (u128::from(cpu_delta_us) * u128::from(scale) + one / 2) / one;
+    scaled.min(u128::from(u64::MAX)) as u64
 }
 
 fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u64 {
@@ -1589,6 +1625,12 @@ pub struct CpuThrottleManager {
     global_bucket: Arc<CpuTokenBucket>,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
     fair_global_cpu_gate_registered: AtomicBool,
+    /// Fixed-point multiplier applied to fair-gate CPU charges, scaled by
+    /// [`FAIR_CHARGE_SCALE_ONE`]. `FAIR_CHARGE_SCALE_ONE` means 1.0 (no
+    /// override). Larger values make each microsecond of measured CPU cost
+    /// more tokens, which lowers the effective CPU ratio without resizing the
+    /// bucket. See [`CpuThrottleManager::update_fair_charge_scale`].
+    fair_charge_scale: AtomicU64,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -1891,6 +1933,7 @@ impl CpuThrottleManager {
         CpuThrottleManager {
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
+            fair_charge_scale: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -2292,13 +2335,65 @@ impl CpuThrottleManager {
     ///
     /// Returns `true` when the charge creates global debt and the caller should
     /// yield.
+    ///
+    /// The charge is scaled by the current fair-gate charge scale, so an
+    /// emergency read-CPU-ratio override takes effect here rather than by
+    /// resizing the bucket. See
+    /// [`CpuThrottleManager::update_fair_charge_scale`].
     pub fn consume_fair_global_cpu(&self, cpu_delta_us: u64) -> bool {
         self.global_bucket.refill();
         if cpu_delta_us > 0 {
-            self.global_bucket.allocate_with_debt(cpu_delta_us);
+            let scale = self.fair_charge_scale.load(Ordering::Relaxed);
+            self.global_bucket
+                .allocate_with_debt(scale_fair_charge(cpu_delta_us, scale));
         }
         update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.debt() > 0
+    }
+
+    /// Hot-update the effective read CPU ratio for the fair global CPU gate.
+    ///
+    /// Instead of resizing the global bucket, this changes the exchange rate
+    /// between measured CPU and tokens. Because the bucket's capacity and
+    /// refill rate stay in token space, scaling the charge divides both the
+    /// sustained rate and the burst depth by the same factor:
+    ///
+    /// ```text
+    /// effective sustained CPU = refill_rate / scale
+    /// effective burst depth   = capacity    / scale
+    /// ```
+    ///
+    /// Both land exactly on `effective_ratio`, so this is equivalent to a full
+    /// resize while remaining a single atomic store with no reconciliation of
+    /// in-flight state.
+    ///
+    /// Tokens already in the bucket keep their token value, so an outstanding
+    /// balance or debt is retroactively reinterpreted at the new rate. That is
+    /// bounded by one bucket capacity and settles within a refill interval.
+    ///
+    /// This only affects the fair gate. The legacy DAG admission path compares
+    /// token counts against measured CPU in several places and still requires a
+    /// restart to change its ratio.
+    pub fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
+        let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
+        let previous = self.fair_charge_scale.swap(scale, Ordering::Release);
+        CPU_THROTTLE_FAIR_CHARGE_SCALE.set(scale as f64 / FAIR_CHARGE_SCALE_ONE as f64);
+        CPU_THROTTLE_EFFECTIVE_MAX_READ_CPU_RATIO.set(effective_ratio);
+        if previous != scale {
+            info!(
+                "[CPU throttle] Fair gate charge scale updated";
+                "base_max_read_cpu_ratio" => base_ratio,
+                "effective_max_read_cpu_ratio" => effective_ratio,
+                "scale" => scale as f64 / FAIR_CHARGE_SCALE_ONE as f64,
+                "fair_gate_registered" =>
+                    self.fair_global_cpu_gate_registered.load(Ordering::Acquire),
+            );
+        }
+    }
+
+    /// Current fair-gate charge scale as a float. Test and metrics helper.
+    pub fn fair_charge_scale(&self) -> f64 {
+        self.fair_charge_scale.load(Ordering::Acquire) as f64 / FAIR_CHARGE_SCALE_ONE as f64
     }
 
     /// Discard simulated fair-gate debt before leaving dry-run mode.
@@ -4189,6 +4284,104 @@ mod tests {
         assert!(handle.allocate_more(200));
         assert_eq!(manager.global_available(), 700);
         assert_eq!(manager.keyspace_available(1), Some(100));
+    }
+
+    #[test]
+    fn test_fair_charge_scale_from_ratios() {
+        // Override disabled or equal to base: no scaling.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.6),
+            FAIR_CHARGE_SCALE_ONE
+        );
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.0),
+            FAIR_CHARGE_SCALE_ONE
+        );
+
+        // Lower effective ratio costs proportionally more tokens.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.3),
+            2 * FAIR_CHARGE_SCALE_ONE
+        );
+        // Raising the ratio above the startup value discounts each charge.
+        assert_eq!(
+            fair_charge_scale_from_ratios(0.6, 0.9),
+            (FAIR_CHARGE_SCALE_ONE as f64 * 2.0 / 3.0).round() as u64
+        );
+
+        // 1000us of CPU at ratio 0.6 -> 0.9 costs ~667 tokens.
+        let scale = fair_charge_scale_from_ratios(0.6, 0.9);
+        assert_eq!(scale_fair_charge(1_000, scale), 667);
+        // And the inverse direction doubles the cost.
+        let scale = fair_charge_scale_from_ratios(0.6, 0.3);
+        assert_eq!(scale_fair_charge(1_000, scale), 2_000);
+    }
+
+    #[test]
+    fn test_fair_charge_scale_changes_effective_rate_and_burst_depth() {
+        let config = test_cpu_throttle_config();
+        // refill_interval_ms = 100, burst_window default gives a 10x deeper
+        // bucket than one interval's refill rate.
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        let capacity = manager.global_capacity();
+        let refill_rate = manager.global_refill_rate();
+
+        // Halving the effective ratio doubles the cost of each charge, so both
+        // the burst depth and the sustained rate halve in real CPU terms.
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+
+        // Burst depth: draining the whole bucket now takes half the real CPU.
+        assert!(!manager.consume_fair_global_cpu(capacity / 2));
+        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.global_debt(), 0);
+
+        // The bucket itself was never resized.
+        assert_eq!(manager.global_capacity(), capacity);
+        assert_eq!(manager.global_refill_rate(), refill_rate);
+
+        // Sustained rate: one interval's refill covers half the real CPU it
+        // used to.
+        assert!(manager.consume_fair_global_cpu(1));
+    }
+
+    #[test]
+    fn test_fair_charge_scale_disable_restores_unscaled_charges() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!(!manager.consume_fair_global_cpu(100));
+        assert_eq!(manager.global_available(), 800);
+
+        // Setting the emergency ratio back to 0 disables the override exactly,
+        // with no accumulated drift.
+        manager.update_fair_charge_scale(0.6, 0.6);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!(!manager.consume_fair_global_cpu(100));
+        assert_eq!(manager.global_available(), 700);
+    }
+
+    #[test]
+    fn test_fair_charge_scale_does_not_affect_legacy_admission() {
+        let mut config = test_cpu_throttle_config();
+        config.enforce_global_limit = true;
+        let manager = CpuThrottleManager::new(config, 1_000, [(1, 1_000)].into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        manager.update_fair_charge_scale(0.6, 0.3);
+
+        // Legacy admission still charges estimated CPU 1:1. Its unit mixing
+        // between tokens and measured CPU is why the override is fair-gate
+        // only.
+        let handle = manager.try_allocate(1, 400, deadline).unwrap();
+        assert_eq!(manager.global_available(), 600);
+        assert_eq!(manager.keyspace_available(1), Some(600));
+        drop(handle);
     }
 
     #[test]

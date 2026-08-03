@@ -1303,7 +1303,21 @@
 # ignore-keyspace-ids = "[]"
 
 ## Maximum CPU ratio for read operations.
+## Changing this online resizes nothing: the CPU token bucket is sized from this
+## value at startup, so a restart is required for it to take effect. Use
+## emergency-max-read-cpu-ratio below to change the effective ratio online.
 # max-read-cpu-ratio = 0.6
+
+## Emergency override for the effective read CPU ratio. 0 disables the override.
+## When set, the keyspace-fair read pool charges measured CPU at a scale of
+## max-read-cpu-ratio / emergency-max-read-cpu-ratio, which divides both the
+## sustained rate and the burst depth by that factor without resizing the token
+## bucket. This takes effect online.
+## Only the keyspace-fair read pool path honors this. When
+## readpool.unified.keyspace-fairness.enabled is false, the legacy admission
+## path is unaffected and a restart is still required.
+## Must be 0 or in the range [0.01, 1.0).
+# emergency-max-read-cpu-ratio = 0
 
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
