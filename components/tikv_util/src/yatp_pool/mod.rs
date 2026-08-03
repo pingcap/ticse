@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     mem::size_of,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant as StdInstant,
@@ -901,21 +901,34 @@ impl KeyspaceMetrics {
         keyspace_id: u32,
     ) -> Arc<KeyspaceInnerMetricsHandle> {
         if let Some(metrics) = self.handles.read().get(&keyspace_id) {
-            metrics.renew_active_if_enabled();
+            metrics.initialize_if_enabled(|| (self.create_keyspace_metrics)(keyspace_id));
             return metrics.clone();
         }
 
         let _slot_guard = self.lock_metrics_slot(keyspace_id);
         if let Some(metrics) = self.handles.read().get(&keyspace_id) {
-            metrics.renew_active_if_enabled();
+            metrics.initialize_if_enabled(|| (self.create_keyspace_metrics)(keyspace_id));
             return metrics.clone();
         }
 
-        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(self.clone(), keyspace_id));
-        metrics.renew_active_if_enabled();
+        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(
+            self.enable_per_keyspace_metrics.clone(),
+        ));
+        metrics.initialize_if_enabled(|| (self.create_keyspace_metrics)(keyspace_id));
         let mut guard = self.handles.write();
         guard.insert(keyspace_id, metrics.clone());
         metrics
+    }
+
+    /// Returns metrics for a keyspace only when per-keyspace metrics are
+    /// enabled, avoiding the metrics map lookup on the disabled spawn path.
+    #[inline]
+    pub fn get_keyspace_metrics_if_enabled(
+        self: &Arc<Self>,
+        keyspace_id: u32,
+    ) -> Option<Arc<KeyspaceInnerMetricsHandle>> {
+        self.per_keyspace_metrics_enabled()
+            .then(|| self.get_keyspace_metrics(keyspace_id))
     }
 
     pub fn clear_inactive_keyspace_metrics_if_needed(&self) -> usize {
@@ -1033,16 +1046,15 @@ impl KeyspaceInnerMetrics {
 pub struct KeyspaceInnerMetricsHandle {
     enabled: Arc<AtomicBool>,
     last_active_seconds: AtomicU64,
-    metrics: KeyspaceInnerMetrics,
+    metrics: OnceLock<KeyspaceInnerMetrics>,
 }
 
 impl KeyspaceInnerMetricsHandle {
-    fn new(parent: Arc<KeyspaceMetrics>, keyspace_id: u32) -> Self {
-        let metrics = (parent.create_keyspace_metrics)(keyspace_id);
+    fn new(enabled: Arc<AtomicBool>) -> Self {
         Self {
-            enabled: parent.enable_per_keyspace_metrics.clone(),
+            enabled,
             last_active_seconds: AtomicU64::new(now_coarse_secs()),
-            metrics,
+            metrics: OnceLock::new(),
         }
     }
 
@@ -1053,8 +1065,8 @@ impl KeyspaceInnerMetricsHandle {
 
     #[inline]
     pub fn observe_fair_queue_length(&self, queue_len: usize) {
-        self.with_enabled(|| {
-            self.metrics
+        self.with_enabled(|metrics| {
+            metrics
                 .fair_queue_keyspace_queue_len
                 .observe(queue_len as f64);
         });
@@ -1062,8 +1074,8 @@ impl KeyspaceInnerMetricsHandle {
 
     #[inline]
     pub fn observe_fair_queue_task_slice_waits(&self, task_slice_waits: u64) {
-        self.with_enabled(|| {
-            self.metrics
+        self.with_enabled(|metrics| {
+            metrics
                 .fair_queue_keyspace_task_slice_waits
                 .observe(task_slice_waits as f64);
         });
@@ -1071,9 +1083,9 @@ impl KeyspaceInnerMetricsHandle {
 
     #[inline]
     pub fn observe_fair_queue_task_slice_wait_duration(&self, task_cell: &mut impl YatpTaskCell) {
-        self.with_enabled(|| {
+        self.with_enabled(|metrics| {
             if let Some(schedule_time) = task_cell.mut_extras().schedule_time() {
-                self.metrics
+                metrics
                     .fair_queue_keyspace_task_slice_wait_duration
                     .observe(schedule_time.elapsed().as_secs_f64());
             }
@@ -1090,8 +1102,8 @@ impl KeyspaceInnerMetricsHandle {
 
     #[inline]
     pub fn observe_task_cpu_time(&self, cpu_time: Duration) {
-        self.with_enabled(|| {
-            self.metrics
+        self.with_enabled(|metrics| {
+            metrics
                 .keyspace_task_cpu_time_counter
                 .inc_by(cpu_time.as_secs_f64());
         });
@@ -1099,34 +1111,40 @@ impl KeyspaceInnerMetricsHandle {
 
     #[inline]
     pub fn observe_task_wall_time(&self, wall_time: Duration) {
-        self.with_enabled(|| {
-            self.metrics
+        self.with_enabled(|metrics| {
+            metrics
                 .keyspace_task_wall_time_counter
                 .inc_by(wall_time.as_secs_f64());
         });
     }
 
     #[inline]
-    fn renew_active(&self) {
-        self.last_active_seconds
-            .store(now_coarse_secs(), Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn renew_active_if_enabled(&self) {
-        if self.enabled() {
-            self.renew_active();
-        }
-    }
-
-    #[inline]
-    fn with_enabled(&self, f: impl FnOnce()) {
+    fn initialize_if_enabled(&self, f: impl FnOnce() -> KeyspaceInnerMetrics) {
         if !self.enabled() {
             return;
         }
 
+        self.metrics.get_or_init(f);
         self.renew_active();
-        f();
+    }
+
+    #[inline]
+    fn with_enabled(&self, f: impl FnOnce(&KeyspaceInnerMetrics)) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(metrics) = self.metrics.get() else {
+            return;
+        };
+
+        self.renew_active();
+        f(metrics);
+    }
+
+    #[inline]
+    fn renew_active(&self) {
+        self.last_active_seconds
+            .store(now_coarse_secs(), Ordering::Relaxed);
     }
 
     #[inline]

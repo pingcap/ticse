@@ -1280,9 +1280,9 @@ impl ReadPoolHandle {
                     }
                 };
 
-                f.set_keyspace_inner_metrics(Some(
-                    keyspace_metrics.get_keyspace_metrics(keyspace_id),
-                ));
+                f.set_keyspace_inner_metrics(
+                    keyspace_metrics.get_keyspace_metrics_if_enabled(keyspace_id),
+                );
                 running_tasks.inc();
                 // With keyspace fairness enabled, this fixed level only affects
                 // ordering inside the keyspace selected by the outer fair queue.
@@ -1557,8 +1557,22 @@ impl<E: Engine, R: FlowStatsReporter> ReadPoolBackendBuilder<E, R> {
         }
     }
 
+    fn try_build(&self, cfg: &UnifiedReadPoolConfig) -> Result<ReadPool, ReadPoolError> {
+        if cfg.use_tokio {
+            try_build_tokio_pool(cfg, self.reporter.clone(), self.engine.clone())
+        } else {
+            Ok(build_yatp_read_pool(
+                cfg,
+                self.reporter.clone(),
+                self.engine.clone(),
+                self.read_limiter.clone(),
+            ))
+        }
+    }
+
     pub fn build_hot_swap(self, cfg: &UnifiedReadPoolConfig) -> HotSwapReadPool {
-        HotSwapReadPool::new(move |cfg| self.build(cfg), cfg)
+        let initial_pool = self.build(cfg);
+        HotSwapReadPool::new_with_fallible_builder(move |cfg| self.try_build(cfg), initial_pool)
     }
 }
 
@@ -1606,7 +1620,11 @@ struct HotSwapInnerReadPools {
 
 #[derive(Clone)]
 pub struct HotSwapReadPool {
-    pool_builder: Arc<Mutex<Box<dyn Fn(&UnifiedReadPoolConfig) -> ReadPool + Send + 'static>>>,
+    pool_builder: Arc<
+        Mutex<
+            Box<dyn Fn(&UnifiedReadPoolConfig) -> Result<ReadPool, ReadPoolError> + Send + 'static>,
+        >,
+    >,
     pools: Arc<Mutex<HotSwapInnerReadPools>>,
     shared_handle: HotSwapReadPoolHandle,
 }
@@ -1616,7 +1634,17 @@ impl HotSwapReadPool {
         pool_builder: impl Fn(&UnifiedReadPoolConfig) -> ReadPool + Send + 'static,
         initial_cfg: &UnifiedReadPoolConfig,
     ) -> Self {
-        let pool = ReadPoolGeneration::new(pool_builder(initial_cfg));
+        let initial_pool = pool_builder(initial_cfg);
+        Self::new_with_fallible_builder(move |cfg| Ok(pool_builder(cfg)), initial_pool)
+    }
+
+    fn new_with_fallible_builder(
+        pool_builder: impl Fn(&UnifiedReadPoolConfig) -> Result<ReadPool, ReadPoolError>
+        + Send
+        + 'static,
+        initial_pool: ReadPool,
+    ) -> Self {
+        let pool = ReadPoolGeneration::new(initial_pool);
         let shared_handle = HotSwapReadPoolHandle::from_generation(&pool);
         Self {
             pool_builder: Arc::new(Mutex::new(Box::new(pool_builder))),
@@ -1658,7 +1686,7 @@ impl HotSwapReadPool {
             .handle()
             .get_normal_pool_size();
 
-        let new_pool = (*self.pool_builder.lock().unwrap())(cfg);
+        let new_pool = (*self.pool_builder.lock().unwrap())(cfg)?;
         // Preserve the current runtime size across backend rebuilds. The current
         // size may be larger than the configured size because of auto-adjustment.
         {
@@ -2066,6 +2094,14 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     reporter: R,
     engine: E,
 ) -> ReadPool {
+    try_build_tokio_pool(config, reporter, engine).unwrap()
+}
+
+fn try_build_tokio_pool<E: Engine, R: FlowStatsReporter>(
+    config: &UnifiedReadPoolConfig,
+    reporter: R,
+    engine: E,
+) -> Result<ReadPool, ReadPoolError> {
     let unified_read_pool_name = get_unified_read_pool_name();
     let thread_name_prefix = unified_read_pool_name.clone();
     let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
@@ -2099,7 +2135,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         })
         .enable_all()
         .build()
-        .unwrap();
+        .map_err(ReadPoolError::TokioRuntimeBuild)?;
 
     // Create TaskMonitor for schedule wait time metrics
     // TODO: Consider using separate TaskMonitors for different task types
@@ -2139,7 +2175,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     let max_tasks = config
         .max_tasks_per_worker
         .saturating_mul(config.max_thread_count);
-    ReadPool::Tokio {
+    Ok(ReadPool::Tokio {
         runtime: scalable_runtime,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
@@ -2147,7 +2183,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
         task_monitor,
         pool_name: unified_read_pool_name,
-    }
+    })
 }
 
 impl From<Vec<FuturePool>> for ReadPool {
@@ -2557,6 +2593,9 @@ pub enum ReadPoolError {
 
     #[error("Unified read pool has been shutdown")]
     Shutdown,
+
+    #[error("failed to build Tokio read pool runtime: {0}")]
+    TokioRuntimeBuild(#[source] std::io::Error),
 }
 
 mod metrics {

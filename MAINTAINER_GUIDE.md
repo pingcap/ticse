@@ -487,8 +487,9 @@ Keyspace fairness and admission:
   YATP queue is in use, the fair queue reports a histogram of each keyspace
   queue length observed when tasks enter the queue, plus a periodically
   refreshed gauge for the current number of keyspace groups. The setting can be
-  changed online; existing metric handles observe its shared atomic flag, so
-  toggling it does not require rebuilding the read pool.
+  changed online through a shared atomic flag without rebuilding the read pool.
+  When disabled, the task spawn path skips the metrics map and new per-keyspace
+  Prometheus metrics remain lazily uninitialized.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
