@@ -10,7 +10,7 @@
   `9731cf7fc26b39a7a3aefa054b78da867b80909e` in an isolated read-only
   checkout before compatibility implementation begins.
 - hbx-web3 source: pin
-  `a511cf98079594833ad88d475138d661d55aedb7` and record the Linux binary
+  `9fafe03124065d870afc4bb8fc5c7ca9577b0148` and record the Linux binary
   SHA-256 in evidence.
 - Product topology: one PD, TiProxy, three CSE stores, three replicas, and no
   TiDB. The matched baseline is one PD, TiProxy, three TiDB, three TiKV, and

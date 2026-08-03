@@ -3,7 +3,7 @@
 ## Source and Binary
 
 - BR-SOURCE-01: hbx-web3 commit is exactly
-  `a511cf98079594833ad88d475138d661d55aedb7`.
+  `9fafe03124065d870afc4bb8fc5c7ca9577b0148`.
 - BR-SOURCE-02: tracked query source, tests, Go modules, and both parameter
   files match declared SHA-256 values.
 - BR-SOURCE-03: wallet and token pools each contain exactly 200 unique lowercase
@@ -42,6 +42,9 @@
   parameters are diagnostics only.
 - BR-QUERY-06: the application SQL, parameter order, transaction semantics,
   result projection, and ordering cannot be rewritten for candidate advantage.
+- BR-QUERY-07: every worker prepares once per connection and reuses the
+  statement; each result binds the 200-entry pool and deterministic
+  4,096-entry cycle to the parameter-stream SHA-256.
 
 ## Schema and Placement
 

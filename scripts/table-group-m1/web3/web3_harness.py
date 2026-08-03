@@ -42,10 +42,10 @@ GO_RAW_CONSTANT_PATTERN = re.compile(
 REQUIRED_QUERIES = ("q1", "q2", "flex")
 AUTHORITATIVE_QUERIES = ("q1", "q2")
 REQUIRED_LATENCIES = ("min", "p50", "p90", "p95", "p99", "max", "mean")
-EXPECTED_SOURCE_COMMIT = "a511cf98079594833ad88d475138d661d55aedb7"
+EXPECTED_SOURCE_COMMIT = "9fafe03124065d870afc4bb8fc5c7ca9577b0148"
 EXPECTED_SOURCE_FILES = {
-    "cmd/web3lake/main.go": "9b4998401b635ebbd48ed9fefaf9bcba98a04bb8c664a81ed6e7d3f9d31f9165",
-    "cmd/web3lake/main_test.go": "c5fdd2bce8ea5c3e36222efdd4f9232f344e1ff356a7317197e77b8dbafabecb",
+    "cmd/web3lake/main.go": "506c275a5b462342bf5c8583071c45f357ce353e619bacee2a59fdd7a170bbd2",
+    "cmd/web3lake/main_test.go": "ea59538eebe56d0b72d7e64d1e5e7bb3cb997f1477f1d621cad65ab2eeeaf886",
     "cmd/web3lake/params/token_addresses.txt": "c2de3b803958dfc1305b2a9de01016c9a13e1eddc6d029cf0ac09deab16ffec2",
     "cmd/web3lake/params/wallet_addresses.txt": "235baf27c2c41f28a9dd200e9897537144182e9a6541c54dbfff6548929263e5",
     "go.mod": "9a4d74f314c1b05da6293342dfad3f19ffeff605c01c55755b53e17b26ba4725",
@@ -66,7 +66,7 @@ EXPECTED_BINARY = {
         "web3lake-linux-amd64",
         "./cmd/web3lake",
     ],
-    "sha256": "29bbeb9008b0ad5017d0d92a18569320c3327984ca6482b77c9ef5ac8dba7ba3",
+    "sha256": "97f8f96b48abde5948a13c2e662de11eeee659f26368d18b58c178d1d0fc1b57",
 }
 EXPECTED_DATASET = {
     "bucket": "pr20031-web3-copy-154343023214-20260802",
@@ -114,6 +114,9 @@ EXPECTED_PROFILE = {
     "client_entry": "TiProxy",
     "database": "web3_test_01",
     "projection": "all",
+    "statement_mode": "prepared-per-connection",
+    "parameter_pool_count": 200,
+    "parameter_cycle_length": 4_096,
     "platform_id": 14,
     "limit": 100,
     "concurrency": 16,
@@ -123,6 +126,18 @@ EXPECTED_PROFILE = {
     "query_timeout_seconds": 120,
     "authoritative_queries_run_separately": True,
     "fixed_parameters_allowed": False,
+}
+EXPECTED_CORRECTNESS_PROFILE = {
+    "cross_topology": True,
+    "left_driver": "mysql",
+    "right_driver": "mysql",
+    "projection": "all",
+    "fixed_parameter": False,
+    "concurrency": 16,
+    "warmup_per_worker": 20,
+    "statement_mode": "prepared-per-connection",
+    "parameter_pool_count": 200,
+    "parameter_cycle_length": 4_096,
 }
 EXPECTED_TOPOLOGIES = {
     "baseline": {
@@ -421,7 +436,13 @@ def validate_contract(contract: Any, contract_dir: Path = SCRIPT_DIR) -> list[Is
         issues.add("contract.profile", "$.profile", "profile must be an object")
     else:
         for key, expected in EXPECTED_PROFILE.items():
-            require_equal(issues, profile.get(key), expected, f"$.profile.{key}")
+            require_equal(
+                issues,
+                profile.get(key),
+                expected,
+                f"$.profile.{key}",
+                "contract.profile",
+            )
         query_rows = profile.get("queries")
         if not isinstance(query_rows, list):
             issues.add("contract.queries", "$.profile.queries", "queries must be an array")
@@ -452,6 +473,23 @@ def validate_contract(contract: Any, contract_dir: Path = SCRIPT_DIR) -> list[Is
                     nested(contract, "schema", "table"),
                     f"$.profile.queries.{name}.table",
                 )
+
+    correctness = contract.get("correctness")
+    if not isinstance(correctness, dict):
+        issues.add(
+            "contract.correctness",
+            "$.correctness",
+            "correctness contract must be an object",
+        )
+    else:
+        for key, expected in EXPECTED_CORRECTNESS_PROFILE.items():
+            require_equal(
+                issues,
+                correctness.get(key),
+                expected,
+                f"$.correctness.{key}",
+                "contract.correctness",
+            )
 
     topologies = contract.get("topologies")
     if not isinstance(topologies, dict):
@@ -873,7 +911,14 @@ def validate_run_evidence(
         "run.schema",
     )
     validate_run_profile(contract, value.get("profile"), query, issues, f"{root}.profile")
-    validate_client_result(contract, value.get("client_result"), query, issues, f"{root}.client_result")
+    validate_client_result(
+        contract,
+        value.get("client_result"),
+        value.get("parameter_stream_sha256"),
+        query,
+        issues,
+        f"{root}.client_result",
+    )
     validate_locality(contract, value.get("locality"), role, issues, f"{root}.locality")
     validate_health(contract, value.get("health_before"), role, issues, f"{root}.health_before")
     validate_health(contract, value.get("health_after"), role, issues, f"{root}.health_after")
@@ -906,13 +951,55 @@ def validate_run_profile(
 
 
 def validate_client_result(
-    contract: dict[str, Any], value: Any, query: str, issues: Issues, path: str
+    contract: dict[str, Any],
+    value: Any,
+    parameter_stream_sha256: Any,
+    query: str,
+    issues: Issues,
+    path: str,
 ) -> None:
     if not isinstance(value, dict):
         issues.add("run.client", path, "client result must be an object")
         return
     require_equal(issues, value.get("query"), query, f"{path}.query", "run.client")
     require_equal(issues, value.get("table"), contract["schema"]["table"], f"{path}.table", "run.client")
+    require_equal(issues, value.get("driver"), contract["profile"]["driver"], f"{path}.driver", "run.client")
+    require_equal(
+        issues,
+        value.get("projection"),
+        contract["profile"]["projection"],
+        f"{path}.projection",
+        "run.client",
+    )
+    require_equal(issues, value.get("fixed_parameter"), False, f"{path}.fixed_parameter", "run.client")
+    require_equal(
+        issues,
+        value.get("statement_mode"),
+        contract["profile"]["statement_mode"],
+        f"{path}.statement_mode",
+        "run.client",
+    )
+    require_equal(
+        issues,
+        value.get("parameter_pool_count"),
+        contract["profile"]["parameter_pool_count"],
+        f"{path}.parameter_pool_count",
+        "run.client",
+    )
+    require_equal(
+        issues,
+        value.get("parameter_cycle_length"),
+        contract["profile"]["parameter_cycle_length"],
+        f"{path}.parameter_cycle_length",
+        "run.client",
+    )
+    require_equal(
+        issues,
+        value.get("parameter_stream_sha256"),
+        parameter_stream_sha256,
+        f"{path}.parameter_stream_sha256",
+        "run.client",
+    )
     require_equal(issues, value.get("concurrency"), contract["profile"]["concurrency"], f"{path}.concurrency", "run.client")
     require_equal(issues, value.get("warmup_per_worker"), contract["profile"]["warmup_per_worker"], f"{path}.warmup_per_worker", "run.client")
     duration = value.get("duration_seconds")
@@ -1069,6 +1156,14 @@ def validate_correctness(
     require_equal(issues, value.get("contract_sha256"), sha256_json(contract), f"{path}.contract_sha256", "correctness.contract")
     require_equal(issues, value.get("query"), query, f"{path}.query", "correctness.query")
     require_equal(issues, value.get("seed"), contract["profile"]["seed"], f"{path}.seed", "correctness.seed")
+    for key in EXPECTED_CORRECTNESS_PROFILE:
+        require_equal(
+            issues,
+            value.get(key),
+            contract["correctness"][key],
+            f"{path}.{key}",
+            "correctness.profile",
+        )
     if not valid_sha256(value.get("dataset_manifest_sha256")):
         issues.add("correctness.dataset", f"{path}.dataset_manifest_sha256", "dataset hash is required")
     iterations = value.get("iterations")

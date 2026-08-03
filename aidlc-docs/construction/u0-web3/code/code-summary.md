@@ -35,9 +35,9 @@ No Rust or Cargo file is changed by U0.
 ## Frozen Contract
 
 - hbx-web3 commit:
-  `a511cf98079594833ad88d475138d661d55aedb7`.
+  `9fafe03124065d870afc4bb8fc5c7ca9577b0148`.
 - Reproducible Linux/amd64 binary SHA-256:
-  `29bbeb9008b0ad5017d0d92a18569320c3327984ca6482b77c9ef5ac8dba7ba3`.
+  `97f8f96b48abde5948a13c2e662de11eeee659f26368d18b58c178d1d0fc1b57`.
 - Dataset: exactly 303 objects, 21,250,837,292 bytes, and 100,000,000 rows
   below the selected private S3 prefix.
 - Profile: MySQL through TiProxy, concurrency 16, seed `20260803`, platform 14,

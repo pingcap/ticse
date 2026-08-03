@@ -63,6 +63,18 @@ class Web3ContractTest(unittest.TestCase):
 
         self.assertIn("contract.limit", codes)
 
+    def test_frozen_contract_rejects_runner_profile_drift(self) -> None:
+        changed = copy.deepcopy(self.contract)
+        changed["profile"]["parameter_cycle_length"] = 1
+        changed["correctness"]["cross_topology"] = False
+
+        codes = self.issue_codes(
+            web3_harness.validate_contract(changed, HARNESS_DIR)
+        )
+
+        self.assertIn("contract.profile", codes)
+        self.assertIn("contract.correctness", codes)
+
     def test_frozen_contract_rejects_reduced_source_inventory(self) -> None:
         changed = copy.deepcopy(self.contract)
         del changed["source"]["required_files"]["go.sum"]
@@ -324,8 +336,15 @@ class Web3QualificationTest(unittest.TestCase):
             "client_result": {
                 "query": query,
                 "table": self.contract["schema"]["table"],
+                "driver": "mysql",
+                "projection": "all",
+                "fixed_parameter": False,
                 "concurrency": 16,
                 "warmup_per_worker": 20,
+                "statement_mode": "prepared-per-connection",
+                "parameter_stream_sha256": "f" * 64,
+                "parameter_pool_count": 200,
+                "parameter_cycle_length": 4_096,
                 "duration_seconds": 600.0,
                 "successful_requests": successful_requests,
                 "errors": 0,
@@ -383,6 +402,16 @@ class Web3QualificationTest(unittest.TestCase):
             "contract_sha256": web3_harness.sha256_json(self.contract),
             "query": query,
             "seed": 20_260_803,
+            "cross_topology": True,
+            "left_driver": "mysql",
+            "right_driver": "mysql",
+            "projection": "all",
+            "fixed_parameter": False,
+            "concurrency": 16,
+            "warmup_per_worker": 20,
+            "statement_mode": "prepared-per-connection",
+            "parameter_pool_count": 200,
+            "parameter_cycle_length": 4_096,
             "dataset_manifest_sha256": self.DATASET_HASH,
             "iterations": 320,
             "matches": 320,
@@ -569,6 +598,60 @@ class Web3QualificationTest(unittest.TestCase):
 
         self.assertFalse(result["passed"])
         self.assertIn("match.parameters", self.issue_codes(result))
+
+    def test_client_and_correctness_shortcut_profiles_are_rejected(self) -> None:
+        mutations = {
+            "fixed-parameter": (
+                "run.client",
+                lambda runs, correctness: runs[("candidate", "q1")][
+                    "client_result"
+                ].update(fixed_parameter=True),
+            ),
+            "reduced-projection": (
+                "run.client",
+                lambda runs, correctness: runs[("candidate", "q1")][
+                    "client_result"
+                ].update(projection="keys"),
+            ),
+            "wrong-driver": (
+                "run.client",
+                lambda runs, correctness: runs[("candidate", "q1")][
+                    "client_result"
+                ].update(driver="lake"),
+            ),
+            "reduced-parameter-pool": (
+                "run.client",
+                lambda runs, correctness: runs[("candidate", "q1")][
+                    "client_result"
+                ].update(parameter_pool_count=1),
+            ),
+            "changed-cycle": (
+                "run.client",
+                lambda runs, correctness: runs[("candidate", "q1")][
+                    "client_result"
+                ].update(parameter_cycle_length=1),
+            ),
+            "non-cross-topology-correctness": (
+                "correctness.profile",
+                lambda runs, correctness: correctness["q1"].update(
+                    cross_topology=False
+                ),
+            ),
+            "unprepared-correctness": (
+                "correctness.profile",
+                lambda runs, correctness: correctness["q1"].update(
+                    statement_mode="direct"
+                ),
+            ),
+        }
+
+        for name, (expected_code, mutate) in mutations.items():
+            with self.subTest(name=name):
+                runs, correctness = self.qualification_inputs()
+                mutate(runs, correctness)
+                result = self.qualify(runs, correctness)
+                self.assertFalse(result["passed"])
+                self.assertIn(expected_code, self.issue_codes(result))
 
     def test_each_run_requires_a_protected_raw_evidence_hash(self) -> None:
         runs, correctness = self.qualification_inputs()

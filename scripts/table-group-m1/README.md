@@ -55,11 +55,12 @@ validator is [`web3/web3_harness.py`](web3/web3_harness.py). The profile pins:
 
 | Input | Frozen value |
 | --- | --- |
-| hbx-web3 source | commit `a511cf98079594833ad88d475138d661d55aedb7` |
-| Linux/amd64 binary | SHA-256 `29bbeb9008b0ad5017d0d92a18569320c3327984ca6482b77c9ef5ac8dba7ba3` |
+| hbx-web3 source | commit `9fafe03124065d870afc4bb8fc5c7ca9577b0148` |
+| Linux/amd64 binary | SHA-256 `97f8f96b48abde5948a13c2e662de11eeee659f26368d18b58c178d1d0fc1b57` |
 | Dataset | bucket `pr20031-web3-copy-154343023214-20260802`, prefix `lake_export/web3_test_01/` |
 | Dataset identity | 303 objects, 21,250,837,292 bytes, 100,000,000 rows |
-| Client profile | MySQL through TiProxy, C16, seed `20260803`, platform 14, `LIMIT 100` |
+| Client profile | MySQL through TiProxy, C16, seed `20260803`, platform 14, `LIMIT 100`, prepared statement per connection |
+| Parameter profile | 200-entry embedded pool and deterministic 4,096-entry cycle per query |
 | Timing | 20 warm-up queries per worker, then 600 seconds per query, 120-second query timeout |
 | Query execution | Q1 and Q2 are separate authoritative runs; flex is required additional evidence |
 | Result semantics | prepared parameters and `SELECT *`; complete ordered rows, types, NULLs, collation, and errors compared |
@@ -83,7 +84,7 @@ export WEB3_CONTRACT="$CSE_ROOT/scripts/table-group-m1/web3/manifest.json"
 python3 "$WEB3_HARNESS" --contract "$WEB3_CONTRACT" verify-contract
 
 cd "$WEB3_SOURCE"
-test "$(git rev-parse HEAD)" = a511cf98079594833ad88d475138d661d55aedb7
+test "$(git rev-parse HEAD)" = 9fafe03124065d870afc4bb8fc5c7ca9577b0148
 test -z "$(git status --porcelain --untracked-files=no)"
 test "$(go version | awk '{print $3}')" = go1.26.2
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
