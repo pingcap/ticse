@@ -2228,9 +2228,11 @@ impl SnapAccessCore {
         };
         let tracked_meta =
             crate::table::fts::tracked_index_meta_from_index_def(table_id, index_def, field_layout);
-        let tracked_index_layout =
-            crate::table::fts::tracked_index_layout_from_tracked_meta(&tracked_meta)
-                .map_err(|e| Error::Other(e.to_string().into()))?;
+        let tracked_index_layout = crate::table::fts::tracked_index_layout_from_tracked_meta(
+            &tracked_meta,
+            &schema.columns,
+        )
+        .map_err(|e| Error::Other(e.to_string().into()))?;
         query
             .resolve_with_index_layout(
                 &tracked_index_layout.index_fields,
@@ -2264,49 +2266,15 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        let tracked_meta = self
+        let Some(tracked_index_layout) = self
             .data
             .fts_levels
-            .tracked_index_meta(table_id, query.info().get_index_id())
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing tracked FTS metadata for table_id {}, index_id {}",
-                        table_id,
-                        query.info().get_index_id()
-                    )
-                    .into(),
-                )
-            })?;
-        let mut tracked_index_layout =
-            crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
-                .map_err(|e| Error::Other(e.to_string().into()))?;
+            .tracked_index_layout(table_id, query.info().get_index_id())
+            .cloned()
+        else {
+            return Ok(None);
+        };
         let query = if query.uses_match_expr() {
-            let index_def = output_schema
-                .fulltext_indexes
-                .iter()
-                .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
-                .ok_or_else(|| {
-                    Error::Other(
-                        format!(
-                            "missing fulltext index definition for match_expr query: table_id {}, index_id {}",
-                            table_id,
-                            query.info().get_index_id()
-                        )
-                        .into(),
-                    )
-                })?;
-            // for legacy index, the index_field may be empty.
-            if tracked_index_layout.index_fields.is_empty() {
-                let index_fields =
-                    crate::table::fts::tracked_index_fields_from_layout_or_index_def(
-                        &tracked_index_layout,
-                        index_def,
-                    )
-                    .map_err(|e| Error::Other(e.to_string().into()))?;
-                tracked_index_layout.index_fields = index_fields;
-            }
-
             query
                 .resolve_with_index_layout(
                     &tracked_index_layout.index_fields,

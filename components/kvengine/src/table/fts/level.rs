@@ -9,6 +9,7 @@ use kvenginepb::fts::{
     FullTextIndexFieldDef, FullTextIndexFieldOption,
 };
 use tantivy::schema::Field;
+use tipb::ColumnInfo;
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
 use crate::table::SnapVersion;
@@ -367,9 +368,8 @@ fn build_index_layout(
 
                 let field = Field::from_field_id(field_idx as u32);
                 let field_name = field_idx.to_string();
-                // Every analyzer writes UTF-8 Tantivy text terms. Disabling
-                // BM25 only removes field norms/frequencies/positions; whether
-                // a query contributes to scoring is decided by the query AST.
+                // This first pass fixes field id/name and BM25 semantics. The
+                // physical value type is resolved from ColumnInfo below.
                 let field_layout =
                     SingleFieldLayout::new_with_field_and_bm25(field, field_name, enable_bm25);
                 fields.push(field_layout);
@@ -381,10 +381,22 @@ fn build_index_layout(
 
 pub fn tracked_index_layout_from_tracked_meta(
     meta: &FtsTrackedIndexMeta,
+    columns: &[ColumnInfo],
 ) -> Result<TrackedIndexLayout> {
     let index_fields = tracked_index_fields_from_meta(meta);
     validate_tracked_index_fields(meta, meta.get_field_layout(), &index_fields)?;
-    let index_layout = build_index_layout(&index_fields, meta.get_field_layout())?;
+    let unresolved_layout = build_index_layout(&index_fields, meta.get_field_layout())?;
+    let index_layout = if index_fields.is_empty()
+        || index_fields
+            .iter()
+            .any(|index_field| !index_field.has_index_field_option())
+    {
+        // Legacy-body metadata may only carry column ids. Such indexes keep
+        // their historical text layout; typed v1 fields always carry options.
+        unresolved_layout
+    } else {
+        clara_fts::resolve_physical_index_layout(&index_fields, columns, &unresolved_layout)?
+    };
     Ok(TrackedIndexLayout {
         index_fields,
         field_layout: meta.get_field_layout(),
@@ -396,6 +408,11 @@ pub fn tracked_index_layout_from_tracked_meta(
 #[derive(Clone, Default)]
 pub struct FtsLevels {
     tracked_indexes: TrackedFtsIndexMap,
+    /// Runtime-only physical layouts resolved from the current table schema.
+    ///
+    /// This map is rebuilt whenever `ShardData` synchronizes its SchemaFile;
+    /// it is deliberately not persisted in FTS metadata.
+    tracked_index_layouts: HashMap<(i64, i64), TrackedIndexLayout>,
 
     /// Incremental processing boundary: all L0 data <= this version has been
     /// processed. This enables clean separation between historical and
@@ -614,6 +631,9 @@ impl FtsLevels {
 
     /// Add a new FTS index metadata entry for tracking.
     pub fn track_index_meta(&mut self, table_id: i64, index_id: i64, meta: FtsTrackedIndexMeta) {
+        // The metadata can only become a usable layout after the next schema
+        // synchronization resolves its ColumnInfo.
+        self.tracked_index_layouts.remove(&(table_id, index_id));
         let mut meta = meta;
         meta.set_table_id(table_id);
         meta.set_index_id(index_id);
@@ -646,35 +666,51 @@ impl FtsLevels {
         }
     }
 
-    /// Try to hydrate missing tracked index fields from the latest schema
-    /// file.
-    pub fn track_missing_fts_index_fields(
+    /// Synchronize tracked FTS metadata with the latest table schema and build
+    /// the single physical layout used by read and write paths.
+    ///
+    /// `ColumnInfo` remains the only source of SQL type truth. The resolved
+    /// layouts live only in `ShardData` and are rebuilt after restart.
+    pub fn sync_tracked_index_layouts(
         &mut self,
         schema_file: Option<&crate::table::schema_file::SchemaFile>,
     ) {
+        let mut tracked_index_layouts = HashMap::new();
         let Some(schema_file) = schema_file else {
+            self.tracked_index_layouts = tracked_index_layouts;
             return;
         };
         for (&table_id, indexes) in &mut self.tracked_indexes {
             let Some(schema) = schema_file.get_table(table_id) else {
                 continue;
             };
-            for meta in indexes.values_mut() {
-                if !meta.get_index_fields().is_empty() {
-                    continue;
+            for (&index_id, meta) in indexes.iter_mut() {
+                if meta.get_index_fields().is_empty() {
+                    if let Some(index_def) = schema
+                        .fulltext_indexes
+                        .iter()
+                        .find(|index_def| index_def.get_index_id() == meta.get_index_id())
+                    {
+                        meta.set_index_fields(
+                            tracked_index_fields_for_layout(index_def, meta.get_field_layout())
+                                .into(),
+                        );
+                    }
                 }
-                let Some(index_def) = schema
-                    .fulltext_indexes
-                    .iter()
-                    .find(|index_def| index_def.get_index_id() == meta.get_index_id())
-                else {
-                    continue;
-                };
-                meta.set_index_fields(
-                    tracked_index_fields_for_layout(index_def, meta.get_field_layout()).into(),
-                );
+                match tracked_index_layout_from_tracked_meta(meta, &schema.columns) {
+                    Ok(layout) => {
+                        tracked_index_layouts.insert((table_id, index_id), layout);
+                    }
+                    Err(err) => {
+                        warn!(
+                            "failed to resolve tracked FTS layout for ({}, {}): {}",
+                            table_id, index_id, err
+                        );
+                    }
+                }
             }
         }
+        self.tracked_index_layouts = tracked_index_layouts;
     }
 
     /// Get tracked metadata for a specific index.
@@ -682,8 +718,18 @@ impl FtsLevels {
         self.tracked_indexes.get(&table_id)?.get(&index_id)
     }
 
+    /// Get the physical layout resolved during the latest schema sync.
+    pub fn tracked_index_layout(
+        &self,
+        table_id: i64,
+        index_id: i64,
+    ) -> Option<&TrackedIndexLayout> {
+        self.tracked_index_layouts.get(&(table_id, index_id))
+    }
+
     /// Remove an FTS index from tracking.
     pub fn untrack_index(&mut self, table_id: i64, index_id: i64) {
+        self.tracked_index_layouts.remove(&(table_id, index_id));
         let Some(indexes) = self.tracked_indexes.get_mut(&table_id) else {
             return;
         };
@@ -775,6 +821,8 @@ impl FtsLevels {
         // Clean up tracked indexes
         self.tracked_indexes
             .retain(|table_id, _| active_set.contains(table_id));
+        self.tracked_index_layouts
+            .retain(|(table_id, _), _| active_set.contains(table_id));
 
         // Clean up L0/L1/L2 files that belong to dropped tables
         self.l0.retain(|l0_file| {
@@ -863,8 +911,13 @@ fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
 #[cfg(test)]
 mod tests {
     use kvenginepb::fts::FullTextIndexFieldDef;
+    use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
+    use crate::table::fts::{
+        IntPk,
+        test_util::{SchemaBuilder, new_schema_file},
+    };
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
@@ -889,10 +942,17 @@ mod tests {
         field
     }
 
+    fn column(col_id: i64, field_type: FieldTypeTp) -> ColumnInfo {
+        let mut column = ColumnInfo::new();
+        column.set_column_id(col_id);
+        column.set_tp(field_type as i32);
+        column
+    }
+
     #[test]
     fn test_tracked_index_layout_from_tracked_meta_accepts_legacy_and_new_layouts() {
         let legacy_meta = new_legacy_tracked_index_meta(11, 7);
-        let legacy_layout = tracked_index_layout_from_tracked_meta(&legacy_meta).unwrap();
+        let legacy_layout = tracked_index_layout_from_tracked_meta(&legacy_meta, &[]).unwrap();
         assert_eq!(
             legacy_layout.index_layout.first_field().field_name(),
             "body"
@@ -912,7 +972,8 @@ mod tests {
             tracked_index_field_col_ids(multi_col_meta.get_index_fields()),
             vec![101, 202]
         );
-        let multi_col_layout = tracked_index_layout_from_tracked_meta(&multi_col_meta).unwrap();
+        let multi_col_layout =
+            tracked_index_layout_from_tracked_meta(&multi_col_meta, &[]).unwrap();
         assert_eq!(
             multi_col_layout
                 .select_field_layout(202)
@@ -940,8 +1001,48 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
         let duplicate_col_layout =
-            tracked_index_layout_from_tracked_meta(&duplicate_col_meta).unwrap();
+            tracked_index_layout_from_tracked_meta(&duplicate_col_meta, &[]).unwrap();
         duplicate_col_layout.select_field_layout(202).unwrap_err();
+    }
+
+    #[test]
+    fn test_schema_sync_builds_runtime_physical_layout() {
+        let table_id = 11;
+        let index_id = 9;
+        let index_field =
+            tracked_field_with_option(101, FullTextAnalyzerType::FtsAnalyzerExactValueV1, false);
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_index_id(index_id);
+        index_def.set_index_fields(vec![index_field.clone()].into());
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(101, FieldTypeTp::LongLong)
+            .fts_index(index_def)
+            .schema();
+        let schema_file = new_schema_file(&[&schema]);
+
+        let mut levels = FtsLevels::default();
+        levels.track_index_meta(
+            table_id,
+            index_id,
+            new_tracked_index_meta(
+                table_id,
+                index_id,
+                vec![index_field],
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            ),
+        );
+        assert!(levels.tracked_index_layout(table_id, index_id).is_none());
+
+        levels.sync_tracked_index_layouts(Some(&schema_file));
+        let layout = levels.tracked_index_layout(table_id, index_id).unwrap();
+        assert_eq!(layout.index_fields.len(), 1);
+        assert_eq!(
+            layout.index_layout.first_field().field_type(),
+            clara_fts::PhysicalFieldType::I64
+        );
+
+        levels.sync_tracked_index_layouts(None);
+        assert!(levels.tracked_index_layout(table_id, index_id).is_none());
     }
 
     #[test]
@@ -968,7 +1069,9 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
 
-        let layout = tracked_index_layout_from_tracked_meta(&meta).unwrap();
+        let layout =
+            tracked_index_layout_from_tracked_meta(&meta, &[column(101, FieldTypeTp::LongLong)])
+                .unwrap();
 
         assert_eq!(layout.physical_col_ids(), vec![101, 101, 101, 202]);
         assert_eq!(layout.index_layout.fields()[0].field_name(), "0");
@@ -993,7 +1096,7 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
 
-        let layout = tracked_index_layout_from_tracked_meta(&meta).unwrap();
+        let layout = tracked_index_layout_from_tracked_meta(&meta, &[]).unwrap();
         assert!(layout.index_layout.first_field().enable_bm25());
         assert_eq!(layout.index_layout.first_field().field().field_id(), 0);
     }
@@ -1047,7 +1150,11 @@ mod tests {
             ],
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta).unwrap();
+        let tracked_layout = tracked_index_layout_from_tracked_meta(
+            &tracked_meta,
+            &[column(202, FieldTypeTp::LongLong)],
+        )
+        .unwrap();
 
         let mut index_def = FullTextIndexDef::new();
         index_def.set_index_id(9);
@@ -1089,7 +1196,7 @@ mod tests {
             )],
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta).unwrap();
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta, &[]).unwrap();
 
         let mut index_def = FullTextIndexDef::new();
         index_def.set_index_id(9);
@@ -1111,7 +1218,7 @@ mod tests {
     #[test]
     fn test_tracked_index_fields_from_layout_hydrates_legacy_placeholder() {
         let tracked_meta = new_legacy_tracked_index_meta(11, 9);
-        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta).unwrap();
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta, &[]).unwrap();
 
         let mut index_def = FullTextIndexDef::new();
         index_def.set_index_id(9);

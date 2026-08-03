@@ -2,6 +2,9 @@
 
 use std::borrow::Cow;
 
+use anyhow::Context;
+use clara_fts::PhysicalFieldType;
+use tantivy::schema::OwnedValue;
 use tidb_query_datatype::{
     Collation, FieldTypeAccessor,
     codec::collation::{Encoding, encoding::*},
@@ -20,6 +23,10 @@ use crate::table::{Error, Result};
 /// falling back to an empty string, but this function itself does not hide
 /// errors.
 pub type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
+
+/// Converts one non-null column value into a value for the resolved physical
+/// FTS field. `None` means the text value is not searchable.
+pub type FtsValueFn = Box<dyn Fn(&[u8]) -> anyhow::Result<Option<OwnedValue>> + Send>;
 
 fn decode<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
     E::decode(input).map_err(|e| Error::Other(e.to_string()))
@@ -74,6 +81,29 @@ pub fn build_stringify_fn(col_info: &ColumnInfo) -> Result<StringifyFn> {
             "FTS stringify does not support binary collation".to_string(),
         )),
     }
+}
+
+pub fn build_fts_value_fn(col_info: &ColumnInfo, field_type: PhysicalFieldType) -> FtsValueFn {
+    if field_type == PhysicalFieldType::Text {
+        let stringify = build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn());
+        return Box::new(move |raw| {
+            Ok(stringify(raw)
+                .ok()
+                .map(|text| OwnedValue::Str(text.into_owned())))
+        });
+    }
+
+    let col_info = col_info.clone();
+    Box::new(move |raw| {
+        clara_fts::exact_value_from_column_buffer(&col_info, raw)
+            .with_context(|| {
+                format!(
+                    "failed to decode exact FTS column {}",
+                    col_info.get_column_id()
+                )
+            })
+            .map(Some)
+    })
 }
 
 #[cfg(test)]

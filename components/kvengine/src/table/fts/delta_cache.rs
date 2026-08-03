@@ -11,7 +11,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use super::util::{build_stringify_fn, empty_stringify_fn};
+use super::util::build_fts_value_fn;
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::blobtable::BlobTable,
@@ -371,10 +371,12 @@ async fn build_delta_index(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let stringifiers = schema
-        .columns
+    let value_converters = resolved_col_positions
         .iter()
-        .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
+        .zip(tracked_index_layout.index_layout.fields())
+        .map(|(&col_pos, field_layout)| {
+            build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
+        })
         .collect::<Vec<_>>();
     let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
         &tracked_index_fields,
@@ -430,32 +432,27 @@ async fn build_delta_index(
         any_rows = true;
 
         // Tantivy docs align with doc_id in the packed LP.
-        let mut text_fields = Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
+        let mut document_fields =
+            Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
-            text_fields.clear();
-            for (&col_pos, field_layout) in resolved_col_positions
+            document_fields.clear();
+            for (field_i, (&col_pos, field_layout)) in resolved_col_positions
                 .iter()
                 .zip(tracked_index_layout.index_layout.fields().iter())
+                .enumerate()
             {
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                // Filter analyzers use decoded UTF-8 search semantics. SQL
-                // collation keys are deliberately outside this write path.
-                let text = match (stringifiers[col_pos])(raw) {
-                    Ok(text) if !text.is_empty() => text,
-                    _ => continue,
+                let Some(value) = (value_converters[field_i])(raw)? else {
+                    continue;
                 };
-                text_fields.push((field_layout.field(), text));
+                document_fields.push((field_layout.field(), value));
             }
-            if text_fields.is_empty() {
+            if document_fields.is_empty() {
                 index_writer.add_null()?;
             } else {
-                index_writer.add_document_fields(
-                    text_fields
-                        .iter()
-                        .map(|(field, text)| (*field, text.as_ref())),
-                )?;
+                index_writer.add_document_values(document_fields.drain(..))?;
             }
         }
 
@@ -501,14 +498,16 @@ async fn build_delta_index(
 #[cfg(test)]
 mod tests {
     use clara_fts::test_util::ngram_index_field;
-    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
+    use kvenginepb::fts::{
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+    };
     use tantivy::{DocSet, postings::Postings, schema::FieldType};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
     use crate::table::fts::{
         IntPk, new_tracked_index_meta,
-        test_util::{SchemaBuilder, new_write_batch},
+        test_util::{SchemaBuilder, make_exact_match_expr_query, new_write_batch},
         tracked_index_layout_from_tracked_meta,
     };
 
@@ -540,7 +539,8 @@ mod tests {
             index_fields,
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta)?;
+        let tracked_layout =
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
         let spec = FtsDeltaBuildSpec {
             kind: FtsDeltaKind::RowL0,
             source_id,
@@ -613,6 +613,152 @@ mod tests {
         postings.positions(&mut positions);
         assert_eq!(positions, [0, 7]);
 
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_delta_cache_builds_native_signed_exact_terms() -> Result<()> {
+        let table_id = 41;
+        let index_id = 7;
+        let source_id = 101;
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(7);
+        index_field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        index_field.mut_index_field_option().set_enable_bm25(false);
+        let index_fields = vec![index_field];
+        let mut index_def = FullTextIndexDef {
+            index_id,
+            ..Default::default()
+        };
+        index_def.set_index_fields(index_fields.clone().into());
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(7, FieldTypeTp::LongLong)
+            .fts_index(index_def)
+            .schema();
+        let l0 = new_write_batch()
+            .table::<IntPk>(&schema, |row| {
+                row.v1(0, 1000, |datum| datum(7i64));
+                row.v1(1, 1000, |datum| datum(-9i64));
+            })
+            .finish_as_sst_l0(source_id);
+        let tracked_meta = new_tracked_index_meta(
+            table_id,
+            index_id,
+            index_fields,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let tracked_layout =
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
+        let spec = FtsDeltaBuildSpec {
+            kind: FtsDeltaKind::RowL0,
+            source_id,
+            table_id,
+            index_id,
+            input: FtsDeltaInput::RowL0 {
+                l0,
+                snap_version: SnapVersion::zero(),
+            },
+        };
+
+        let entry = FtsDeltaCache::new(64 << 20)
+            .get_or_build(
+                spec,
+                schema,
+                &tracked_layout,
+                Arc::new(HashMap::new()),
+                None,
+            )
+            .await?
+            .unwrap();
+        let field = tracked_layout.index_layout.first_field().field();
+        assert!(matches!(
+            entry
+                .index_reader()
+                .tantivy_index()
+                .schema()
+                .get_field_entry(field)
+                .field_type(),
+            FieldType::I64(_)
+        ));
+        assert_eq!(
+            entry
+                .index_reader()
+                .tantivy_reader()
+                .searcher()
+                .doc_freq(&tantivy::Term::from_field_i64(field, 7))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delta_cache_matches_empty_exact_text() -> Result<()> {
+        let table_id = 42;
+        let index_id = 8;
+        let source_id = 102;
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(7);
+        index_field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
+        index_field.mut_index_field_option().set_enable_bm25(false);
+        let index_fields = vec![index_field];
+        let mut index_def = FullTextIndexDef {
+            index_id,
+            ..Default::default()
+        };
+        index_def.set_index_fields(index_fields.clone().into());
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(7, FieldTypeTp::String)
+            .fts_index(index_def)
+            .schema();
+        let l0 = new_write_batch()
+            .table::<IntPk>(&schema, |row| {
+                row.v1(0, 1000, |datum| datum(""));
+                row.v1(1, 1000, |datum| datum("non-empty"));
+            })
+            .finish_as_sst_l0(source_id);
+        let tracked_meta = new_tracked_index_meta(
+            table_id,
+            index_id,
+            index_fields.clone(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let tracked_layout =
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
+        let spec = FtsDeltaBuildSpec {
+            kind: FtsDeltaKind::RowL0,
+            source_id,
+            table_id,
+            index_id,
+            input: FtsDeltaInput::RowL0 {
+                l0,
+                snap_version: SnapVersion::zero(),
+            },
+        };
+
+        let entry = FtsDeltaCache::new(64 << 20)
+            .get_or_build(
+                spec,
+                schema,
+                &tracked_layout,
+                Arc::new(HashMap::new()),
+                None,
+            )
+            .await?
+            .unwrap();
+        let query = make_exact_match_expr_query(
+            "",
+            7,
+            index_id,
+            &index_fields,
+            &tracked_layout.index_layout,
+        )?;
+        let mut results = Vec::new();
+        entry.index_reader().search(&query, &mut results)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_id, 0);
         Ok(())
     }
 }
