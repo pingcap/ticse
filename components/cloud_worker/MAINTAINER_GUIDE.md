@@ -797,7 +797,8 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Register rfengine cache if enabled.
+1. Resolve source and target keyspace names through the injected `PdClient` and
+   register rfengine cache if enabled.
 2. Run instant backup.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
@@ -1314,6 +1315,12 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
+  - The random-test harness starts one dedicated `tikv_api_worker` for
+    periodic, instant, and slow backup plus restore APIs. Its ordinary
+    `tikv_workers` keep periodic backup disabled and continue serving the
+    non-BR worker workloads. Explicit backup and restore requests must use the
+    dedicated worker's fixed endpoint so one `BackupWorker` owns backup naming
+    and task state.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 

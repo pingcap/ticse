@@ -10,6 +10,7 @@ use std::{
 
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
+use cloud_worker::native_br::{NativeBrConfig, test_utils::NativeBrSvcClient};
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
@@ -20,12 +21,12 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, backup_worker, restore::RestoreConfig, rfengine_cache::RfEngineCache};
+use native_br::{backup, limiter::RateLimitConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -38,7 +39,7 @@ use test_cloud_server::{
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv::server::config::GrpcCompressionType;
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
     time::Instant,
@@ -67,6 +68,7 @@ const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
 const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
+const SLOW_BACKUP_INTERVAL: Duration = Duration::from_secs(10);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -101,7 +103,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     info!("switches: {:?}", switches);
 
     // Prepare.
-    let (temp_dir, oss, dfs_config) = if use_builtin_dfs {
+    let (_temp_dir, oss, dfs_config) = if use_builtin_dfs {
         prepare_builtin_dfs("builtin_")
     } else {
         prepare_dfs("oss_")
@@ -118,6 +120,21 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+    let tikv_api = if use_builtin_dfs {
+        None
+    } else {
+        let mut client = NativeBrSvcClient::new(
+            pd_client.get_cluster_id().unwrap(),
+            vec![cluster.tikv_api_endpoint().to_owned()],
+            Arc::new(SecurityManager::new(&security_conf).unwrap()),
+        )
+        .unwrap();
+        // Lightweight backup is synchronous at the HTTP layer and can legitimately
+        // take longer than the generic REST client's three-second default.
+        client.set_timeout(Duration::from_secs(60), Duration::from_secs(65));
+        Some(Arc::new(client))
+    };
+    let br_mode_lock = Arc::new(tokio::sync::RwLock::new(()));
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -173,46 +190,29 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         TIMEOUT,
     ));
 
-    let restore_config = RestoreConfig {
-        dfs: dfs_config.clone(),
-        security: security_conf.clone(),
-        timeout_wait_flush: ReadableDuration::minutes(3), /* Flush is slow when OSS has low rate
-                                                           * limit. */
-        timeout_restore_snapshot: ReadableDuration::secs(30),
-        timeout_fetch_wal: ReadableDuration::secs(10),
-        tolerate_err: 1,
-        strict_tolerate: true,
-        max_retry: 20,
-        lower_memory: switches.restore_lower_memory,
-        ..Default::default()
-    };
-    let rfengine_cache_dir = temp_dir.path().join("rfengine_cache");
-    let rfengine_cache = if switches.enable_rfengine_cache {
-        Some(RfEngineCache::new(
-            rfengine_cache_dir,
-            restore_config.clone(),
-            s3fs.clone(),
-            pd_client.clone(),
-        ))
-    } else {
-        None
-    };
     if !use_builtin_dfs {
-        let object_cache = cluster.create_object_cache_randomly();
-        let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+        handles.push(spawn_slow_backup(
+            cluster.get_pd_client(),
+            cluster.new_client(),
+            tikv_api.as_ref().unwrap().clone(),
+            keyspace_manager.clone(),
+            s3fs.clone(),
+            br_mode_lock.clone(),
+            schedule_lock.clone(),
+            1,
+            SLOW_BACKUP_INTERVAL,
+            TIMEOUT,
+        ));
         for _ in 0..RESTORE_CONCURRENCY {
             handles.push(spawn_restore_keyspace(
                 cluster.get_pd_client(),
-                None,
                 runtime.block_on(cluster.new_keyspace_client()),
-                restore_config.clone(),
+                tikv_api.as_ref().unwrap().clone(),
                 keyspace_manager.clone(),
                 s3fs.clone(),
-                switches.enable_oss_chaos,
-                object_cache.clone(),
-                limiter.clone(),
+                br_mode_lock.clone(),
+                1,
                 TIMEOUT,
-                rfengine_cache.clone(),
             ));
         }
         let load_data_task_timeout =
@@ -235,27 +235,13 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     let mut async_handles = vec![];
     if !use_builtin_dfs {
-        let backup_config = backup::BackupConfig {
-            dfs: dfs_config.clone(),
-            backup_delay: ReadableDuration::secs(1),
-            tolerate_err: 1,
-            skip_keyspace_meta: true,
-            ..Default::default()
-        };
-        let backup_worker = {
-            Arc::new(backup_worker::BackupWorker::new(
-                backup_config.clone(),
-                pd_client.clone(),
-                PERIODIC_BACKUP_INTERVAL,
-                BACKUP_BATCH_INTERVAL,
-            ))
-        };
         async_handles.push(spawn_backup(
             cluster.new_client(),
             keyspace_manager.clone(),
-            backup_config,
-            backup_worker,
+            tikv_api.as_ref().unwrap().clone(),
             s3fs.clone(),
+            br_mode_lock.clone(),
+            1,
             Duration::from_secs(5),
             TIMEOUT,
         ));
@@ -527,11 +513,64 @@ fn prepare_cluster(
         .pd(pd_wrapper)
         .build();
     if !use_builtin_dfs {
+        let mut worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT + 1);
+        let tikv_api_id = worker_ids.pop().unwrap();
         cluster.start_tikv_workers(
-            alloc_node_id_vec(TIKV_WORKERS_COUNT),
+            worker_ids,
             TikvWorkerOptions {
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+                ..Default::default()
+            },
+        );
+
+        let cache_decompressed_wal = rng.gen();
+        let wal_chunk_target_file_size = rfengine_target_file_size / 8;
+        let cache_item_size = if cache_decompressed_wal {
+            wal_chunk_target_file_size.0
+        } else {
+            wal_chunk_target_file_size.0 / 3
+        };
+        let cache_capacity_factor = *[0, 4, 32, 128].choose(&mut rng).unwrap();
+        let restore_object_cache_capacity: AbsoluteOrPercentSize =
+            (cache_item_size * cache_capacity_factor).into();
+
+        let max_throughput_mb = *[0u64, 4, 32].choose(&mut rng).unwrap();
+        let restore_rate_limit = if max_throughput_mb == 0 {
+            RateLimitConfig::default()
+        } else {
+            let max_throughput = ReadableSize::mb(max_throughput_mb);
+            RateLimitConfig {
+                enable: true,
+                max_throughput,
+                calibrate_restore_size_threshold: ReadableSize(max_throughput.0 / 16),
+                store_req_timeout: ReadableDuration::secs(3),
+                store_cache_ttl: ReadableDuration::secs(5),
+            }
+        };
+        cluster.start_tikv_api_worker(
+            tikv_api_id,
+            NativeBrConfig {
+                instant_backup_timeout: ReadableDuration::secs(30),
+                slow_backup_timeout: ReadableDuration::minutes(2),
+                backup_interval: ReadableDuration(PERIODIC_BACKUP_INTERVAL),
+                backup_batch_interval: ReadableDuration(BACKUP_BATCH_INTERVAL),
+                backup_delay: ReadableDuration::secs(1),
+                backup_skip_keyspace_meta: true,
+                backup_tolerate_err: true,
+                restore_timeout_wait_flush: ReadableDuration::minutes(3),
+                restore_timeout_restore_snapshot: ReadableDuration::secs(30),
+                restore_timeout_fetch_wal: ReadableDuration::secs(10),
+                restore_timeout_pd_control: ReadableDuration::secs(3),
+                restore_max_retry: 20,
+                restore_tolerate_err: true,
+                restore_strict_tolerate: true,
+                retore_use_rfengine_cache: switches.enable_rfengine_cache,
+                restore_object_cache_capacity,
+                restore_cache_for_decompressed_wal_chunks: cache_decompressed_wal,
+                wal_chunk_target_file_size,
+                lower_memory: switches.restore_lower_memory,
+                restore_rate_limit,
                 ..Default::default()
             },
         );
@@ -770,6 +809,7 @@ struct WorkloadStats {
     transfer_count: usize,
     node_restart: usize,
     backup_count: usize,
+    slow_backup_count: usize,
     backup_tolerated_err_count: usize,
     restore_count: usize,
     restore_tolerated_err_count: usize,
@@ -793,6 +833,7 @@ impl WorkloadStats {
         let transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
         let node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
         let backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
+        let slow_backup_count = SLOW_BACKUP_COUNTER.load(Ordering::SeqCst);
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
@@ -815,6 +856,7 @@ impl WorkloadStats {
             transfer_count,
             node_restart,
             backup_count,
+            slow_backup_count,
             backup_tolerated_err_count,
             restore_count,
             restore_tolerated_err_count,

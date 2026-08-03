@@ -1165,6 +1165,7 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
+            strict_tolerate: self.native_br.restore_strict_tolerate,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
             lower_memory: self.native_br.lower_memory,
             cache_for_decompressed_wal_chunks: self

@@ -2402,6 +2402,21 @@ impl PdClient for TestPdClient {
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
 
+    fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        fail_point!("test_pd::load_keyspace", |_| Err(Error::Other(
+            "injected load keyspace failure".into()
+        )));
+
+        let keyspace = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .find(|info| info.name == keyspace_name)
+            .ok_or_else(|| Error::Other(format!("keyspace not found: {keyspace_name}").into()))?;
+        self.keyspace_meta_from_info(keyspace)
+    }
+
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,

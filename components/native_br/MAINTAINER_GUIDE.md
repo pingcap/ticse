@@ -362,6 +362,11 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
+Source and target names are resolved with `PdClient::load_keyspace`, and the
+returned name is checked before its ID is used. This keeps restore independent
+of the PD HTTP control endpoint; `PdControl` remains responsible for operations
+that only have a REST control-plane API, such as region and placement changes.
+
 ### BackupCluster: shared state and invariants
 
 `BackupCluster` is the workhorse that owns:
@@ -821,6 +826,8 @@ Use higher values for large keyspaces to avoid split storms.
 In-place keyspace restore removes TiFlash replicas first:
 - TiFlash may lag or keep stale data.
 - The restore waits for TiFlash to acknowledge removal before proceeding.
+- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
+  calls entirely.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.

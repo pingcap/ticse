@@ -55,7 +55,7 @@ async fn wait_tiflash_replica_removed(
 ) -> Result<()> {
     let mut stores: HashMap<u64, Store> = get_tiflash_storage_stores(pd_client.as_ref())?
         .into_iter()
-        .map(|s| (s.id, s))
+        .map(|store| (store.id, store))
         .collect();
     let mut last_err = None;
     let security_mgr = pd_client.get_security_mgr();
@@ -115,6 +115,10 @@ pub async fn remove_tiflash_replica_of_keyspace(
     pd_control: &PdControl,
     pd_client: Arc<dyn PdClient>,
 ) -> Result<()> {
+    if get_tiflash_storage_stores(pd_client.as_ref())?.is_empty() {
+        return Ok(());
+    }
+
     let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
     let (hex_start, hex_end) = (hex::encode(keyspace_start), hex::encode(keyspace_end));
     let tiflash_rule_group = pd_control.get_tiflash_placement_rule_group().await?;

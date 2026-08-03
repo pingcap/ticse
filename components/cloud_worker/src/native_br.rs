@@ -341,6 +341,7 @@ pub(crate) async fn handle_restore_keyspace(
                         keyspace: target_keyspace,
                         restore_type,
                         restore_bytes: 0,
+                        tolerated_err: 0,
                         progress: RestoreProgress {
                             step: step_name.to_string(),
                             progress,
@@ -517,6 +518,8 @@ pub struct RestoreProgressResponse {
     pub keyspace: String,
     pub restore_type: RestoreType,
     pub restore_bytes: u64,
+    /// Number of unavailable stores tolerated by the completed restore.
+    pub tolerated_err: usize,
     pub progress: RestoreProgress,
 }
 
@@ -534,6 +537,7 @@ impl RestoreProgressResponse {
             keyspace: status.keyspace_name,
             restore_type: status.restore_type,
             restore_bytes: status.restore_bytes,
+            tolerated_err: status.tolerated_err,
             progress: status.progress_reporter.get_progress(),
         }
     }
@@ -580,6 +584,7 @@ pub(crate) struct RestoreTask {
     restore_type: RestoreType, // deprecated, remove after next upgrade.
     restore_params: RestoreParams,
     restore_bytes: u64,
+    tolerated_err: usize,
     progress_reporter: Arc<RestoreProgressReporter>,
 }
 
@@ -612,6 +617,7 @@ impl RestoreTask {
             restore_type: meta.restore_type,
             restore_params: meta.restore_params.clone(),
             restore_bytes: 0,
+            tolerated_err: 0,
             progress_reporter: Arc::new(RestoreProgressReporter::new(0, RestoreStep::Init)),
         }
     }
@@ -888,6 +894,7 @@ impl BrContext {
                     restore_type,
                     restore_params,
                     restore_bytes: 0,
+                    tolerated_err: 0,
                     progress_reporter: Arc::new(RestoreProgressReporter::new(
                         restore_id,
                         RestoreStep::Init,
@@ -924,6 +931,7 @@ impl BrContext {
         new_state: RestoreState,
         err: Option<Error>,
         restore_bytes: u64,
+        tolerated_err: usize,
     ) -> Result<bool> {
         let mut tasks = self.restore_tasks.write().unwrap();
         match tasks.get_mut(&restore_id) {
@@ -937,6 +945,7 @@ impl BrContext {
                     return Ok(false);
                 }
                 task.restore_bytes = restore_bytes;
+                task.tolerated_err = tolerated_err;
                 task.state = new_state;
                 task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
 
@@ -971,7 +980,7 @@ impl BrContext {
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
-        self.register_rfengine_cache(&config, keyspace_name, &restore_source)?;
+        self.register_rfengine_cache(keyspace_name, &restore_source)?;
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
@@ -1043,7 +1052,6 @@ impl BrContext {
 
     fn register_rfengine_cache(
         &self,
-        config: &Config,
         keyspace_name: &str,
         restore_source: &RestoreSource,
     ) -> Result<()> {
@@ -1061,13 +1069,14 @@ impl BrContext {
             RestoreSource::InstantBackup(utc_time) => utc_time,
         };
         let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
-        let mut pd_control = PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
-        pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
-        let keyspace = self
-            .runtime
-            .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-        assert_eq!(keyspace_name, keyspace.name);
-        rfengine_cache.register_keyspace(keyspace.id, truncate_ts);
+        let keyspace = self.pd_client.load_keyspace(keyspace_name.to_owned())?;
+        if keyspace.get_name() != keyspace_name {
+            return Err(Error::CheckError(format!(
+                "PD returned keyspace {} for requested keyspace {keyspace_name}",
+                keyspace.get_name()
+            )));
+        }
+        rfengine_cache.register_keyspace(keyspace.get_id(), truncate_ts);
         Ok(())
     }
 
@@ -1100,6 +1109,7 @@ impl BrContext {
             RestoreState::Running,
             None,
             0,
+            0,
         )?;
         let progress_reporter = self.get_progress_reporter(restore_id).unwrap();
 
@@ -1129,6 +1139,7 @@ impl BrContext {
                     RestoreState::Succeed,
                     None,
                     ret.restore_bytes,
+                    ret.tolerated_err,
                 );
                 self.remove_working_path(restore_id);
                 res
@@ -1146,6 +1157,7 @@ impl BrContext {
                     &target_keyspace_name,
                     RestoreState::Error,
                     Some(err),
+                    0,
                     0,
                 )
             }
@@ -1285,6 +1297,8 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+    /// Whether restore may tolerate only explicitly supported transient errors.
+    pub restore_strict_tolerate: bool,
     /// Whether to use rfengine cache on restore.
     pub retore_use_rfengine_cache: bool,
 
@@ -1332,6 +1346,7 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            restore_strict_tolerate: false,
             retore_use_rfengine_cache: false,
             restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
             restore_concurrency_per_core: 1.0,
@@ -4107,7 +4122,7 @@ pub mod v1x {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_utils {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use chrono::{DateTime, NaiveDate, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
@@ -4170,6 +4185,11 @@ pub mod test_utils {
                 cluster_id,
                 inner: RestfulClient::new("native_br_cli", endpoints, security_mgr)?,
             })
+        }
+
+        /// Sets the timeout used by each HTTP request and by endpoint retries.
+        pub fn set_timeout(&mut self, request_timeout: Duration, retry_timeout: Duration) {
+            self.inner.set_timeout(request_timeout, retry_timeout);
         }
 
         pub async fn list_backups(
@@ -4436,16 +4456,32 @@ pub mod test_utils {
             keyspace: String,
             point_in_time: DateTime<Utc>,
         ) -> HttpResult<RestoreProgressResponse> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("cluster_id", self.cluster_id.to_string()),
-                    ("keyspace", keyspace),
-                    (
-                        "point_in_time",
-                        point_in_time.format(JSON_TIME_FORMAT).to_string(),
-                    ),
-                ])
-                .finish();
+            self.restore_keyspace_to_point_in_time_from(restore_id, keyspace, None, point_in_time)
+                .await
+        }
+
+        /// Starts a point-in-time restore, optionally into a different
+        /// keyspace.
+        pub async fn restore_keyspace_to_point_in_time_from(
+            &self,
+            restore_id: u64,
+            keyspace: String,
+            source_keyspace: Option<String>,
+            point_in_time: DateTime<Utc>,
+        ) -> HttpResult<RestoreProgressResponse> {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.extend_pairs([
+                ("cluster_id", self.cluster_id.to_string()),
+                ("keyspace", keyspace),
+                (
+                    "point_in_time",
+                    point_in_time.format(JSON_TIME_FORMAT).to_string(),
+                ),
+            ]);
+            if let Some(source_keyspace) = source_keyspace {
+                serializer.append_pair("source_keyspace", &source_keyspace);
+            }
+            let query = serializer.finish();
             self.inner
                 .put(
                     format!("api/v1/restore_keyspace/{restore_id}?{query}"),
@@ -4481,13 +4517,19 @@ pub mod test_utils {
         }
 
         pub fn create_lightweight_backup(&self) -> HttpResult<CreateLightweightBackupResponse> {
-            futures::executor::block_on(async {
-                Ok(box_try!(
-                    self.inner
-                        .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
-                        .await
-                ))
-            })
+            futures::executor::block_on(self.create_lightweight_backup_async())
+        }
+
+        /// Creates a lightweight backup without blocking the calling async
+        /// executor.
+        pub async fn create_lightweight_backup_async(
+            &self,
+        ) -> HttpResult<CreateLightweightBackupResponse> {
+            Ok(box_try!(
+                self.inner
+                    .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                    .await
+            ))
         }
 
         /// Queries runtime DFS worker state for the cluster.
@@ -4557,6 +4599,7 @@ mod tests {
                         state,
                         None,
                         0,
+                        0,
                     )
                 };
                 assert!(res.unwrap());
@@ -4572,7 +4615,7 @@ mod tests {
         assert_eq!(mgr.get_all_restore_task().len(), 3);
 
         assert!(
-            ctx.change_restore_state(1, "ks1", Succeed, None, 0)
+            ctx.change_restore_state(1, "ks1", Succeed, None, 0, 0)
                 .unwrap()
         );
         mgr.cleanup_expired_restores();
@@ -4581,15 +4624,15 @@ mod tests {
 
         // Test restore_params checking.
         // Incorrect keyspace name.
-        ctx.change_restore_state(0, "ks1", Running, None, 0)
+        ctx.change_restore_state(0, "ks1", Running, None, 0, 0)
             .unwrap_err();
         // Transit to running.
         assert!(
-            ctx.change_restore_state(0, "ks0", Running, None, 0)
+            ctx.change_restore_state(0, "ks0", Running, None, 0, 0)
                 .unwrap()
         );
         assert!(
-            ctx.change_restore_state(0, "ks0", RestoreState::Error, None, 0)
+            ctx.change_restore_state(0, "ks0", RestoreState::Error, None, 0, 0)
                 .unwrap()
         );
         // Incorrect backup.
