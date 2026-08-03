@@ -752,6 +752,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -778,12 +784,32 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares storage's online read-reschedule settings with local
     /// coprocessor requests.
     pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
         self.read_reschedule_config = config;
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -5423,8 +5449,7 @@ mod tests {
         resource_control_config.enabled = true;
         let mut controller = ResourceController::new(resource_control_config.clone());
         controller.set_read_limiter(ReadLimiter::new(resource_control_config));
-        copr.set_resource_controller(controller);
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        let kvengine_config = Arc::new(VersionTrack::new(KvEngineConfig {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
@@ -5436,11 +5461,10 @@ mod tests {
             remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
-        })));
-        copr.remote_ctx
-            .as_ref()
-            .unwrap()
-            .set_total_cpu_ratio_for_test(0.20);
+        }));
+        let total_cpu_monitor = controller.total_cpu_monitor();
+        copr.configure_remote_coprocessor(kvengine_config, controller);
+        total_cpu_monitor.set_ratio(0.20);
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
