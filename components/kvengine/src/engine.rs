@@ -1774,10 +1774,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         for meta_path in &meta_paths {
             std::fs::create_dir_all(meta_path).unwrap();
         }
-        let mut ia_opts = opts.ia.to_manager_options(segment_paths).unwrap();
-        ia_opts.max_cache_item_size = ia_opts
-            .max_cache_item_size
-            .max(max_ia_cache_item_size(&opts));
+        let ia_opts = opts.ia.to_manager_options(segment_paths).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1789,12 +1786,6 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
     } else {
         IaCtx::disabled(&opts.ia)
     }
-}
-
-fn max_ia_cache_item_size(opts: &Options) -> i64 {
-    let split_l0_size = (opts.table_builder_options.max_table_size as u64).saturating_mul(3) / 2;
-    let max_l0_size = opts.max_mem_table_size.max(split_l0_size);
-    max_l0_size.min(i64::MAX as u64) as i64
 }
 
 const SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES: usize = 20;

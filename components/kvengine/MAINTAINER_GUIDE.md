@@ -1116,10 +1116,11 @@ Why:
 - IaManager tracks cached segments using an S3-FIFO policy.
 - IA cache cap updates refresh the small/main queue max caps, then re-clamp the
   live S3-FIFO caps with the latest dynamic capacity target.
-- The startup and online memory cap must stay at least the largest cache item
-  size, and dynamic live small caps are clamped to the same lower bound.
-  S3-FIFO rejects `FileSegmentIdent`s larger than the small queue capacity, and
-  whole-L0 SST fallback entries can be larger than ordinary IA segments.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- S3-FIFO rejects `FileSegmentIdent`s larger than the live small queue at
+  runtime.
 - Remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
 - IA remote reads and local segment-cache writes have independent byte-rate

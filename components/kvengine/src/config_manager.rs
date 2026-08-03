@@ -12,7 +12,12 @@ use tikv_util::{
 };
 
 use crate::{
-    config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
+    config::Config as KvEngineConfig,
+    context::IaCtx,
+    ia::{
+        manager::{SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor},
+        transition::TransitionLimiter,
+    },
     options::Options,
 };
 
@@ -55,6 +60,19 @@ impl KvEngineConfigManager {
         let mut ia_change = ia_change.clone();
         let mem_cap_changed = ia_change.remove("mem_cap").is_some();
         let disk_cap_changed = ia_change.remove("disk_cap").is_some();
+        if mem_cap_changed {
+            let mem_cap = new_config.ia.mem_cap.as_memory_size();
+            let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
+            if min_mem_cap <= 0 || mem_cap < min_mem_cap as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "kvengine.ia.mem-cap must be at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
+                    ),
+                )
+                .into());
+            }
+        }
         let remote_read_max_throughput = ia_change
             .remove("remote_read_max_throughput")
             .map(|_| new_config.ia.remote_read_max_throughput);
@@ -242,6 +260,34 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_ia_side_effects_validates_only_changed_mem_cap() {
+        let mut config = KvEngineConfig::default();
+        config.ia.segment_size = 1;
+        config.ia.mem_cap = 32_u64.into();
+
+        let mut new_config = config.clone();
+        new_config.ia.disk_cap = 900_u64.into();
+        let disk_only_change = config.diff(&new_config);
+        KvEngineConfigManager::collect_ia_side_effects(&disk_only_change, &new_config)
+            .unwrap()
+            .unwrap();
+
+        new_config = config.clone();
+        new_config.ia.mem_cap = 63_u64.into();
+        let below_floor_change = config.diff(&new_config);
+        let err = KvEngineConfigManager::collect_ia_side_effects(&below_floor_change, &new_config)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("64 * kvengine.ia.segment-size"));
+
+        new_config.ia.mem_cap = 64_u64.into();
+        let at_floor_change = config.diff(&new_config);
+        KvEngineConfigManager::collect_ia_side_effects(&at_floor_change, &new_config)
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
     fn test_dispatch_applies_online_fields_to_snapshot() {
         let cfg = KvEngineConfig::default();
         let (track, _, mut mgr) = new_manager(cfg.clone());
@@ -335,7 +381,10 @@ mod tests {
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
-        ia_change.insert("mem_cap".to_string(), ConfigValue::Size(1024));
+        ia_change.insert(
+            "mem_cap".to_string(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
 
         let err = mgr.dispatch(change_ia(ia_change)).unwrap_err();
         assert!(
@@ -359,7 +408,10 @@ mod tests {
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
-        ia_change.insert("mem_cap".to_owned(), ConfigValue::Size(1024));
+        ia_change.insert(
+            "mem_cap".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
         ia_change.insert(
             "ia_to_standard_transition_max_regions".to_owned(),
             ConfigValue::Usize(2),
