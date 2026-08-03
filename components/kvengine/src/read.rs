@@ -1058,14 +1058,13 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
-        // Always include the property, even when the value represents the
-        // default local storage class. Its presence distinguishes snapshots
-        // produced by provenance-aware senders from legacy snapshots.
-        set_shard_property(
-            STORAGE_CLASS_KEY,
-            &mut properties,
-            self.storage_class_spec.marshal(),
-        );
+        if self.storage_class_spec.is_specified() {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                &mut properties,
+                self.storage_class_spec.marshal(),
+            );
+        }
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
@@ -3735,7 +3734,6 @@ mod tests {
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
-        prepare::FilePrepareType,
         read::MEM_DATA_FORMAT_V2,
         shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
@@ -3867,14 +3865,10 @@ mod tests {
                 STORAGE_CLASS_KEY,
                 change_set.get_snapshot().get_properties(),
             );
-            assert!(serialized_spec.is_some());
+            assert_eq!(serialized_spec.is_some(), storage_class_spec.is_specified());
             assert_eq!(
                 StorageClassSpec::unmarshal(serialized_spec.as_deref()),
                 storage_class_spec
-            );
-            assert_eq!(
-                FilePrepareType::charge_ia_remote_read_from_snapshot(change_set.get_snapshot()),
-                storage_class_spec.can_be_ia()
             );
 
             let remote_snap = block_on(SnapAccess::from_change_set(
@@ -3884,12 +3878,6 @@ mod tests {
             assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
             assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
         }
-
-        // Snapshots from senders predating storage-class provenance do not
-        // carry the marker. Charge them conservatively during rolling upgrades.
-        assert!(FilePrepareType::charge_ia_remote_read_from_snapshot(
-            &kvenginepb::Snapshot::default()
-        ));
     }
 
     #[test]

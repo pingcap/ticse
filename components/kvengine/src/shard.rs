@@ -495,8 +495,10 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
+        let mut shard_prepare_type = FilePrepareType::default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            shard_prepare_type = FilePrepareType::from_snapshot(snap);
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
@@ -511,14 +513,8 @@ impl Shard {
             EncryptionState::Disabled
         };
         // Non-IA regions may still use IA prepare when worker IA is enabled,
-        // but only snapshots from IA/Auto-IA regions consume IA remote-read
-        // throttle. Legacy snapshots without storage-class provenance are
-        // charged conservatively during rolling upgrades.
-        let charge_ia_remote_read = if cs.has_snapshot() {
-            FilePrepareType::charge_ia_remote_read_from_snapshot(cs.get_snapshot())
-        } else {
-            true
-        };
+        // but only snapshots from IA/Auto-IA regions consume IA remote-read throttle.
+        let charge_ia_remote_read = shard_prepare_type.not_local();
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
