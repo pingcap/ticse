@@ -14,6 +14,38 @@ This repository contains the storage engine, the Raft integration layer, the
 server runtime, worker services, operational tools, tests, and design notes
 for that architecture.
 
+## Table Group M1 Architecture: TiProxy Connects Directly to CSE
+
+![Table Group M1 architecture without TiDB](scripts/table-group-m1/diagram/table-group-m1-architecture.svg)
+
+The Table Group M1 candidate has no TiDB process. Applications keep the MySQL
+protocol and connect to TiProxy, while TiProxy opens MySQL sessions directly to
+the embedded SQL listener in the CSE stores. Planning, execution, transaction
+admission, and storage access therefore happen in the CSE process that owns the
+selected fragment leader.
+
+The placement unit is a complete physical object rather than an independently
+split row or index range:
+
+- A non-partitioned table without an explicit multi-fragment Table Group uses
+  an implicit one-fragment group. Its rows and local secondary indexes stay in
+  one Region, and the durable Table Group mirror forbids that Region from
+  splitting.
+- For a partitioned table, each physical partition and its local indexes form
+  one fragment backed by one unsplittable Region. Multiple tables can use the
+  same routing value so their corresponding fragments are placed together.
+- A transaction whose keys all belong to one fragment is routed once to its
+  leader CSE. It reuses process-local catalog and storage caches and commits as
+  an apply-complete, one-participant 1PC transaction without a TiDB-to-TiKV or
+  CSE-to-CSE execution RPC.
+- A transaction that genuinely spans fragments is not a local 1PC. Physical
+  object co-location still reduces the number of Region participants and the
+  small-RPC fan-out compared with independently split table and index ranges.
+
+The current branch validates this contract with the pinned TPCC and Sysbench
+profiles. See the [architecture details and deployment procedure](scripts/table-group-m1/README.md#table-group-m1-architecture)
+and the [PNG rendering](scripts/table-group-m1/diagram/table-group-m1-architecture@2x.png).
+
 ## EPIC: Table Group M1 is 2.505x faster in matched three-store TPCC
 
 > **EPIC OPTIMIZATION MILESTONE:** With the same 100-warehouse TPCC scale,
@@ -22,10 +54,13 @@ for that architecture.
 > versus **41,011.5 tpmC** from the classic TiDB/TiKV baseline. That is
 > **2.505x throughput, a 150.52% increase**, without a TiDB compute tier.
 
-| Matched result | Topology | Throughput | New Order P99 |
-| --- | --- | ---: | ---: |
-| Table Group M1 | 1 PD + 3 CSE + TiProxy, 9 fragments | **102,742.3 tpmC** | **16.8 ms** |
-| Classic baseline | 1 PD + 3 TiKV + 3 TiDB + TiProxy | 41,011.5 tpmC | 37.7 ms |
+| Matched result | Topology | Throughput | New Order P99 | P99 improvement |
+| --- | --- | ---: | ---: | ---: |
+| Table Group M1 | 1 PD + 3 CSE + TiProxy, 9 fragments | **102,742.3 tpmC** | **16.8 ms** | **2.244x lower / 55.44% less** |
+| Classic baseline | 1 PD + 3 TiKV + 3 TiDB + TiProxy | 41,011.5 tpmC | 37.7 ms | reference |
+
+Across all five TPCC transaction types, candidate P99 was **2.763x lower by
+geometric mean**; every type improved by 54.55%-73.87%.
 
 Both sides used 32/32 workers and the same go-tpc binary. Both pre-run and
 post-run standard checks passed 1,100/1,100 cases, with zero workload errors
@@ -44,6 +79,23 @@ and the [supplemental 16-thread result](scripts/table-group-m1/results/tpcc-3sto
 for the exact profiles, source and binary identities, latency results,
 ownership evidence, and reproduction commands.
 
+### Restored single-store TPCC result
+
+The formal direct-CSE Gate U7 run is retained as a separate single-store
+ceiling result. With 100 warehouses, 16 clients, one PD, one storage process,
+and one replica, CSE delivered **90,826.7 tpmC** versus the frozen
+one-TiDB/one-TiKV nightly baseline at **24,949.1 tpmC**. That is **3.640x
+throughput (+264.0%)**. Across the five TPCC transaction types, P99 latency was
+**4.363x lower by geometric mean**, with every P99 reduced by 71.08%-83.33%.
+
+The baseline used a 600-second warm-up and 1,800-second measurement; the
+candidate used a 60-second warm-up and 300-second measurement. It is therefore
+an independently validated single-store gate against the frozen baseline, not
+a duration-matched replacement for the three-store comparison above. Full
+latency values and evidence identities are in the
+[benchmark report](scripts/table-group-m1/README.md#restored-single-store-tpcc-result)
+and [machine-readable result](scripts/table-group-m1/results/gate-u7-formal-07fa82e007-a.json).
+
 ### Distributed Sysbench result
 
 The same three-store comparison was also run across the complete pinned
@@ -54,12 +106,27 @@ comparisons, with a **2.624x geometric-mean speedup** and a range of
 **2,416.324 seconds** versus **3,296.030 seconds** for the nightly
 `3 TiDB + 3 TiKV` baseline, a **1.364x** speedup.
 
+All **18 workloads with a measurable non-zero P99** also improved latency:
+Table Group M1's P99 was **2.831x lower by geometric mean**, with a range of
+**1.843x-4.538x lower**. The two `bulk_insert.lua` rows are excluded only
+because Sysbench rounds both sides' P99 to `0.00 ms`; their TPS comparison
+remains valid.
+
 Every accepted scenario ran through TiProxy with three replicas, zero fatal
 workload lines, zero ignored errors, zero reconnects, three CPU profiles, and
 all three stores `Up` after measurement. See the
 [full Sysbench table and reproduction steps](scripts/table-group-m1/README.md#measured-results)
 and the
 [machine-readable 20-row result](scripts/table-group-m1/results/sysbench-3store-20260803.json).
+
+## Deploy Table Group M1
+
+The reproducible three-store deployment uses one PD, three CSE stores, one
+TiProxy, three replicas, and no TiDB. Start with the
+[step-by-step deployment guide](scripts/table-group-m1/README.md#step-by-step-three-store-deployment).
+It covers branch checkout and build, per-store configuration, fresh keyspace
+and Table Group bootstrap, startup order, health gates, TiProxy verification,
+TPCC preparation, and the exact benchmark commands.
 
 > For the product-level overview of the managed architecture, see
 > [TiDB X Architecture](https://docs.pingcap.com/tidbcloud/tidb-x-architecture/).

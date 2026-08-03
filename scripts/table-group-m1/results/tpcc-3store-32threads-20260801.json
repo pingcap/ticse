@@ -87,6 +87,29 @@
     }
   },
   "comparison": {
+    "p99_improvement": {
+      "delivery": {
+        "multiple_lower": 2.637744,
+        "reduction_percent": 62.088816
+      },
+      "geometric_mean_multiple_lower": 2.763482,
+      "new_order": {
+        "multiple_lower": 2.244048,
+        "reduction_percent": 55.437666
+      },
+      "order_status": {
+        "multiple_lower": 3.826923,
+        "reduction_percent": 73.869347
+      },
+      "payment": {
+        "multiple_lower": 3.234043,
+        "reduction_percent": 69.078947
+      },
+      "stock_level": {
+        "multiple_lower": 2.2,
+        "reduction_percent": 54.545455
+      }
+    },
     "throughput_increase_percent": 150.5207,
     "throughput_multiple": 2.505207
   },

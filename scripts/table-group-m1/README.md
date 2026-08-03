@@ -2,6 +2,398 @@
 
 This directory freezes and validates the TiUP nightly TPCC baseline used by the Table Group Milestone-1 work. It invokes the TiUP `bench` component (`tiup bench tpcc`), commonly described as TiUP benchmark TPCC. It is an experiment harness, not a product runtime component.
 
+## Table Group M1 Architecture
+
+![Table Group M1 architecture without TiDB](diagram/table-group-m1-architecture.svg)
+
+The candidate architecture removes the TiDB compute tier. A MySQL client
+connects to TiProxy, and TiProxy connects over the MySQL protocol directly to
+the embedded listener on a CSE store. The selected CSE process owns the
+planner, executor, process-local transaction handle, Region leader cache,
+Raft path, and kvengine access used by the statement.
+
+Table Group changes the physical unit of placement and splitting:
+
+| Logical object | Physical placement contract |
+| --- | --- |
+| Non-partitioned table without an explicit multi-fragment group | An implicit one-fragment Table Group; table rows and local secondary indexes occupy one protected Region. |
+| Partitioned table | Each physical partition plus its local indexes is one fragment backed by one protected Region. |
+| Explicit Table Group with several tables | The same routing value selects corresponding fragments, allowing related physical objects to be placed on the same leader CSE. |
+
+The durable Table Group mirror blocks automatic and manual Region split/merge
+paths. A connection-scoped `tidb_table_group_routing_value` selects the exact
+fragment before a transaction starts. If every row and index key touched by the
+transaction remains in that fragment, CSE can plan and execute against its
+process-local catalog and storage caches, acquire one immutable Region/Shard
+pin, and commit through apply-complete strict one-participant 1PC. Raft still
+replicates the write to peers; "local" means the SQL/storage execution path no
+longer performs a TiDB-to-TiKV or CSE-to-CSE execution RPC.
+
+A truly cross-fragment transaction is not eligible for the local 1PC path. It
+still benefits from physical-object co-location because a table partition and
+its local indexes no longer fan out across many independently split Regions.
+The pinned M1 benchmark profiles fail closed on an unexpected fragment instead
+of hiding locality loss behind a remote fallback. The current branch validates
+this contract for the fixed TPCC and Sysbench catalogs; it does not claim a
+general unrestricted SQL surface.
+
+The source SVG is [`diagram/table-group-m1-architecture.svg`](diagram/table-group-m1-architecture.svg),
+with a [2560x1720 PNG rendering](diagram/table-group-m1-architecture@2x.png).
+
+## Step-by-Step Three-Store Deployment
+
+This procedure deploys the tested candidate topology: one PD, three CSE stores,
+one TiProxy, three replicas, and no TiDB. The `i4i-test-*` aliases and paths
+below reproduce the measured environment. Replace the private addresses and
+paths together when deploying elsewhere; do not mix a retained PD directory
+with newly generated CSE data directories.
+
+| Host | Role | Private address |
+| --- | --- | --- |
+| `i4i-test-1` | CSE store 1 | `172.31.37.44` |
+| `i4i-test-2` | CSE store 2 | `172.31.40.73` |
+| `i4i-test-3` | CSE store 3 | `172.31.35.208` |
+| `i4i-test-4` | PD, TiProxy, workload and evidence | `172.31.36.41` |
+
+The security group must allow self-ingress for PD `2379/2380`, CSE SQL `4000`,
+Raft/client `20160`, and CSE status `20180`. Keep these ports private. Each
+store needs its NVMe directory mounted at `/mnt/nvme`, a `nofile` limit of at
+least 1,048,576, and synchronized clocks.
+
+### 1. Check out and build the branch
+
+Run Cargo commands serially on the build host:
+
+```bash
+ssh i4i-test-4
+cd /mnt/nvme/src/table-group-m1-cloud-storage-engine
+git fetch origin codex/table-group-m1
+git switch codex/table-group-m1
+git pull --ff-only origin codex/table-group-m1
+
+make format
+make clippy
+make release
+```
+
+Record `git rev-parse HEAD` and SHA-256 for `target/release/tikv-server` and
+`target/release/cse-ctl`. Copy the same `tikv-server` bytes to all three CSE
+hosts and `cse-ctl` to the control host. Stage one pinned PD and TiProxy binary
+on `i4i-test-4`; the benchmark result JSON records the accepted binary hashes.
+
+### 2. Create the runtime layout and per-store configuration
+
+Use one experiment root on every host. The retained measured deployment uses:
+
+```bash
+export CANDIDATE_ROOT=/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1
+mkdir -p "$CANDIDATE_ROOT"/{bin,config,logs,run,runtime}
+```
+
+Choose one catalog profile per fresh PD/data set; TPCC and Sysbench catalogs
+cannot share a Table Group authority:
+
+| Profile | Retained root | Keyspace | Table Group | Fragments |
+| --- | --- | ---: | ---: | ---: |
+| TPCC | `/mnt/nvme/table-group-m1-compare/candidate` | 7 | 60000007 | 9 |
+| Sysbench | `/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1` | 1 | 600000001 | 32 |
+
+Start each CSE config from `etc/config-template.toml`, then set the following
+M1-critical fields. Each store requires its own advertised addresses, data/WAL
+paths, and bootstrap `embedded-sql.region-id`; the measured 32-fragment layout
+used Region IDs `20`, `24`, and `28` for the three startup identities.
+
+```toml
+[storage]
+api-version = 2
+enable-ttl = true
+
+[storage.local-transaction]
+enabled = true
+max-concurrent-transactions = 32
+timestamp-lease-windows = 256
+timestamp-lease-count = 262142
+max-mutations = 4096
+max-mutation-bytes = "16MiB"
+max-key-size = "8KiB"
+max-value-size = "4MiB"
+max-scan-keys = 4096
+max-scan-bytes = "16MiB"
+
+[raftstore]
+sync-log = true
+hibernate-regions = false
+pd-heartbeat-tick-interval = "1s"
+
+[raftstore.table-group]
+enabled = true
+refresh-interval = "1s"
+capacity-sampling-enabled = true
+capacity-sample-max-age = "2s"
+minimum-recovery-throughput = "16MiB"
+
+[embedded-sql]
+enabled = true
+listen-address = "0.0.0.0:4000"
+allow-empty-password = true
+max-connections = 33
+runtime-worker-threads = 8
+
+[embedded-sql.tpcc]
+enabled = true
+
+[embedded-sql.sysbench]
+enabled = false
+```
+
+Enable exactly one catalog profile for a dataset. Sysbench requires
+`embedded-sql.sysbench.enabled = true`, TPCC disabled, 512 prepared statements,
+and the same local-transaction limits. Set `[pd].endpoints` to
+`http://172.31.36.41:2379`; set `[server]` and `[embedded-sql]` advertised
+addresses to the current store. Configure the durable DFS backend or the
+explicit experiment-local fallback before startup; never put access keys in
+the repository.
+
+Configure PD for three replicas and configure TiProxy to listen on `:6000` and
+route directly to the Table Group backend:
+
+```toml
+[[proxy.backend-clusters]]
+name = "table-group-m1"
+pd-addrs = "127.0.0.1:2379"
+table-group-keyspace-id = <KEYSPACE_ID>
+table-group-id = <TABLE_GROUP_ID>
+```
+
+### 3. Bootstrap a fresh keyspace and Table Group
+
+Start PD, then start all three CSE processes concurrently with embedded SQL
+temporarily disabled. Wait until PD reports exactly three `Up` stores. Create
+the transactional keyspace and selected-fragment, three-replica Table Group
+from the control host:
+
+```bash
+export CANDIDATE_ROOT=/mnt/nvme/table-group-m1-sysbench/fresh
+export PD_UNIT=tg-m1-candidate-pd
+export CSE_UNIT=tg-m1-candidate-cse
+export TIPROXY_UNIT=tg-m1-candidate-tiproxy
+
+ssh i4i-test-4 "sudo systemctl stop ${PD_UNIT}.service 2>/dev/null || true;
+  sudo systemd-run --unit=${PD_UNIT} \
+    --property=User=ec2-user --property=Group=ec2-user \
+    --property=LimitNOFILE=1048576 \
+    --property=WorkingDirectory=${CANDIDATE_ROOT} \
+    --property=StandardOutput=append:${CANDIDATE_ROOT}/logs/pd.stdout \
+    --property=StandardError=append:${CANDIDATE_ROOT}/logs/pd.stdout \
+    ${CANDIDATE_ROOT}/bin/pd-server \
+      --name=pd-table-group-m1 \
+      --data-dir=${CANDIDATE_ROOT}/runtime/pd-data \
+      --client-urls=http://0.0.0.0:2379 \
+      --advertise-client-urls=http://172.31.36.41:2379 \
+      --peer-urls=http://0.0.0.0:2380 \
+      --advertise-peer-urls=http://172.31.36.41:2380 \
+      --initial-cluster=pd-table-group-m1=http://172.31.36.41:2380 \
+      --config=${CANDIDATE_ROOT}/config/pd.toml"
+
+# cse.bootstrap.toml is the per-host config from step 2 with embedded SQL off.
+pids=()
+for host in i4i-test-1 i4i-test-2 i4i-test-3; do
+  ssh "$host" "sudo systemctl stop ${CSE_UNIT}.service 2>/dev/null || true;
+    sudo systemd-run --unit=${CSE_UNIT} \
+      --property=User=ec2-user --property=Group=ec2-user \
+      --property=LimitNOFILE=1048576 \
+      --property=WorkingDirectory=${CANDIDATE_ROOT} \
+      --property=StandardOutput=append:${CANDIDATE_ROOT}/logs/cse.stdout \
+      --property=StandardError=append:${CANDIDATE_ROOT}/logs/cse.stdout \
+      --setenv=TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1 \
+      ${CANDIDATE_ROOT}/bin/tikv-server \
+        --config=${CANDIDATE_ROOT}/config/cse.bootstrap.toml" &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+```
+
+The environment switch above reproduces the measured prototype lock-ownership
+condition; it is not a claim that uncoordinated external readers, writers, or
+leader movement are production-safe. Once PD health and all three stores are
+`Up`, create the authority:
+
+```bash
+PD_URL=http://127.0.0.1:2379
+KEYSPACE_ID=1                 # Use 7 for the retained TPCC identity.
+KEYSPACE_NAME=table-group-m1-sysbench
+TABLE_GROUP_ID=600000001     # Use 60000007 for TPCC.
+PARTITIONS=32                # Use 9 for TPCC.
+
+jq -nc --argjson id "$KEYSPACE_ID" --arg name "$KEYSPACE_NAME" \
+  '{id:$id,name:$name,config:{region_bound_type:"txn"}}' \
+  | curl -fsS -X POST -H 'Content-Type: application/json' \
+      --data-binary @- "$PD_URL/pd/api/v2/keyspaces/id"
+
+TOKEN=$(openssl rand -hex 32)
+"$CANDIDATE_ROOT/bin/cse-ctl" table-group create \
+  --pd "$PD_URL" \
+  --keyspace-id "$KEYSPACE_ID" \
+  --requested-table-group-id "$TABLE_GROUP_ID" \
+  --partitions "$PARTITIONS" \
+  --replicas 3 \
+  --operation-token-hex "$TOKEN" \
+  > "$CANDIDATE_ROOT/run/table-group-create.json"
+
+jq -e --argjson keyspace "$KEYSPACE_ID" \
+      --argjson group "$TABLE_GROUP_ID" \
+      --argjson partitions "$PARTITIONS" \
+  '.identity.keyspace_id == $keyspace and
+   .identity.table_group_id == $group and
+   (.fragments | length) == $partitions' \
+  "$CANDIDATE_ROOT/run/table-group-create.json"
+```
+
+Use the returned fragment-to-Region bindings to assign one local startup
+Region to each store, enable the selected embedded SQL profile, and restart all
+three CSE processes concurrently. Wait for every fragment Region to have three
+peers and one leader, then start TiProxy. Starting TiProxy before the complete
+Table Group authority and CSE listeners are ready is invalid.
+
+```bash
+# Replace cse.bootstrap.toml with the active per-host cse.toml from step 2.
+pids=()
+for host in i4i-test-1 i4i-test-2 i4i-test-3; do
+  ssh "$host" "sudo systemctl stop ${CSE_UNIT}.service;
+    sudo systemd-run --unit=${CSE_UNIT} \
+      --property=User=ec2-user --property=Group=ec2-user \
+      --property=LimitNOFILE=1048576 \
+      --property=WorkingDirectory=${CANDIDATE_ROOT} \
+      --property=StandardOutput=append:${CANDIDATE_ROOT}/logs/cse.stdout \
+      --property=StandardError=append:${CANDIDATE_ROOT}/logs/cse.stdout \
+      --setenv=TG_M1_PROTOTYPE_LOCAL_LOCK_OWNERSHIP=1 \
+      ${CANDIDATE_ROOT}/bin/tikv-server \
+        --config=${CANDIDATE_ROOT}/config/cse.toml" &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+ssh i4i-test-4 "sudo systemctl stop ${TIPROXY_UNIT}.service 2>/dev/null || true;
+  sudo systemd-run --unit=${TIPROXY_UNIT} \
+    --property=User=ec2-user --property=Group=ec2-user \
+    --property=LimitNOFILE=1048576 \
+    --property=WorkingDirectory=${CANDIDATE_ROOT} \
+    --property=StandardOutput=append:${CANDIDATE_ROOT}/logs/tiproxy.stdout \
+    --property=StandardError=append:${CANDIDATE_ROOT}/logs/tiproxy.stdout \
+    ${CANDIDATE_ROOT}/bin/tiproxy \
+      --config=${CANDIDATE_ROOT}/config/tiproxy.toml"
+```
+
+### 4. Restore the retained measured deployment
+
+When the measured PD/CSE directories and canonical leader-layout artifact are
+still present, the checked-in scripts perform the ordered stop, PD recovery,
+concurrent CSE recovery, leader restoration, health gates, and TiProxy start:
+
+```bash
+export CONTROL_HOST=i4i-test-4
+export CANDIDATE_ROOT=/mnt/nvme/table-group-m1-sysbench/formal-ad0fca3b-clean1
+
+scripts/table-group-m1/sysbench/activate_candidate_cluster.sh
+```
+
+This is a restore path, not a blank-machine installer. It intentionally reuses
+the retained PD authority, CSE data, configs, and leader-layout JSON. Use the
+fresh bootstrap in the previous step when any of those identities change. The
+retained TPCC root has a different 9-fragment authority and follows the manual
+startup and catalog-recovery procedure in the matched TPCC section below.
+
+### 5. Verify admission before loading data
+
+Do not admit a workload until all commands below succeed:
+
+```bash
+ssh i4i-test-4 \
+  'curl -fsS http://127.0.0.1:2379/pd/api/v1/stores |
+   jq -e "(.count == 3) and
+          ([.stores[].store.state_name] | all(. == \"Up\"))"'
+
+ssh i4i-test-4 \
+  'curl -fsS http://127.0.0.1:3080/api/debug/health >/dev/null &&
+   ss -lnt | grep -q ":6000 "'
+
+ssh i4i-test-4 \
+  "$CANDIDATE_ROOT/bin/cse-ctl table-group show \
+     --pd http://127.0.0.1:2379 \
+     --keyspace-id 1 --table-group-id 600000001"
+```
+
+Also require zero missing/down/pending peers, zero pending operators, the exact
+fragment count, and the intended leader distribution. A `Disconnected` store
+during the restart window is expected; a non-`Up` store at workload admission
+is a hard failure.
+
+### 6. Prepare and verify TPCC
+
+The candidate catalog is process-local after publication, so the first fresh
+catalog creation is followed by the documented restart sequence. Keep every
+go-tpc invocation at the selected thread count and preserve its SQL and
+transaction boundaries:
+
+```bash
+GO_TPC=/mnt/nvme/src/table-group-m1-go-tpc/bin/go-tpc-session-route-32
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 prepare
+
+# Restart all three CSE processes after catalog publication. If the first
+# prepare stopped after database creation, run DDL-only, restart, then load.
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 \
+  prepare --table-group-ddl-only
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 prepare
+
+"$GO_TPC" --host 127.0.0.1 --port 6000 --user root --db tpcc \
+  --threads 32 tpcc --warehouses 100 --table-group-partitions 9 check
+```
+
+### 7. Run the benchmark and retain evidence
+
+Run pre-check, warm-up, measurement, and post-check in that order. The matched
+three-store TPCC commands are listed under
+[Measurement and validation procedure](#measurement-and-validation-procedure).
+For the 32-table x 10-million-row Sysbench matrix, materialize the pinned Lua
+harness and run the candidate scripts under
+[Distributed Sysbench Matrix](#distributed-sysbench-matrix). Every accepted
+run retains commands, hashes, store/peer state, raw output, three CPU profiles,
+TPS/tpmC, P99, ignored errors, reconnects, and final Table Group inspection.
+
+## Restored Single-Store TPCC Result
+
+The formal Gate U7 result is the original single-store performance ceiling:
+one PD, one CSE, no TiDB, no TiProxy, one replica, 100 warehouses, and exactly
+16 clients. CSE sustained **90,826.7 tpmC** versus **24,949.1 tpmC** from the
+frozen one-PD/one-TiDB/one-TiKV nightly baseline, or **3.640x throughput
+(+264.0%)**.
+
+| Metric | Nightly baseline | Direct CSE | Latency improvement |
+| --- | ---: | ---: | ---: |
+| Measurement tpmC | 24,949.1 | **90,826.7** | **3.640x throughput** |
+| Delivery P99 | 100.7 ms | **27.3 ms** | **3.689x lower / 72.89% less** |
+| New Order P99 | 37.7 ms | **8.9 ms** | **4.236x lower / 76.39% less** |
+| Order Status P99 | 25.2 ms | **4.2 ms** | **6.000x lower / 83.33% less** |
+| Payment P99 | 28.3 ms | **5.8 ms** | **4.879x lower / 79.51% less** |
+| Stock Level P99 | 32.5 ms | **9.4 ms** | **3.457x lower / 71.08% less** |
+
+The geometric mean of the five P99 improvement ratios is **4.363x lower**.
+Both sides used 100 warehouses, 16 clients, one storage node, and one replica,
+but they did not use matched durations: the frozen baseline used a 600-second
+warm-up and 1,800-second measurement, while Gate U7 used 60 and 300 seconds.
+Keep this result separate from the matched three-store comparison below.
+
+The candidate passed all four consistency phases, recorded zero workload
+errors, recovered the same catalog after restart, and validated zero 2PC,
+internal execution RPC, split, lease refill, OOM, or ownership drift. Exact
+source pins, binary hashes, run IDs, and sealed evidence hashes are in
+[`results/gate-u7-formal-07fa82e007-a.json`](results/gate-u7-formal-07fa82e007-a.json).
+
 ## Matched 32-Thread Three-Store Comparison
 
 On 2026-08-01, Table Group M1 sustained **102,742.3 tpmC**, compared with
@@ -13,11 +405,13 @@ removing all three TiDB servers from the candidate topology.
 | --- | ---: | ---: | ---: |
 | Measurement tpmC | 41,011.5 | **102,742.3** | **2.505x** |
 | Warm-up tpmC | 41,288.8 | **103,762.1** | 2.513x |
-| New Order P99 | 37.7 ms | **16.8 ms** | 2.24x lower |
-| Delivery P99 | 121.6 ms | **46.1 ms** | 2.64x lower |
-| Payment P99 | 30.4 ms | **9.4 ms** | 3.23x lower |
-| Order Status P99 | 19.9 ms | **5.2 ms** | 3.83x lower |
-| Stock Level P99 | 23.1 ms | **10.5 ms** | 2.20x lower |
+| New Order P99 | 37.7 ms | **16.8 ms** | **2.244x lower / 55.44% less** |
+| Delivery P99 | 121.6 ms | **46.1 ms** | **2.638x lower / 62.09% less** |
+| Payment P99 | 30.4 ms | **9.4 ms** | **3.234x lower / 69.08% less** |
+| Order Status P99 | 19.9 ms | **5.2 ms** | **3.827x lower / 73.87% less** |
+| Stock Level P99 | 23.1 ms | **10.5 ms** | **2.200x lower / 54.55% less** |
+
+The geometric mean of the five P99 improvement ratios is **2.763x lower**.
 
 The comparison fixed all workload-side variables that affect concurrency and
 scale:
@@ -143,7 +537,8 @@ threads after a **62,463.7 tpmC** warm-up. New Order P99 was 15.2 ms. All 16
 workers drained, the workload emitted no errors, and PD ended with zero missing,
 down, or pending peers. This result is supplemental because no matched
 16-thread nightly baseline was run; it is not used to calculate the 2.505x
-comparison above.
+comparison above. Its measured P99 values are reported below, but a latency
+improvement ratio is intentionally not claimed without a matched baseline.
 
 | Metric | Table Group M1 |
 | --- | ---: |
@@ -212,28 +607,33 @@ warm-up and 600-second measurement with zero fatal workload lines, ignored
 errors, or reconnects, retained three non-empty CPU profiles, and ended with
 all three stores `Up`.
 
-| Workload | Threads | Nightly TPS | Table Group M1 TPS | Speedup | Nightly P99 | M1 P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `oltp_read_write.lua` | 16 | 764.82 | **1,837.17** | **2.402x** | 28.67 ms | **11.45 ms** |
-| `oltp_read_write.lua` | 32 | 991.84 | **3,122.42** | **3.148x** | 49.21 ms | **13.95 ms** |
-| `oltp_read_only.lua` | 16 | 1,205.83 | **2,586.04** | **2.145x** | 18.61 ms | **8.13 ms** |
-| `oltp_read_only.lua` | 32 | 1,704.44 | **4,456.11** | **2.614x** | 27.66 ms | **9.56 ms** |
-| `oltp_write_only.lua` | 16 | 2,394.87 | **6,374.75** | **2.662x** | 10.84 ms | **3.30 ms** |
-| `oltp_write_only.lua` | 32 | 3,159.93 | **10,729.15** | **3.395x** | 18.28 ms | **4.49 ms** |
-| `oltp_point_select.lua` | 16 | 22,532.20 | **49,567.21** | **2.200x** | 0.94 ms | **0.51 ms** |
-| `oltp_point_select.lua` | 32 | 41,533.02 | **87,687.98** | **2.111x** | 1.18 ms | **0.61 ms** |
-| `select_random_points.lua` | 16 | 9,353.30 | **17,402.01** | **1.861x** | 3.13 ms | **1.42 ms** |
-| `select_random_points.lua` | 32 | 13,593.55 | **27,911.71** | **2.053x** | 4.91 ms | **1.79 ms** |
-| `select_random_ranges.lua` | 16 | 10,095.54 | **18,626.39** | **1.845x** | 2.30 ms | **1.23 ms** |
-| `select_random_ranges.lua` | 32 | 14,670.99 | **31,403.42** | **2.141x** | 4.03 ms | **1.50 ms** |
-| `oltp_insert.lua` | 16 | 5,909.70 | **18,201.92** | **3.080x** | 4.25 ms | **1.14 ms** |
-| `oltp_insert.lua` | 32 | 7,943.36 | **29,688.42** | **3.738x** | 7.17 ms | **1.58 ms** |
-| `oltp_update_index.lua` | 16 | 4,897.50 | **16,260.09** | **3.320x** | 5.09 ms | **1.39 ms** |
-| `oltp_update_index.lua` | 32 | 6,063.39 | **24,380.85** | **4.021x** | 9.73 ms | **2.39 ms** |
-| `oltp_update_non_index.lua` | 16 | 7,366.31 | **18,489.26** | **2.510x** | 3.02 ms | **1.18 ms** |
-| `oltp_update_non_index.lua` | 32 | 11,848.85 | **30,316.70** | **2.559x** | 4.25 ms | **1.70 ms** |
-| `bulk_insert.lua` | 16 | 105,491.26 | **286,596.99** | **2.717x** | 0.00 ms | 0.00 ms |
-| `bulk_insert.lua` | 32 | 91,371.25 | **303,624.26** | **3.323x** | 0.00 ms | 0.00 ms |
+The **18 rows with a measurable non-zero P99 all improved latency**. Their P99
+improvement is **2.831x lower by geometric mean**, ranging from **1.843x** to
+**4.538x lower**. The table reports both the ratio and the percentage reduction
+so throughput and tail latency can be evaluated independently.
+
+| Workload | Threads | Nightly TPS | M1 TPS | TPS speedup | Nightly P99 | M1 P99 | P99 improvement |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `oltp_read_write.lua` | 16 | 764.82 | **1,837.17** | **2.402x** | 28.67 ms | **11.45 ms** | **2.504x / 60.06% less** |
+| `oltp_read_write.lua` | 32 | 991.84 | **3,122.42** | **3.148x** | 49.21 ms | **13.95 ms** | **3.528x / 71.65% less** |
+| `oltp_read_only.lua` | 16 | 1,205.83 | **2,586.04** | **2.145x** | 18.61 ms | **8.13 ms** | **2.289x / 56.31% less** |
+| `oltp_read_only.lua` | 32 | 1,704.44 | **4,456.11** | **2.614x** | 27.66 ms | **9.56 ms** | **2.893x / 65.44% less** |
+| `oltp_write_only.lua` | 16 | 2,394.87 | **6,374.75** | **2.662x** | 10.84 ms | **3.30 ms** | **3.285x / 69.56% less** |
+| `oltp_write_only.lua` | 32 | 3,159.93 | **10,729.15** | **3.395x** | 18.28 ms | **4.49 ms** | **4.071x / 75.44% less** |
+| `oltp_point_select.lua` | 16 | 22,532.20 | **49,567.21** | **2.200x** | 0.94 ms | **0.51 ms** | **1.843x / 45.74% less** |
+| `oltp_point_select.lua` | 32 | 41,533.02 | **87,687.98** | **2.111x** | 1.18 ms | **0.61 ms** | **1.934x / 48.31% less** |
+| `select_random_points.lua` | 16 | 9,353.30 | **17,402.01** | **1.861x** | 3.13 ms | **1.42 ms** | **2.204x / 54.63% less** |
+| `select_random_points.lua` | 32 | 13,593.55 | **27,911.71** | **2.053x** | 4.91 ms | **1.79 ms** | **2.743x / 63.54% less** |
+| `select_random_ranges.lua` | 16 | 10,095.54 | **18,626.39** | **1.845x** | 2.30 ms | **1.23 ms** | **1.870x / 46.52% less** |
+| `select_random_ranges.lua` | 32 | 14,670.99 | **31,403.42** | **2.141x** | 4.03 ms | **1.50 ms** | **2.687x / 62.78% less** |
+| `oltp_insert.lua` | 16 | 5,909.70 | **18,201.92** | **3.080x** | 4.25 ms | **1.14 ms** | **3.728x / 73.18% less** |
+| `oltp_insert.lua` | 32 | 7,943.36 | **29,688.42** | **3.738x** | 7.17 ms | **1.58 ms** | **4.538x / 77.96% less** |
+| `oltp_update_index.lua` | 16 | 4,897.50 | **16,260.09** | **3.320x** | 5.09 ms | **1.39 ms** | **3.662x / 72.69% less** |
+| `oltp_update_index.lua` | 32 | 6,063.39 | **24,380.85** | **4.021x** | 9.73 ms | **2.39 ms** | **4.071x / 75.44% less** |
+| `oltp_update_non_index.lua` | 16 | 7,366.31 | **18,489.26** | **2.510x** | 3.02 ms | **1.18 ms** | **2.559x / 60.93% less** |
+| `oltp_update_non_index.lua` | 32 | 11,848.85 | **30,316.70** | **2.559x** | 4.25 ms | **1.70 ms** | **2.500x / 60.00% less** |
+| `bulk_insert.lua` | 16 | 105,491.26 | **286,596.99** | **2.717x** | 0.00 ms | 0.00 ms | n/a: both round to 0.00 ms |
+| `bulk_insert.lua` | 32 | 91,371.25 | **303,624.26** | **3.323x** | 0.00 ms | 0.00 ms | n/a: both round to 0.00 ms |
 
 `bulk_insert.lua` reports one batched event as many transactions, so its
 Sysbench percentile histogram rounds P99 to 0.00 ms; TPS is the meaningful
@@ -371,7 +771,9 @@ seconds after a **58,184.0 tpmC** 60-second warm-up. It used one PD, three CSE
 stores, one TiProxy, nine Table Group hash fragments, nine warehouses, and
 exactly 16 TPCC threads. This is an epic Table Group milestone because the SQL
 entry point, ownership routing, local execution, and strict one-participant 1PC
-path all ran together across three storage nodes without TiDB.
+path all ran together across three storage nodes without TiDB. Its P99 values
+are absolute latency evidence only: the dataset has no matched nightly result,
+so no latency improvement ratio is calculated.
 
 | Metric | Distributed clean6 result |
 | --- | ---: |

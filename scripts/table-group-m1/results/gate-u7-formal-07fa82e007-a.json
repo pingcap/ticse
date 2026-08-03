@@ -9,6 +9,13 @@
       "tidb_count": 1,
       "tikv_count": 1
     },
+    "p99_ms": {
+      "delivery": 100.7,
+      "new-order": 37.7,
+      "order-status": 25.2,
+      "payment": 28.3,
+      "stock-level": 32.5
+    },
     "tpmc": 24949.1,
     "warehouses": 100,
     "warmup_seconds": 600
@@ -88,10 +95,34 @@
   },
   "comparison": {
     "gate_minimum_tpmc": 74847.3,
+    "p99_improvement": {
+      "delivery": {
+        "multiple_lower": 3.688645,
+        "reduction_percent": 72.889772
+      },
+      "geometric_mean_multiple_lower": 4.363316,
+      "new-order": {
+        "multiple_lower": 4.235955,
+        "reduction_percent": 76.392573
+      },
+      "order-status": {
+        "multiple_lower": 6.0,
+        "reduction_percent": 83.333333
+      },
+      "payment": {
+        "multiple_lower": 4.87931,
+        "reduction_percent": 79.5053
+      },
+      "stock-level": {
+        "multiple_lower": 3.457447,
+        "reduction_percent": 71.076923
+      }
+    },
     "throughput_increase_percent": 264.0,
     "throughput_multiple": 3.64048
   },
   "evidence": {
+    "baseline_remote_bundle": "/mnt/nvme/table-group-m1/experiments/b47b014218c48ce1f7454764/runs/baseline-d6b07f070d84b2fb",
     "bundle_index_sha256": "4da188d9fdfcda64ba8ac47f9d593a52df84027af8541e0369954fe34b961779",
     "config_sha256": "722e3783deda640d6aef780c8d6f5e04a865a517d97ece8d19039c3caa66ab08",
     "remote_bundle": "/mnt/nvme/table-group-m1/evidence/gate-u7/gate-u7-formal-07fa82e007-a",

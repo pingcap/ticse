@@ -86,7 +86,11 @@
     "candidate_throughput_wins": 20,
     "minimum_throughput_multiple": 1.845012,
     "maximum_throughput_multiple": 4.020993,
-    "geometric_mean_throughput_multiple": 2.623871
+    "geometric_mean_throughput_multiple": 2.623871,
+    "measurable_p99_comparison_count": 18,
+    "minimum_p99_multiple_lower": 1.843137,
+    "maximum_p99_multiple_lower": 4.537975,
+    "geometric_mean_p99_multiple_lower": 2.83134
   },
   "comparisons": [
     {
