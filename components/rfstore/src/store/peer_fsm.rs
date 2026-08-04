@@ -393,6 +393,13 @@ impl PeerFsm {
     ) -> bool {
         let previous_state = self.peer.cold_state();
         self.peer.set_cold_state(state, reason);
+        if previous_state != ColdPeerState::Cold
+            && state == ColdPeerState::Cold
+            && self.peer.take_region_meta_heartbeat_pending()
+            && self.peer.is_leader()
+        {
+            self.peer.heartbeat_pd(ctx, true);
+        }
         if previous_state != state {
             ctx.global.coprocessor_host.on_region_changed(
                 self.peer.region(),
@@ -3123,6 +3130,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
+        self.fsm.peer.clear_region_meta_heartbeat_pending();
         self.fsm.peer.heartbeat_pd(self.ctx, true);
     }
 

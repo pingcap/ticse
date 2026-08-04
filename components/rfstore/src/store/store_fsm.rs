@@ -2865,6 +2865,7 @@ impl<'a> StoreMsgHandler<'a> {
             new_peer.peer.need_campaign = is_leader;
 
             if is_leader {
+                new_peer.peer.mark_region_meta_heartbeat_pending();
                 // Transfer in-memory pessimistic locks to the new peer.
                 // The locks were grouped by `group_by_regions` earlier.
                 *new_peer.peer.txn_ext.pessimistic_locks.write() = locks;

@@ -29,7 +29,7 @@ use protobuf::Message;
 use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{
-    coprocessor::ObserveHandle,
+    coprocessor::{ObserveHandle, RegionChangeReason},
     store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
 use tikv_util::{
@@ -1567,6 +1567,42 @@ fn test_cold_heartbeat_reports_only_pd_down_peers() {
     assert_eq!(task.down_peers.len(), 1);
     assert_eq!(task.down_peers[0].get_peer().get_store_id(), 2);
     assert_eq!(fsm.peer.down_peer_ids, vec![2]);
+    mark_shutdown();
+}
+
+#[test]
+fn test_region_meta_change_heartbeats_before_entering_cold() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer_id();
+    fsm.peer.saturate_election_elapsed();
+    let mut region = fsm.peer.region().clone();
+    region.mut_region_epoch().conf_ver += 1;
+    let mut store_meta = StoreMeta::new(0);
+    store_meta.cop_host = Some(CoprocessorHost::default());
+    store_meta.set_region(region, &mut fsm.peer, RegionChangeReason::ChangePeer);
+    fsm.refresh_cold_state(&raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert!(matches!(
+        rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        PdTask::Heartbeat(task) if task.region.get_id() == fsm.region_id()
+    ));
+
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+    fsm.refresh_cold_state(&raft_ctx);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
     mark_shutdown();
 }
 

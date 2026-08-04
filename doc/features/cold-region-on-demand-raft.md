@@ -59,6 +59,13 @@ Runtime eligibility checks reuse the split-check tick, which already loads the
 shard and its size. A role change is re-evaluated immediately, so a follower
 that becomes leader under `enable-follower` returns to `Regular`.
 
+When a leader's Region epoch changes, it retains one runtime-only heartbeat
+retry. A newly split child on the parent leader's Store gets the same marker.
+The marker is cleared by the next scheduled PD heartbeat or consumed before
+entering `Cold`, so a lost immediate metadata report does not wait for a cold
+sweep. Ordinary followers are not marked, and entering `Cold` clears any
+leftover marker without reporting unless the peer is leader.
+
 ## Startup
 
 `cloud_server` records a monotonic timestamp before engine recovery and delays

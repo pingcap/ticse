@@ -586,6 +586,9 @@ pub(crate) struct Peer {
     leader_lease: Lease,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
+    /// Whether current Region metadata needs one more PD heartbeat attempt
+    /// before this peer can enter Cold.
+    region_meta_heartbeat_pending: bool,
 
     pub(crate) peer_stat: PeerStat,
 
@@ -738,6 +741,7 @@ impl Peer {
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
+            region_meta_heartbeat_pending: false,
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
@@ -962,6 +966,9 @@ impl Peer {
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
+        if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
+            self.mark_region_meta_heartbeat_pending();
+        }
         if self.region().get_region_epoch().get_version() < region.get_region_epoch().get_version()
         {
             // Epoch version changed, disable read on the localreader for this region.
@@ -996,6 +1003,18 @@ impl Peer {
                 self.get_role(),
             );
         }
+    }
+
+    pub(crate) fn mark_region_meta_heartbeat_pending(&mut self) {
+        self.region_meta_heartbeat_pending = true;
+    }
+
+    pub(crate) fn take_region_meta_heartbeat_pending(&mut self) -> bool {
+        std::mem::take(&mut self.region_meta_heartbeat_pending)
+    }
+
+    pub(crate) fn clear_region_meta_heartbeat_pending(&mut self) {
+        self.region_meta_heartbeat_pending = false;
     }
 
     #[inline]

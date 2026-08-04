@@ -241,6 +241,9 @@ Idle and cold peer criteria.
   distributed nominal thirty-minute cadence driven by completed sweep count.
   Cold followers use the same sweep for stale-peer checks and for leader
   discovery when the leader is unknown or its Store is confirmed down by PD.
+- A leader whose Region epoch changes retains one runtime-only PD heartbeat
+  retry. Newly split children on the parent leader's Store do the same. The
+  retry is cleared by a scheduled heartbeat or consumed before entering `Cold`.
 - Foreground reads recover leadership on demand. Probe and read-index timeouts
   can start one campaign for a promotable voter; learners never campaign.
 - Startup waits out any pre-restart leader lease. An eligible peer can then
