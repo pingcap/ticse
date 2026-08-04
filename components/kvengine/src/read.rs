@@ -2091,18 +2091,6 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        self.data
-            .fts_levels
-            .tracked_index_meta(table_id, index_id)
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing tracked FTS metadata for fallback match_expr query: table_id {}, index_id {}",
-                        table_id, index_id
-                    )
-                    .into(),
-                )
-            })?;
         let tracked_index_layout = self
             .data
             .fts_levels

@@ -1025,8 +1025,8 @@ Invariants:
   Tantivy query and analyzer configuration.
 - Whole-table fallback resolves an unresolved match-expression query from the
   tracked index's physical layout even when columnar reads are disabled or the
-  indexed reader cannot be constructed. Missing metadata or an unresolved
-  tracked layout is an error; the layout must never be inferred from the number
+  indexed reader cannot be constructed. An unresolved tracked layout is an error;
+  the layout must never be inferred from the number
   of fields in the current schema because legacy and ordinal layouts are both
   valid for single- and multi-field definitions.
 - Brute-force readers materialize a Tantivy document from every source column

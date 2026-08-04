@@ -2637,7 +2637,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
 
     // The exact source column is not projected, so document construction must use
     // the table schema. An unresolved match_expr must not guess the physical layout
-    // when tracked metadata is absent.
+    // when the tracked layout is absent.
     let output_schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_index(index_def.clone())
@@ -2653,13 +2653,13 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         None,
         None,
     ) {
-        Ok(_) => panic!("fallback match_expr unexpectedly resolved without tracked metadata"),
+        Ok(_) => panic!("fallback match_expr unexpectedly resolved without tracked layout"),
         Err(error) => error,
     };
     assert!(
         error
             .to_string()
-            .contains("missing tracked FTS metadata for fallback match_expr query")
+            .contains("unresolved tracked FTS layout for fallback match_expr query")
     );
 
     let mut fts_levels = FtsLevels::default();
