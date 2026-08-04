@@ -93,9 +93,9 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    split_check_scheduler: Scheduler<SplitCheckTask>,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
-    on_stop_hooks: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 pub struct RaftBatchSystem {
@@ -257,14 +257,10 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            split_check_scheduler: split_check_scheduler.clone(),
             disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
-            on_stop_hooks: vec![],
         };
-        let split_check_scheduler_for_stop = split_check_scheduler.clone();
-        workers.on_stop_hooks.push(Box::new(move || {
-            split_check_scheduler_for_stop.stop();
-        }));
         let pd_scheduler = workers.pd_worker.scheduler();
         let cold_store_liveness = Arc::default();
         let ctx = GlobalContext {
@@ -480,9 +476,7 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
-        for hook in workers.on_stop_hooks.drain(..) {
-            hook();
-        }
+        workers.split_check_scheduler.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();

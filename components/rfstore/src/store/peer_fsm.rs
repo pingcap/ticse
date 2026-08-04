@@ -210,8 +210,8 @@ fn decide_bucket_split(
         return BucketSplitDecision::NoCandidate;
     }
 
-    // A range recorded before the PD refresh may no longer belong to this
-    // Region. Do not let either current buckets or SSTs revive such a sample.
+    // A range recorded before the PD refresh may no longer overlap this
+    // Region. Reject it before selecting from current buckets or SSTs.
     let Some((start, end)) = intersect_raw_range(region, raw_range) else {
         return BucketSplitDecision::NoCandidate;
     };
