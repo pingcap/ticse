@@ -2005,25 +2005,25 @@ impl SnapAccessCore {
     fn new_fts_reader_fallback(
         &self,
         query: &clara_fts::Query,
-        schema: Schema,
+        output_schema: Schema,
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
-        let source_schema = self
+        let table_schema = self
             .data
             .schema_file
             .as_ref()
-            .and_then(|schema_file| schema_file.get_table(schema.table_id))
+            .and_then(|schema_file| schema_file.get_table(output_schema.table_id))
             .ok_or_else(|| {
                 Error::Other(
                     format!(
                         "missing table schema in schema_file for FTS fallback: table_id {}",
-                        schema.table_id
+                        output_schema.table_id
                     )
                     .into(),
                 )
             })?;
         let schema_row =
-            FtsBruteForceReader::build_inner_schema_with_source(&schema, source_schema, query)?;
+            FtsBruteForceReader::build_inner_schema_with_source(&output_schema, table_schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
@@ -2051,7 +2051,7 @@ impl SnapAccessCore {
         }
         let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
         let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
-        Ok(FtsBruteForceReader::new(r_mvcc, &schema, query)?)
+        Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
     }
 
     fn resolve_fallback_match_expr_query(
@@ -2063,7 +2063,7 @@ impl SnapAccessCore {
             return Ok(query.clone());
         }
 
-        let source_schema = self
+        let table_schema = self
             .data
             .schema_file
             .as_ref()
@@ -2078,7 +2078,7 @@ impl SnapAccessCore {
                 )
             })?;
         let index_id = query.info().get_index_id();
-        let index_def = source_schema
+        let index_def = table_schema
             .fulltext_indexes
             .iter()
             .find(|index_def| index_def.get_index_id() == index_id)
