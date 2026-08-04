@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -3079,7 +3079,7 @@ def UnifiedReadPool() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
@@ -3135,18 +3135,32 @@ def UnifiedReadPool() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel_histogram_quantiles(
-                title="Keyspace Task Slice Wall Time P99",
-                description="P99 wall time spent in one YATP read-pool task slice for each keyspace.",
+            graph_panel(
+                title="Keyspace Task Slice Wall / CPU Time P99",
+                description="P99 wall and CPU time spent in one YATP read-pool task slice for each keyspace.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
-                label_selectors=yatp_keyspace_label_selectors,
-                by_labels=yatp_keyspace_by_labels,
-                hide_p9999=True,
-                hide_avg=True,
-                hide_count=True,
-                additional_groupby=False,
-                legend_label_prefix="KSID-",
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            metric,
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format=f"{kind}-KSID-{{{{keyspace_id}}}}",
+                        additional_groupby=False,
+                    )
+                    for kind, metric in [
+                        (
+                            "wall",
+                            "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
+                        ),
+                        (
+                            "cpu",
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                        ),
+                    ]
+                ],
             ),
             graph_panel(
                 title="Active Fair Keyspace Groups",
@@ -3213,6 +3227,31 @@ def UnifiedReadPool() -> RowPanel:
                 hide_count=True,
                 additional_groupby=False,
                 legend_label_prefix="KSID-",
+            ),
+            graph_panel(
+                title="Keyspace Virtual Time Lag Lower Tail",
+                description="Virtual-time lag exceeded by 99.9999% of fairness precharge and post-poll correction samples for each keyspace; other lower-tail curves are hidden by default.",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            quantile,
+                            "tikv_yatp_pool_keyspace_fair_queue_virtual_time_lag_microseconds",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format=f"{legend}-KSID-{{{{keyspace_id}}}}",
+                        hide=hide,
+                        additional_groupby=False,
+                    )
+                    for quantile, legend, hide in [
+                        (0, "Min", True),
+                        (0.01, "99%", True),
+                        (0.001, "99.9%", True),
+                        (0.0001, "99.99%", True),
+                        (0.000001, "99.9999%", False),
+                    ]
+                ],
             ),
         ]
     )

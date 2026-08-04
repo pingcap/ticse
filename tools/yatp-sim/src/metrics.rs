@@ -9,8 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use prometheus::{
-    Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, IntGauge, core::Collector,
-    exponential_buckets,
+    Counter, Histogram, HistogramOpts, HistogramVec, IntGauge, core::Collector, exponential_buckets,
 };
 use serde::Serialize;
 use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
@@ -86,10 +85,10 @@ impl KeyspaceMetricStore {
             )?),
             &["keyspace_id"],
         )?;
-        let task_cpu_time = CounterVec::new(
-            prometheus::Opts::new(
-                "yatp_sim_keyspace_task_cpu_seconds_total",
-                "CPU time consumed by YATP task polls for each keyspace",
+        let task_cpu_time = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_cpu_duration_seconds",
+                "CPU duration of each YATP task slice for each keyspace",
             ),
             &["keyspace_id"],
         )?;
@@ -121,6 +120,13 @@ impl KeyspaceMetricStore {
             ),
             &["keyspace_id"],
         )?;
+        let virtual_time_lag = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_virtual_time_lag_microseconds",
+                "Keyspace virtual-time lag after each fairness virtual-time update",
+            ),
+            &["keyspace_id"],
+        )?;
         let fair_queue_keyspace_count = IntGauge::new(
             "yatp_sim_keyspace_fair_queue_group_count",
             "Current number of groups in the keyspace fair queue",
@@ -141,6 +147,7 @@ impl KeyspaceMetricStore {
                     task_poll_count.with_label_values(&labels),
                     task_wait_duration.with_label_values(&labels),
                     task_slice_wall_duration.with_label_values(&labels),
+                    virtual_time_lag.with_label_values(&labels),
                 )
             },
             |_| {},

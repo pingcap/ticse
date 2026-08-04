@@ -24,7 +24,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
-    fairness::FairnessRecorder,
+    fairness::{FairnessRecorder, OperateVtStats},
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
@@ -406,29 +406,47 @@ struct KeyspaceFairnessRecorder {
 
 impl KeyspaceFairnessRecorder {
     #[inline]
-    pub fn precharge(&self) {
-        if self.slice_precharge_us > 0 {
-            self.recorder
-                .increase_vt(self.keyspace_id, self.slice_precharge_us);
+    pub fn precharge(&self, metrics: Option<&KeyspaceInnerMetricsHandle>) {
+        if self.slice_precharge_us == 0 && metrics.is_none() {
+            return;
+        }
+        let mut operate_vt_stats = OperateVtStats::default();
+        let stats = metrics.map(|_| &mut operate_vt_stats);
+        let vt = self
+            .recorder
+            .increase_vt(self.keyspace_id, self.slice_precharge_us, stats);
+        if let (Some(metrics), Some(vt)) = (metrics, vt) {
+            metrics.observe_fair_queue_virtual_time_lag(operate_vt_stats.max_vt.saturating_sub(vt));
         }
     }
 
     #[inline]
-    pub fn observe_poll_profile(&self, profile: &TaskPollProfile) {
+    pub fn observe_poll_profile(
+        &self,
+        profile: &TaskPollProfile,
+        metrics: Option<&KeyspaceInnerMetricsHandle>,
+    ) {
         let used_us = if self.use_wall_time {
             profile.wall_time.as_micros()
         } else {
             profile.cpu_time.as_micros()
         } as u64;
 
-        if used_us >= self.slice_precharge_us {
+        let mut operate_vt_stats = OperateVtStats::default();
+        let stats = metrics.map(|_| &mut operate_vt_stats);
+        let vt = if used_us >= self.slice_precharge_us {
             let extra_used_us = used_us - self.slice_precharge_us;
-            if extra_used_us > 0 {
-                self.recorder.increase_vt(self.keyspace_id, extra_used_us);
+            if extra_used_us == 0 && metrics.is_none() {
+                return;
             }
+            self.recorder
+                .increase_vt(self.keyspace_id, extra_used_us, stats)
         } else {
             self.recorder
-                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us);
+                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us, stats)
+        };
+        if let (Some(metrics), Some(vt)) = (metrics, vt) {
+            metrics.observe_fair_queue_virtual_time_lag(operate_vt_stats.max_vt.saturating_sub(vt));
         }
     }
 }
@@ -1065,7 +1083,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.req_tracker_observer,
             install_reschedule_context,
             |req_tracker_observer, cpu_timer, wall_timer| {
-                fairness_recorder.inspect(|r| r.precharge());
+                fairness_recorder.inspect(|recorder| {
+                    recorder.precharge(keyspace_inner_metrics.map(Arc::as_ref));
+                });
                 if req_tracker_observer.enabled() {
                     let profile = YatpDispatchContext::with_tls(|ctx| {
                         TaskDispatchProfile::new(ctx, cpu_timer, wall_timer)
@@ -1077,10 +1097,13 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 // diagnostics.
             },
             move |req_tracker_observer, finished, profile| {
-                fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
+                fairness_recorder.inspect(|recorder| {
+                    recorder
+                        .observe_poll_profile(&profile, keyspace_inner_metrics.map(Arc::as_ref));
+                });
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
-                    h.observe_task_cpu_time(profile.cpu_time);
+                    h.observe_task_slice_cpu_time(profile.cpu_time);
                     h.observe_task_slice_wall_time(profile.wall_time);
                 });
                 if req_tracker_observer.enabled() {
@@ -1606,12 +1629,15 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_WAIT_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC
                     .with_label_values(&labels),
             )
         },
@@ -1627,13 +1653,15 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             let _ =
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                     .remove_label_values(&labels);
-            let _ =
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
             let _ = metrics::YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = metrics::YATP_POOL_KEYSPACE_TASK_WAIT_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC
                 .remove_label_values(&labels);
         },
     )
@@ -2193,11 +2221,12 @@ mod metrics {
                 &["name"]
             )
             .unwrap();
-        pub static ref YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC: CounterVec =
-            register_counter_vec!(
-                "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
-                "Total CPU time consumed by YATP read-pool task polls for each keyspace.",
-                &["name", "keyspace_id"]
+        pub static ref YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                "Histogram of CPU time spent in one YATP read-pool task slice for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-6, 4.0, 15).unwrap()
             )
             .unwrap();
         pub static ref YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC: HistogramVec =
@@ -2222,6 +2251,14 @@ mod metrics {
                 "Histogram of wall duration per YATP read-pool task slice for each keyspace.",
                 &["name", "keyspace_id"],
                 exponential_buckets(1e-6, 4.0, 15).unwrap()
+            )
+            .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_fair_queue_virtual_time_lag_microseconds",
+                "Histogram of how far a keyspace virtual time trails the maximum virtual time after each fairness virtual-time update.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1.0, 2.0, 21).unwrap()
             )
             .unwrap();
     }
@@ -2371,15 +2408,27 @@ mod tests {
     }
 
     impl FairnessRecorder<u32> for TestFairnessRecorder {
-        fn increase_vt(&self, keyspace_id: u32, vt: u64) {
+        fn increase_vt(
+            &self,
+            keyspace_id: u32,
+            vt: u64,
+            _stats: Option<&mut OperateVtStats>,
+        ) -> Option<u64> {
             self.charges.lock().unwrap().push((keyspace_id, vt as i64));
+            Some(vt)
         }
 
-        fn decrease_vt(&self, keyspace_id: u32, vt: u64) {
+        fn decrease_vt(
+            &self,
+            keyspace_id: u32,
+            vt: u64,
+            _stats: Option<&mut OperateVtStats>,
+        ) -> Option<u64> {
             self.charges
                 .lock()
                 .unwrap()
                 .push((keyspace_id, -(vt as i64)));
+            Some(vt)
         }
     }
 
@@ -3329,6 +3378,10 @@ mod tests {
         assert_eq!(
             histogram("tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds")
                 .get_sample_count(),
+            2
+        );
+        assert_eq!(
+            histogram("tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds").get_sample_count(),
             2
         );
     }
@@ -4382,7 +4435,7 @@ mod tests {
 
         // Advance keyspace 1 only after both target tasks have been routed into
         // their groups, so the assertion does not depend on new-group VT setup.
-        recorder.increase_vt(1, 2_000_000);
+        let _ = recorder.increase_vt(1, 2_000_000, None);
         release_tx.send(()).unwrap();
 
         // Keyspace 2 has the lower VT and must be selected first. This also

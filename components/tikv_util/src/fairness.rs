@@ -106,6 +106,13 @@ pub struct MultiGroupFairQueue<K, T, Q> {
     create_group_queue: Box<dyn Fn(K) -> Q + Send + Sync>,
 }
 
+/// Statistics collected after changing one entry's virtual time.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OperateVtStats {
+    /// Maximum virtual time after the operation.
+    pub max_vt: u64,
+}
+
 impl<K, T, Q> MultiGroupFairQueue<K, T, Q>
 where
     K: FairRegistryKey,
@@ -263,13 +270,13 @@ where
     Q: GroupInnerQueue<T> + Send + Sync,
 {
     #[inline]
-    fn increase_vt(&self, k: K, vt: u64) {
-        self.registry.increase_vt(k, vt);
+    fn increase_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64> {
+        self.registry.increase_entry_vt(k, vt, stats)
     }
 
     #[inline]
-    fn decrease_vt(&self, k: K, vt: u64) {
-        self.registry.decrease_vt(k, vt);
+    fn decrease_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64> {
+        self.registry.decrease_entry_vt(k, vt, stats)
     }
 }
 
@@ -389,7 +396,7 @@ impl<T, Q: GroupInnerQueue<T>> FairGroup<T, Q> {
 ///     |key, queue| (key, queue.lock().unwrap().pop_front().unwrap()),
 /// ) {
 ///     // Charge either an estimated reservation or measured execution time.
-///     registry.increase_entry_vt(key, 100);
+///     registry.increase_entry_vt(key, 100, None);
 ///     handle_task(task);
 /// }
 ///
@@ -539,33 +546,34 @@ where
     /// Increases an entry's virtual time.
     ///
     /// The entry is first moved forward to at least `max_vt - max_vt_lag`, then
-    /// `inc` is charged on top of that clamped value. Returns `false` if `key`
-    /// is not registered.
-    pub fn increase_entry_vt(&self, key: K, inc: u64) -> bool {
+    /// `inc` is charged on top of that clamped value. Returns the entry's new
+    /// virtual time, or `None` if `key` is not registered. When `stats` is
+    /// provided, it records the maximum virtual time after the increase.
+    pub fn increase_entry_vt(
+        &self,
+        key: K,
+        inc: u64,
+        stats: Option<&mut OperateVtStats>,
+    ) -> Option<u64> {
         let guard = self.entries.read().unwrap();
-        match guard.get(&key) {
-            Some(entry) => {
-                self.increase_entry_ref_vt(entry, inc);
-                true
-            }
-            None => false,
-        }
+        let entry = guard.get(&key)?;
+        Some(self.increase_entry_ref_vt(entry, inc, stats))
     }
 
     /// Decreases an entry's virtual time.
     ///
     /// This is intended to correct an earlier precharge. The entry may move
-    /// backward, but the registry's `max_vt` is not reduced. Returns `false` if
-    /// `key` is not registered.
-    pub fn decrease_entry_vt(&self, key: K, dec: u64) -> bool {
+    /// backward, but the registry's `max_vt` is not reduced. Returns the
+    /// entry's new virtual time, or `None` if `key` is not registered.
+    pub fn decrease_entry_vt(
+        &self,
+        key: K,
+        dec: u64,
+        stats: Option<&mut OperateVtStats>,
+    ) -> Option<u64> {
         let guard = self.entries.read().unwrap();
-        match guard.get(&key) {
-            Some(entry) => {
-                self.decrease_entry_ref_vt(entry, dec);
-                true
-            }
-            None => false,
-        }
+        let entry = guard.get(&key)?;
+        Some(self.decrease_entry_ref_vt(entry, dec, stats))
     }
 
     /// Removes an entry if it exists and satisfies `cond`.
@@ -621,7 +629,12 @@ where
         }
     }
 
-    fn increase_entry_ref_vt(&self, entry: &FairRegistryEntry<K, V>, inc: u64) {
+    fn increase_entry_ref_vt(
+        &self,
+        entry: &FairRegistryEntry<K, V>,
+        inc: u64,
+        stats: Option<&mut OperateVtStats>,
+    ) -> u64 {
         loop {
             let old_vt = entry.virtual_time.load(Ordering::Acquire);
             let max_vt = self.max_vt.load(Ordering::Acquire);
@@ -635,12 +648,20 @@ where
                 if new_vt > max_vt {
                     self.max_vt.fetch_max(new_vt, Ordering::AcqRel);
                 }
-                return;
+                if let Some(stats) = stats {
+                    stats.max_vt = self.max_vt.load(Ordering::Acquire);
+                }
+                return new_vt;
             }
         }
     }
 
-    fn decrease_entry_ref_vt(&self, entry: &FairRegistryEntry<K, V>, dec: u64) {
+    fn decrease_entry_ref_vt(
+        &self,
+        entry: &FairRegistryEntry<K, V>,
+        dec: u64,
+        stats: Option<&mut OperateVtStats>,
+    ) -> u64 {
         loop {
             let old_vt = entry.virtual_time.load(Ordering::Acquire);
             let max_vt = self.max_vt.load(Ordering::Acquire);
@@ -656,7 +677,10 @@ where
                 .compare_exchange(old_vt, new_vt, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return;
+                if let Some(stats) = stats {
+                    stats.max_vt = self.max_vt.load(Ordering::Acquire);
+                }
+                return new_vt;
             }
         }
     }
@@ -671,21 +695,21 @@ pub trait FairnessRecorder<K: FairRegistryKey>: Send + Sync {
     ///
     /// The unit of `vt` is defined by the caller's fairness accounting, for
     /// example estimated reserved work or measured execution time.
-    fn increase_vt(&self, k: K, vt: u64);
+    fn increase_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64>;
 
     /// Decreases the virtual time of `k` by `vt`.
-    fn decrease_vt(&self, k: K, vt: u64);
+    fn decrease_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64>;
 }
 
 impl<K: FairRegistryKey, V: FairRegistryValue> FairnessRecorder<K> for FairRegistry<K, V> {
     #[inline]
-    fn increase_vt(&self, k: K, vt: u64) {
-        self.increase_entry_vt(k, vt);
+    fn increase_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64> {
+        self.increase_entry_vt(k, vt, stats)
     }
 
     #[inline]
-    fn decrease_vt(&self, k: K, vt: u64) {
-        self.decrease_entry_vt(k, vt);
+    fn decrease_vt(&self, k: K, vt: u64, stats: Option<&mut OperateVtStats>) -> Option<u64> {
+        self.decrease_entry_vt(k, vt, stats)
     }
 }
 
@@ -937,7 +961,7 @@ mod tests {
         // Move the registry max vt forward so a later entry has a non-zero fair
         // initial vt.
         registry.ensure_entry_with_op(1, || (), |_| ());
-        registry.increase_entry_vt(1, 1_000);
+        registry.increase_entry_vt(1, 1_000, None);
 
         // A new entry should not start arbitrarily far behind the current max vt.
         registry.ensure_entry_with_op(2, || (), |_| ());
@@ -962,7 +986,7 @@ mod tests {
 
         // Move max vt forward so key 1 falls behind the allowed lag.
         registry.ensure_entry_with_op(2, || 20, |_| ());
-        registry.increase_entry_vt(2, 1_000);
+        registry.increase_entry_vt(2, 1_000, None);
 
         // Re-entering an existing entry should clamp it and must not recreate it.
         let recreate = || create_count.fetch_add(1, Ordering::SeqCst) + 99;
@@ -1028,7 +1052,7 @@ mod tests {
         // Create key 1 before max vt moves so it becomes a lagging entry.
         registry.ensure_entry_with_op(1, || 10, |_| ());
         registry.ensure_entry_with_op(2, || 20, |_| ());
-        registry.increase_entry_vt(2, 1_000);
+        registry.increase_entry_vt(2, 1_000, None);
 
         // Missing keys should stay observable as None, while existing keys are
         // clamped before operation.
@@ -1048,8 +1072,8 @@ mod tests {
         registry.ensure_entry_with_op(1, || (), |_| ());
         registry.ensure_entry_with_op(2, || (), |_| ());
         registry.ensure_entry_with_op(3, || (), |_| ());
-        registry.increase_entry_vt(1, 10);
-        registry.increase_entry_vt(2, 20);
+        registry.increase_entry_vt(1, 10, None);
+        registry.increase_entry_vt(2, 20, None);
 
         // The condition should filter out otherwise eligible entries and should
         // produce None when no entry passes it.
@@ -1067,7 +1091,7 @@ mod tests {
         // Create key 1 first so it becomes stale after key 2 advances max vt.
         registry.ensure_entry_with_op(1, || (), |_| ());
         registry.ensure_entry_with_op(2, || (), |_| ());
-        registry.increase_entry_vt(2, 1_000);
+        registry.increase_entry_vt(2, 1_000, None);
 
         // Selecting key 1 should move it into the allowed lag window before the
         // caller operates on its value.
@@ -1084,12 +1108,17 @@ mod tests {
         // Make key 1 stale by advancing max vt through another entry.
         registry.ensure_entry_with_op(1, || (), |_| ());
         registry.ensure_entry_with_op(2, || (), |_| ());
-        registry.increase_entry_vt(2, 1_000);
+        registry.increase_entry_vt(2, 1_000, None);
 
         // The charge should be added after clamping, not swallowed by the clamp.
-        registry.increase_entry_vt(1, 5);
+        let mut stats = OperateVtStats::default();
+        assert_eq!(
+            registry.increase_entry_vt(1, 5, Some(&mut stats)),
+            Some(905)
+        );
 
         assert_eq!(entry_vt(&registry, 1), 905);
+        assert_eq!(stats.max_vt, 1_000);
     }
 
     #[test]
@@ -1097,13 +1126,15 @@ mod tests {
         let registry = FairRegistry::new(100);
 
         registry.ensure_entry_with_op(1, || (), |_| ());
-        registry.increase_entry_vt(1, 1_000);
-        registry.decrease_entry_vt(1, 300);
+        registry.increase_entry_vt(1, 1_000, None);
+        let mut stats = OperateVtStats::default();
+        registry.decrease_entry_vt(1, 300, Some(&mut stats));
 
         assert_eq!(entry_vt(&registry, 1), 900);
         assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
+        assert_eq!(stats.max_vt, 1_000);
 
-        registry.decrease_entry_vt(1, 1_000);
+        registry.decrease_entry_vt(1, 1_000, None);
         assert_eq!(entry_vt(&registry, 1), 900);
         assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
     }
@@ -1113,8 +1144,8 @@ mod tests {
         let registry = FairRegistry::<u32, ()>::new(100);
 
         // Missing entries should not be created by accounting or cleanup helpers.
-        assert!(!registry.increase_entry_vt(1, 10));
-        assert!(!registry.decrease_entry_vt(1, 10));
+        assert_eq!(registry.increase_entry_vt(1, 10, None), None);
+        assert_eq!(registry.decrease_entry_vt(1, 10, None), None);
         assert_eq!(registry.remove_if(1, |_| true), None);
         assert_eq!(registry.entry_count(), 0);
     }
@@ -1197,7 +1228,7 @@ mod tests {
                 thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..INCREASES_PER_THREAD {
-                        registry.increase_entry_vt(1, 1);
+                        registry.increase_entry_vt(1, 1, None);
                     }
                 })
             })
@@ -1402,7 +1433,7 @@ mod tests {
         // Make group 1 more expensive so group 2 has the smaller virtual time.
         queue.push(1, "group-1");
         queue.push(2, "group-2");
-        FairnessRecorder::increase_vt(&queue, 1, 10);
+        let _ = FairnessRecorder::increase_vt(&queue, 1, 10, None);
 
         assert_eq!(queue.pop(), Some("group-2"));
         assert_eq!(queue.pop(), Some("group-1"));
@@ -1418,7 +1449,7 @@ mod tests {
 
         // Group 2 has a task and a larger virtual time, so pop must ignore group 1.
         queue.push(2, "ready");
-        FairnessRecorder::increase_vt(&queue, 2, 10);
+        let _ = FairnessRecorder::increase_vt(&queue, 2, 10, None);
 
         assert_eq!(queue.pop(), Some("ready"));
         assert_eq!(queue.pop(), None);
@@ -1553,7 +1584,7 @@ mod tests {
         // The first created group reports non-empty but returns None on its first pop.
         queue.push(1, "false-ready");
         queue.push(2, "ready");
-        FairnessRecorder::increase_vt(&queue, 2, 10);
+        let _ = FairnessRecorder::increase_vt(&queue, 2, 10, None);
 
         // Pop should skip the false-ready group once and return work from group 2.
         assert_eq!(queue.pop(), Some("ready"));

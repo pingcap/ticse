@@ -23,7 +23,7 @@ use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
 use parking_lot::{Mutex, RwLock};
-use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
+use prometheus::{Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
@@ -1031,14 +1031,16 @@ pub struct KeyspaceInnerMetrics {
     fair_queue_keyspace_task_slice_wait_duration: Histogram,
     /// The scheduling interval since the previous pop or current enqueue.
     fair_queue_keyspace_task_slice_schedule_interval: Histogram,
-    /// The task CPU-time counter.
-    keyspace_task_cpu_time_counter: Counter,
+    /// The CPU time of one task slice.
+    keyspace_task_slice_cpu_duration: Histogram,
     /// The number of polls in one completed task.
     keyspace_task_poll_count: Histogram,
     /// The cumulative scheduler queue wait in one completed task.
     keyspace_task_wait_duration: Histogram,
     /// The wall time of one task slice.
     keyspace_task_slice_wall_duration: Histogram,
+    /// The keyspace virtual-time lag after one task poll.
+    fair_queue_keyspace_virtual_time_lag: Histogram,
 }
 
 impl KeyspaceInnerMetrics {
@@ -1047,20 +1049,22 @@ impl KeyspaceInnerMetrics {
         fair_queue_keyspace_task_slice_waits: Histogram,
         fair_queue_keyspace_task_slice_wait_duration: Histogram,
         fair_queue_keyspace_task_slice_schedule_interval: Histogram,
-        keyspace_task_cpu_time_counter: Counter,
+        keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_poll_count: Histogram,
         keyspace_task_wait_duration: Histogram,
         keyspace_task_slice_wall_duration: Histogram,
+        fair_queue_keyspace_virtual_time_lag: Histogram,
     ) -> Self {
         Self {
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
             fair_queue_keyspace_task_slice_wait_duration,
             fair_queue_keyspace_task_slice_schedule_interval,
-            keyspace_task_cpu_time_counter,
+            keyspace_task_slice_cpu_duration,
             keyspace_task_poll_count,
             keyspace_task_wait_duration,
             keyspace_task_slice_wall_duration,
+            fair_queue_keyspace_virtual_time_lag,
         }
     }
 }
@@ -1123,11 +1127,11 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    pub fn observe_task_cpu_time(&self, cpu_time: Duration) {
+    pub fn observe_task_slice_cpu_time(&self, cpu_time: Duration) {
         self.renew_active();
         self.metrics
-            .keyspace_task_cpu_time_counter
-            .inc_by(cpu_time.as_secs_f64());
+            .keyspace_task_slice_cpu_duration
+            .observe(cpu_time.as_secs_f64());
     }
 
     #[inline]
@@ -1136,6 +1140,14 @@ impl KeyspaceInnerMetricsHandle {
         self.metrics
             .keyspace_task_slice_wall_duration
             .observe(wall_time.as_secs_f64());
+    }
+
+    #[inline]
+    pub fn observe_fair_queue_virtual_time_lag(&self, virtual_time_lag: u64) {
+        self.renew_active();
+        self.metrics
+            .fair_queue_keyspace_virtual_time_lag
+            .observe(virtual_time_lag as f64);
     }
 
     #[inline]
@@ -1566,7 +1578,7 @@ mod tests {
         queue_length: HistogramVec,
         queue_task_slice_waits: HistogramVec,
         queue_task_slice_wait_duration: HistogramVec,
-        task_cpu_time: prometheus::CounterVec,
+        task_cpu_time: HistogramVec,
         task_metrics: Option<(HistogramVec, HistogramVec, HistogramVec, HistogramVec)>,
         queue_length_resolve_count: Option<Arc<AtomicUsize>>,
         metrics_remove_count: Option<Arc<AtomicUsize>>,
@@ -1590,6 +1602,15 @@ mod tests {
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
         let remove_queue_task_slice_wait_duration = queue_task_slice_wait_duration.clone();
         let remove_task_cpu_time = task_cpu_time.clone();
+        let virtual_time_lag = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_queue_virtual_time_lag_microseconds",
+                "test keyspace fair queue virtual time lag",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let remove_virtual_time_lag = virtual_time_lag.clone();
         KeyspaceMetrics::new(
             group_count,
             move |keyspace_id| {
@@ -1606,6 +1627,7 @@ mod tests {
                     task_metrics.1.with_label_values(&[pool_name, &keyspace_id]),
                     task_metrics.2.with_label_values(&[pool_name, &keyspace_id]),
                     task_metrics.3.with_label_values(&[pool_name, &keyspace_id]),
+                    virtual_time_lag.with_label_values(&[pool_name, &keyspace_id]),
                 )
             },
             move |keyspace_id| {
@@ -1618,6 +1640,7 @@ mod tests {
                 let _ = remove_queue_task_slice_waits.remove_label_values(&labels);
                 let _ = remove_queue_task_slice_wait_duration.remove_label_values(&labels);
                 let _ = remove_task_cpu_time.remove_label_values(&labels);
+                let _ = remove_virtual_time_lag.remove_label_values(&labels);
             },
         )
     }
@@ -2075,7 +2098,7 @@ mod tests {
 
         queue.push(new_test_task(1, None));
         queue.push(new_test_task(2, Some(2)));
-        recorder.increase_vt(DEFAULT_TASK_KEYSPACE_ID, 10);
+        let _ = recorder.increase_vt(DEFAULT_TASK_KEYSPACE_ID, 10, None);
 
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
@@ -2089,7 +2112,7 @@ mod tests {
 
         queue.push(new_test_task(1, Some(1)));
         queue.push(new_test_task(2, Some(2)));
-        recorder.increase_vt(1, 10);
+        let _ = recorder.increase_vt(1, 10, None);
 
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
@@ -2125,7 +2148,7 @@ mod tests {
             queue.push(new_test_task(task_id, Some(NOISY_KEYSPACE_ID)));
         }
         queue.push(new_test_task(100, Some(VICTIM_KEYSPACE_ID)));
-        recorder.increase_vt(VICTIM_KEYSPACE_ID, 1);
+        let _ = recorder.increase_vt(VICTIM_KEYSPACE_ID, 1, None);
 
         // Simulate workers popping before any popped noisy task reports its CPU
         // charge. The noisy keyspace can overshoot within this worker window.
@@ -2139,7 +2162,7 @@ mod tests {
         assert_eq!(popped_noisy_tasks, WORKER_COUNT);
 
         for _ in 0..popped_noisy_tasks {
-            recorder.increase_vt(NOISY_KEYSPACE_ID, NOISY_TASK_CHARGE_US);
+            let _ = recorder.increase_vt(NOISY_KEYSPACE_ID, NOISY_TASK_CHARGE_US, None);
         }
 
         // Once the popped noisy tasks are charged, the remaining queued noisy
@@ -2178,9 +2201,9 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_fair_queue_task_cpu_seconds_total",
+        let task_cpu_time = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_queue_task_slice_cpu_duration_seconds",
                 "test keyspace task cpu time",
             ),
             &["name", "keyspace_id"],
@@ -2308,9 +2331,9 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_metrics_cleanup_task_cpu_seconds_total",
+        let task_cpu_time = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_metrics_cleanup_task_slice_cpu_duration_seconds",
                 "test keyspace metrics cleanup task cpu time",
             ),
             &["name", "keyspace_id"],
@@ -2404,9 +2427,9 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_fair_pool_task_cpu_seconds_total",
+        let task_cpu_time = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_pool_task_slice_cpu_duration_seconds",
                 "test keyspace fair pool task cpu time",
             ),
             &["name", "keyspace_id"],
