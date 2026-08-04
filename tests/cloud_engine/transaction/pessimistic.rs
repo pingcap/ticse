@@ -1,6 +1,10 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::mpsc::{self, TryRecvError},
+    thread,
+    time::Duration,
+};
 
 use kvproto::{
     deadlock::WaitForEntry,
@@ -56,6 +60,38 @@ fn wait_for_lock_wait_info_entry(
         "wait for lock wait info timeout, api_version {:?}, keyspace {}, entries {:?}",
         api_version, keyspace_id, entries
     );
+}
+
+fn acquire_shared_secondary(
+    client: &mut test_cloud_server::client::ClusterClient,
+    primary: &[u8],
+    shared_key: &[u8],
+    start_ts: txn_types::TimeStamp,
+    for_update_ts: txn_types::TimeStamp,
+) {
+    let (_, primary_errors) = client
+        .kv_pessimistic_lock(
+            primary.to_vec().into(),
+            vec![primary.to_vec().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(primary_errors.is_empty(), "{:?}", primary_errors);
+
+    let (_, shared_errors) = client
+        .kv_shared_pessimistic_lock(
+            primary.to_vec().into(),
+            vec![shared_key.to_vec().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(shared_errors.is_empty(), "{:?}", shared_errors);
 }
 
 #[test]
@@ -788,6 +824,142 @@ fn test_external_exclusive_nowait_on_shared_lock_returns_locked() {
         !key_errors[0].has_conflict(),
         "NOWAIT exclusive request should not retry instead of waiting: {:?}",
         key_errors[0]
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_external_exclusive_waits_for_shared_holders_then_retries_to_acquire_lock() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        // Keep this protocol test synchronous. Pipelined outcome handling has
+        // separate failpoint coverage, while this test focuses on the two RPC
+        // phases required before an external exclusive waiter can really wait.
+        cfg.pessimistic_txn.pipelined = false;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let shared_key = i_to_key(34);
+    let primary_1 = i_to_key(35);
+    let primary_2 = i_to_key(36);
+    let primary_x = i_to_key(37);
+    let start_1 = client.get_ts();
+    let for_update_1 = client.get_ts();
+    let start_2 = client.get_ts();
+    let for_update_2 = client.get_ts();
+
+    // Create two independent shared holders with real primary locks so holder
+    // rollback follows the same protocol as a client transaction.
+    acquire_shared_secondary(&mut client, &primary_1, &shared_key, start_1, for_update_1);
+    acquire_shared_secondary(&mut client, &primary_2, &shared_key, start_2, for_update_2);
+
+    let start_x = client.get_ts();
+    let for_update_x = client.get_ts();
+    let (_, primary_x_errors) = client
+        .kv_pessimistic_lock(
+            primary_x.clone().into(),
+            vec![primary_x.clone().into()],
+            start_x,
+            3000,
+            for_update_x,
+            None,
+        )
+        .unwrap();
+    assert!(primary_x_errors.is_empty(), "{:?}", primary_x_errors);
+
+    // The first external-X RPC does not enter lock wait. It returns the
+    // original shared conflict after durably changing the wrapper to
+    // shrink-only, which makes the following RPC eligible for ordinary wait.
+    let (_, first_errors) = client
+        .kv_pessimistic_lock(
+            primary_x.clone().into(),
+            vec![shared_key.clone().into()],
+            start_x,
+            3000,
+            for_update_x,
+            Some(30_000),
+        )
+        .unwrap();
+    assert_eq!(first_errors.len(), 1, "{first_errors:?}");
+    assert!(first_errors[0].has_locked(), "{:?}", first_errors);
+    assert!(
+        get_lock_wait_info_entries(&client, client.get_stores()[0], ApiVersion::V2, keyspace_id)
+            .is_empty(),
+        "the shrink RPC must not install the external waiter"
+    );
+
+    // The second RPC observes shrink-only and must reach a real lock-wait
+    // entry. Its result is delivered through a bounded channel so holder
+    // releases can be checked without relying on scheduling sleeps.
+    let mut wait_client = client.clone();
+    let wait_key = shared_key.clone();
+    let wait_primary = primary_x.clone();
+    let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+    let wait_task = thread::spawn(move || {
+        let result = wait_client.kv_pessimistic_lock(
+            wait_primary.into(),
+            vec![wait_key.into()],
+            start_x,
+            3000,
+            for_update_x,
+            Some(30_000),
+        );
+        wait_tx.send(result).unwrap();
+    });
+    let store_id = client.get_stores()[0];
+    let entries =
+        wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, keyspace_id, &shared_key);
+    assert_eq!(entries[0].txn, start_x.into_inner());
+
+    // Removing one holder is only a partial shrink. The real wait entry and
+    // its RPC must remain pending until the final shared holder is removed.
+    let rollback_errors = client
+        .kv_pessimistic_rollback(vec![shared_key.clone()], start_1, for_update_1)
+        .unwrap();
+    assert!(rollback_errors.is_empty(), "{:?}", rollback_errors);
+    wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, keyspace_id, &shared_key);
+    assert!(matches!(wait_rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // The final release wakes the legacy waiter with a directed retry. A fresh
+    // third RPC then re-reads durable state and acquires the ordinary exclusive
+    // pessimistic lock.
+    let rollback_errors = client
+        .kv_pessimistic_rollback(vec![shared_key.clone()], start_2, for_update_2)
+        .unwrap();
+    assert!(rollback_errors.is_empty(), "{:?}", rollback_errors);
+    let (_, second_errors) = wait_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("final shared-holder release should wake external X")
+        .unwrap();
+    assert_eq!(second_errors.len(), 1, "{second_errors:?}");
+    assert!(second_errors[0].has_conflict(), "{:?}", second_errors);
+    assert_eq!(
+        second_errors[0].get_conflict().get_reason(),
+        WriteConflictReason::PessimisticRetry
+    );
+    wait_task.join().unwrap();
+
+    let (_, third_errors) = client
+        .kv_pessimistic_lock(
+            primary_x.clone().into(),
+            vec![shared_key.clone().into()],
+            start_x,
+            3000,
+            for_update_x,
+            None,
+        )
+        .unwrap();
+    assert!(third_errors.is_empty(), "{:?}", third_errors);
+    must_locked_with_properties(
+        &mut client,
+        &shared_key,
+        &primary_x,
+        start_x,
+        LockType::Pessimistic,
     );
 
     cluster.stop();
