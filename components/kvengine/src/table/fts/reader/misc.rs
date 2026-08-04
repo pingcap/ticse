@@ -192,6 +192,11 @@ struct BruteDocumentColumn {
 
 /// Builds Tantivy documents from the physical source columns required by a
 /// resolved FTS query.
+///
+/// NULL and empty text values, unsupported text collations, and text decoding
+/// failures are materialized as explicit non-searchable [`OwnedValue::Null`]
+/// fields. This keeps malformed fields aligned with index-build behavior while
+/// still allowing the query to evaluate other valid fields in the same row.
 pub(crate) struct BruteDocumentBuilder {
     columns: Vec<BruteDocumentColumn>,
 }
@@ -495,6 +500,25 @@ mod tests {
         expr
     }
 
+    fn boolean(sig: tipb::ScalarFuncSig, left: tipb::Expr, right: tipb::Expr) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        expr.set_val(br#"{"version":1}"#.to_vec());
+        expr.mut_children().push(left);
+        expr.mut_children().push(right);
+        expr
+    }
+
+    fn unary_not(child: tipb::Expr) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::UnaryNotInt);
+        expr.set_val(br#"{"version":1}"#.to_vec());
+        expr.mut_children().push(child);
+        expr
+    }
+
     #[test]
     fn builds_multi_column_tantivy_documents() {
         let first_column_id = 101;
@@ -540,6 +564,78 @@ mod tests {
             }
         }
         assert_eq!(matched_rows, vec![0]);
+    }
+
+    #[test]
+    fn malformed_text_is_null_and_other_fields_still_match() {
+        let malformed_column_id = 101;
+        let valid_column_id = 202;
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(malformed_column_id, FieldTypeTp::VarString)
+            .column(valid_column_id, FieldTypeTp::VarString)
+            .schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(&[0xff][..]);
+                datum("search engine");
+            });
+        });
+
+        let layout = IndexLayout::from_field_names(["0", "1"]);
+        let index_fields = vec![
+            standard_index_field(malformed_column_id),
+            standard_index_field(valid_column_id),
+        ];
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(boolean(
+            tipb::ScalarFuncSig::LogicalOr,
+            match_word(malformed_column_id, "rust"),
+            match_word(valid_column_id, "search"),
+        ));
+        let query = Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &layout)
+            .unwrap();
+
+        let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
+        let document = builder.build(&block, 0).unwrap();
+        let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+        assert_eq!(
+            searcher.evaluate_document(&document).unwrap(),
+            DocumentEvaluation::Match(1.0)
+        );
+    }
+
+    #[test]
+    fn malformed_text_matches_not_filter_as_missing_field() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::VarString)
+            .schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(&[0xff][..]);
+            });
+        });
+
+        let layout = IndexLayout::legacy_body();
+        let index_fields = vec![standard_index_field(TEXT_COL_ID)];
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr()
+            .push(unary_not(match_word(TEXT_COL_ID, "blocked")));
+        let query = Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &layout)
+            .unwrap();
+
+        let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
+        let document = builder.build(&block, 0).unwrap();
+        let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+        assert_eq!(
+            searcher.evaluate_document(&document).unwrap(),
+            DocumentEvaluation::Match(1.0)
+        );
     }
 
     #[tokio::test]
