@@ -707,9 +707,8 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let retry_at = read_limiter
-                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
-                        .unwrap_or(request_deadline)
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
                         .min(request_deadline);
                     let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {

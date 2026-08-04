@@ -120,6 +120,18 @@ fn token_balance_to_debt(token_balance: i64) -> u64 {
     }
 }
 
+fn atomic_saturating_add(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::Relaxed);
+    loop {
+        let new_value = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, new_value, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return new_value,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
     if capacity_us == u64::MAX {
         return u64::MAX;
@@ -371,7 +383,6 @@ impl AdaptiveEstimator {
                     (old_estimate_us as f64 * (1.0 - self.alpha) + avg as f64 * self.alpha) as u64;
                 let new_estimate_us = new_estimate_us.max(1);
                 entry.estimate_us.store(new_estimate_us, Ordering::Relaxed);
-
                 let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
                 let last_log_ms = entry.last_log_ms.load(Ordering::Relaxed);
                 if elapsed_ms.saturating_sub(last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
@@ -3991,7 +4002,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -4032,7 +4043,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -5304,7 +5315,7 @@ mod tests {
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
