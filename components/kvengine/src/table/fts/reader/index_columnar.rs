@@ -293,7 +293,7 @@ mod tests {
 
     use clara_fts::{
         PhysicalFieldType,
-        test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query},
+        test_util::{PlainFtsQueryInfo, make_scored_query},
     };
     use kvenginepb::fts::{FtsFieldLayout, FullTextAnalyzerType, FullTextIndexFieldDef};
     use tidb_query_datatype::FieldTypeTp;
@@ -306,7 +306,7 @@ mod tests {
             level::FtsLevels,
             new_tracked_index_meta,
             reader::FtsIndexReader,
-            test_util::{SchemaBuilder, new_block, new_packed},
+            test_util::{SchemaBuilder, make_exact_match_expr_query, new_block, new_packed},
             tracked_index_layout_from_tracked_meta,
         },
         schema_file::Schema,
@@ -425,9 +425,9 @@ mod tests {
         assert!(block.eq(&expected));
     }
     #[test]
-    fn index_columnar_uses_resolved_physical_layout() {
+    fn accepts_exact_i64_source_column_and_uses_resolved_layout() {
         let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(TEXT_COL_ID, FieldTypeTp::String)
+            .column(TEXT_COL_ID, FieldTypeTp::LongLong)
             .fts_score_column(true)
             .schema();
         let delta_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
@@ -447,11 +447,14 @@ mod tests {
         );
         let tracked_layout =
             tracked_index_layout_from_tracked_meta(&tracked_meta, &delta_schema.columns).unwrap();
-        let query = make_unscored_query(&PlainFtsQueryInfo {
-            column_id: TEXT_COL_ID,
-            index_id: INDEX_ID,
-            ..Default::default()
-        });
+        let query = make_exact_match_expr_query(
+            42,
+            TEXT_COL_ID,
+            INDEX_ID,
+            &tracked_layout.index_fields,
+            &tracked_layout.index_layout,
+        )
+        .unwrap();
 
         let reader = FtsIndexColumnarReader::new_with_layout(
             output_schema,
