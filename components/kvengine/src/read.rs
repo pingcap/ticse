@@ -2062,37 +2062,53 @@ impl SnapAccessCore {
             .as_ref()
             .and_then(|schema_file| schema_file.get_table(table_id))
             .unwrap_or(schema);
+        let index_id = query.info().get_index_id();
         let index_def = source_schema
             .fulltext_indexes
             .iter()
-            .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+            .find(|index_def| index_def.get_index_id() == index_id)
             .ok_or_else(|| {
                 Error::Other(
                     format!(
                         "missing fulltext index definition for fallback match_expr query: table_id {}, index_id {}",
-                        table_id,
-                        query.info().get_index_id()
+                        table_id, index_id
                     )
                     .into(),
                 )
             })?;
-        let field_layout = if crate::table::fts::fulltext_index_fields(index_def).len() <= 1 {
-            kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
-        } else {
-            kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
-        };
-        let tracked_meta =
-            crate::table::fts::tracked_index_meta_from_index_def(table_id, index_def, field_layout);
-        let tracked_index_layout = crate::table::fts::tracked_index_layout_from_tracked_meta(
-            &tracked_meta,
-            &source_schema.columns,
-        )
-        .map_err(|e| Error::Other(e.to_string().into()))?;
-        query
-            .resolve_with_index_layout(
-                &tracked_index_layout.index_fields,
-                &tracked_index_layout.index_layout,
+        self.data
+            .fts_levels
+            .tracked_index_meta(table_id, index_id)
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing tracked FTS metadata for fallback match_expr query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let tracked_index_layout = self
+            .data
+            .fts_levels
+            .tracked_index_layout(table_id, index_id)
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "unresolved tracked FTS layout for fallback match_expr query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let tracked_index_fields =
+            crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+                tracked_index_layout,
+                index_def,
             )
+            .map_err(|e| Error::Other(e.to_string().into()))?;
+        query
+            .resolve_with_index_layout(&tracked_index_fields, &tracked_index_layout.index_layout)
             .map_err(|e| Error::Other(e.to_string().into()))
     }
 

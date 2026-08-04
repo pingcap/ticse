@@ -947,7 +947,9 @@ Why:
 ### 20.2 Tracking And Watermarks
 
 - tracked_indexes: set of (table id, index id).
-  - Used in read path - untracked indexes fall back to brute-force scan.
+  - Used in read path to select indexed reads and to resolve the physical layout
+    for match-expression fallback. Legacy queries may brute-force an untracked
+    index, but unresolved match-expression queries require tracked metadata.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
     built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
@@ -1021,6 +1023,12 @@ Invariants:
   registry, source-column-to-field bindings, and the fields and terms needed by
   BM25. Indexed search and brute-force fallback therefore use the same lowered
   Tantivy query and analyzer configuration.
+- Whole-table fallback resolves an unresolved match-expression query from the
+  tracked index's physical layout even when columnar reads are disabled or the
+  indexed reader cannot be constructed. Missing metadata or an unresolved
+  tracked layout is an error; the layout must never be inferred from the number
+  of fields in the current schema because legacy and ordinal layouts are both
+  valid for single- and multi-field definitions.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
