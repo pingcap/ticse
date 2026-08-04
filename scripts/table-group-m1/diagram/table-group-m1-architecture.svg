@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1210 1580" role="img" aria-labelledby="title description">
-  <title id="title">Table Group M1 architecture: MySQL clients through TiProxy to multiple CSE clusters</title>
-  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into multiple CSE clusters, each with three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
+  <title id="title">SQL in CSE + Table Group architecture</title>
+  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
   <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker></defs>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif; letter-spacing: 0; }</style>
   <rect width="1210" height="1580" fill="#0b121a"/>
@@ -69,10 +69,11 @@
   <line x1="32" y1="1440" x2="1178" y2="1440" stroke="#1e2b35" stroke-width="1"/>
   <line x1="32" y1="1480" x2="1178" y2="1480" stroke="#1e2b35" stroke-width="1"/>
   <polyline points="40,44 40,90" fill="none" stroke="#bda2ff" stroke-width="8"/>
-  <text x="62" y="64" fill="#edf5f4" font-size="34" font-weight="700" text-anchor="start">Table Group M1:</text>
+  <text x="62" y="64" fill="#edf5f4" font-size="34" font-weight="700" text-anchor="start">SQL in CSE +</text>
   <rect x="430" y="28" width="275" height="58" rx="8" fill="#5ee3ad" stroke="#5ee3ad" stroke-width="2"/>
-  <text x="567.5" y="64" fill="#0b121a" font-size="30" font-weight="700" text-anchor="middle">SQL in CSE</text>
-  <text x="64" y="107" fill="#93a6aa" font-size="14" font-weight="400" text-anchor="start">MySQL clients -&gt; TiProxy pool -&gt; multiple CSE clusters, each with three Raft replicas</text>
+  <text x="567.5" y="64" fill="#0b121a" font-size="30" font-weight="700" text-anchor="middle">Table Group</text>
+  <text x="64" y="107" fill="#93a6aa" font-size="14" font-weight="400" text-anchor="start">MySQL clients -&gt; TiProxy pool -&gt; one CSE cluster with N instances and three replicas per Table</text>
+  <text x="64" y="125" fill="#93a6aa" font-size="14" font-weight="400" text-anchor="start">Group</text>
   <text x="1135" y="64" fill="#5ee3ad" font-size="20" font-weight="700" text-anchor="end">@CSE / M1</text>
   <rect x="32" y="150" width="1146" height="1340" rx="22" fill="#101923" stroke="#5c6265" stroke-width="2"/>
   <rect x="82" y="210" width="1046" height="170" rx="12" fill="#0d2630" stroke="#67e8f9" stroke-width="2"/>
@@ -103,51 +104,67 @@
   <polyline points="550,348 550,530" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
   <polyline points="860,348 860,530" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="82" y="770" width="1046" height="520" rx="14" fill="#0c2421" stroke="#5ee3ad" stroke-width="2"/>
-  <rect x="98" y="754" width="410" height="25" rx="0" fill="#0b121a" stroke="#0b121a" stroke-width="0"/>
-  <text x="106" y="767" fill="#5ee3ad" font-size="13" font-weight="700" text-anchor="start">03 / MULTIPLE CSE CLUSTERS / 3 REPLICAS EACH</text>
-  <rect x="110" y="835" width="490" height="420" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
-  <text x="128" y="871" fill="#edf5f4" font-size="17" font-weight="700" text-anchor="start">CSE cluster A / TPCC</text>
-  <text x="128" y="900" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">selected fragment executes at its leader</text>
-  <rect x="128" y="935" width="140" height="235" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
-  <text x="198.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A1</text>
-  <text x="198.0" y="1002" fill="#5ee3ad" font-size="11" font-weight="700" text-anchor="middle">leader / SQL + txn</text>
-  <text x="198.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">planner + executor</text>
-  <text x="198.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">local cache + 1PC</text>
-  <rect x="286" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
-  <text x="356.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A2</text>
-  <text x="356.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
-  <text x="356.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
-  <text x="356.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
-  <rect x="444" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
-  <text x="514.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A3</text>
-  <text x="514.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
-  <text x="514.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
-  <text x="514.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
-  <polyline points="198,935 198,920 356,920 356,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
-  <polyline points="198,935 198,914 514,914 514,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
-  <rect x="630" y="835" width="490" height="420" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
-  <text x="648" y="871" fill="#edf5f4" font-size="17" font-weight="700" text-anchor="start">CSE cluster B / Sysbench</text>
-  <text x="648" y="900" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">independent Table Group authority</text>
-  <rect x="648" y="935" width="140" height="235" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
-  <text x="718.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B1</text>
-  <text x="718.0" y="1002" fill="#5ee3ad" font-size="11" font-weight="700" text-anchor="middle">leader / SQL + txn</text>
-  <text x="718.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">planner + executor</text>
-  <text x="718.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">local cache + 1PC</text>
-  <rect x="806" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
-  <text x="876.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B2</text>
-  <text x="876.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
-  <text x="876.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
-  <text x="876.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
-  <rect x="964" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
-  <text x="1034.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B3</text>
-  <text x="1034.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
-  <text x="1034.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
-  <text x="1034.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
-  <polyline points="718,935 718,920 876,920 876,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
-  <polyline points="718,935 718,914 1034,914 1034,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
-  <polyline points="240,635 380,635 380,720 350,720 350,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
-  <polyline points="550,635 550,720 350,720 350,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
-  <polyline points="860,635 860,720 870,720 870,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="98" y="754" width="370" height="25" rx="0" fill="#0b121a" stroke="#0b121a" stroke-width="0"/>
+  <text x="106" y="767" fill="#5ee3ad" font-size="13" font-weight="700" text-anchor="start">ONE CSE CLUSTER / N INSTANCES</text>
+  <text x="110" y="802" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">one Table Group authority; each Table Group is placed on exactly three replicas</text>
+  <rect x="110" y="825" width="260" height="80" rx="8" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="124" y="853" fill="#edf5f4" font-size="16" font-weight="700" text-anchor="start">CSE instance 1</text>
+  <text x="124" y="877" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">SQL + planner + executor</text>
+  <text x="124" y="891" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">local txn + cache</text>
+  <rect x="420" y="825" width="260" height="80" rx="8" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="434" y="853" fill="#edf5f4" font-size="16" font-weight="700" text-anchor="start">CSE instance 2</text>
+  <text x="434" y="877" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">SQL + planner + executor</text>
+  <text x="434" y="891" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">Raft peer / NVMe</text>
+  <rect x="730" y="825" width="260" height="80" rx="8" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="744" y="853" fill="#edf5f4" font-size="16" font-weight="700" text-anchor="start">CSE instance N</text>
+  <text x="744" y="877" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">horizontal scale</text>
+  <text x="744" y="891" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">Raft peer / NVMe</text>
+  <rect x="110" y="950" width="490" height="305" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="128" y="983" fill="#edf5f4" font-size="16" font-weight="700" text-anchor="start">Table Group 1 / TPCC</text>
+  <text x="128" y="1008" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">one selected fragment; three replicas</text>
+  <rect x="128" y="1035" width="140" height="175" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="198.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 1</text>
+  <text x="198.0" y="1090" fill="#5ee3ad" font-size="10" font-weight="700" text-anchor="middle">leader</text>
+  <text x="198.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance 1</text>
+  <text x="198.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">local cache + 1PC</text>
+  <rect x="286" y="1035" width="140" height="175" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="356.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 2</text>
+  <text x="356.0" y="1090" fill="#bda2ff" font-size="10" font-weight="700" text-anchor="middle">follower</text>
+  <text x="356.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance 2</text>
+  <text x="356.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">Raft apply</text>
+  <rect x="444" y="1035" width="140" height="175" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="514.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 3</text>
+  <text x="514.0" y="1090" fill="#bda2ff" font-size="10" font-weight="700" text-anchor="middle">follower</text>
+  <text x="514.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance N</text>
+  <text x="514.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">Raft apply</text>
+  <polyline points="198,1035 198,1020 356,1020 356,1035" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="198,1035 198,1014 514,1014 514,1035" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="630" y="950" width="490" height="305" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="648" y="983" fill="#edf5f4" font-size="16" font-weight="700" text-anchor="start">Table Group N / Sysbench</text>
+  <text x="648" y="1008" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">independent fragment; three replicas</text>
+  <rect x="648" y="1035" width="140" height="175" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="718.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 1</text>
+  <text x="718.0" y="1090" fill="#5ee3ad" font-size="10" font-weight="700" text-anchor="middle">leader</text>
+  <text x="718.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance 1</text>
+  <text x="718.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">local cache + 1PC</text>
+  <rect x="806" y="1035" width="140" height="175" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="876.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 2</text>
+  <text x="876.0" y="1090" fill="#bda2ff" font-size="10" font-weight="700" text-anchor="middle">follower</text>
+  <text x="876.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance 2</text>
+  <text x="876.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">Raft apply</text>
+  <rect x="964" y="1035" width="140" height="175" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="1034.0" y="1060" fill="#edf5f4" font-size="13" font-weight="700" text-anchor="middle">Replica 3</text>
+  <text x="1034.0" y="1090" fill="#bda2ff" font-size="10" font-weight="700" text-anchor="middle">follower</text>
+  <text x="1034.0" y="1125" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">on CSE instance N</text>
+  <text x="1034.0" y="1138" fill="#93a6aa" font-size="9" font-weight="400" text-anchor="middle">Raft apply</text>
+  <polyline points="718,1035 718,1020 876,1020 876,1035" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="718,1035 718,1014 1034,1014 1034,1035" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="240,635 240,825" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="550,635 550,825" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="860,635 860,825" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="240,905 240,925 860,925" fill="none" stroke="#5ee3ad" stroke-width="2"/>
+  <polyline points="350,925 350,950" fill="none" stroke="#5ee3ad" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="870,925 870,950" fill="none" stroke="#5ee3ad" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="110" y="695" width="250" height="58" rx="7" fill="#211d14" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
   <text x="124" y="716" fill="#f4ca65" font-size="13" font-weight="700" text-anchor="start">PD control plane</text>
   <text x="124" y="736" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">table / Region / leader mapping;</text>

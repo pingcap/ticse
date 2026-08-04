@@ -5,8 +5,8 @@
     "fps": 20,
     "frames": 41
   },
-  "title": "Table Group M1: SQL in CSE",
-  "subtitle": "MySQL clients -> TiProxy pool -> multiple CSE clusters, each with three Raft replicas",
+  "title": "SQL in CSE + Table Group",
+  "subtitle": "MySQL clients -> TiProxy pool -> one CSE cluster with N instances and three replicas per Table Group",
   "signature": "@CSE / M1",
   "clients": [
     {"title": "go-tpc", "body": "TPCC / prepared SQL"},
@@ -18,26 +18,35 @@
     {"title": "TiProxy 2", "body": "pool + fragment leader route"},
     {"title": "TiProxy N", "body": "horizontal scale / no TiDB hop"}
   ],
-  "clusters": [
-    {
-      "title": "CSE cluster A / TPCC",
-      "body": "selected fragment executes at its leader",
-      "replicas": [
-        {"title": "Replica A1", "role": "leader / SQL + txn", "detail": "planner + executor\nlocal cache + 1PC"},
-        {"title": "Replica A2", "role": "follower", "detail": "Raft apply\ndurable copy"},
-        {"title": "Replica A3", "role": "follower", "detail": "Raft apply\ndurable copy"}
-      ]
-    },
-    {
-      "title": "CSE cluster B / Sysbench",
-      "body": "independent Table Group authority",
-      "replicas": [
-        {"title": "Replica B1", "role": "leader / SQL + txn", "detail": "planner + executor\nlocal cache + 1PC"},
-        {"title": "Replica B2", "role": "follower", "detail": "Raft apply\ndurable copy"},
-        {"title": "Replica B3", "role": "follower", "detail": "Raft apply\ndurable copy"}
-      ]
-    }
-  ],
+  "cse_cluster": {
+    "title": "ONE CSE CLUSTER / N INSTANCES",
+    "body": "one Table Group authority; each Table Group is placed on exactly three replicas",
+    "instances": [
+      {"title": "CSE instance 1", "body": "SQL + planner + executor\nlocal txn + cache"},
+      {"title": "CSE instance 2", "body": "SQL + planner + executor\nRaft peer / NVMe"},
+      {"title": "CSE instance N", "body": "horizontal scale\nRaft peer / NVMe"}
+    ],
+    "tablegroups": [
+      {
+        "title": "Table Group 1 / TPCC",
+        "body": "one selected fragment; three replicas",
+        "replicas": [
+          {"title": "Replica 1", "role": "leader", "detail": "on CSE instance 1\nlocal cache + 1PC"},
+          {"title": "Replica 2", "role": "follower", "detail": "on CSE instance 2\nRaft apply"},
+          {"title": "Replica 3", "role": "follower", "detail": "on CSE instance N\nRaft apply"}
+        ]
+      },
+      {
+        "title": "Table Group N / Sysbench",
+        "body": "independent fragment; three replicas",
+        "replicas": [
+          {"title": "Replica 1", "role": "leader", "detail": "on CSE instance 1\nlocal cache + 1PC"},
+          {"title": "Replica 2", "role": "follower", "detail": "on CSE instance 2\nRaft apply"},
+          {"title": "Replica 3", "role": "follower", "detail": "on CSE instance N\nRaft apply"}
+        ]
+      }
+    ]
+  },
   "control": {
     "title": "PD control plane",
     "body": "table / Region / leader mapping; metadata only",

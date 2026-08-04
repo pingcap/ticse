@@ -2,7 +2,7 @@
 
 This directory freezes and validates the TiUP nightly TPCC baseline used by the Table Group Milestone-1 work. It invokes the TiUP `bench` component (`tiup bench tpcc`), commonly described as TiUP benchmark TPCC. It is an experiment harness, not a product runtime component.
 
-## Table Group M1 Architecture
+## SQL in CSE + Table Group Architecture
 
 ![Table Group M1 architecture without TiDB](diagram/table-group-m1-architecture.gif)
 
@@ -11,6 +11,8 @@ connects to TiProxy, and TiProxy connects over the MySQL protocol directly to
 the embedded listener on a CSE store. The selected CSE process owns the
 planner, executor, process-local transaction handle, Region leader cache,
 Raft path, and kvengine access used by the statement.
+The diagram models one logical CSE cluster containing N CSE instances; every
+Table Group is placed on exactly three replicas across those instances.
 
 Table Group changes the physical unit of placement and splitting:
 

@@ -274,9 +274,9 @@ def render(scale: int, spec: dict, frame_index: int | None = None) -> tuple[Imag
         svg.append(f'<line x1="32" y1="{gy}" x2="1178" y2="{gy}" stroke="{COLORS["grid"]}" stroke-width="1"/>')
 
     draw_path(draw, excal, svg, [(40, 44), (40, 90)], COLORS["replica"], 8)
-    draw_text(draw, excal, svg, "Table Group M1:", 62, 30, 360, 54, 34, COLORS["ink"], 700, "left")
+    draw_text(draw, excal, svg, "SQL in CSE +", 62, 30, 350, 54, 34, COLORS["ink"], 700, "left")
     draw_box(draw, excal, svg, 430, 28, 275, 58, COLORS["cluster"], COLORS["cluster"], 2, 8)
-    draw_text(draw, excal, svg, "SQL in CSE", 448, 34, 239, 43, 30, COLORS["bg"], 700)
+    draw_text(draw, excal, svg, "Table Group", 448, 34, 239, 43, 30, COLORS["bg"], 700)
     draw_text(draw, excal, svg, spec["subtitle"], 64, 93, 750, 26, 14, COLORS["muted"], align="left")
     draw_text(draw, excal, svg, spec["signature"], 1000, 44, 135, 32, 20, COLORS["cluster"], 700, "right")
     draw_box(draw, excal, svg, 32, 150, 1146, 1340, COLORS["frame"], "#101923", 2, 22)
@@ -301,35 +301,52 @@ def render(scale: int, spec: dict, frame_index: int | None = None) -> tuple[Imag
         draw_path(draw, excal, svg, [(x, 348), (x, 530)], COLORS["client"], 2, arrow=True)
         paths.append(((x, 348), (x, 530), COLORS["client"]))
 
+    cluster = spec["cse_cluster"]
     draw_box(draw, excal, svg, 82, 770, 1046, 520, COLORS["cluster"], COLORS["cluster_fill"], 2, 14)
-    draw_label(draw, excal, svg, "03 / MULTIPLE CSE CLUSTERS / 3 REPLICAS EACH", 98, 754, 410, COLORS["cluster"])
-    cluster_x = [110, 630]
+    draw_label(draw, excal, svg, cluster["title"], 98, 754, 370, COLORS["cluster"])
+    draw_text(draw, excal, svg, cluster["body"], 110, 790, 990, 25, 12, COLORS["muted"], align="left")
+
+    instance_x = [110, 420, 730]
+    for x, instance in zip(instance_x, cluster["instances"]):
+        draw_box(draw, excal, svg, x, 825, 260, 80, COLORS["cluster"], "#103e35", 2, 8)
+        draw_text(draw, excal, svg, instance["title"], x + 14, 837, 232, 23, 16, COLORS["ink"], 700, "left")
+        draw_text(draw, excal, svg, instance["body"], x + 14, 867, 232, 27, 10, COLORS["muted"], align="left")
+
+    tablegroup_x = [110, 630]
     leader_paths: list[tuple[tuple[float, float], tuple[float, float], str]] = []
-    for cluster_x_value, cluster in zip(cluster_x, spec["clusters"]):
-        draw_box(draw, excal, svg, cluster_x_value, 835, 490, 420, COLORS["cluster"], "#102a26", 2, 9, dashed=True)
-        draw_text(draw, excal, svg, cluster["title"], cluster_x_value + 18, 854, 454, 27, 17, COLORS["ink"], 700, "left")
-        draw_text(draw, excal, svg, cluster["body"], cluster_x_value + 18, 889, 454, 26, 11, COLORS["muted"], align="left")
-        replica_x = [cluster_x_value + 18, cluster_x_value + 176, cluster_x_value + 334]
-        for replica_x_value, replica in zip(replica_x, cluster["replicas"]):
-            leader = "leader" in replica["role"]
+    for tablegroup_x_value, tablegroup in zip(tablegroup_x, cluster["tablegroups"]):
+        draw_box(draw, excal, svg, tablegroup_x_value, 950, 490, 305, COLORS["cluster"], "#102a26", 2, 9, dashed=True)
+        draw_text(draw, excal, svg, tablegroup["title"], tablegroup_x_value + 18, 967, 454, 25, 16, COLORS["ink"], 700, "left")
+        draw_text(draw, excal, svg, tablegroup["body"], tablegroup_x_value + 18, 998, 454, 22, 10, COLORS["muted"], align="left")
+        replica_x = [tablegroup_x_value + 18, tablegroup_x_value + 176, tablegroup_x_value + 334]
+        for replica_x_value, replica in zip(replica_x, tablegroup["replicas"]):
+            leader = replica["role"] == "leader"
             stroke = COLORS["cluster"] if leader else COLORS["replica"]
             fill = "#103e35" if leader else COLORS["replica_fill"]
-            draw_box(draw, excal, svg, replica_x_value, 935, 140, 235, stroke, fill, 2, 7)
-            draw_text(draw, excal, svg, replica["title"], replica_x_value + 10, 953, 120, 26, 14, COLORS["ink"], 700)
-            draw_text(draw, excal, svg, replica["role"], replica_x_value + 10, 991, 120, 34, 11, COLORS["cluster"] if leader else COLORS["replica"], 700)
-            draw_text(draw, excal, svg, replica["detail"], replica_x_value + 10, 1041, 120, 70, 10, COLORS["muted"])
-        draw_path(draw, excal, svg, [(cluster_x_value + 88, 935), (cluster_x_value + 88, 920), (cluster_x_value + 246, 920), (cluster_x_value + 246, 935)], COLORS["replica"], 2, arrow=True)
-        draw_path(draw, excal, svg, [(cluster_x_value + 88, 935), (cluster_x_value + 88, 914), (cluster_x_value + 404, 914), (cluster_x_value + 404, 935)], COLORS["replica"], 2, arrow=True)
-        leader_paths.append(((cluster_x_value + 88, 920), (cluster_x_value + 246, 920), COLORS["replica"]))
-        leader_paths.append(((cluster_x_value + 88, 914), (cluster_x_value + 404, 914), COLORS["replica"]))
+            draw_box(draw, excal, svg, replica_x_value, 1035, 140, 175, stroke, fill, 2, 7)
+            draw_text(draw, excal, svg, replica["title"], replica_x_value + 10, 1047, 120, 24, 13, COLORS["ink"], 700)
+            draw_text(draw, excal, svg, replica["role"], replica_x_value + 10, 1080, 120, 22, 10, COLORS["cluster"] if leader else COLORS["replica"], 700)
+            draw_text(draw, excal, svg, replica["detail"], replica_x_value + 10, 1116, 120, 55, 9, COLORS["muted"])
+        draw_path(draw, excal, svg, [(tablegroup_x_value + 88, 1035), (tablegroup_x_value + 88, 1020), (tablegroup_x_value + 246, 1020), (tablegroup_x_value + 246, 1035)], COLORS["replica"], 2, arrow=True)
+        draw_path(draw, excal, svg, [(tablegroup_x_value + 88, 1035), (tablegroup_x_value + 88, 1014), (tablegroup_x_value + 404, 1014), (tablegroup_x_value + 404, 1035)], COLORS["replica"], 2, arrow=True)
+        leader_paths.append(((tablegroup_x_value + 88, 1020), (tablegroup_x_value + 246, 1020), COLORS["replica"]))
+        leader_paths.append(((tablegroup_x_value + 88, 1014), (tablegroup_x_value + 404, 1014), COLORS["replica"]))
 
-    draw_path(draw, excal, svg, [(240, 635), (380, 635), (380, 720), (350, 720), (350, 835)], COLORS["client"], 2, arrow=True)
-    draw_path(draw, excal, svg, [(550, 635), (550, 720), (350, 720), (350, 835)], COLORS["client"], 2, arrow=True)
-    draw_path(draw, excal, svg, [(860, 635), (860, 720), (870, 720), (870, 835)], COLORS["client"], 2, arrow=True)
+    draw_path(draw, excal, svg, [(240, 635), (240, 825)], COLORS["client"], 2, arrow=True)
+    draw_path(draw, excal, svg, [(550, 635), (550, 825)], COLORS["client"], 2, arrow=True)
+    draw_path(draw, excal, svg, [(860, 635), (860, 825)], COLORS["client"], 2, arrow=True)
     paths.extend([
-        ((240, 635), (350, 835), COLORS["client"]),
-        ((550, 635), (350, 835), COLORS["client"]),
-        ((860, 635), (870, 835), COLORS["client"]),
+        ((240, 635), (240, 825), COLORS["client"]),
+        ((550, 635), (550, 825), COLORS["client"]),
+        ((860, 635), (860, 825), COLORS["client"]),
+    ])
+    draw_path(draw, excal, svg, [(240, 905), (240, 925), (860, 925)], COLORS["cluster"], 2)
+    draw_path(draw, excal, svg, [(350, 925), (350, 950)], COLORS["cluster"], 2, arrow=True)
+    draw_path(draw, excal, svg, [(870, 925), (870, 950)], COLORS["cluster"], 2, arrow=True)
+    paths.extend([
+        ((240, 905), (350, 950), COLORS["cluster"]),
+        ((550, 905), (350, 950), COLORS["cluster"]),
+        ((860, 905), (870, 950), COLORS["cluster"]),
     ])
 
     draw_box(draw, excal, svg, 110, 695, 250, 58, COLORS["control"], COLORS["control_fill"], 2, 7, dashed=True)
@@ -370,8 +387,8 @@ def write_svg(path: Path, spec: dict) -> None:
     _, _, elements, _ = render(1, spec)
     body = "\n  ".join(elements)
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="title description">
-  <title id="title">Table Group M1 architecture: MySQL clients through TiProxy to multiple CSE clusters</title>
-  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into multiple CSE clusters, each with three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
+  <title id="title">SQL in CSE + Table Group architecture</title>
+  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
   <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker></defs>
   <style>text {{ font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif; letter-spacing: 0; }}</style>
   <rect width="{W}" height="{H}" fill="{COLORS['bg']}"/>
