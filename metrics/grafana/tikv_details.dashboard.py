@@ -2953,25 +2953,6 @@ def UnifiedReadPool() -> RowPanel:
     ]
     yatp_keyspace_by_labels = ["keyspace_id"]
 
-    def keyspace_task_time_per_slice_expr(metric: str):
-        return expr_operator(
-            expr_operator(
-                expr_sum_rate(
-                    metric,
-                    label_selectors=yatp_keyspace_label_selectors,
-                    by_labels=yatp_keyspace_by_labels,
-                ),
-                "/",
-                expr_sum_rate(
-                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
-                    label_selectors=yatp_keyspace_label_selectors,
-                    by_labels=yatp_keyspace_by_labels,
-                ),
-            ),
-            "*",
-            "1000",
-        )
-
     # Row 1: Wait/Schedule Duration + Running Tasks
     layout.row(
         [
@@ -3106,7 +3087,7 @@ def UnifiedReadPool() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_yatp_pool_keyspace_task_wall_seconds_total",
+                            "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds_sum",
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
@@ -3154,24 +3135,18 @@ def UnifiedReadPool() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
-                title="Keyspace Avg Task CPU / Wall Time Per Slice",
-                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
-                yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
-                targets=[
-                    target(
-                        expr=keyspace_task_time_per_slice_expr(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total"
-                        ),
-                        legend_format="cpu-KSID-{{keyspace_id}}",
-                    ),
-                    target(
-                        expr=keyspace_task_time_per_slice_expr(
-                            "tikv_yatp_pool_keyspace_task_wall_seconds_total"
-                        ),
-                        legend_format="wall-KSID-{{keyspace_id}}",
-                    ),
-                ],
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Slice Wall Time P99",
+                description="P99 wall time spent in one YATP read-pool task slice for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
             graph_panel(
                 title="Active Fair Keyspace Groups",
@@ -3187,6 +3162,57 @@ def UnifiedReadPool() -> RowPanel:
                         legend_format="{{ instance }}",
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Total Wait Time P99",
+                description="P99 cumulative scheduler queue wait duration of completed YATP read-pool tasks for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_wait_duration_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            graph_panel(
+                title="Keyspace Task Poll Count P99",
+                description="P99 number of Future::poll calls per completed YATP read-pool task for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_yatp_pool_keyspace_task_poll_count",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format="99%-KSID-{{keyspace_id}}",
+                        additional_groupby=False,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Slice Schedule Interval P99",
+                description="P99 interval from the later of the previous pop and current enqueue to the current task-slice pop for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
         ]
     )

@@ -480,8 +480,11 @@ struct MetricCounters {
     queue_length: HistogramVec,
     queue_task_slice_waits: HistogramVec,
     queue_task_slice_wait_duration: HistogramVec,
+    task_slice_schedule_interval: HistogramVec,
     task_cpu_time: CounterVec,
-    task_wall_time: CounterVec,
+    task_poll_count: HistogramVec,
+    task_wait_duration: HistogramVec,
+    task_slice_wall_duration: HistogramVec,
     group_count: IntGauge,
     keyspaces: usize,
 }
@@ -513,6 +516,14 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
+            task_slice_schedule_interval: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_slice_schedule_interval_seconds",
+                    "bench yatp fair pool task slice schedule interval",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
             task_cpu_time: CounterVec::new(
                 prometheus::Opts::new(
                     "bench_yatp_fair_pool_keyspace_task_cpu_seconds_total",
@@ -521,10 +532,26 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            task_wall_time: CounterVec::new(
-                prometheus::Opts::new(
-                    "bench_yatp_fair_pool_keyspace_task_wall_seconds_total",
-                    "bench yatp fair pool keyspace task wall time",
+            task_poll_count: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_poll_count",
+                    "bench yatp fair pool task poll count",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            task_wait_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_wait_duration_seconds",
+                    "bench yatp fair pool task wait duration",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            task_slice_wall_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_slice_wall_duration_seconds",
+                    "bench yatp fair pool task slice wall duration",
                 ),
                 &["name", "keyspace_id"],
             )
@@ -542,8 +569,11 @@ impl MetricCounters {
         let queue_length = self.queue_length.clone();
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
         let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
+        let task_slice_schedule_interval = self.task_slice_schedule_interval.clone();
         let task_cpu_time = self.task_cpu_time.clone();
-        let task_wall_time = self.task_wall_time.clone();
+        let task_poll_count = self.task_poll_count.clone();
+        let task_wait_duration = self.task_wait_duration.clone();
+        let task_slice_wall_duration = self.task_slice_wall_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
             move |keyspace_id| {
@@ -553,8 +583,11 @@ impl MetricCounters {
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
                     queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
                     task_cpu_time.with_label_values(&labels),
-                    task_wall_time.with_label_values(&labels),
+                    task_poll_count.with_label_values(&labels),
+                    task_wait_duration.with_label_values(&labels),
+                    task_slice_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},
@@ -568,7 +601,11 @@ impl MetricCounters {
             let keyspace_id = keyspace_id.to_string();
             let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
             cpu_seconds.push(self.task_cpu_time.with_label_values(&labels).get());
-            wall_seconds.push(self.task_wall_time.with_label_values(&labels).get());
+            wall_seconds.push(
+                self.task_slice_wall_duration
+                    .with_label_values(&labels)
+                    .get_sample_sum(),
+            );
         }
         MetricSnapshot {
             cpu_seconds,

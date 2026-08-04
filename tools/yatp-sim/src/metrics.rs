@@ -93,10 +93,31 @@ impl KeyspaceMetricStore {
             ),
             &["keyspace_id"],
         )?;
-        let task_wall_time = CounterVec::new(
-            prometheus::Opts::new(
-                "yatp_sim_keyspace_task_wall_seconds_total",
-                "Wall time consumed by YATP task polls for each keyspace",
+        let task_slice_schedule_interval = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_schedule_interval_seconds",
+                "Interval between consecutive scheduled task slices",
+            ),
+            &["keyspace_id"],
+        )?;
+        let task_poll_count = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_poll_count",
+                "Poll count of each completed task",
+            ),
+            &["keyspace_id"],
+        )?;
+        let task_wait_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_wait_duration_seconds",
+                "Cumulative scheduler queue wait of each completed task",
+            ),
+            &["keyspace_id"],
+        )?;
+        let task_slice_wall_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_wall_duration_seconds",
+                "Wall duration of each task slice",
             ),
             &["keyspace_id"],
         )?;
@@ -115,8 +136,11 @@ impl KeyspaceMetricStore {
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
                     queue_task_slice_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
                     task_cpu_time.with_label_values(&labels),
-                    task_wall_time.with_label_values(&labels),
+                    task_poll_count.with_label_values(&labels),
+                    task_wait_duration.with_label_values(&labels),
+                    task_slice_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},
