@@ -3905,6 +3905,8 @@ mod tests {
     fn test_db9_short_row_materializes_before_filter_projection_and_limit() {
         let db_id = 7;
         let table_id = 12;
+
+        // Store two one-column physical rows beneath a two-column descriptor.
         let mut engine = TestKvEngine::new().unwrap();
         for (pk, id) in [(1_u8, 1_i64), (2_u8, 2_i64)] {
             put_db9_committed_row(
@@ -3920,6 +3922,7 @@ mod tests {
         let (range_start, range_end) = db9_test_snapshot_range(&engine);
         let copr = build_db9_test_endpoint(engine);
 
+        // Make every pushed operator observe the materialized value 42.
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
@@ -3948,6 +3951,7 @@ mod tests {
         ));
         dag.mut_limit().set_limit(1);
 
+        // Execute through the endpoint, not the runtime helper in isolation.
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
             None,
@@ -3957,6 +3961,8 @@ mod tests {
             "unexpected other_error: {}",
             resp.get_other_error()
         );
+
+        // The filter accepted both physical rows and the pushed limit returned one.
         let mut db9_resp = Db9SelectResponse::default();
         db9_resp.merge_from_bytes(resp.get_data()).unwrap();
         assert_eq!(db9_resp.get_rows().len(), 1);
