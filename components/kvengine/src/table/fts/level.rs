@@ -334,18 +334,7 @@ fn build_index_layout(
 ) -> Result<IndexLayout> {
     match field_layout {
         FtsFieldLayout::FtsFieldLayoutLegacyBody | FtsFieldLayout::FtsFieldLayoutUnspecified => {
-            let enable_bm25 = index_fields
-                .first()
-                .filter(|index_field| index_field.has_index_field_option())
-                .map(|index_field| index_field.get_index_field_option().get_enable_bm25())
-                .unwrap_or(true);
-            Ok(IndexLayout::new(vec![
-                SingleFieldLayout::new_with_field_and_bm25(
-                    Field::from_field_id(0),
-                    "body",
-                    enable_bm25,
-                ),
-            ]))
+            Ok(IndexLayout::legacy_body())
         }
         FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString => {
             let mut fields = Vec::with_capacity(index_fields.len());
