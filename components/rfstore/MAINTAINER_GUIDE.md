@@ -1085,16 +1085,18 @@ Flow stats reporting.
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
 - CPU-range fallback candidates are routed through the current peer FSM after
-  the PD Region refresh. The peer revalidates leadership and epoch, converts
-  the recorded raw outer-key range to Region encoding, intersects it with the
-  current Region, and first uses a current bucket boundary strictly inside that
-  range. If the range is a point or has no internal bucket boundary, it uses the
-  middle boundary from the current Region instead. A range outside the current
-  Region and bucket metadata without an internal boundary produce no candidate.
-  Analyze and checksum requests carry no ranges in their resource-metering
-  tags, and the load-split CPU collector ignores records without ranges.
-  Dispatch failures before candidate selection are counted separately from
-  final Raft split failures.
+  the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
+  but the controller excludes them from split fallback and continues with the
+  next hottest non-point range. The peer rejects point ranges again, then
+  revalidates leadership and epoch, converts the recorded raw outer-key range
+  to Region encoding, intersects it with the current Region, and first uses a
+  current bucket boundary strictly inside that range. A non-point range without
+  an internal bucket boundary uses the middle boundary from the current Region.
+  A range outside the current Region and bucket metadata without an internal
+  boundary produce no candidate. Analyze and checksum requests carry no ranges
+  in their resource-metering tags, and the load-split CPU collector ignores
+  records without ranges. Dispatch failures before candidate selection are
+  counted separately from final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

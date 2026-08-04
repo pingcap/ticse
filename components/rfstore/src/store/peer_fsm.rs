@@ -156,16 +156,6 @@ fn new_read_index_request(
 fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>, Vec<u8>)> {
     let encoded_start = encode_bytes_maybe_empty(raw_range.get_start_key());
     let encoded_end = encode_bytes_maybe_empty(raw_range.get_end_key());
-    let is_point = !raw_range.get_start_key().is_empty()
-        && raw_range.get_start_key() == raw_range.get_end_key();
-    if is_point {
-        if encoded_start.as_slice() < region.get_start_key()
-            || !region.get_end_key().is_empty() && encoded_start.as_slice() >= region.get_end_key()
-        {
-            return None;
-        }
-        return Some((encoded_start.clone(), encoded_start));
-    }
 
     let start = cmp::max(encoded_start.as_slice(), region.get_start_key()).to_vec();
     let end = if encoded_end.is_empty() {
@@ -183,6 +173,11 @@ fn find_bucket_split_key(
     bucket_meta: Option<&BucketMeta>,
     raw_range: &KeyRange,
 ) -> Option<Vec<u8>> {
+    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
+    {
+        return None;
+    }
+
     let bucket_meta = bucket_meta?;
     let keys = &bucket_meta.keys;
     if bucket_meta.region_id != region.get_id()
@@ -4190,7 +4185,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_bucket_split_key_falls_back_to_region_buckets() {
+    fn test_find_bucket_split_key_falls_back_for_narrow_range() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
         let (region, buckets) = region_with_buckets(&keys);
 
@@ -4198,12 +4193,16 @@ mod tests {
             find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"e")),
             Some(encode_bytes(b"f"))
         );
-        assert_eq!(
-            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"e", b"e")),
-            Some(encode_bytes(b"f"))
-        );
-        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"z")).is_none());
         assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"zz")).is_none());
+    }
+
+    #[test]
+    fn test_find_bucket_split_key_rejects_point_range() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"e", b"e")).is_none());
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"z")).is_none());
     }
 
     #[test]
