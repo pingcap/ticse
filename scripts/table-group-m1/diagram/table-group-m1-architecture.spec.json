@@ -47,9 +47,5 @@
       }
     ]
   },
-  "control": {
-    "title": "PD control plane",
-    "body": "table / Region / leader mapping; metadata only",
-    "result": "Table rows + local indexes stay in one protected fragment. Leader CSE owns planner, executor, local transaction, cache and Raft apply. Cross-fragment work is explicit and is not eligible for local 1PC."
-  }
+  "result": "Table rows + local indexes stay in one protected fragment. Leader CSE owns planner, executor, local transaction, cache and Raft apply. Cross-fragment work is explicit and is not eligible for local 1PC."
 }

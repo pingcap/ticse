@@ -41,8 +41,6 @@ COLORS = {
     "cluster_fill": "#0c2421",
     "replica": "#bda2ff",
     "replica_fill": "#1b244c",
-    "control": "#f4ca65",
-    "control_fill": "#211d14",
     "result_fill": "#0e211d",
 }
 
@@ -249,10 +247,10 @@ def draw_label(draw: ImageDraw.ImageDraw, excal: Excalidraw, elements: list[str]
 
 def draw_legend(draw: ImageDraw.ImageDraw, excal: Excalidraw, elements: list[str]) -> None:
     y = 1522
-    items = [("request / routing path", COLORS["client"]), ("replica / local execution", COLORS["cluster"]), ("control metadata", COLORS["control"])]
+    items = [("request / routing path", COLORS["client"]), ("replica / local execution", COLORS["cluster"])]
     x = 400
     for label, color in items:
-        draw_path(draw, excal, elements, [(x, y), (x + 32, y)], color, 2, label == "control metadata")
+        draw_path(draw, excal, elements, [(x, y), (x + 32, y)], color, 2)
         draw_text(draw, excal, elements, label, x + 40, y - 13, 140, 25, 11, COLORS["muted"], align="left")
         x += 230
 
@@ -349,16 +347,9 @@ def render(scale: int, spec: dict, frame_index: int | None = None) -> tuple[Imag
         ((860, 905), (870, 950), COLORS["cluster"]),
     ])
 
-    draw_box(draw, excal, svg, 110, 695, 250, 58, COLORS["control"], COLORS["control_fill"], 2, 7, dashed=True)
-    draw_text(draw, excal, svg, spec["control"]["title"], 124, 703, 222, 20, 13, COLORS["control"], 700, "left")
-    draw_text(draw, excal, svg, spec["control"]["body"], 124, 726, 222, 20, 10, COLORS["muted"], align="left")
-    draw_path(draw, excal, svg, [(360, 724), (420, 724), (420, 635)], COLORS["control"], 2, dashed=True)
-    draw_path(draw, excal, svg, [(360, 724), (510, 724), (510, 835)], COLORS["control"], 2, dashed=True)
-    draw_path(draw, excal, svg, [(360, 724), (760, 724), (760, 835)], COLORS["control"], 2, dashed=True)
-
     draw_box(draw, excal, svg, 82, 1340, 1046, 150, COLORS["cluster"], COLORS["result_fill"], 2, 12)
     draw_text(draw, excal, svg, "LOCAL CACHE + STRICT ONE-PARTICIPANT 1PC", 110, 1362, 990, 30, 20, COLORS["cluster"], 700)
-    draw_text(draw, excal, svg, spec["control"]["result"], 135, 1403, 940, 60, 13, COLORS["ink"])
+    draw_text(draw, excal, svg, spec["result"], 135, 1403, 940, 60, 13, COLORS["ink"])
     draw_path(draw, excal, svg, [(350, 1255), (350, 1340)], COLORS["cluster"], 2)
     draw_path(draw, excal, svg, [(870, 1255), (870, 1340)], COLORS["cluster"], 2)
     draw_legend(draw, excal, svg)
@@ -388,7 +379,7 @@ def write_svg(path: Path, spec: dict) -> None:
     body = "\n  ".join(elements)
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="title description">
   <title id="title">SQL in CSE + Table Group architecture</title>
-  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
+  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE.</desc>
   <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker></defs>
   <style>text {{ font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif; letter-spacing: 0; }}</style>
   <rect width="{W}" height="{H}" fill="{COLORS['bg']}"/>

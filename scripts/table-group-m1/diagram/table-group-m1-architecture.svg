@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1210 1580" role="img" aria-labelledby="title description">
   <title id="title">SQL in CSE + Table Group architecture</title>
-  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
+  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into one CSE cluster with N instances. Each Table Group has exactly three Raft replicas. SQL execution, local transactions and cache stay in CSE.</desc>
   <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker></defs>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif; letter-spacing: 0; }</style>
   <rect width="1210" height="1580" fill="#0b121a"/>
@@ -165,13 +165,6 @@
   <polyline points="240,905 240,925 860,925" fill="none" stroke="#5ee3ad" stroke-width="2"/>
   <polyline points="350,925 350,950" fill="none" stroke="#5ee3ad" stroke-width="2" marker-end="url(#arrow)"/>
   <polyline points="870,925 870,950" fill="none" stroke="#5ee3ad" stroke-width="2" marker-end="url(#arrow)"/>
-  <rect x="110" y="695" width="250" height="58" rx="7" fill="#211d14" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
-  <text x="124" y="716" fill="#f4ca65" font-size="13" font-weight="700" text-anchor="start">PD control plane</text>
-  <text x="124" y="736" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">table / Region / leader mapping;</text>
-  <text x="124" y="750" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">metadata only</text>
-  <polyline points="360,724 420,724 420,635" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
-  <polyline points="360,724 510,724 510,835" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
-  <polyline points="360,724 760,724 760,835" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
   <rect x="82" y="1340" width="1046" height="150" rx="12" fill="#0e211d" stroke="#5ee3ad" stroke-width="2"/>
   <text x="605.0" y="1382" fill="#5ee3ad" font-size="20" font-weight="700" text-anchor="middle">LOCAL CACHE + STRICT ONE-PARTICIPANT 1PC</text>
   <text x="605.0" y="1416" fill="#edf5f4" font-size="13" font-weight="400" text-anchor="middle">Table rows + local indexes stay in one protected fragment. Leader CSE owns planner, executor, local transaction, cache and Raft</text>
@@ -183,6 +176,4 @@
   <polyline points="630,1522 662,1522" fill="none" stroke="#5ee3ad" stroke-width="2"/>
   <text x="670" y="1520" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">replica / local</text>
   <text x="670" y="1535" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">execution</text>
-  <polyline points="860,1522 892,1522" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
-  <text x="900" y="1520" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">control metadata</text>
 </svg>
