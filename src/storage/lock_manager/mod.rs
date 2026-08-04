@@ -5,7 +5,7 @@ use std::{
     fmt::{Debug, Formatter},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -176,6 +176,7 @@ pub trait LockManager: Clone + Send + Sync + 'static {
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
     waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
+    update_wait_for_event_count: Arc<AtomicUsize>,
 }
 
 impl MockLockManager {
@@ -183,6 +184,7 @@ impl MockLockManager {
         Self {
             allocated_token: Arc::new(AtomicU64::new(1)),
             waiters: Arc::new(Mutex::new(HashMap::default())),
+            update_wait_for_event_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -217,7 +219,10 @@ impl LockManager for MockLockManager {
             .insert(token, (wait_info, cancel_callback));
     }
 
-    fn update_wait_for(&self, _updated_items: Vec<UpdateWaitForEvent>) {}
+    fn update_wait_for(&self, updated_items: Vec<UpdateWaitForEvent>) {
+        self.update_wait_for_event_count
+            .fetch_add(updated_items.len(), Ordering::Relaxed);
+    }
 
     fn remove_lock_wait(&self, _token: LockWaitToken) {}
 
@@ -231,6 +236,10 @@ impl LockManager for MockLockManager {
 }
 
 impl MockLockManager {
+    pub fn update_wait_for_event_count(&self) -> usize {
+        self.update_wait_for_event_count.load(Ordering::Relaxed)
+    }
+
     pub fn simulate_timeout_all(&self) {
         let mut map = self.waiters.lock();
         for (_, (wait_info, cancel_callback)) in map.drain() {

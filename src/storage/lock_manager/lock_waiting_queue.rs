@@ -854,6 +854,39 @@ impl<L: LockManager> LockWaitQueues<L> {
         }
     }
 
+    /// Retries pending lock upgraders affected by an undetermined engine write.
+    ///
+    /// The staged holder state is deliberately ignored because the write may or
+    /// may not have reached storage. The scheduler still holds the writer's
+    /// same-key latch, so a returned `PessimisticRetry` cannot re-read the key
+    /// until that write has finished. Missing tokens are expected when an
+    /// earlier release, cancellation, timeout, or queue replacement
+    /// consumed the entry.
+    pub fn retry_pending_upgraders(&self, updates: Vec<LockStateUpdate>) {
+        let mut pending_retries = Vec::new();
+
+        for update in updates {
+            let key = match update {
+                LockStateUpdate::Present(lock_info) => Key::from_raw(lock_info.get_key()),
+                LockStateUpdate::Deleted(key) => key,
+            };
+            if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
+                if let Some(pending) = key_state.pending_upgrader.take() {
+                    pending_retries.push((key, pending.token));
+                }
+            }
+        }
+
+        // Removing by token after releasing all map guards prevents stale outcome
+        // handling from consuming a newer request and avoids external callbacks
+        // while DashMap holds the per-key state lock.
+        for (key, token) in pending_retries {
+            if let Some(entry) = self.remove_by_token(&key, token) {
+                Self::finish_pending_upgrader(entry, PendingUpgraderWakeupKind::Retry);
+            }
+        }
+    }
+
     /// Gets the count of entries currently waiting in queues.
     ///
     /// Mind that the contents of the queues may be changed concurrently.
@@ -955,6 +988,32 @@ mod tests {
             lock_info.set_key(key.to_owned());
             lock_info.set_primary_lock(key.to_owned());
             lock_info
+        }
+
+        fn current_lock(&self, key: &[u8]) -> kvrpcpb::LockInfo {
+            self.inner
+                .queue_map
+                .get(&Key::from_raw(key))
+                .expect("queue state should exist")
+                .current_lock
+                .clone()
+        }
+
+        fn make_shared_wrapper(&self, key: &[u8], holders: &[u64]) -> kvrpcpb::LockInfo {
+            let mut wrapper = self.make_lock_info_pb(key, 0);
+            wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+            wrapper.set_shared_lock_infos(
+                holders
+                    .iter()
+                    .map(|start_ts| {
+                        let mut holder = self.make_lock_info_pb(key, *start_ts);
+                        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+                        holder
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            wrapper
         }
 
         fn make_mock_lock_wait_entry(
@@ -1682,5 +1741,99 @@ mod tests {
         assert_eq!(queues.get_queue_length_of_key(b"k-delete"), 1);
         let popped = queues.must_pop(b"k-delete", 30, 40);
         assert_eq!(popped.lock_wait_token, waiter.token);
+    }
+
+    #[test]
+    fn test_undetermined_lock_update_retries_without_installing_staged_state() {
+        let lock_mgr = MockLockManager::new();
+        let queues = LockWaitQueues::new(lock_mgr.clone());
+        let upgrader = queues.mock_upgrade_wait(b"k-uncertain-present", 10, 5);
+        let waiter = queues.mock_lock_wait(b"k-uncertain-present", 30, 5, false);
+
+        let durable_view = queues.make_shared_wrapper(b"k-uncertain-present", &[10, 20]);
+        queues.update_lock_wait(vec![durable_view.clone()]);
+        let refresh_count = lock_mgr.update_wait_for_event_count();
+
+        let staged = queues.make_shared_wrapper(b"k-uncertain-present", &[10]);
+        queues.retry_pending_upgraders(vec![LockStateUpdate::Present(staged)]);
+
+        let err = upgrader
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("pending upgrader should be retried")
+            .unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        assert_eq!(queues.current_lock(b"k-uncertain-present"), durable_view);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
+        assert!(queues.pending_upgrader(b"k-uncertain-present").is_none());
+        assert_eq!(queues.get_queue_length_of_key(b"k-uncertain-present"), 1);
+        assert_eq!(
+            queues
+                .must_pop(b"k-uncertain-present", 40, 0)
+                .lock_wait_token,
+            waiter.token
+        );
+    }
+
+    #[test]
+    fn test_undetermined_delete_retries_instead_of_returning_not_found() {
+        let lock_mgr = MockLockManager::new();
+        let queues = LockWaitQueues::new(lock_mgr.clone());
+        let upgrader = queues.mock_upgrade_wait(b"k-uncertain-delete", 10, 5);
+        let waiter = queues.mock_lock_wait(b"k-uncertain-delete", 30, 5, false);
+        let durable_view = queues.make_shared_wrapper(b"k-uncertain-delete", &[10, 20]);
+        queues.update_lock_wait(vec![durable_view.clone()]);
+        let refresh_count = lock_mgr.update_wait_for_event_count();
+
+        queues.retry_pending_upgraders(vec![LockStateUpdate::Deleted(Key::from_raw(
+            b"k-uncertain-delete",
+        ))]);
+
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        assert_eq!(queues.current_lock(b"k-uncertain-delete"), durable_view);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
+        assert_eq!(
+            queues
+                .must_pop(b"k-uncertain-delete", 40, 0)
+                .lock_wait_token,
+            waiter.token
+        );
+    }
+
+    #[test]
+    fn test_undetermined_update_ignores_upgrader_removed_by_early_release() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"k-early-release", 10, 5);
+        let popped = queues.must_pop(b"k-early-release", 20, 0);
+        assert_eq!(popped.lock_wait_token, upgrader.token);
+
+        queues.retry_pending_upgraders(vec![LockStateUpdate::Deleted(Key::from_raw(
+            b"k-early-release",
+        ))]);
+
+        LockWaitQueues::<MockLockManager>::finish_pending_upgrader(
+            popped,
+            PendingUpgraderWakeupKind::Retry,
+        );
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        assert_eq!(queues.entry_count(), 0);
+    }
+
+    #[test]
+    fn test_duplicate_undetermined_updates_retry_pending_upgrader_once() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"k-duplicate-uncertain", 10, 5);
+        let staged = queues.make_shared_wrapper(b"k-duplicate-uncertain", &[10]);
+
+        queues.retry_pending_upgraders(vec![
+            LockStateUpdate::Present(staged.clone()),
+            LockStateUpdate::Present(staged),
+        ]);
+
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        assert_eq!(queues.entry_count(), 0);
+        queues.must_not_contain_key(b"k-duplicate-uncertain");
     }
 }
