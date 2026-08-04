@@ -502,8 +502,10 @@ Keyspace fairness and admission:
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
   without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
   and standalone remote-coprocessor execution do not.
-- `tikv_util::task_reschedule` owns only the poll's fixed three-millisecond
-  wall-time slice. Its context contains only `poll_started_at`, and its helper
+- `tikv_util::task_reschedule` owns only the poll's wall-time slice, configured
+  by `readpool.unified.keyspace-fairness.max-time-slice` (three milliseconds by
+  default). Its context captures `poll_started_at` and the current time slice at
+  the start of each poll, and its helper
   performs a work-conserving Yatp reschedule when that slice expires. It does
   not own a shared work counter or a forced-check/reset policy; each loop owns
   the cadence at which it calls the helper.

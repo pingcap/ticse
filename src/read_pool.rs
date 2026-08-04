@@ -1673,6 +1673,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     engine: E,
     read_limiter: Option<ReadLimiter>,
 ) -> ReadPool {
+    tikv_util::task_reschedule::set_max_time_slice(config.keyspace_fairness.max_time_slice.0);
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
@@ -1935,6 +1936,9 @@ impl Runnable for ReadPoolConfigRunner {
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 self.handle.set_max_tasks_per_keyspace(s);
             }
+            Task::KeyspaceFairnessMaxTimeSlice(s) => {
+                tikv_util::task_reschedule::set_max_time_slice(s);
+            }
         }
     }
 }
@@ -2020,6 +2024,7 @@ enum Task {
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
     KeyspaceFairnessMaxTasksPerKeyspace(usize),
+    KeyspaceFairnessMaxTimeSlice(Duration),
 }
 
 impl std::fmt::Display for Task {
@@ -2035,6 +2040,9 @@ impl std::fmt::Display for Task {
             }
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
+            }
+            Task::KeyspaceFairnessMaxTimeSlice(s) => {
+                write!(f, "KeyspaceFairnessMaxTimeSlice({:?})", *s)
             }
         }
     }
@@ -2106,6 +2114,13 @@ impl ConfigManager for ReadPoolConfigManager {
                         .schedule(Task::KeyspaceFairnessMaxTasksPerKeyspace(
                             *max_tasks_per_keyspace,
                         ))?;
+                }
+                if let Some(ConfigValue::Duration(max_time_slice_ms)) =
+                    keyspace_fairness.get("max_time_slice")
+                {
+                    self.scheduler.schedule(Task::KeyspaceFairnessMaxTimeSlice(
+                        Duration::from_millis(*max_time_slice_ms),
+                    ))?;
                 }
             }
         }
@@ -2454,6 +2469,7 @@ mod tests {
                 use_wall_time: false,
                 slice_precharge_us: 0,
                 max_tasks_per_keyspace: 10,
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -4187,6 +4203,7 @@ mod tests {
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
         keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
         keyspace_fairness.insert("max_tasks_per_keyspace".to_owned(), ConfigValue::Usize(3));
+        keyspace_fairness.insert("max_time_slice".to_owned(), ConfigValue::Duration(3));
         let mut unified = ConfigChange::default();
         unified.insert(
             "keyspace_fairness".to_owned(),

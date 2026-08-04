@@ -5,23 +5,37 @@
 
 use std::{
     cell::RefCell,
+    convert::TryFrom,
     marker::PhantomData,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use crate::time::LazyInstant;
 
-const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
+const DEFAULT_MAX_TIME_SLICE_MS: u64 = 3;
+
+static MAX_TIME_SLICE_MS: AtomicU64 = AtomicU64::new(DEFAULT_MAX_TIME_SLICE_MS);
 
 struct RescheduleContext {
     poll_started_at: Instant,
+    max_time_slice: Duration,
 }
 
 impl RescheduleContext {
     fn new(poll_started_at: Instant) -> Self {
-        Self { poll_started_at }
+        Self {
+            poll_started_at,
+            max_time_slice: Duration::from_millis(MAX_TIME_SLICE_MS.load(Ordering::Relaxed)),
+        }
     }
+}
+
+/// Updates the maximum wall-time slice captured by each new read-pool poll.
+pub fn set_max_time_slice(max_time_slice: Duration) {
+    let max_time_slice_ms = u64::try_from(max_time_slice.as_millis()).unwrap_or(u64::MAX);
+    MAX_TIME_SLICE_MS.store(max_time_slice_ms, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -100,7 +114,7 @@ pub async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) -> bool {
 fn is_time_slice_exhausted_with_now(now: impl FnOnce() -> Instant) -> bool {
     RESCHEDULE_CONTEXT.with(|slot| {
         slot.borrow().as_ref().is_some_and(|context| {
-            now().saturating_duration_since(context.poll_started_at) >= MAX_TIME_SLICE
+            now().saturating_duration_since(context.poll_started_at) >= context.max_time_slice
         })
     })
 }
@@ -135,18 +149,19 @@ mod tests {
     fn test_poll_start_is_fixed_across_checks() {
         let poll_started_at = Instant::now();
         let _guard = PollRescheduleContextGuard::new(poll_started_at);
+        let max_time_slice = Duration::from_millis(DEFAULT_MAX_TIME_SLICE_MS);
 
         assert!(!is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE - Duration::from_nanos(1)
+            poll_started_at + max_time_slice - Duration::from_nanos(1)
         }));
         assert!(is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE
+            poll_started_at + max_time_slice
         }));
         // A check never resets the poll start time. The first awaited
         // reschedule returns `Pending`, and the read-pool wrapper installs a
         // fresh context for the next outer poll.
         assert!(is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE + Duration::from_millis(1)
+            poll_started_at + max_time_slice + Duration::from_millis(1)
         }));
     }
 }

@@ -1433,6 +1433,7 @@ pub struct FairnessConfig {
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
     pub max_tasks_per_keyspace: usize,
+    pub max_time_slice: ReadableDuration,
 }
 
 impl Default for FairnessConfig {
@@ -1442,6 +1443,7 @@ impl Default for FairnessConfig {
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            max_time_slice: ReadableDuration::millis(3),
         }
     }
 }
@@ -1514,6 +1516,11 @@ impl UnifiedReadPoolConfig {
         if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
             return Err(
                 "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
+            );
+        }
+        if self.keyspace_fairness.max_time_slice < ReadableDuration::millis(1) {
+            return Err(
+                "readpool.unified.keyspace-fairness.max-time-slice should be >= 1ms".into(),
             );
         }
         Ok(())
@@ -1643,6 +1650,15 @@ mod unified_read_pool_tests {
         let invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 max_tasks_per_keyspace: 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                max_time_slice: ReadableDuration::ZERO,
                 ..cfg.keyspace_fairness
             },
             ..cfg
