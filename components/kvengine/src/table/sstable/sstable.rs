@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt,
     future::Future,
     ops::Deref,
@@ -480,12 +481,17 @@ impl SsTableCore {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
-        let table_size = table_meta_off + meta_size;
+        let table_size = table_meta_off
+            .checked_add(meta_size)
+            .and_then(|size| usize::try_from(size).ok())
+            .ok_or(table::Error::InvalidFileSize)?;
+        footer.validate_offsets(table_size)?;
+        let properties_off = u64::from(footer.properties_offset)
+            .checked_sub(table_meta_off)
+            .ok_or(table::Error::InvalidFileSize)?;
 
-        let props_data = table_meta_file.read_table_meta(
-            footer.properties_offset as u64 - table_meta_off,
-            footer.properties_len(table_size as usize),
-        )?;
+        let props_data =
+            table_meta_file.read_table_meta(properties_off, footer.properties_len(table_size))?;
         let mut prop_slice = props_data.chunk();
         validate_checksum_with_fix(
             prop_slice,
@@ -2049,6 +2055,52 @@ mod tests {
             SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
             Err(crate::table::Error::InvalidFileSize)
         ));
+    }
+
+    #[maybe_async::test]
+    async fn test_extract_property_rejects_invalid_footer_offsets() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let table_meta = SsTable::get_meta_data(&file_data).unwrap();
+        let footer_offset = table_meta.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&table_meta[footer_offset..]);
+
+        let mut reversed = footer;
+        assert!(reversed.index_offset > 0);
+        reversed.properties_offset = reversed.index_offset - 1;
+
+        let table_size = footer.index_offset as usize + table_meta.len();
+        let max_offset = table_size - FOOTER_SIZE;
+        let mut out_of_bounds = footer;
+        out_of_bounds.properties_offset = u32::try_from(max_offset + 1).unwrap();
+        assert!(out_of_bounds.aux_index_offset <= out_of_bounds.properties_offset);
+
+        for invalid_footer in [reversed, out_of_bounds] {
+            let mut corrupted_meta = table_meta.to_vec();
+            let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+            invalid_footer.marshal(&mut footer_data);
+            corrupted_meta[footer_offset..].copy_from_slice(&footer_data);
+            let file = file::InMemFile::new(file_id, corrupted_meta.into()).await;
+
+            assert!(matches!(
+                SsTableCore::extract_property_from_table_meta_file(&file, PROP_KEY_MAX_TS),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
     }
 
     #[maybe_async::test]

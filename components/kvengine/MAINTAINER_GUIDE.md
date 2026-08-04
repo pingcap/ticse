@@ -588,7 +588,8 @@ The index load is cache-neutral on a miss and validates the footer section order
 against the current SST segment before allocating. Related unloaded SSTs,
 including multi-CF L0 files whose CF is not recorded separately, index errors,
 or a range without an internal boundary produce no candidate; row data is never
-scanned.
+scanned. Auto-IA validates the same footer bounds before reading a property from
+a standalone SST metadata file.
 
 ### 10.4 File Types
 
