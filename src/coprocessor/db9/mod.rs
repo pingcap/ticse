@@ -1310,6 +1310,23 @@ fn validate_db9_response_output_type(data_type: &Db9Type) -> Result<()> {
     )))
 }
 
+fn validate_db9_table_column_type(data_type: &Db9Type) -> Result<()> {
+    match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindUnspecified => Err(Error::Other(
+            "DB9 table column type is unspecified".to_owned(),
+        )),
+        Db9TypeKind::Db9TypeKindArray => {
+            if !data_type.has_elem_type() {
+                return Err(Error::Other(
+                    "DB9 array table column type is missing its element type".to_owned(),
+                ));
+            }
+            validate_db9_table_column_type(data_type.get_elem_type())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn db9_array_value_matches_elem_type(values: &[StoredValue], elem_type: &Db9Type) -> bool {
     values.iter().all(|value| match value {
         StoredValue::Null => true,
@@ -1998,7 +2015,7 @@ fn decode_column_missing_value(column: &Db9ColumnInfo) -> Result<Option<StoredVa
             column.get_name()
         )));
     }
-    validate_db9_output_type(column.get_data_type()).map_err(|err| {
+    validate_db9_table_column_type(column.get_data_type()).map_err(|err| {
         Error::Other(format!(
             "DB9 column '{}' has invalid data type metadata: {err}",
             column.get_name()

@@ -5912,7 +5912,7 @@ fn request_surface_rejects_malformed_or_mistyped_missing_values() {
     let error = validate_db9_request_expression_surface(&unspecified_type)
         .expect_err("unspecified table column types must fail request validation");
     assert!(error.to_string().contains("invalid data type metadata"));
-    assert!(error.to_string().contains("Db9TypeKindUnspecified"));
+    assert!(error.to_string().contains("type is unspecified"));
 
     let mut incomplete_array_type =
         test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
@@ -5926,7 +5926,21 @@ fn request_surface_rejects_malformed_or_mistyped_missing_values() {
     let error = validate_db9_request_expression_surface(&incomplete_array_type)
         .expect_err("array table column types must declare an element type");
     assert!(error.to_string().contains("invalid data type metadata"));
-    assert!(error.to_string().contains("Db9TypeKindUnspecified"));
+    assert!(error.to_string().contains("missing its element type"));
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindTsvector,
+        Db9TypeKind::Db9TypeKindTsquery,
+    ] {
+        let mut unreferenced_type =
+            test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+        let mut added = Db9ColumnInfo::default();
+        added.set_name("unreferenced".to_owned());
+        added.set_data_type(test_db9_type(kind));
+        unreferenced_type.mut_table().mut_columns().push(added);
+        validate_db9_request_expression_surface(&unreferenced_type)
+            .expect("known unreferenced table column types must remain valid metadata");
+    }
 
     let mut missing_payload = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
     missing_payload.mut_columns()[0].set_missing_value(Db9Value::default());
