@@ -158,6 +158,9 @@ impl BatcherBuilder {
         }
     }
     pub fn build(&self, queue_per_worker: usize, req_batch_size: usize) -> Option<ReqBatcher> {
+        fail::fail_point!("force_batch_get_command", |_| {
+            self.enable_batch.then(|| ReqBatcher::new(req_batch_size))
+        });
         if !self.enable_batch {
             return None;
         }
@@ -204,6 +207,12 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        with_tls_tracker(|tracker| {
+            if let Some(details) = tracker.read_pool_task_details() {
+                resp.mut_exec_details_v2()
+                    .set_read_pool_task_details(details);
+            }
+        });
 
         let res = batch_commands_response::Response {
             cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
