@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
+use tantivy::query::DocumentEvaluation;
 
 use super::VIRTUAL_SCORE_COLUMN_ID;
 use crate::table::{
@@ -26,8 +27,6 @@ pub struct FtsBruteForceReader<R> {
     // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
     query: clara_fts::Query,
-    // `score_results` is used to store the score results for each row.
-    score_results: Vec<clara_fts::ScoredResult>,
     // Temporary buffers reused between reads to avoid extra allocations.
     score_buffer: Vec<f32>,
     matched_buffer: Vec<bool>,
@@ -114,17 +113,16 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             string_fn,
             brute_searcher,
             query: query.clone(),
-            score_results: Vec::new(),
             score_buffer: Vec::new(),
             matched_buffer: Vec::new(),
         })
     }
 
-    fn add_text_document(&mut self, text: &str) -> Result<()> {
+    fn evaluate_text_document(&mut self, text: &str) -> Result<DocumentEvaluation> {
         let document = super::build_legacy_brute_document(&self.query, text)
             .map_err(|error| Error::Other(error.to_string()))?;
         self.brute_searcher
-            .add_document(&document)
+            .evaluate_document(&document)
             .map_err(|error| Error::Other(error.to_string()))
     }
 
@@ -154,29 +152,22 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             &block.columns[block.columns.len() - 1]
         };
 
-        self.brute_searcher.clear();
-        for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.add_text_document(fts_text.as_ref())?
-                    }
-                    _ => self.brute_searcher.add_null(),
-                }
-            } else {
-                self.brute_searcher.add_null();
-            }
-        }
-
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
-
         self.score_buffer.clear();
         self.score_buffer.resize(rows, 0.0);
-        for result in &self.score_results {
-            self.score_buffer[result.doc_id as usize] = result.score;
+        for row in 0..rows {
+            if let Some(fts_data) = fts_col.get_value(row) {
+                let Ok(fts_text) = (self.string_fn)(fts_data) else {
+                    continue;
+                };
+                if fts_text.is_empty() {
+                    continue;
+                }
+                if let DocumentEvaluation::Match(score) =
+                    self.evaluate_text_document(fts_text.as_ref())?
+                {
+                    self.score_buffer[row] = score;
+                }
+            }
         }
         for row in 0..rows {
             let score_f64 = self.score_buffer[row] as f64;
@@ -219,29 +210,22 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             &block.columns[block.columns.len() - 1]
         };
 
-        self.brute_searcher.clear();
-        for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.add_text_document(fts_text.as_ref())?
-                    }
-                    _ => self.brute_searcher.add_null(),
-                }
-            } else {
-                self.brute_searcher.add_null();
-            }
-        }
-
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
-
         self.matched_buffer.clear();
         self.matched_buffer.resize(rows, false);
-        for result in &self.score_results {
-            self.matched_buffer[result.doc_id as usize] = true;
+        for row in 0..rows {
+            if let Some(fts_data) = fts_col.get_value(row) {
+                let Ok(fts_text) = (self.string_fn)(fts_data) else {
+                    continue;
+                };
+                if fts_text.is_empty() {
+                    continue;
+                }
+                if let DocumentEvaluation::Match(_) =
+                    self.evaluate_text_document(fts_text.as_ref())?
+                {
+                    self.matched_buffer[row] = true;
+                }
+            }
         }
 
         if self.fts_col_idx.is_none() {
@@ -288,8 +272,6 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
 
     #[inline]
     fn reset(&mut self) {
-        self.brute_searcher.clear();
-        self.score_results.clear();
         self.score_buffer.clear();
         self.matched_buffer.clear();
         self.inner_reader.reset();

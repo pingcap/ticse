@@ -98,11 +98,14 @@ impl PreparedBm25Stats {
     }
 }
 
+// Before persisted statistics are prepared, expose a valid empty corpus
+// without populating the query's OnceLock. This leaves room for real index
+// statistics to be installed before fallback evaluation begins.
 impl Bm25StatisticsProvider for crate::Query {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
-        let prepared = self.prepared_bm25().ok_or_else(|| {
-            TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
-        })?;
+        let Some(prepared) = self.prepared_bm25() else {
+            return Ok(1);
+        };
         prepared
             .total_tokens_by_field
             .get(&field)
@@ -116,16 +119,15 @@ impl Bm25StatisticsProvider for crate::Query {
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {
-        let prepared = self.prepared_bm25().ok_or_else(|| {
-            TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
-        })?;
-        Ok(prepared.total_docs)
+        Ok(self
+            .prepared_bm25()
+            .map_or(1, |prepared| prepared.total_docs))
     }
 
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        let prepared = self.prepared_bm25().ok_or_else(|| {
-            TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
-        })?;
+        let Some(prepared) = self.prepared_bm25() else {
+            return Ok(0);
+        };
         match self.bm25_terms().binary_search(term) {
             Ok(term_idx) => Ok(prepared.doc_freqs_by_term_idx[term_idx]),
             Err(_) => Ok(0),
@@ -145,6 +147,32 @@ mod tests {
             text,
         );
         document
+    }
+
+    #[test]
+    fn unprepared_query_uses_empty_bm25_statistics_without_becoming_prepared() -> Result<()> {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            ..Default::default()
+        });
+        let field = query.bm25_fields()[0];
+        let term = &query.bm25_terms()[0];
+
+        assert!(query.prepared_bm25().is_none());
+        assert_eq!(Bm25StatisticsProvider::total_num_docs(&query)?, 1);
+        assert_eq!(Bm25StatisticsProvider::total_num_tokens(&query, field)?, 1);
+        assert_eq!(Bm25StatisticsProvider::doc_freq(&query, term)?, 0);
+        assert!(query.prepared_bm25().is_none());
+
+        let mut stats = Bm25Stats::empty(&query);
+        stats.total_docs = 4;
+        stats.total_tokens_by_field.insert(field, 8);
+        stats.doc_freqs_by_term_idx[0] = 2;
+        assert!(query.prepare_bm25_once(stats)?);
+        assert_eq!(Bm25StatisticsProvider::total_num_docs(&query)?, 4);
+        assert_eq!(Bm25StatisticsProvider::total_num_tokens(&query, field)?, 8);
+        assert_eq!(Bm25StatisticsProvider::doc_freq(&query, term)?, 2);
+        Ok(())
     }
 
     #[test]

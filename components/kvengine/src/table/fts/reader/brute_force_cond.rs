@@ -41,7 +41,8 @@ pub struct FtsBruteForceCondReader<R> {
     query: Query,
     string_fn: StringifyFn,
     brute_searcher: BruteScoredSearcher,
-    /// A reusable buffer to store brute search results.
+    /// Fallback matches retained for block-local TopK selection and
+    /// score-column updates.
     score_results: Vec<clara_fts::ScoredResult>,
     /// A reusable buffer to mark which rows to keep.
     keep_rows: Vec<bool>,
@@ -146,14 +147,6 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             .map_err(|error| Error::Other(error.to_string()))
     }
 
-    fn add_text_document(&mut self, text: &str) -> Result<()> {
-        let document = super::build_legacy_brute_document(&self.query, text)
-            .map_err(|error| Error::Other(error.to_string()))?;
-        self.brute_searcher
-            .add_document(&document)
-            .map_err(|error| Error::Other(error.to_string()))
-    }
-
     /// Given a block with possibly NULL scores, fill in the scores using
     /// brute force search on text column, and filter out rows with NULL or zero
     /// scores.
@@ -162,22 +155,6 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         if rows == 0 {
             return Ok(0);
         }
-
-        // Fast path: when global BM25 stats are prepared (from indexed sources),
-        // score unindexed rows using the same weights so their scores are on the
-        // same scale as indexed hits.
-        if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
-            && self.query.prepared_bm25().is_some()
-        {
-            return self.transform_block_bm25_prepared(block);
-        }
-
-        self.transform_block_fallback(block)
-    }
-
-    fn transform_block_bm25_prepared(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
 
         let mut has_unindexed = false;
         {
@@ -236,81 +213,6 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 let score_bytes = (result.score as f64).to_le_bytes();
                 score_col
                     .mut_not_null_value(row)
-                    .copy_from_slice(&score_bytes);
-            }
-
-            self.keep_rows.clear();
-            self.keep_rows.resize(rows, true);
-            for row in 0..rows {
-                if score_col.is_null(row) {
-                    self.keep_rows[row] = false;
-                    continue;
-                }
-                let score = score_col.get_not_null_value(row).get_f64_le();
-                if score <= 0.0 {
-                    self.keep_rows[row] = false;
-                }
-            }
-        }
-
-        block.retain_rows(|row| self.keep_rows[row]);
-        Ok(block.length())
-    }
-
-    fn transform_block_fallback(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
-        let mut has_unindexed = false;
-        {
-            let score_col = &block.columns[SCORE_COLUMN_IDX];
-            let text_col = &block.columns[TEXT_COLUMN_IDX];
-
-            self.brute_searcher.clear();
-            for row in 0..rows {
-                if !score_col.is_null(row) {
-                    self.brute_searcher.add_null(); // This makes DocId aligned with row index.
-                    continue;
-                }
-                has_unindexed = true;
-                if let Some(fts_data) = text_col.get_value(row) {
-                    match (self.string_fn)(fts_data) {
-                        Ok(fts_text) if !fts_text.is_empty() => {
-                            self.add_text_document(fts_text.as_ref())?
-                        }
-                        _ => self.brute_searcher.add_null(),
-                    }
-                } else {
-                    self.brute_searcher.add_null();
-                }
-            }
-        }
-        if !has_unindexed {
-            return Ok(block.length());
-        }
-        {
-            let score_col = &mut block.columns[SCORE_COLUMN_IDX];
-            self.score_results.clear();
-            self.brute_searcher
-                .search(&mut self.score_results)
-                .map_err(|e| Error::Other(e.to_string()))?;
-
-            if let Some(top_k) = self.top_k {
-                if self.score_results.len() > top_k as usize {
-                    self.score_results
-                        .select_nth_unstable_by(top_k as usize, |a, b| {
-                            b.score.partial_cmp(&a.score).unwrap()
-                        });
-                    self.score_results.truncate(top_k as usize);
-                }
-            }
-
-            for result in &self.score_results {
-                let doc_id = result.doc_id as usize;
-                // Update score column in place.
-                score_col.set_null(doc_id, false);
-                let score_bytes = (result.score as f64).to_le_bytes();
-                score_col
-                    .mut_not_null_value(doc_id)
                     .copy_from_slice(&score_bytes);
             }
 

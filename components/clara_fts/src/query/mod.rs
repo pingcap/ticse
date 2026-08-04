@@ -507,7 +507,7 @@ pub mod test_util {
 #[cfg(test)]
 mod tests {
     use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
-    use tantivy::schema::Field;
+    use tantivy::{query::DocumentEvaluation, schema::Field};
 
     use super::{
         test_util::{PlainFtsQueryInfo, ngram_index_field},
@@ -699,8 +699,6 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
         let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
-        let batch_query =
-            Query::new(query.info().clone())?.resolve_with_index_layout(&index_fields, &layout)?;
         assert_eq!(query.document_fields()?.len(), 2);
         assert_eq!(
             query
@@ -740,16 +738,16 @@ mod tests {
         let mut second_document = tantivy::TantivyDocument::new();
         second_document.add_text(Field::from_field_id(0), "rust language");
         second_document.add_text(Field::from_field_id(1), "database");
-        let mut brute = crate::BruteScoredSearcher::new(&batch_query)?;
-        brute.add_document(&first_document)?;
-        brute.add_document(&second_document)?;
-        let mut brute_results = Vec::new();
-        brute.search(&mut brute_results)?;
+        let mut brute = crate::BruteScoredSearcher::new(&query)?;
+        let first_evaluation = brute.evaluate_document(&first_document)?;
+        let second_evaluation = brute.evaluate_document(&second_document)?;
 
         assert_eq!(indexed_results.len(), 1);
-        assert_eq!(brute_results.len(), 1);
-        assert_eq!(indexed_results[0].doc_id, brute_results[0].doc_id);
-        assert!((indexed_results[0].score - brute_results[0].score).abs() < 0.001);
+        let DocumentEvaluation::Match(brute_score) = first_evaluation else {
+            panic!("first document should match");
+        };
+        assert_eq!(second_evaluation, DocumentEvaluation::NoMatch);
+        assert!((indexed_results[0].score - brute_score).abs() < 0.001);
         Ok(())
     }
 
@@ -770,14 +768,16 @@ mod tests {
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
         let mut matching_document = tantivy::TantivyDocument::new();
         matching_document.add_text(Field::from_field_id(0), "rust");
-        brute.add_document(&matching_document)?;
         let mut non_matching_document = tantivy::TantivyDocument::new();
         non_matching_document.add_text(Field::from_field_id(0), "database");
-        brute.add_document(&non_matching_document)?;
-
-        let mut results = Vec::new();
-        brute.search(&mut results)?;
-        assert_eq!(doc_ids(&results), vec![0]);
+        assert_eq!(
+            brute.evaluate_document(&matching_document)?,
+            DocumentEvaluation::Match(1.0)
+        );
+        assert_eq!(
+            brute.evaluate_document(&non_matching_document)?,
+            DocumentEvaluation::NoMatch
+        );
         Ok(())
     }
 
@@ -872,12 +872,10 @@ mod tests {
         let mut document = tantivy::TantivyDocument::new();
         document.add_text(Field::from_field_id(0), "rust search");
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
-        brute.add_document(&document)?;
-        results.clear();
-        brute.search(&mut results)?;
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].doc_id, 0);
-        assert_eq!(results[0].score, 0.0);
+        assert_eq!(
+            brute.evaluate_document(&document)?,
+            DocumentEvaluation::Match(0.0)
+        );
         Ok(())
     }
 
