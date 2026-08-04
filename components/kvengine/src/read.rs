@@ -2013,7 +2013,15 @@ impl SnapAccessCore {
             .schema_file
             .as_ref()
             .and_then(|schema_file| schema_file.get_table(schema.table_id))
-            .unwrap_or(&schema);
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing table schema in schema_file for FTS fallback: table_id {}",
+                        schema.table_id
+                    )
+                    .into(),
+                )
+            })?;
         let schema_row =
             FtsBruteForceReader::build_inner_schema_with_source(&schema, source_schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
@@ -2050,7 +2058,6 @@ impl SnapAccessCore {
         &self,
         table_id: i64,
         query: &clara_fts::Query,
-        schema: &Schema,
     ) -> Result<clara_fts::Query> {
         if !query.uses_match_expr() {
             return Ok(query.clone());
@@ -2061,7 +2068,15 @@ impl SnapAccessCore {
             .schema_file
             .as_ref()
             .and_then(|schema_file| schema_file.get_table(table_id))
-            .unwrap_or(schema);
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing table schema in schema_file for FTS fallback match_expr query: table_id {}",
+                        table_id
+                    )
+                    .into(),
+                )
+            })?;
         let index_id = query.info().get_index_id();
         let index_def = source_schema
             .fulltext_indexes
@@ -2265,8 +2280,7 @@ impl SnapAccessCore {
                 "{} fallback to brute-force FTS reader for table_id {}",
                 self.tag, table_id
             );
-            let fallback_query =
-                self.resolve_fallback_match_expr_query(table_id, &query, &schema)?;
+            let fallback_query = self.resolve_fallback_match_expr_query(table_id, &query)?;
             Ok(Box::new(self.new_fts_reader_fallback(
                 &fallback_query,
                 schema,
