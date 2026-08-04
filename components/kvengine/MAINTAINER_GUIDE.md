@@ -584,7 +584,9 @@ Approximate range half-split selection uses only current WRITE SST metadata.
 It first chooses the middle distinct SST start key strictly inside the requested
 range. If none exists, it reads the current index of the overlapping loaded SST
 with the largest `kv_size` and chooses the middle block start key in the range.
-The index load is cache-neutral on a miss. Related unloaded SSTs, index errors,
+The index load is cache-neutral on a miss and validates the footer section order
+against the current SST segment before allocating. Related unloaded SSTs,
+including multi-CF L0 files whose CF is not recorded separately, index errors,
 or a range without an internal boundary produce no candidate; row data is never
 scanned.
 

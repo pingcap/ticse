@@ -1159,7 +1159,9 @@ impl Shard {
         HALF_SPLIT_TABLES_HISTOGRAM.observe(tables.len() as f64);
 
         if data.unloaded_tbls.values().any(|table| {
-            table.is_sst_file() && table.cf == WRITE_CF as i8 && table.overlap_bound(range)
+            table.is_sst_file()
+                && (table.level == 0 || table.cf == WRITE_CF as i8)
+                && table.overlap_bound(range)
         }) {
             return Ok(None);
         }

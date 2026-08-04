@@ -296,6 +296,7 @@ impl SsTable {
 
         let mut footer = Footer::default();
         footer.unmarshal(footer_data);
+        footer.validate_offsets(data_len)?;
 
         let meta_off = footer.meta_offset() as usize;
         if data_len < meta_off {
@@ -366,6 +367,7 @@ impl SsTableCore {
                 (footer, props_data)
             }
         };
+        footer.validate_offsets(size as usize)?;
 
         let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
         let mut smallest_buf = Bytes::new();
@@ -452,6 +454,7 @@ impl SsTableCore {
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
+        footer.validate_offsets(size as usize)?;
         let props_data = file.read_table_meta(
             start_off + footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -554,8 +557,13 @@ impl SsTableCore {
     /// cache miss is loaded without inserting the result into the shared block
     /// cache.
     pub fn try_load_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
+        let offset = self.footer.index_offset;
+        let length = self
+            .footer
+            .old_index_offset
+            .checked_sub(offset)
+            .ok_or(table::Error::InvalidFileSize)? as usize;
         let key = self.index_cache_key();
-        let (offset, length) = (self.footer.index_offset, self.footer.index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
@@ -2007,6 +2015,39 @@ mod tests {
         assert!(matches!(
             corrupted_table.try_load_index(false),
             Err(crate::table::Error::InvalidChecksum(_))
+        ));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_rejects_reversed_index_offsets() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let footer_offset = file_data.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&file_data[footer_offset..]);
+        assert!(footer.index_offset > 0);
+        footer.old_index_offset = footer.index_offset - 1;
+        let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+        footer.marshal(&mut footer_data);
+        file_data[footer_offset..].copy_from_slice(&footer_data);
+
+        let file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
+        assert!(matches!(
+            SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
+            Err(crate::table::Error::InvalidFileSize)
         ));
     }
 

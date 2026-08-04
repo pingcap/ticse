@@ -1673,6 +1673,23 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
             .unwrap()
             .is_none()
     );
+
+    let unloaded_l0 = FileMeta::from_l0_table(&crate::util::new_l0_create_pb(
+        100,
+        engine.key_builder.i_to_inner_key(80).to_vec(),
+        engine.key_builder.i_to_inner_key(520).to_vec(),
+        1,
+    ));
+    assert_eq!(unloaded_l0.cf, -1);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_unloaded_tbls(HashMap::from([(100, unloaded_l0)]));
+    shard.set_data_opt(builder.build(), false);
+    assert!(
+        shard
+            .approx_split(&outer_key(100), &outer_key(500))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
