@@ -1781,14 +1781,14 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         for meta_path in &meta_paths {
             std::fs::create_dir_all(meta_path).unwrap();
         }
-        let ia_opts = opts.ia.to_manager_options(segment_paths).unwrap();
+        let opts = opts.ia.to_manager_options(segment_paths).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("ia")
             .build()
             .unwrap();
-        let ia_mgr = IaManager::new(ia_opts, fs, Some(meta_fd_cache), runtime.into()).unwrap();
+        let ia_mgr = IaManager::new(opts, fs, Some(meta_fd_cache), runtime.into()).unwrap();
         IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
         IaCtx::disabled(&opts.ia)

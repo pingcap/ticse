@@ -214,10 +214,10 @@ impl S3Fifo {
         info!("s3fifo core started");
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                FifoTask::Read { ident, insert_main } => match self.read(ident, insert_main) {
-                    Ok(pos) => debug!("read"; "ident" => %ident, "pos" => ?pos),
-                    Err(err) => error!("read failed"; "ident" => %ident, "err" => ?err),
-                },
+                FifoTask::Read { ident, insert_main } => {
+                    let pos = self.read(ident, insert_main);
+                    debug!("read"; "ident" => %ident, "pos" => ?pos);
+                }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
@@ -236,11 +236,11 @@ impl S3Fifo {
         }
     }
 
-    fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> Result<QueueItemPos> {
+    fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> QueueItemPos {
         debug!("fifo.read"; "ident" => %ident);
-        let pos = match self
+        match self
             .queue_state
-            .read(ident, insert_main, self.freq_update_interval)?
+            .read(ident, insert_main, self.freq_update_interval)
         {
             QueueReadResult::Hit(pos) => pos,
             QueueReadResult::InsertSmall => {
@@ -252,8 +252,7 @@ impl S3Fifo {
                 self.promote_to_main(ident);
                 QueueItemPos::Main
             }
-        };
-        Ok(pos)
+        }
     }
 
     fn promote_to_main(&mut self, ident: FileSegmentIdent) {
@@ -603,26 +602,17 @@ impl QueueState {
         ident: FileSegmentIdent,
         insert_main: bool,
         freq_update_interval: Duration,
-    ) -> Result<QueueReadResult> {
+    ) -> QueueReadResult {
         let small_queue_cap = self.small_queue.capacity();
-        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
-            debug_assert!(false, "too large item: {:?} > {}", ident, small_queue_cap);
-            return Err(Error::IaMgr(format!(
-                "too large item, ident: {:?}, size: {}",
-                ident,
-                ident.size()
-            )));
-        }
-
         if let Some((queue_item, pos)) = self.get_item_ref(ident) {
             queue_item.access(freq_update_interval);
-            return Ok(QueueReadResult::Hit(pos));
+            return QueueReadResult::Hit(pos);
         }
 
         if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
-            Ok(QueueReadResult::InsertMain)
+            QueueReadResult::InsertMain
         } else {
-            Ok(QueueReadResult::InsertSmall)
+            QueueReadResult::InsertSmall
         }
     }
 

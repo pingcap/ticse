@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use cloud_encryption::EncryptionState;
 use online_config::{ConfigManager, OnlineConfig};
 use tikv_util::{config::VersionTrack, time::Instant};
 use txn_types::{ClusterGcStates, GcState};
@@ -91,12 +92,7 @@ fn build_sst_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(
-        Arc::new(file),
-        BlockCache::None,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_with_tombs`; entries go to WRITE_CF.
@@ -127,14 +123,9 @@ fn build_l0_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(
-        file,
-        BlockCache::None,
-        false,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
-    .unwrap()
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap()
 }
 
 /// Build a write-cf-only split L0 (the flush-split shape): a plain SST
@@ -179,14 +170,9 @@ fn build_split_l0_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(
-        file,
-        BlockCache::None,
-        true,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
-    .unwrap()
+    L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap()
 }
 
 /// Six large disjoint lower-level SSTs whose total size dwarfs a small
@@ -240,12 +226,7 @@ fn build_sst_with_old_versions(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(
-        Arc::new(file),
-        BlockCache::None,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_with_old_versions`.
@@ -272,14 +253,9 @@ fn build_l0_with_old_versions(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(
-        file,
-        BlockCache::None,
-        false,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
-    .unwrap()
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap()
 }
 
 /// Install the given layout into shard 1: L0 tables (older-first, like the
@@ -2094,12 +2070,7 @@ fn build_sst_mixed_tombs_and_old(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(
-        Arc::new(file),
-        BlockCache::None,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_mixed_tombs_and_old`; entries go to WRITE_CF.
@@ -2134,14 +2105,9 @@ fn build_l0_mixed_tombs_and_old(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(
-        file,
-        BlockCache::None,
-        false,
-        cloud_encryption::EncryptionState::Disabled,
-    )
-    .unwrap()
-    .unwrap()
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap()
 }
 
 #[test]

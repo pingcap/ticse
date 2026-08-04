@@ -246,6 +246,14 @@ mod tests {
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+    use crate::{
+        dfs::{FileType, InMemFs},
+        ia::{
+            manager::{IaManager, QueueOptions},
+            types::FileSegmentIdent,
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+    };
 
     fn new_manager(
         cfg: KvEngineConfig,
@@ -265,6 +273,45 @@ mod tests {
         let mut change = ConfigChange::new();
         change.insert("ia".to_owned(), ConfigValue::Module(ia_change));
         change
+    }
+
+    fn new_enabled_manager(
+        cfg: KvEngineConfig,
+        small_queue_cap: i64,
+        main_queue_cap: i64,
+    ) -> (
+        Arc<VersionTrack<KvEngineConfig>>,
+        KvEngineConfigManager,
+        IaManager,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: small_queue_cap,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: main_queue_cap,
+                },
+            })
+            .segment_size(cfg.ia.segment_size)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(cfg.ia.dynamic_capacity)
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![]));
+        let track = Arc::new(VersionTrack::new(cfg));
+        let opts = Arc::new(Options::default());
+        let manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
+        (track, manager, ia_mgr)
     }
 
     #[test]
@@ -293,6 +340,48 @@ mod tests {
         KvEngineConfigManager::collect_ia_side_effects(&at_floor_change, &new_config)
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn test_dispatch_capacity_partial_updates_with_enabled_ia() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 32_u64.into();
+        cfg.ia.disk_cap = 100_u64.into();
+        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 32, 100);
+
+        let mut disk_only = cfg.clone();
+        disk_only.ia.disk_cap = 200_u64.into();
+        manager.dispatch(cfg.diff(&disk_only)).unwrap();
+        assert_eq!(track.value().ia.mem_cap, 32_u64.into());
+        assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+
+        let snapshot_before = track.value().clone();
+        let mut below_floor = snapshot_before.clone();
+        below_floor.ia.mem_cap = 63_u64.into();
+        let err = manager
+            .dispatch(snapshot_before.diff(&below_floor))
+            .unwrap_err();
+        assert!(err.to_string().contains("64 * kvengine.ia.segment-size"));
+        assert_eq!(*track.value(), snapshot_before);
+
+        let mut at_floor = snapshot_before.clone();
+        at_floor.ia.mem_cap = 64_u64.into();
+        manager.dispatch(snapshot_before.diff(&at_floor)).unwrap();
+        assert_eq!(track.value().ia.mem_cap, 64_u64.into());
+        assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+
+        ia_mgr.notify_total_data_size(10_000);
+        let ia_mgr_for_read = ia_mgr.clone();
+        let err = ia_mgr
+            .runtime_handle()
+            .block_on(async move {
+                ia_mgr_for_read
+                    .get_segment_handle(FileSegmentIdent::new(1, 0, 65), FileType::Sst, None, true)
+                    .await
+            })
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("capacity: 64"));
     }
 
     #[test]
