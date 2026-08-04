@@ -5900,6 +5900,34 @@ fn request_surface_rejects_malformed_or_mistyped_missing_values() {
         .expect_err("every table column must carry data type metadata");
     assert!(error.to_string().contains("missing data type metadata"));
 
+    let mut unspecified_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    added.set_data_type(Db9Type::default());
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    unspecified_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&unspecified_type)
+        .expect_err("unspecified table column types must fail request validation");
+    assert!(error.to_string().contains("invalid data type metadata"));
+    assert!(error.to_string().contains("Db9TypeKindUnspecified"));
+
+    let mut incomplete_array_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    added.set_data_type(test_db9_type(Db9TypeKind::Db9TypeKindArray));
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    incomplete_array_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&incomplete_array_type)
+        .expect_err("array table column types must declare an element type");
+    assert!(error.to_string().contains("invalid data type metadata"));
+    assert!(error.to_string().contains("Db9TypeKindUnspecified"));
+
     let mut missing_payload = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
     missing_payload.mut_columns()[0].set_missing_value(Db9Value::default());
     let mut request = Db9DagRequest::default();

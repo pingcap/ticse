@@ -1998,6 +1998,12 @@ fn decode_column_missing_value(column: &Db9ColumnInfo) -> Result<Option<StoredVa
             column.get_name()
         )));
     }
+    validate_db9_output_type(column.get_data_type()).map_err(|err| {
+        Error::Other(format!(
+            "DB9 column '{}' has invalid data type metadata: {err}",
+            column.get_name()
+        ))
+    })?;
     if !column.has_missing_value() {
         return Ok(None);
     }
