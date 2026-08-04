@@ -96,7 +96,7 @@ use crate::{
             lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
         },
         metrics::*,
-        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockStateUpdate, ReleasedLock},
         txn::{
             Error, ProcessResult,
             async_batch_resolve_lock::{
@@ -1317,6 +1317,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         pipelined: bool,
         async_apply_prewrite: bool,
         new_acquired_locks: Vec<kvrpcpb::LockInfo>,
+        lock_updates: Vec<LockStateUpdate>,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
     ) {
@@ -1354,6 +1355,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let tctx = self.inner.dequeue_task_context(cid);
+        // Dequeuing removes scheduler bookkeeping but does not release `tctx.lock`.
+        // Finalize wrapper state while that same-key latch is still held, before any
+        // callback can cause a retry or the normal latch-release path can run.
+        self.on_lock_state_updates_finished(lock_updates, &result);
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
@@ -1560,13 +1565,34 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .update_lock_wait(new_acquired_locks);
     }
 
-    fn on_lock_state_updates(&self, lock_updates: Vec<crate::storage::mvcc::LockStateUpdate>) {
+    fn on_lock_state_updates_finished(
+        &self,
+        lock_updates: Vec<LockStateUpdate>,
+        write_result: &EngineResult<()>,
+    ) {
         if lock_updates.is_empty() || self.inner.lock_wait_queues.is_empty() {
             return;
         }
-        self.inner
-            .lock_wait_queues
-            .apply_lock_state_updates(lock_updates);
+
+        match write_result {
+            Ok(()) => self
+                .inner
+                .lock_wait_queues
+                .apply_lock_state_updates(lock_updates),
+            Err(err) if Self::is_undetermined_error(err) => {
+                // Either the old or new wrapper may be durable. Do not install the
+                // staged holder set or infer lock loss; retry only the affected
+                // pending upgrader so its next MVCC read determines the truth.
+                self.inner
+                    .lock_wait_queues
+                    .retry_pending_upgraders(lock_updates);
+            }
+            Err(_) => {
+                // A determined failure did not make the staged wrapper mutation
+                // durable, so retaining the waiting queue's previous view is
+                // the only state transition required.
+            }
+        }
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1864,10 +1890,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        if !lock_updates.is_empty() {
-            scheduler.on_lock_state_updates(lock_updates);
-        }
-
+        // `released_locks` are retry hints: the same-key latch prevents a retried
+        // command from reading until this writer finishes, so a failed release simply
+        // re-reads the old lock. `lock_updates` are stronger because they can install
+        // holder metadata or complete a pending upgrader; keep them owned until the
+        // engine supplies a `Finished` outcome.
         let woken_up_resumable_entries = if !released_locks.is_empty() {
             scheduler.on_release_locks(released_locks)
         } else {
@@ -1889,6 +1916,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 false,
                 false,
                 new_acquired_locks,
+                lock_updates,
                 known_txn_status,
                 tag,
             );
@@ -1931,6 +1959,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 false,
                 false,
                 new_acquired_locks,
+                lock_updates,
                 known_txn_status,
                 tag,
             );
@@ -2178,6 +2207,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         pipelined,
                         is_async_apply_prewrite,
                         new_acquired_locks,
+                        lock_updates,
                         known_txn_status,
                         tag,
                     );
@@ -2197,10 +2227,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }
         }
-        // If it's not finished while the channel is closed, it means the write
-        // is undeterministic. in this case, we don't know whether the
-        // request is finished or not, so we should not release latch as
-        // it may break correctness.
+        // A closed stream without `Finished` leaves the write outcome unknown.
+        // Keep the task context and its latches in place: applying
+        // staged lock state could publish a write that never happened,
+        // while retrying a pending upgrader and releasing the latch
+        // could let it read before an in-flight write settles.
     }
 
     /// Returns whether it succeeds to write pessimistic locks to the in-memory
