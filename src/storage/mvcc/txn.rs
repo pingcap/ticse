@@ -188,12 +188,15 @@ impl MvccTxn {
 
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
-        self.lock_updates.push(LockStateUpdate::Present(
-            shared_locks.clone().into_lock_info(key.to_raw().unwrap()),
-        ));
+        let lock_info = shared_locks.clone().into_lock_info(key.to_raw().unwrap());
+
+        // A newly created wrapper uses the existing new-lock notification. Only a
+        // mutation of an already visible wrapper is an outcome-aware state update;
+        // emitting both would give one write two conflicting completion contracts.
         if is_new {
-            self.new_locks
-                .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
+            self.new_locks.push(lock_info);
+        } else {
+            self.lock_updates.push(LockStateUpdate::Present(lock_info));
         }
         let write = Modify::Put(CF_LOCK, key, shared_locks.to_bytes());
         self.write_size += write.size();
@@ -1863,47 +1866,55 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_mvcc_txn_shared_lock_wrapper_updates() {
-        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+    fn shared_locks_for_notification_test(start_ts: u64) -> SharedLocks {
         let mut shared_locks = SharedLocks::new();
         shared_locks
             .insert_lock(Lock::new(
                 LockType::Pessimistic,
-                b"pk-shared-upgrade-wait".to_vec(),
-                60.into(),
+                format!("primary-{start_ts}").into_bytes(),
+                start_ts.into(),
                 3000,
                 None,
-                60.into(),
+                start_ts.into(),
                 1,
                 TimeStamp::zero(),
             ))
             .unwrap();
         shared_locks
-            .insert_lock(Lock::new(
-                LockType::Pessimistic,
-                b"pk-shared-upgrade-peer".to_vec(),
-                70.into(),
-                3000,
-                None,
-                70.into(),
-                1,
-                TimeStamp::zero(),
-            ))
-            .unwrap();
+    }
 
-        let key = Key::from_raw(b"k-shared-upgrade-wait");
-        txn.put_shared_locks(key.clone(), &shared_locks, false);
+    #[test]
+    fn test_new_shared_wrapper_uses_only_new_lock_notification() {
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let shared_locks = shared_locks_for_notification_test(60);
+
+        txn.put_shared_locks(Key::from_raw(b"k-new-shared-wrapper"), &shared_locks, true);
+
+        assert!(txn.has_shared_lock_lifecycle());
+        let new_locks = txn.take_new_locks();
+        assert_eq!(new_locks.len(), 1);
+        assert!(new_locks[0].is_shared_lock());
+        assert!(txn.take_lock_updates().is_empty());
+    }
+
+    #[test]
+    fn test_existing_shared_wrapper_uses_only_lock_state_update() {
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let shared_locks = shared_locks_for_notification_test(60);
+
+        txn.put_shared_locks(
+            Key::from_raw(b"k-existing-shared-wrapper"),
+            &shared_locks,
+            false,
+        );
+
+        assert!(txn.has_shared_lock_lifecycle());
+        assert!(txn.take_new_locks().is_empty());
         let updates = txn.take_lock_updates();
         assert_eq!(updates.len(), 1);
-        match &updates[0] {
-            LockStateUpdate::Present(lock_info) => {
-                assert!(lock_info.is_shared_lock());
-                assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
-            }
-            update => panic!("expected Present update, got {:?}", update),
-        }
+        assert!(matches!(&updates[0], LockStateUpdate::Present(info) if info.is_shared_lock()));
 
+        let key = Key::from_raw(b"k-shared-upgrade-wait");
         txn.mark_shared_lock_lifecycle();
         txn.lock_updates.push(LockStateUpdate::Deleted(key.clone()));
         let released = txn.unlock_key(key.clone(), true, TimeStamp::zero());
