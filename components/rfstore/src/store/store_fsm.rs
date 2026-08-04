@@ -152,6 +152,7 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
@@ -322,6 +323,8 @@ impl RaftBatchSystem {
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
             workers.pd_worker.remote(),
             background_worker.remote(),
@@ -331,7 +334,6 @@ impl RaftBatchSystem {
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
-            collector_reg_handle,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -485,7 +487,6 @@ impl RaftBatchSystem {
         if let Some(black_list) = store_meta.black_list.as_ref() {
             regions_to_peers.retain(|&region_id, _| !black_list.is_region_blocked(region_id));
         }
-        let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
                 if key[0] != REGION_META_KEY_BYTE {
@@ -496,24 +497,15 @@ impl RaftBatchSystem {
                 if local_state.state != PeerState::Tombstone {
                     local_states.push(local_state);
                 } else {
-                    let keyspace_id =
-                        ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
-                            .unwrap_or_default();
+                    // Tombstone peers are not loaded below, so remove any recovered
+                    // KV shard that no longer has an active Raft peer.
                     ctx.engines
                         .kv
                         .remove_shard(local_state.get_region().get_id());
-                    tomb_stone_peers.push((
-                        peer_id,
-                        local_state.get_region().get_id(),
-                        keyspace_id,
-                    ));
                 }
                 false
             });
         }
-        // When a source peer is merged, the tombstone state is set, but it's not
-        // truncated at the same time, on restart we need to truncate the peers.
-        self.clear_tombstone_peers_on_restart(rfengine, tomb_stone_peers);
         let mut peers = vec![];
         let store_id = ctx.store.id;
         for local_state in &local_states {
@@ -542,21 +534,6 @@ impl RaftBatchSystem {
             peers.push(peer);
         }
         Ok(peers)
-    }
-
-    fn clear_tombstone_peers_on_restart(
-        &self,
-        rfengine: &rfengine::RfEngine,
-        tombstone_peers: Vec<(u64, u64, u32)>,
-    ) {
-        let mut rwb = rfengine::WriteBatch::new();
-        for (peer_id, region_id, keyspace_id) in tombstone_peers {
-            rfengine.iterate_peer_states(peer_id, false, |k, _| {
-                rwb.set_state(peer_id, region_id, keyspace_id, k, &[]);
-                true
-            });
-            rwb.truncate_raft_log(peer_id, region_id, keyspace_id, TRUNCATE_ALL_INDEX);
-        }
     }
 
     fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker, config: &Config) {
@@ -651,7 +628,7 @@ impl RaftBatchSystem {
         {
             if *last_disk_status != cur_disk_status {
                 warn!(
-                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), separated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
                     *last_disk_status,
                     cur_disk_status,
                     raft_disk_status,

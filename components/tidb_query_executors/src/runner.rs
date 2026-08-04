@@ -26,7 +26,7 @@ use tipb::{
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats, ScanLimiter},
+    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats},
     *,
 };
 
@@ -381,10 +381,10 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
     ranges: Vec<KeyRange>,
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
     allow_columnar_scanner: bool,
+    reschedule_check_keys: usize,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -416,8 +416,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     table_scan,
                     ranges,
                     snap,
-                    scan_limiter.clone(),
                     allow_columnar_scanner,
+                    reschedule_check_keys,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -451,7 +451,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
-                    scan_limiter.clone(),
+                    reschedule_check_keys,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -699,7 +699,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
-                    scan_limiter: scan_limiter.clone(),
+                    reschedule_check_keys,
                 };
 
                 if is_common_handle {
@@ -753,7 +753,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
@@ -762,6 +761,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         snap: Option<kvengine::SnapAccess>,
+        reschedule_check_keys: usize,
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
@@ -785,10 +785,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             extra_storage_accessor,
             ranges,
-            scan_limiter,
             config.clone(),
             snap,
             paging_size_bytes.is_none(),
+            reschedule_check_keys,
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -1570,7 +1570,6 @@ mod tests {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
-            None,
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
@@ -1579,6 +1578,7 @@ mod tests {
             paging_size_bytes,
             u64::MAX,
             None,
+            0,
         )
     }
 
@@ -1825,10 +1825,10 @@ mod tests {
                 MockStorage(Region::default(), vec![]),
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
-                None,
                 Arc::new(cfg.clone()),
                 None,
                 true,
+                0,
             )?;
             Ok(executor)
         }

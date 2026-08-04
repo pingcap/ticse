@@ -286,7 +286,7 @@ make_static_metric! {
         cpu_fallback_grpc_busy,
         // Load-base split admin command succeeds.
         split_success,
-        // Load-base split admin command fails.
+        // A load-base split candidate cannot be executed or its admin command fails.
         split_failed,
         // Hottest key range for the top hot CPU region could not be found.
         empty_hottest_key_range,
@@ -867,6 +867,13 @@ lazy_static! {
         "Total snapshot generate limit used",
     )
     .unwrap();
+
+    pub static ref KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC: IntGaugeVec =
+    register_int_gauge_vec!(
+        "tikv_raftstore_keyspace_gc_safe_points",
+        "GC safe points by keyspace that has been received by TiKV",
+        &["keyspace_name"]
+    ).unwrap();
 }
 
 lazy_static! {

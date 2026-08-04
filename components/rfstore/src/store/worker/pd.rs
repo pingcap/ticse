@@ -6,10 +6,9 @@ use std::{
     fmt::{self, Display, Formatter},
     mem,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
-        mpsc::{Sender, SyncSender},
+        mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -24,7 +23,7 @@ use cloud_encryption::{
     EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
     set_master_key_encryption_context,
 };
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
@@ -65,7 +64,11 @@ use pd_client::{
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
-use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
+use raftstore::store::{
+    ReadStats, SplitConfigChange, TxnExt, WriteStats,
+    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, LOAD_BASE_SPLIT_EVENT, READ_QPS_TOPN},
+    util::{self, ConfChangeKind},
+};
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
@@ -96,10 +99,11 @@ use yatp::Remote;
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
+        PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
+        worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
 
@@ -158,6 +162,9 @@ pub enum PdTask {
         right_derive: bool,
         callback: Callback,
         reason: SplitReason,
+    },
+    AutoSplit {
+        split_infos: Vec<SplitInfo>,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -240,6 +247,16 @@ impl StorageSizeMetricValues {
         self.used_standard == 0 && self.used_ia == 0 && self.tiflash_used_standard == 0
     }
 
+    fn total_size(&self) -> u64 {
+        self.used_standard
+            .saturating_add(self.used_ia)
+            .saturating_add(self.tiflash_used_standard)
+    }
+
+    fn reaches_threshold(&self, threshold: u64) -> bool {
+        self.total_size() >= threshold
+    }
+
     fn accumulate(&mut self, other: &Self) {
         self.used_standard = self.used_standard.saturating_add(other.used_standard);
         self.used_ia = self.used_ia.saturating_add(other.used_ia);
@@ -274,6 +291,77 @@ fn keyspace_metric_label(keyspace_id: u32, use_keyspace_name: bool) -> Option<Ke
         to_keyspace_name(keyspace_id).map(KeyspaceMetricLabel::Name)
     } else {
         Some(KeyspaceMetricLabel::Id(keyspace_id.to_string()))
+    }
+}
+
+fn gc_safe_point_metric_label(keyspace_id: u32) -> String {
+    to_keyspace_name(keyspace_id)
+        .map(|name| name.as_str().to_owned())
+        .unwrap_or_else(|| format!("<unknown_{}>", keyspace_id))
+}
+
+fn reportable_gc_safe_point_keyspaces(
+    keyspace_storage_size_metrics: &HashMap<u32, StorageSizeMetricValues>,
+    threshold: u64,
+) -> HashSet<u32> {
+    keyspace_storage_size_metrics
+        .iter()
+        .filter_map(|(&keyspace_id, values)| {
+            values.reaches_threshold(threshold).then_some(keyspace_id)
+        })
+        .collect()
+}
+
+// Keep the legacy null-keyspace gauge in sync with PD, including zero values.
+// For non-null keyspaces, report only non-zero safe points for keyspaces that
+// pass the storage-size threshold, and remove labels that were reported in the
+// previous successful update but are no longer desired.
+fn update_keyspace_gc_safe_point_metrics(
+    cluster_gc_states: &txn_types::ClusterGcStates,
+    reportable_keyspaces: &HashSet<u32>,
+    last_reported_gc_safe_point_keyspace_labels: &Mutex<HashSet<String>>,
+) {
+    let mut desired_keyspace_labels = HashSet::default();
+    let keyspace_gc_safe_points_metric =
+        &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+
+    for (&keyspace_id, gc_state) in &cluster_gc_states.keyspace_gc_states {
+        if keyspace_id == NULL_KEYSPACE_ID {
+            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                .set(gc_state.gc_safe_point.into_inner() as i64);
+            continue;
+        }
+
+        if gc_state.gc_safe_point.is_zero() || !reportable_keyspaces.contains(&keyspace_id) {
+            continue;
+        }
+
+        let keyspace_label = gc_safe_point_metric_label(keyspace_id);
+        keyspace_gc_safe_points_metric
+            .with_label_values(&[keyspace_label.as_str()])
+            .set(gc_state.gc_safe_point.into_inner() as i64);
+        desired_keyspace_labels.insert(keyspace_label);
+    }
+
+    let mut last_reported_keyspace_labels = last_reported_gc_safe_point_keyspace_labels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for stale_label in last_reported_keyspace_labels.difference(&desired_keyspace_labels) {
+        let _ = keyspace_gc_safe_points_metric.remove_label_values(&[stale_label.as_str()]);
+    }
+    *last_reported_keyspace_labels = desired_keyspace_labels;
+}
+
+fn clear_keyspace_gc_safe_point_metrics(
+    last_reported_gc_safe_point_keyspace_labels: &Mutex<HashSet<String>>,
+) {
+    let keyspace_gc_safe_points_metric =
+        &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+    let mut last_reported_keyspace_labels = last_reported_gc_safe_point_keyspace_labels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for keyspace_label in last_reported_keyspace_labels.drain() {
+        let _ = keyspace_gc_safe_points_metric.remove_label_values(&[keyspace_label.as_str()]);
     }
 }
 
@@ -520,6 +608,9 @@ impl Display for PdTask {
                 region.get_id(),
                 util::KeysInfoFormatter(split_keys.iter())
             ),
+            PdTask::AutoSplit { ref split_infos } => {
+                write!(f, "auto split split regions, num is {}", split_infos.len())
+            }
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
                 "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
@@ -707,6 +798,7 @@ pub trait StoreStatsReporter: Send + Clone + Sync + 'static + Collector {
         read_io_rates: RecordPairVec,
         write_io_rates: RecordPairVec,
     );
+    fn auto_split(&self, split_infos: Vec<SplitInfo>);
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor);
 }
 
@@ -730,6 +822,20 @@ impl StoreStatsReporter for WrappedScheduler {
         }
     }
 
+    fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+        if split_infos.is_empty() {
+            return;
+        }
+        let candidate_count = split_infos.len() as u64;
+        if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
+            warn!(
+                "failed to send auto split candidates to pd worker";
+                "candidate_count" => candidate_count,
+                "err" => ?e,
+            );
+        }
+    }
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor) {
         debug!("update latency statistics for rfstore";
                 "tick" => timer_tick);
@@ -753,7 +859,8 @@ where
     read_stats_sender: Option<SyncSender<ReadStats>>,
     cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
-    load_base_split_check_interval: Duration, // Unimplemented!()
+    // Load-based split evaluation cadence.
+    load_base_split_check_interval: Duration,
     collect_tick_interval: Duration,
     inspect_raft_latency_interval: Duration, // for raft mount path
     inspect_kvdb_latency_interval: Duration, // for kvdb mount path
@@ -803,7 +910,9 @@ where
     // They run together in the same thread by taking module at different intervals.
     pub fn start(
         &mut self,
+        mut auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
+        split_validator: SplitValidator,
     ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
@@ -827,7 +936,7 @@ where
         let tick_interval = self.collect_tick_interval;
         let collect_store_infos_interval =
             interval_to_tick_count(self.collect_store_infos_interval, tick_interval);
-        let _load_base_split_check_interval =
+        let load_base_split_check_interval =
             interval_to_tick_count(self.load_base_split_check_interval, tick_interval);
         let update_raftdisk_latency_stats_interval =
             interval_to_tick_count(self.inspect_raft_latency_interval, tick_interval);
@@ -839,11 +948,11 @@ where
         let (timer_tx, timer_rx) = mpsc::channel();
         self.timer = Some(timer_tx);
 
-        let (read_stats_sender, _read_stats_receiver) =
+        let (read_stats_sender, read_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.read_stats_sender = Some(read_stats_sender);
 
-        let (cpu_stats_sender, _cpu_stats_receiver) =
+        let (cpu_stats_sender, cpu_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.cpu_stats_sender = Some(cpu_stats_sender);
 
@@ -861,6 +970,9 @@ where
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
+                let mut load_base_split_thread_stats = ThreadInfoStatistics::new();
+                let mut auto_split_controller_ctx =
+                    AutoSplitControllerContext::new(STATS_CHANNEL_CAPACITY_LIMIT);
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer_rx.recv_timeout(tick_interval)
                 {
@@ -868,6 +980,17 @@ where
                         StatsMonitor::collect_store_infos(
                             &mut collect_store_infos_thread_stats,
                             &reporter,
+                        );
+                    }
+                    if is_enable_tick(timer_cnt, load_base_split_check_interval) {
+                        StatsMonitor::load_base_split(
+                            &mut auto_split_controller,
+                            &mut auto_split_controller_ctx,
+                            &read_stats_receiver,
+                            &cpu_stats_receiver,
+                            &mut load_base_split_thread_stats,
+                            &reporter,
+                            &split_validator,
                         );
                     }
                     if is_enable_tick(timer_cnt, update_raftdisk_latency_stats_interval) {
@@ -895,6 +1018,51 @@ where
         let write_io_rates = convert_record_pairs(thread_stats.get_write_io_rates());
 
         reporter.report_store_infos(cpu_usages, read_io_rates, write_io_rates);
+    }
+
+    pub fn load_base_split(
+        auto_split_controller: &mut AutoSplitController,
+        auto_split_controller_ctx: &mut AutoSplitControllerContext,
+        read_stats_receiver: &Receiver<ReadStats>,
+        cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
+        thread_stats: &mut ThreadInfoStatistics,
+        reporter: &T,
+        split_validator: &SplitValidator,
+    ) {
+        let start_time = TiInstant::now();
+        if auto_split_controller.refresh_and_check_cfg() == SplitConfigChange::ResetStats {
+            auto_split_controller_ctx
+                .discard_pending_stats(read_stats_receiver, cpu_stats_receiver);
+            // Start the next CPU-rate interval after the config boundary.
+            thread_stats.record();
+            for rank in 0..TOP_N {
+                READ_QPS_TOPN
+                    .with_label_values(&[&rank.to_string()])
+                    .set(0.0);
+            }
+            LOAD_BASE_SPLIT_DURATION_HISTOGRAM.observe(start_time.saturating_elapsed_secs());
+            return;
+        }
+        let (top_qps, split_infos) = auto_split_controller.flush(
+            auto_split_controller_ctx,
+            read_stats_receiver,
+            cpu_stats_receiver,
+            thread_stats,
+            split_validator,
+        );
+        auto_split_controller.clear();
+        auto_split_controller_ctx.maybe_gc();
+        reporter.auto_split(split_infos);
+        for i in 0..TOP_N {
+            if i < top_qps.len() {
+                READ_QPS_TOPN
+                    .with_label_values(&[&i.to_string()])
+                    .set(top_qps[i] as f64);
+            } else {
+                READ_QPS_TOPN.with_label_values(&[&i.to_string()]).set(0.0);
+            }
+        }
+        LOAD_BASE_SPLIT_DURATION_HISTOGRAM.observe(start_time.saturating_elapsed_secs());
     }
 
     pub fn stop(&mut self) {
@@ -975,6 +1143,10 @@ pub struct PdRunner {
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
     update_gc_safe_point_in_progress: Arc<AtomicBool>,
+    // Metric label values currently present in KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC.
+    // Store label strings instead of keyspace IDs so stale series can be removed
+    // with the exact label value that was used when the series was created.
+    last_reported_gc_safe_point_keyspace_labels: Arc<Mutex<HashSet<String>>>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
@@ -1225,6 +1397,8 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         scheduler: Scheduler<PdTask>,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         background_worker_remote: Remote<yatp::task::future::TaskCell>,
@@ -1234,7 +1408,6 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
         enable_safe_point_v2: bool,
         health_controller: HealthController,
-        collector_reg_handle: CollectorRegHandle,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
         // usage, which is used to lower down the bias when updating `SlowScore`.
@@ -1250,7 +1423,12 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        if let Err(e) = stats_monitor.start(collector_reg_handle) {
+        let split_validator = SplitValidator::new();
+        if let Err(e) = stats_monitor.start(
+            auto_split_controller,
+            collector_reg_handle,
+            split_validator.clone(),
+        ) {
             error!("failed to start stats collector, error = {:?}", e);
         }
 
@@ -1290,12 +1468,13 @@ impl PdRunner {
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
             update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
+            last_reported_gc_safe_point_keyspace_labels: Arc::new(Mutex::new(HashSet::default())),
 
             stats_monitor,
             health_reporter,
             _health_controller: health_controller,
 
-            split_validator: SplitValidator::new(),
+            split_validator,
 
             ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
@@ -1324,12 +1503,15 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
     ) {
+        let is_load_split = reason == SplitReason::Load;
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
+            Self::record_load_split_failed(is_load_split);
             return;
         }
         let master_key = kv.get_master_key();
@@ -1367,6 +1549,7 @@ impl PdRunner {
                             "region" => tag,
                             "err" => ?e,
                         );
+                        Self::record_load_split_failed(is_load_split);
                         return;
                     }
                     Ok(cfg) => {
@@ -1388,6 +1571,7 @@ impl PdRunner {
                                     "config" => ?cfg,
                                     "current_encryption_mode" => ?current_encryption_mode,
                                 );
+                                Self::record_load_split_failed(is_load_split);
                                 return;
                             }
                         };
@@ -1427,9 +1611,15 @@ impl PdRunner {
                 "legacy_keyspaces" => ?legacy_keyspaces,
                 "meta_keyspaces" => ?meta_keyspaces,
             );
+            Self::record_load_split_failed(is_load_split);
             return;
         }
 
+        let callback = if is_load_split {
+            Self::load_base_split_callback(callback)
+        } else {
+            callback
+        };
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
@@ -1449,6 +1639,7 @@ impl PdRunner {
                                 "failed to prepare/persist CMEK encryption metas";
                                 "err" => format_args!("{:#}", err),
                             );
+                            Self::record_load_split_failed(is_load_split);
                             return;
                         }
                     };
@@ -1477,7 +1668,9 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    router.send_command(req, TraceContext::default(), callback);
+                    if !router.send_command_checked(req, TraceContext::default(), callback) {
+                        Self::record_load_split_failed(is_load_split);
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1485,10 +1678,28 @@ impl PdRunner {
                         "region" => tag,
                         "err" => ?e,
                     );
+                    Self::record_load_split_failed(is_load_split);
                 }
             }
         };
         remote.spawn(f);
+    }
+
+    fn record_load_split_failed(is_load_split: bool) {
+        if is_load_split {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+        }
+    }
+
+    fn load_base_split_callback(callback: Callback) -> Callback {
+        Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            } else {
+                LOAD_BASE_SPLIT_EVENT.split_success.inc();
+            }
+            callback.invoke_with_response_ext(resp.response, resp.key_errors);
+        }))
     }
 
     fn handle_heartbeat(
@@ -2194,13 +2405,13 @@ impl PdRunner {
                             region_epoch: epoch,
                             split_keys: split_region.take_keys().into(),
                             callback: Callback::None,
-                            source: "pd".into(),
+                            source: SplitSource::Pd("heartbeat.use_key"),
                         }
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
                             policy: split_region.get_policy(),
-                            source: "pd",
+                            source: SplitSource::Pd("heartbeat.half_split"),
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));
@@ -2423,18 +2634,22 @@ impl PdRunner {
         let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
         let background_remote = self.background_worker_remote.clone();
         let enable_safe_point_v2 = self.enable_safe_point_v2;
+        let last_reported_gc_safe_point_keyspace_labels =
+            self.last_reported_gc_safe_point_keyspace_labels.clone();
+        let reportable_gc_safe_point_keyspaces = reportable_gc_safe_point_keyspaces(
+            &self.keyspace_storage_size_metrics,
+            self.skip_storage_size_metrics_threshold,
+        );
         let f = async move {
             defer!(update_gc_safe_point_in_progress_flag.store(false, Ordering::SeqCst));
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
-                    if let Some(gc_safe_point) = cluster_gc_states
-                        .keyspace_gc_states
-                        .get(&NULL_KEYSPACE_ID)
-                        .map(|s| s.gc_safe_point)
-                    {
-                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
-                            .set(gc_safe_point.into_inner() as i64);
-                    }
+                    update_keyspace_gc_safe_point_metrics(
+                        &cluster_gc_states,
+                        &reportable_gc_safe_point_keyspaces,
+                        &last_reported_gc_safe_point_keyspace_labels,
+                    );
+
                     debug!(
                         "updating gc_safe_point (keyspace, gc_safe_point)";
                         "keyspace_gc_safe_points" => ?cluster_gc_states
@@ -2451,6 +2666,9 @@ impl PdRunner {
                     if matches!(err, pd_client::Error::Incompatible)
                         || pd_client::grpc_error_is_unimplemented(&err) =>
                 {
+                    clear_keyspace_gc_safe_point_metrics(
+                        &last_reported_gc_safe_point_keyspace_labels,
+                    );
                     kv.set_fallback_to_legacy_gc_api(true);
                     fallback_to_legacy_gc_api_start_time
                         .store(UnixSecs::now().into_inner(), Ordering::Release);
@@ -2709,22 +2927,73 @@ impl Runnable for PdRunner {
                 right_derive,
                 callback,
                 reason,
-            } => Self::handle_ask_batch_split(
-                self.peer_tag(&region),
-                self.router.clone(),
-                self.scheduler.clone(),
-                self.pd_client.clone(),
-                self.split_validator.clone(),
-                region,
-                split_keys,
-                peer,
-                right_derive,
-                callback,
-                String::from("batch_split"),
-                reason,
-                self.remote.clone(),
-                self.kv.clone(),
-            ),
+            } => {
+                let task = if reason == SplitReason::Load {
+                    "auto_split"
+                } else {
+                    "batch_split"
+                };
+                Self::handle_ask_batch_split(
+                    self.peer_tag(&region),
+                    self.router.clone(),
+                    self.scheduler.clone(),
+                    self.pd_client.clone(),
+                    self.split_validator.clone(),
+                    region,
+                    split_keys,
+                    peer,
+                    right_derive,
+                    callback,
+                    task.to_owned(),
+                    reason,
+                    self.remote.clone(),
+                    self.kv.clone(),
+                )
+            }
+
+            PdTask::AutoSplit { split_infos } => {
+                let pd_client = self.pd_client.clone();
+                let router = self.router.clone();
+
+                let f = async move {
+                    for split_info in split_infos {
+                        let SplitInfo {
+                            region_id,
+                            split_key,
+                        } = split_info;
+                        let region_id = region_id.into();
+                        let region = match pd_client.get_region_by_id(region_id).await {
+                            Ok(Some(region)) => region,
+                            Ok(None) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "region disappeared before auto split dispatch";
+                                    "region_id" => region_id,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                warn!(
+                                    "failed to load region before auto split dispatch";
+                                    "region_id" => region_id,
+                                    "err" => ?e,
+                                );
+                                continue;
+                            }
+                        };
+                        if !router.ask_load_split(
+                            region_id,
+                            region.get_region_epoch().clone(),
+                            split_key,
+                        ) {
+                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        }
+                    }
+                };
+
+                self.remote.spawn(f);
+            }
 
             PdTask::Heartbeat(hb_task) => {
                 tikv_util::set_current_region(hb_task.region.id);
@@ -3091,9 +3360,9 @@ fn send_admin_request(
     peer: metapb::Peer,
     request: AdminRequest,
     callback: Callback,
-) {
+) -> bool {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, TraceContext::default(), callback);
+    router.send_command_checked(req, TraceContext::default(), callback)
 }
 
 /// Sends a raft message to destroy the specified stale Peer
@@ -3311,18 +3580,172 @@ pub async fn build_encryption_meta(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        iter::FromIterator,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            mpsc,
+        },
+    };
 
     use cloud_encryption::{KmsVendor, master_key_encryption_context};
     use futures::executor::block_on;
     use kvengine::dfs::Dfs;
-    use pd_client::PdClient;
+    use online_config::{ConfigChange, ConfigManager, ConfigValue};
+    use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
     use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
+    use tikv_util::config::VersionTrack;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct TestStatsReporter {
+        auto_split_calls: Arc<AtomicUsize>,
+        candidate_count: Arc<AtomicUsize>,
+    }
+
+    impl Collector for TestStatsReporter {
+        fn collect(&self, _records: Arc<RawRecords>) {}
+    }
+
+    impl StoreStatsReporter for TestStatsReporter {
+        fn report_store_infos(
+            &self,
+            _cpu_usages: RecordPairVec,
+            _read_io_rates: RecordPairVec,
+            _write_io_rates: RecordPairVec,
+        ) {
+        }
+
+        fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+            self.auto_split_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.candidate_count
+                .fetch_add(split_infos.len(), AtomicOrdering::SeqCst);
+        }
+
+        fn update_latency_stats(&self, _timer_tick: u64, _factor: InspectFactor) {}
+    }
+
+    fn enabled_split_config() -> raftstore::store::SplitConfig {
+        raftstore::store::SplitConfig {
+            enable_load_based_split: true,
+            detect_times: 1,
+            qps_threshold: 0,
+            byte_threshold: 1,
+            sample_num: 2,
+            sample_threshold: 0,
+            ..Default::default()
+        }
+    }
+
+    fn hot_read_stats() -> ReadStats {
+        let mut read_stats = ReadStats::with_sample_num(2);
+        for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
+            read_stats.add_query_num(
+                1,
+                &metapb::Peer::default(),
+                util::build_key_range(start, end, false),
+                pdpb::QueryKind::Get,
+            );
+        }
+        read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 100;
+        read_stats
+    }
+
+    #[test]
+    fn test_load_base_split_reset_drains_queues_before_flush() {
+        let mut manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(manager.clone(), 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(8);
+        let (read_sender, read_receiver) = mpsc::sync_channel(8);
+        let (cpu_sender, cpu_receiver) = mpsc::sync_channel(8);
+        read_sender.send(hot_read_stats()).unwrap();
+        cpu_sender.send(Arc::new(RawRecords::default())).unwrap();
+
+        let mut change = ConfigChange::new();
+        change.insert(String::from("byte_threshold"), ConfigValue::Usize(2));
+        manager.dispatch(change).unwrap();
+
+        let reporter = TestStatsReporter::default();
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            read_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            cpu_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // A normal tick reaches the reporter, proving the reset tick returned
+        // before flush rather than the mock swallowing every call.
+        StatsMonitor::load_base_split(
+            &mut controller,
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &reporter,
+            &SplitValidator::new(),
+        );
+        assert_eq!(reporter.auto_split_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(reporter.candidate_count.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_load_base_split_callback_records_one_terminal_outcome() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+        let success_before = LOAD_BASE_SPLIT_EVENT.split_success.get();
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+
+        let calls = callback_calls.clone();
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(kvproto::raft_cmdpb::RaftCmdResponse::default());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let calls = callback_calls.clone();
+        let mut error_response = kvproto::raft_cmdpb::RaftCmdResponse::default();
+        let mut error = kvproto::errorpb::Error::default();
+        error.set_message("load split failed".to_owned());
+        error_response.mut_header().set_error(error);
+        PdRunner::load_base_split_callback(Callback::write(Box::new(move |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+        })))
+        .invoke_with_response(error_response);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.split_success.get(),
+            success_before + 1
+        );
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
+    }
 
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {
@@ -3818,6 +4241,170 @@ mod tests {
         );
 
         assert!(StorageSizeMetricValues::default().is_empty());
+    }
+
+    #[test]
+    fn test_gc_safe_point_metric_reportable_keyspaces_use_storage_threshold() {
+        let threshold = 50 * 1024 * 1024;
+        let mut keyspace_storage_size_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+
+        keyspace_storage_size_metrics.insert(
+            1,
+            StorageSizeMetricValues {
+                used_standard: threshold - 1,
+                used_ia: 0,
+                tiflash_used_standard: 0,
+            },
+        );
+        keyspace_storage_size_metrics.insert(
+            2,
+            StorageSizeMetricValues {
+                used_standard: threshold,
+                used_ia: 0,
+                tiflash_used_standard: 0,
+            },
+        );
+        keyspace_storage_size_metrics.insert(
+            3,
+            StorageSizeMetricValues {
+                used_standard: 1,
+                used_ia: threshold - 1,
+                tiflash_used_standard: 0,
+            },
+        );
+        keyspace_storage_size_metrics.insert(
+            4,
+            StorageSizeMetricValues {
+                used_standard: u64::MAX,
+                used_ia: 1,
+                tiflash_used_standard: 1,
+            },
+        );
+
+        let reportable =
+            reportable_gc_safe_point_keyspaces(&keyspace_storage_size_metrics, threshold);
+
+        assert!(!reportable.contains(&1));
+        assert!(reportable.contains(&2));
+        assert!(reportable.contains(&3));
+        assert!(reportable.contains(&4));
+    }
+
+    fn gc_state(keyspace_id: u32, gc_safe_point: u64) -> txn_types::GcState {
+        txn_types::GcState::new(
+            keyspace_id,
+            keyspace_id != NULL_KEYSPACE_ID,
+            gc_safe_point.into(),
+            gc_safe_point.into(),
+            vec![],
+            TiInstant::now(),
+        )
+    }
+
+    fn cluster_gc_states(
+        states: impl IntoIterator<Item = (u32, txn_types::GcState)>,
+    ) -> txn_types::ClusterGcStates {
+        txn_types::ClusterGcStates::new(HashMap::from_iter(states), TiInstant::now())
+    }
+
+    fn init_keyspace_manager_for_gc_safe_point_tests() {
+        let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
+            .test_client()
+            .unwrap();
+        init_keyspace_manager(
+            pd_client,
+            &PdClientConfig {
+                load_all_keyspaces_on_start: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn test_update_keyspace_gc_safe_point_metrics_removes_stale_series() {
+        init_keyspace_manager_for_gc_safe_point_tests();
+        let keyspace_id = 800_001;
+        let reportable = collections::HashSet::from_iter([keyspace_id]);
+        let reported_labels = Mutex::new(HashSet::default());
+        let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+        let label = gc_safe_point_metric_label(keyspace_id);
+        let label_value = label.as_str();
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 42))]),
+            &reportable,
+            &reported_labels,
+        );
+        assert_eq!(metric.with_label_values(&[label_value]).get(), 42);
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([]),
+            &reportable,
+            &reported_labels,
+        );
+        assert!(metric.remove_label_values(&[label_value]).is_err());
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 43))]),
+            &reportable,
+            &reported_labels,
+        );
+        assert_eq!(metric.with_label_values(&[label_value]).get(), 43);
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 0))]),
+            &reportable,
+            &reported_labels,
+        );
+        assert!(metric.remove_label_values(&[label_value]).is_err());
+    }
+
+    #[test]
+    fn test_clear_keyspace_gc_safe_point_metrics_removes_reported_series() {
+        init_keyspace_manager_for_gc_safe_point_tests();
+        let keyspace_id = 800_002;
+        let reportable = collections::HashSet::from_iter([keyspace_id]);
+        let reported_labels = Mutex::new(HashSet::default());
+        let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+        let label = gc_safe_point_metric_label(keyspace_id);
+        let label_value = label.as_str();
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 42))]),
+            &reportable,
+            &reported_labels,
+        );
+        assert_eq!(metric.with_label_values(&[label_value]).get(), 42);
+
+        clear_keyspace_gc_safe_point_metrics(&reported_labels);
+
+        assert!(metric.remove_label_values(&[label_value]).is_err());
+        assert!(reported_labels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_update_keyspace_gc_safe_point_metrics_keeps_null_keyspace_path() {
+        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(0);
+        let reported_labels = Mutex::new(HashSet::default());
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 99))]),
+            &collections::HashSet::default(),
+            &reported_labels,
+        );
+
+        assert_eq!(
+            raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(),
+            99
+        );
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, 0))]),
+            &collections::HashSet::default(),
+            &reported_labels,
+        );
+
+        assert_eq!(raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.get(), 0);
     }
 
     #[test]
