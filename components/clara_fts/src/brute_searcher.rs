@@ -12,325 +12,252 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
-use tantivy::tokenizer::TextAnalyzer;
+use anyhow::{Result, anyhow};
+use tantivy::{
+    TantivyError,
+    query::{
+        DocumentEvaluation, SingleDocumentEvaluationContext, SingleDocumentEvaluator,
+        SingleDocumentPreparer,
+    },
+    schema::Document,
+};
 
-/// Search for a specified query within a dataset without any index.
-/// It is faster than building an index over this dataset on the fly and then
-/// search the index. However it will be magnitudes slower than a pre-built
-/// index when the dataset does not change.
+/// Evaluates a parsed FTS query against external documents without an index.
 ///
-/// This searcher use the same BM25 algorithm as Tantivy, aims to produce
-/// exactly the same score for the same query and source text.
+/// Documents are prepared with Tantivy's indexing pipeline and are then
+/// evaluated by the query's single-document evaluator. This keeps brute-force
+/// matching, field norms, and positions aligned with indexed search. BM25 uses
+/// prepared index statistics when available and valid empty statistics
+/// otherwise.
 pub struct BruteScoredSearcher {
-    /// Used for both source text and query text.
-    /// TODO: Support using different tokenizers for source text and query text.
-    text_tokenizer: TextAnalyzer,
-
-    /// Whether the caller needs scores (true) or only matching doc ids (false).
-    need_score: bool,
-
     query: crate::Query,
+    // `None` until the first fallback document is prepared. The indexed plus
+    // fallback reader pipeline runs in this order:
+    // 1. `new` clones the shared query while `prepared_bm25` may still be empty.
+    // 2. Indexed search installs global statistics with `prepare_bm25_once`.
+    // 3. The first fallback document initializes the evaluator with the global statistics. If
+    //    unavailable, the query provides empty statistics.
+    // Initializing in `new` would cache empty-statistics BM25 weights before
+    // indexed search has a chance to install the global statistics.
+    evaluator_state: Option<EvaluatorState>,
+}
 
-    // Fields below are for BM25 statistics.
-    /// Number of tokens each row: `[Row0, Row1, ...]`
-    /// Here we do not store the actual tokens number, but store "fieldnorm id"
-    /// (which maps u32 length to u8 id). This is not for saving memory, but
-    /// to produce the same score result as Tantivy.
-    per_row_n_tokens: Vec<u8>,
-    /// Although per-row token number is recorded as fieldnorm id, the total
-    /// tokens are not treated in this way. This is to produce the same
-    /// score result as Tantivy.
-    total_tokens: u32,
-    /// Number of hits for each token for each row: `[Row0Token0, Row0Token1,
-    /// ... Row1Token0, Row1Token1, ...]`
-    per_row_per_token_hits: Vec<u32>,
-    /// Number of hit docs for each token: `[Token0, Token1, ...]`
-    per_token_doc_hits: Vec<u32>,
-
-    /// A local buffer reused in each `add_document()`.
-    buf_per_token_hits: Vec<u32>,
+struct EvaluatorState {
+    preparer: SingleDocumentPreparer,
+    /// Cached after the first document initializes the searcher.
+    evaluator: Box<dyn SingleDocumentEvaluator>,
 }
 
 impl BruteScoredSearcher {
-    /// Creates a brute-force searcher based on a parsed FTS query.
+    /// Creates a lazy brute-force evaluator.
     ///
-    /// The query parsing work is shared with the indexed path (see
-    /// `query/mod.rs` and `IndexReader`), so callers don't need to re-tokenize
-    /// or reinterpret query strings differently for brute-force search.
+    /// Query compilation is deferred until a real document is prepared. This
+    /// lets indexed-only reads use query types that Tantivy cannot evaluate
+    /// without an index, while still returning an explicit error if fallback is
+    /// actually required.
     pub fn new(query: &crate::Query) -> Result<Self> {
+        match query.info().get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeNoScore | tipb::FtsQueryType::FtsQueryTypeWithScore => {
+            }
+            query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
+        }
         Ok(Self {
-            text_tokenizer: query.tokenizer().clone(),
-            need_score: query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore,
             query: query.clone(),
-            per_row_n_tokens: Vec::new(),
-            total_tokens: 0,
-            per_row_per_token_hits: Vec::new(),
-            per_token_doc_hits: vec![0; query.query_tokens().len()],
-            buf_per_token_hits: vec![0; query.query_tokens().len()],
+            evaluator_state: None,
         })
     }
 
-    #[inline]
-    pub fn total_num_docs(&self) -> usize {
-        self.per_row_n_tokens.len()
-    }
-
-    /// Reserves capacity for at least `additional` more documents (includes
-    /// null) to be inserted.
-    pub fn reserve(&mut self, additional: usize) {
-        self.per_row_n_tokens.reserve(additional);
-        self.per_row_per_token_hits
-            .reserve(additional * self.query.query_tokens().len());
-    }
-
-    pub fn clear(&mut self) {
-        self.per_row_n_tokens.clear();
-        self.total_tokens = 0;
-        self.per_row_per_token_hits.clear();
-        self.per_token_doc_hits.fill(0);
-    }
-
-    pub fn add_document(&mut self, body: &str) {
-        // We don't actually store the tokenlized data, only store metadata,
-        // which is enough.
-
-        self.buf_per_token_hits.fill(0);
-
-        let mut this_doc_tokens = 0u32;
-        let mut src_tokens = self.text_tokenizer.token_stream(body);
-        while src_tokens.advance() {
-            let token = src_tokens.token();
-            this_doc_tokens += 1;
-            let token_idx_ = self.query.query_tokens().get(&token.text);
-            if let Some(token_idx) = token_idx_ {
-                // Token occurs in the query.
-                self.buf_per_token_hits[*token_idx] += 1;
+    fn compile_evaluator(&self) -> Result<Box<dyn SingleDocumentEvaluator>> {
+        let schema = self.query.evaluation_schema()?;
+        let context = match self.query.info().get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeWithScore => {
+                SingleDocumentEvaluationContext::with_scoring(schema, &self.query)
             }
+            tipb::FtsQueryType::FtsQueryTypeNoScore => {
+                SingleDocumentEvaluationContext::without_scoring(schema)
+            }
+            query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
+        };
+        self.query
+            .tantivy_query()?
+            .single_document_evaluator(context)
+            .map_err(map_evaluator_error)
+    }
+
+    fn get_or_init_evaluator_state(&mut self) -> Result<&mut EvaluatorState> {
+        if self.evaluator_state.is_some() {
+            return self
+                .evaluator_state
+                .as_mut()
+                .ok_or_else(|| anyhow!("evaluator state is not initialized"));
         }
 
-        self.per_row_n_tokens
-            .push(crate::tantivy_compat::fieldnorm_code::fieldnorm_to_id(
-                this_doc_tokens,
-            ));
-        self.total_tokens += this_doc_tokens;
-        self.per_row_per_token_hits.extend(&self.buf_per_token_hits);
-        for idx in 0..self.buf_per_token_hits.len() {
-            if self.buf_per_token_hits[idx] > 0 {
-                // Even if a token is hit multiple times we only count it once.
-                self.per_token_doc_hits[idx] += 1;
-            }
-        }
+        let evaluator = self.compile_evaluator()?;
+        let required_fields = self
+            .query
+            .document_fields()?
+            .iter()
+            .map(|field| field.field())
+            .collect::<Vec<_>>();
+        let preparer = SingleDocumentPreparer::for_fields(
+            self.query.evaluation_schema()?,
+            self.query.document_tokenizers()?,
+            &required_fields,
+        )
+        .map_err(map_evaluator_error)?;
+        Ok(self.evaluator_state.insert(EvaluatorState {
+            preparer,
+            evaluator,
+        }))
     }
 
-    /// Scores a single document using globally prepared BM25 weights.
+    /// Prepares and evaluates one document.
     ///
-    /// This is used by readers that need to score unindexed rows while keeping
-    /// scores comparable to indexed hits.
-    ///
-    /// Returns 0.0 when the document is empty or does not match any query term.
-    pub fn score_document(&mut self, body: &str) -> f32 {
-        debug_assert!(
-            self.need_score,
-            "score_document should only be used for WithScore queries"
-        );
-        debug_assert!(
-            self.query.prepared_bm25().is_some(),
-            "score_document requires prepared BM25 statistics"
-        );
-
-        // TODO: handle this in following PR.
-        if self.query.uses_match_expr() {
-            unimplemented!(
-                "prepared BM25 single-doc scoring is not supported for match_expr queries"
-            )
-        }
-
-        let prepared = self.query.prepared_bm25().unwrap();
-        debug_assert_eq!(
-            prepared.weights_by_token_idx().len(),
-            self.query.query_tokens().len(),
-            "PreparedBm25 must be aligned to query_tokens"
-        );
-
-        self.buf_per_token_hits.fill(0);
-
-        let mut dl = 0u32;
-        let mut token_stream = self.text_tokenizer.token_stream(body);
-        while token_stream.advance() {
-            let token = token_stream.token();
-            dl += 1;
-            if let Some(&idx) = self.query.query_tokens().get(token.text.as_str()) {
-                self.buf_per_token_hits[idx] += 1;
-            }
-        }
-        if dl == 0 {
-            return 0.0;
-        }
-
-        let fieldnorm_id = crate::fieldnorm_to_id(dl);
-        let weights = prepared.weights_by_token_idx();
-        let token_occurs = self.query.token_occurs();
-
-        let mut score = 0.0f32;
-        for idx in 0..weights.len() {
-            let tf = self.buf_per_token_hits[idx];
-            if tf == 0 {
-                continue;
-            }
-            score += weights[idx].score(fieldnorm_id, tf) * (token_occurs[idx] as f32);
-        }
-        score
+    /// Scoring uses prepared shard statistics when available and empty
+    /// statistics otherwise.
+    pub fn evaluate_document<D: Document>(&mut self, document: &D) -> Result<DocumentEvaluation> {
+        let evaluator_state = self.get_or_init_evaluator_state()?;
+        let prepared_document = evaluator_state
+            .preparer
+            .prepare(document)
+            .map_err(map_evaluator_error)?;
+        evaluator_state
+            .evaluator
+            .evaluate(&prepared_document)
+            .map_err(map_evaluator_error)
     }
+}
 
-    pub fn add_null(&mut self) {
-        self.per_row_n_tokens.push(0);
-        self.per_row_per_token_hits.resize(
-            self.per_row_per_token_hits.len() + self.query.query_tokens().len(),
-            0,
-        );
-    }
-
-    /// The result is always sorted by RowID (but may miss some rows if row is
-    /// null or not hit).
-    ///
-    /// This function contains heavy computation and the result won't change if
-    /// there is no new doc.
-    #[inline]
-    pub fn search(&self, results: &mut Vec<super::ScoredResult>) -> Result<()> {
-        if self.need_score {
-            self.search_scored(results)
-        } else {
-            self.search_no_scored(results)
+fn map_evaluator_error(error: TantivyError) -> anyhow::Error {
+    match error {
+        TantivyError::UnsupportedQueryForSingleDocumentEvaluation(query_path) => {
+            anyhow!("brute-force FTS fallback does not support this query: {query_path}")
         }
-    }
-
-    fn search_scored(&self, results: &mut Vec<super::ScoredResult>) -> Result<()> {
-        results.clear();
-
-        let total_num_docs = self.per_row_n_tokens.len();
-        let uniq_tokens = self.query.query_tokens().len();
-
-        if total_num_docs == 0 || uniq_tokens == 0 {
-            return Ok(());
-        }
-
-        let avg_fieldnorm = self.total_tokens as f32 / total_num_docs as f32;
-        let mut weights_per_token = Vec::with_capacity(uniq_tokens);
-        for i in 0..uniq_tokens {
-            let term_doc_freq = self.per_token_doc_hits[i];
-            let weight = tantivy::query::Bm25Weight::for_one_term(
-                term_doc_freq as u64,
-                total_num_docs as u64,
-                avg_fieldnorm,
-            );
-            weights_per_token.push(weight);
-        }
-
-        let token_occurs = self.query.token_occurs();
-
-        results.reserve(total_num_docs);
-        for doc_id in 0..total_num_docs {
-            let doc_id_mul_tokens = doc_id * uniq_tokens;
-            let mut score = 0.0;
-            for token_idx in 0..uniq_tokens {
-                let term_freq = self.per_row_per_token_hits[doc_id_mul_tokens + token_idx];
-                if term_freq == 0 {
-                    continue;
-                }
-                let token_score = weights_per_token[token_idx].score(
-                    self.per_row_n_tokens[doc_id], //
-                    term_freq,
-                );
-                score += token_score * (token_occurs[token_idx] as f32);
-            }
-            if score > 0.0 {
-                results.push(super::ScoredResult {
-                    doc_id: doc_id as u32,
-                    score,
-                });
-            }
-        }
-
-        Ok(())
-    }
-
-    fn search_no_scored(&self, results: &mut Vec<super::ScoredResult>) -> Result<()> {
-        results.clear();
-
-        let total_num_docs = self.per_row_n_tokens.len();
-        let uniq_tokens = self.query.query_tokens().len();
-
-        if total_num_docs == 0 || uniq_tokens == 0 {
-            return Ok(());
-        }
-
-        results.reserve(total_num_docs);
-        for doc_id in 0..total_num_docs {
-            let doc_id_mul_tokens = doc_id * uniq_tokens;
-            for token_idx in 0..uniq_tokens {
-                if self.per_row_per_token_hits[doc_id_mul_tokens + token_idx] != 0 {
-                    results.push(super::ScoredResult {
-                        doc_id: doc_id as u32,
-                        score: 1.0,
-                    });
-                    break;
-                }
-            }
-        }
-
-        Ok(())
+        other => other.into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use crate::query::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
 
-    fn is_index_match(src: &str, query: &str) -> Result<bool> {
-        let idx = crate::index_for_test(&[src])?.finalize()?;
-        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
-        let mut results = Vec::new();
-        index_reader.search(
-            &make_unscored_query(&PlainFtsQueryInfo {
-                query: query.to_string(),
-                tokenizer: "STANDARD_V1".to_string(),
-                ..Default::default()
-            }),
-            &mut results,
-        )?;
-        Ok(!results.is_empty())
+    fn text_document(query: &crate::Query, text: &str) -> tantivy::TantivyDocument {
+        let mut document = tantivy::TantivyDocument::new();
+        document.add_text(
+            query.document_fields().expect("resolved query")[0].field(),
+            text,
+        );
+        document
     }
 
-    fn assert_match_eq(src: &str, query: &str) -> Result<()> {
-        let index_match_result = is_index_match(src, query)?;
-        let query_obj = make_unscored_query(&PlainFtsQueryInfo {
-            query: query.to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
+    #[test]
+    fn unscored_documents_return_expected_matches() -> Result<()> {
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "popular".to_string(),
             ..Default::default()
         });
-        let mut searcher = BruteScoredSearcher::new(&query_obj)?;
-        searcher.add_document(src);
-        let mut results = Vec::new();
-        searcher.search(&mut results)?;
-        let noindex_match_result = !results.is_empty();
+        let mut brute = BruteScoredSearcher::new(&query)?;
+        let matched = brute.evaluate_document(&text_document(
+            &query,
+            "Being too popular can be such a hassle",
+        ))?;
+        let unmatched = brute.evaluate_document(&text_document(&query, "unrelated"))?;
+
+        // Keep brute-force results aligned with indexed no-score search, whose
+        // public contract returns a constant score of 1.0.
+        assert_eq!(matched, DocumentEvaluation::Match(1.0));
+        assert_eq!(unmatched, DocumentEvaluation::NoMatch);
+        Ok(())
+    }
+
+    #[test]
+    fn score_without_prepared_statistics_does_not_depend_on_other_documents() -> Result<()> {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "machine".to_string(),
+            ..Default::default()
+        });
+        let mut brute = BruteScoredSearcher::new(&query)?;
+        let first = brute.evaluate_document(&text_document(&query, "machine learning machine"))?;
         assert_eq!(
-            index_match_result, noindex_match_result,
-            "Search `{}` in `{}` got different result: found_by_index={}, found_by_noindex={}",
-            query, src, index_match_result, noindex_match_result
+            brute.evaluate_document(&text_document(&query, "unrelated"))?,
+            DocumentEvaluation::NoMatch
+        );
+        let second = brute.evaluate_document(&text_document(&query, "machine learning machine"))?;
+
+        assert_eq!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    fn scored_single_document_without_prepared_statistics_uses_empty_statistics() -> Result<()> {
+        let query_info = PlainFtsQueryInfo {
+            query: "machine".to_string(),
+            ..Default::default()
+        };
+        let query = make_scored_query(&query_info);
+        let mut brute = BruteScoredSearcher::new(&query)?;
+        let actual = brute.evaluate_document(&text_document(&query, "machine learning machine"))?;
+
+        let prepared_query = make_scored_query(&query_info);
+        assert!(prepared_query.prepare_bm25_once(crate::Bm25Stats::empty(&prepared_query))?);
+        let mut prepared_brute = BruteScoredSearcher::new(&prepared_query)?;
+        let expected = prepared_brute
+            .evaluate_document(&text_document(&prepared_query, "machine learning machine"))?;
+
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn statistics_prepared_after_searcher_construction_are_used() -> Result<()> {
+        let documents = ["machine learning machine", "unrelated"];
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "machine".to_string(),
+            ..Default::default()
+        });
+        let index = crate::index_for_test(&documents)?.finalize()?;
+        let reader = crate::IndexReader::from_tantivy_index(index)?;
+        let mut brute = BruteScoredSearcher::new(&query)?;
+
+        let mut stats = crate::Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+        let evaluation = brute.evaluate_document(&text_document(&query, documents[0]))?;
+        assert_eq!(
+            evaluation,
+            DocumentEvaluation::Match(indexed_results[0].score)
+        );
+        Ok(())
+    }
+
+    fn assert_match_eq(text: &str, query_text: &str) -> Result<()> {
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: query_text.to_string(),
+            ..Default::default()
+        });
+        let index = crate::index_for_test(&[text])?.finalize()?;
+        let reader = crate::IndexReader::from_tantivy_index(index)?;
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+
+        let mut brute = BruteScoredSearcher::new(&query)?;
+        let brute_result = brute.evaluate_document(&text_document(&query, text))?;
+        assert_eq!(
+            indexed_results.is_empty(),
+            brute_result == DocumentEvaluation::NoMatch,
+            "indexed and brute-force results differ for query {query_text:?} in {text:?}"
         );
         Ok(())
     }
 
     #[test]
-    fn test_search_same_as_index() -> Result<()> {
-        // This test verifies that the BruteScoredSearcher returns the same result
-        // as using the index.
-
-        let src = "Being too popular can be such a hassle";
-        let queries = vec![
+    fn unscored_queries_match_indexed_search() -> Result<()> {
+        let text = "Being too popular can be such a hassle";
+        for query in [
             "popular",
             "people",
             "peoples",
@@ -346,82 +273,65 @@ mod tests {
             "ass a",
             "   ass    a   ",
             "elssah",
-        ];
-        for query in queries {
-            assert_match_eq(src, query)?;
+        ] {
+            assert_match_eq(text, query)?;
         }
         Ok(())
     }
 
     const SCORE_SAMPLE_DOCS: &[&str] = &[
-        // 0
         "machine learning machine learning machine learning",
-        // 1
         "machine learning algorithms. Machine learning models. Machine learning optimization.",
-        // 2
         "Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning ends.",
-        // 3
         "Understanding machine learning: basics of learning from machines. Machine learning requires data.",
-        // 4
         "machine learning",
-        // 5
         "This 50-word document briefly mentions machine learning once. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. ",
-        // 6
         "Learning machine learning machine. Learning machine applications.",
-        // 7
         "Space Tourism: Risks and Opportunities - Private companies like SpaceX and Blue Origin are making suborbital flights accessible, but safety protocols remain a critical concern.",
-        // 8
         "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry’s environmental impact.",
-        // 9
-        "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.", /* TODO: Add lines with > 100 words */
+        "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.",
     ];
 
-    fn assert_scores_eq(query: &str) -> Result<()> {
-        let idx = crate::index_for_test(SCORE_SAMPLE_DOCS)?.finalize()?;
-        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
-        let mut results_index = Vec::new();
-        let query_obj = make_scored_query(&PlainFtsQueryInfo {
-            query: query.to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
+    fn assert_scores_eq(query_text: &str) -> Result<()> {
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: query_text.to_string(),
             ..Default::default()
         });
-        index_reader.search(&query_obj, &mut results_index)?;
+        let index = crate::index_for_test(SCORE_SAMPLE_DOCS)?.finalize()?;
+        let reader = crate::IndexReader::from_tantivy_index(index)?;
+        let mut stats = crate::Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
 
-        let mut searcher = BruteScoredSearcher::new(&query_obj)?;
-        for doc in SCORE_SAMPLE_DOCS {
-            searcher.add_document(doc);
+        let mut brute_results = Vec::new();
+        let mut brute = BruteScoredSearcher::new(&query)?;
+        for (doc_id, text) in SCORE_SAMPLE_DOCS.iter().enumerate() {
+            if let DocumentEvaluation::Match(score) =
+                brute.evaluate_document(&text_document(&query, text))?
+            {
+                brute_results.push(crate::ScoredResult {
+                    doc_id: doc_id as u32,
+                    score,
+                });
+            }
         }
-        let mut results_noindex = Vec::new();
-        searcher.search(&mut results_noindex)?;
 
-        assert_eq!(
-            results_index.len(),
-            results_noindex.len(),
-            "Length mismatch: index={:?}, noindex={:?}",
-            results_index,
-            results_noindex
-        );
-        for (index_result, noindex_result) in results_index.iter().zip(results_noindex.iter()) {
-            assert_eq!(
-                index_result.doc_id, noindex_result.doc_id,
-                "Docid mismatch: index={:?}, noindex={:?}",
-                results_index, results_noindex
-            );
+        assert_eq!(indexed_results.len(), brute_results.len());
+        for (indexed, brute) in indexed_results.iter().zip(&brute_results) {
+            assert_eq!(indexed.doc_id, brute.doc_id);
             assert!(
-                (index_result.score - noindex_result.score).abs() < 0.001,
-                "Score mismatch: index={:?}, noindex={:?}",
-                results_index,
-                results_noindex
+                (indexed.score - brute.score).abs() < 0.001,
+                "score mismatch for query {query_text:?}: indexed={indexed:?}, brute={brute:?}"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn test_search_score_same_as_index() -> Result<()> {
-        // This test verifies that the BruteScoredSearcher returns the same result
-        // as using the index.
-        let queries = vec![
+    fn scored_queries_match_indexed_search() -> Result<()> {
+        for query in [
             "machine learn",
             "machine learning",
             "machine learning machine learning",
@@ -436,47 +346,53 @@ mod tests {
             "learning machine applications",
             "space tourism",
             "tantivy bm25",
-        ];
-        for query in queries {
+        ] {
             assert_scores_eq(query)?;
         }
         Ok(())
     }
 
     #[test]
-    fn test_score_document_same_as_index_with_prepared_stats() -> Result<()> {
-        let idx = crate::index_for_test(SCORE_SAMPLE_DOCS)?.finalize()?;
-        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
+    fn duplicate_scored_query_terms_preserve_occurrence_weight() -> Result<()> {
+        const DOCUMENT: &str = "machine learning machine";
 
-        let query_obj = make_scored_query(&PlainFtsQueryInfo {
-            query: "machine learning machine learning".to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
-            ..Default::default()
-        });
+        let index = crate::index_for_test(&[DOCUMENT, "unrelated"])?.finalize()?;
+        let reader = crate::IndexReader::from_tantivy_index(index)?;
+        let score = |query_text: &str| -> Result<(f32, f32, usize)> {
+            let query = make_scored_query(&PlainFtsQueryInfo {
+                query: query_text.to_string(),
+                ..Default::default()
+            });
+            let mut stats = crate::Bm25Stats::empty(&query);
+            reader.accumulate_bm25_stats(&query, &mut stats)?;
+            assert!(query.prepare_bm25_once(stats)?);
 
-        let mut results_index = Vec::new();
-        index_reader.search(&query_obj, &mut results_index)?;
-        let index_score = results_index
-            .iter()
-            .find(|r| r.doc_id == 0)
-            .map(|r| r.score)
-            .expect("doc 0 should match query");
-        assert!(index_score.is_finite());
-        assert!(index_score > 0.0);
+            let mut indexed_results = Vec::new();
+            reader.search(&query, &mut indexed_results)?;
+            assert_eq!(indexed_results.len(), 1);
+            assert_eq!(indexed_results[0].doc_id, 0);
 
-        let mut stats = crate::Bm25Stats::empty(&query_obj);
-        index_reader.accumulate_bm25_stats(&query_obj, &mut stats)?;
-        assert!(query_obj.prepare_bm25_once(stats)?);
+            let mut brute = BruteScoredSearcher::new(&query)?;
+            let DocumentEvaluation::Match(brute_score) =
+                brute.evaluate_document(&text_document(&query, DOCUMENT))?
+            else {
+                return Err(anyhow!("expected duplicate-term query to match"));
+            };
+            Ok((
+                indexed_results[0].score,
+                brute_score,
+                query.bm25_terms().len(),
+            ))
+        };
 
-        let mut brute = BruteScoredSearcher::new(&query_obj)?;
-        let brute_score = brute.score_document(SCORE_SAMPLE_DOCS[0]);
-        assert!(brute_score.is_finite());
-        assert!(
-            (brute_score - index_score).abs() < 0.001,
-            "Score mismatch: index={} brute={}",
-            index_score,
-            brute_score
-        );
+        let (single_indexed, single_brute, single_terms) = score("machine")?;
+        let (duplicate_indexed, duplicate_brute, duplicate_terms) = score("machine machine")?;
+
+        assert_eq!(single_terms, 1);
+        assert_eq!(duplicate_terms, 1);
+        assert!((duplicate_indexed - 2.0 * single_indexed).abs() < 0.001);
+        assert!((duplicate_brute - 2.0 * single_brute).abs() < 0.001);
+        assert!((duplicate_brute - duplicate_indexed).abs() < 0.001);
         Ok(())
     }
 }
@@ -490,45 +406,57 @@ mod benches {
 
     fn prepare_bench_data() -> Vec<String> {
         use io::BufRead;
-        // > The working directory of every benchmark is set to the
-        // > root directory of the package the benchmark belongs to.
-        let p = std::path::Path::new("../testdata/Arts_Crafts_and_Sewing.jsonl.gz");
-        if !p.exists() {
+
+        let path = std::path::Path::new("../testdata/Arts_Crafts_and_Sewing.jsonl.gz");
+        if !path.exists() {
             panic!("Test data file does not exist, see testdata/README.md for details");
         }
-        let gz_file = flate2::read::GzDecoder::new(fs::File::open(p).unwrap());
-        let buf_gz_file = io::BufReader::new(gz_file);
-        let lines = buf_gz_file.lines();
+        let gz_file = flate2::read::GzDecoder::new(fs::File::open(path).unwrap());
+        let lines = io::BufReader::new(gz_file).lines();
         let mut data = Vec::new();
         for line in lines.map_while(Result::ok) {
-            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-            data.push(v["text"].as_str().unwrap().to_string());
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            data.push(value["text"].as_str().unwrap().to_string());
             if data.len() >= 100 {
                 break;
             }
         }
-
         data
+    }
+
+    fn text_document(query: &crate::Query, text: &str) -> tantivy::TantivyDocument {
+        let mut document = tantivy::TantivyDocument::new();
+        document.add_text(
+            query.document_fields().expect("resolved query")[0].field(),
+            text,
+        );
+        document
     }
 
     #[bench]
     #[ignore]
     fn bench_scored_brute_search(b: &mut test::Bencher) {
         let data = prepare_bench_data();
-        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+        let query = make_scored_query(&PlainFtsQueryInfo {
             query: "sewing machine".to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
             ..Default::default()
         });
+        let documents = data
+            .iter()
+            .map(|text| text_document(&query, text))
+            .collect::<Vec<_>>();
 
-        let mut results = Vec::new();
         b.iter(|| {
-            let mut s = BruteScoredSearcher::new(&query_obj).unwrap();
-            for d in &data {
-                s.add_document(d);
-            }
-            s.search(&mut results).unwrap();
-            let matches = results.len();
+            let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+            let matches = documents
+                .iter()
+                .filter(|document| {
+                    matches!(
+                        searcher.evaluate_document(*document).unwrap(),
+                        DocumentEvaluation::Match(_)
+                    )
+                })
+                .count();
             black_box(matches);
             assert_eq!(4, matches);
         });
@@ -538,26 +466,19 @@ mod benches {
     #[ignore]
     fn bench_scored_tantivy_searcher_prebuilt(b: &mut test::Bencher) {
         let data = prepare_bench_data();
-        let data_str = data.iter().map(|s| s.as_str()).collect::<Vec<_>>();
-
-        let idx = crate::index_for_test(&data_str)
-            .unwrap()
-            .finalize()
-            .unwrap();
-        let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
-
-        let mut results = Vec::new();
-        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+        let data = data.iter().map(String::as_str).collect::<Vec<_>>();
+        let index = crate::index_for_test(&data).unwrap().finalize().unwrap();
+        let reader = crate::IndexReader::from_tantivy_index(index).unwrap();
+        let query = make_scored_query(&PlainFtsQueryInfo {
             query: "sewing machine".to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
             ..Default::default()
         });
 
+        let mut results = Vec::new();
         b.iter(|| {
-            idx_reader.search(&query_obj, &mut results).unwrap();
-            let matches = results.len();
-            black_box(matches);
-            assert_eq!(4, matches);
+            reader.search(&query, &mut results).unwrap();
+            black_box(results.len());
+            assert_eq!(4, results.len());
         });
     }
 
@@ -565,25 +486,19 @@ mod benches {
     #[ignore]
     fn bench_scored_tantivy_searcher_on_demand(b: &mut test::Bencher) {
         let data = prepare_bench_data();
-        let data_str = data.iter().map(|s| s.as_str()).collect::<Vec<_>>();
-
-        let mut results = Vec::new();
-        let query_obj = make_scored_query(&PlainFtsQueryInfo {
+        let data = data.iter().map(String::as_str).collect::<Vec<_>>();
+        let query = make_scored_query(&PlainFtsQueryInfo {
             query: "sewing machine".to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
             ..Default::default()
         });
 
+        let mut results = Vec::new();
         b.iter(|| {
-            let idx = crate::index_for_test(&data_str)
-                .unwrap()
-                .finalize()
-                .unwrap();
-            let idx_reader = crate::IndexReader::from_tantivy_index(idx).unwrap();
-            idx_reader.search(&query_obj, &mut results).unwrap();
-            let matches = results.len();
-            black_box(matches);
-            assert_eq!(4, matches);
+            let index = crate::index_for_test(&data).unwrap().finalize().unwrap();
+            let reader = crate::IndexReader::from_tantivy_index(index).unwrap();
+            reader.search(&query, &mut results).unwrap();
+            black_box(results.len());
+            assert_eq!(4, results.len());
         });
     }
 }

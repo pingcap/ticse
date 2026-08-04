@@ -105,7 +105,7 @@ impl IndexReader {
     /// (including empty-placeholder documents), not `num_docs`.
     ///
     /// Document frequencies in `stats` must be aligned to
-    /// `Query::bm25_terms()`.
+    /// [`crate::Query::bm25_terms`].
     pub fn accumulate_bm25_stats(
         &self,
         query: &crate::Query,
@@ -113,19 +113,23 @@ impl IndexReader {
     ) -> Result<()> {
         if stats.doc_freqs_by_term_idx.len() != query.bm25_terms().len() {
             bail!(
-                "BM25 stats buffer length {} does not match query terms length {}",
+                "BM25 document frequency count {} does not match query term count {}",
                 stats.doc_freqs_by_term_idx.len(),
                 query.bm25_terms().len()
             );
         }
         let searcher = self.index_reader.searcher();
         stats.total_docs += Bm25StatisticsProvider::total_num_docs(&searcher)?;
-        for (field, total_tokens) in &mut stats.total_tokens_by_field {
-            *total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, *field)?;
+        for &field in query.bm25_fields() {
+            let total_tokens = stats
+                .total_tokens_by_field
+                .get_mut(&field)
+                .ok_or_else(|| anyhow::anyhow!("missing BM25 token total for field {field:?}"))?;
+            *total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, field)?;
         }
 
-        for (idx, term) in query.bm25_terms().iter().enumerate() {
-            stats.doc_freqs_by_term_idx[idx] += searcher.doc_freq(term)?;
+        for (term_idx, term) in query.bm25_terms().iter().enumerate() {
+            stats.doc_freqs_by_term_idx[term_idx] += searcher.doc_freq(term)?;
         }
         Ok(())
     }

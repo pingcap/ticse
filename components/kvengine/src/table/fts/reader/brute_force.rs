@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
+use tantivy::query::DocumentEvaluation;
 
 use super::VIRTUAL_SCORE_COLUMN_ID;
 use crate::table::{
@@ -26,10 +27,8 @@ pub struct FtsBruteForceReader<R> {
     // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
     query: clara_fts::Query,
-    // `score_results` is used to store the score results for each row.
-    score_results: Vec<clara_fts::ScoredResult>,
-    // Temporary buffers reused between reads to avoid extra allocations.
-    score_buffer: Vec<f32>,
+    /// A reusable buffer that records whether each row matches. Match state
+    /// cannot be inferred from the score because Match(0.0) is valid.
     matched_buffer: Vec<bool>,
 }
 
@@ -114,8 +113,6 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             string_fn,
             brute_searcher,
             query: query.clone(),
-            score_results: Vec::new(),
-            score_buffer: Vec::new(),
             matched_buffer: Vec::new(),
         })
     }
@@ -146,33 +143,28 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             &block.columns[block.columns.len() - 1]
         };
 
-        self.brute_searcher.clear();
+        self.matched_buffer.clear();
+        self.matched_buffer.resize(rows, false);
         for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
-                    }
-                    _ => self.brute_searcher.add_null(),
+            let fts_text = fts_col
+                .get_value(row)
+                .and_then(|fts_data| (self.string_fn)(fts_data).ok())
+                .filter(|fts_text| !fts_text.is_empty());
+            let score = if let Some(fts_text) = fts_text {
+                if let DocumentEvaluation::Match(score) = super::evaluate_legacy_brute_text(
+                    &self.query,
+                    &mut self.brute_searcher,
+                    fts_text.as_ref(),
+                )? {
+                    self.matched_buffer[row] = true;
+                    score as f64
+                } else {
+                    0.0
                 }
             } else {
-                self.brute_searcher.add_null();
-            }
-        }
-
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
-
-        self.score_buffer.clear();
-        self.score_buffer.resize(rows, 0.0);
-        for result in &self.score_results {
-            self.score_buffer[result.doc_id as usize] = result.score;
-        }
-        for row in 0..rows {
-            let score_f64 = self.score_buffer[row] as f64;
-            score_col.push_value(&score_f64.to_le_bytes());
+                0.0
+            };
+            score_col.push_value(&score.to_le_bytes());
         }
 
         // When fts_col_idx is None, the last column of block.columns is the fts_col
@@ -182,8 +174,10 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         }
         block.columns.push(score_col);
 
-        // Keep only rows that have matching scores
-        block.retain_rows(|row_idx| self.score_buffer[row_idx] > 0.0);
+        // Match state is independent of the score value. In particular,
+        // filter-mode ConstScoreQuery returns Match(0.0).
+        let matched = &self.matched_buffer;
+        block.retain_rows(|row_idx| matched[row_idx]);
 
         Ok((block.length(), drained))
     }
@@ -211,29 +205,24 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             &block.columns[block.columns.len() - 1]
         };
 
-        self.brute_searcher.clear();
-        for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
-                    }
-                    _ => self.brute_searcher.add_null(),
-                }
-            } else {
-                self.brute_searcher.add_null();
-            }
-        }
-
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
-
         self.matched_buffer.clear();
         self.matched_buffer.resize(rows, false);
-        for result in &self.score_results {
-            self.matched_buffer[result.doc_id as usize] = true;
+        for row in 0..rows {
+            if let Some(fts_data) = fts_col.get_value(row) {
+                let Ok(fts_text) = (self.string_fn)(fts_data) else {
+                    continue;
+                };
+                if fts_text.is_empty() {
+                    continue;
+                }
+                if let DocumentEvaluation::Match(_) = super::evaluate_legacy_brute_text(
+                    &self.query,
+                    &mut self.brute_searcher,
+                    fts_text.as_ref(),
+                )? {
+                    self.matched_buffer[row] = true;
+                }
+            }
         }
 
         if self.fts_col_idx.is_none() {
@@ -280,9 +269,6 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
 
     #[inline]
     fn reset(&mut self) {
-        self.brute_searcher.clear();
-        self.score_results.clear();
-        self.score_buffer.clear();
         self.matched_buffer.clear();
         self.inner_reader.reset();
     }
@@ -340,7 +326,9 @@ mod tests {
         },
         fts::{
             iter::{CommonPk, IntPk},
-            test_util::{SchemaBuilder, new_block, new_columnar},
+            test_util::{
+                SchemaBuilder, make_standard_filter_match_expr_query, new_block, new_columnar,
+            },
         },
         schema_file::Schema,
     };
@@ -432,6 +420,52 @@ mod tests {
         for idx in 0..score_col.length() {
             assert!(score_col.get_value(idx).unwrap().get_f64_le() > 0.0);
         }
+    }
+
+    #[tokio::test]
+    async fn read_with_score_keeps_zero_score_matches() {
+        let table_id = 150;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .fts_score_column(false)
+            .schema();
+        let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.handles.get_int_handle_value(0), 1);
+        assert_eq!(
+            block
+                .columns
+                .last()
+                .unwrap()
+                .get_value(0)
+                .unwrap()
+                .get_f64_le(),
+            0.0
+        );
     }
 
     #[tokio::test]
