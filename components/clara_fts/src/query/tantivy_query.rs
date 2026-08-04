@@ -532,7 +532,7 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_terms(index_field, query_text)?;
+    let analyzed_terms = analyzed_query_terms(index_field, query_text)?;
     if analyzed_terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }
@@ -586,8 +586,11 @@ fn prefix_terms_query(
     ))
 }
 
-fn analyzed_terms(index_field: &FullTextIndexFieldDef, query_text: &str) -> Result<Vec<String>> {
-    let mut analyzer = text_analyzer(index_field)?;
+fn analyzed_query_terms(
+    index_field: &FullTextIndexFieldDef,
+    query_text: &str,
+) -> Result<Vec<String>> {
+    let mut analyzer = query_text_analyzer(index_field)?;
     let mut token_stream = analyzer.token_stream(query_text);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
@@ -600,7 +603,7 @@ fn analyzed_terms(index_field: &FullTextIndexFieldDef, query_text: &str) -> Resu
     Ok(terms)
 }
 
-fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
+fn query_text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
     let option = index_field
         .has_index_field_option()
         .then(|| index_field.get_index_field_option())
@@ -617,7 +620,7 @@ fn text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyzer> {
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),
         FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
-            Ok(crate::NgramV1Spec::from_option(option.get_ngram())?.text_analyzer())
+            Ok(crate::NgramV1Spec::from_option(option.get_ngram())?.query_analyzer())
         }
         FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => Ok(TextAnalyzer::from(
             crate::PathHierarchyTokenizer::new(option.get_path_hierarchy().get_delimiter())?,
