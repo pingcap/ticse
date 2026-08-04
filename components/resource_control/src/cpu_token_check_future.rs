@@ -316,7 +316,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_secs(5),
@@ -377,7 +377,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_millis(100), // Short deadline
