@@ -1114,8 +1114,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- IA cache cap updates refresh the small/main queue max caps, then re-clamp the
-  live S3-FIFO caps with the latest dynamic capacity target.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
 - Online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.
