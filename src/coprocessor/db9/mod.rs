@@ -1481,10 +1481,15 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr, table: &Db9TableInfo) -> Re
     }
 }
 
-fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()> {
-    for column in request.get_table().get_columns() {
-        decode_column_missing_value(column)?;
-    }
+fn validate_db9_request_expression_surface(
+    request: &Db9DagRequest,
+) -> Result<Vec<Option<StoredValue>>> {
+    let missing_values = request
+        .get_table()
+        .get_columns()
+        .iter()
+        .map(decode_column_missing_value)
+        .collect::<Result<Vec<_>>>()?;
     if request.has_selection() {
         validate_db9_expr_request_surface(request.get_selection(), request.get_table())?;
         if request.get_selection().get_return_type().get_kind() != Db9TypeKind::Db9TypeKindBoolean {
@@ -1508,7 +1513,7 @@ fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()
             DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED.to_owned(),
         ));
     }
-    Ok(())
+    Ok(missing_values)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1687,6 +1692,7 @@ where
     exec_stats: Db9ExecStats,
     finished: bool,
     pending_projected_row: Option<Db9Row>,
+    missing_values: Option<Vec<Option<StoredValue>>>,
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
@@ -1715,12 +1721,15 @@ where
             exec_stats: Db9ExecStats::default(),
             finished: false,
             pending_projected_row: None,
+            missing_values: None,
         })
     }
 
-    fn validate_request(&self) -> Result<()> {
+    fn validate_request(&mut self) -> Result<()> {
         validate_codec_version(self.req.get_codec_version())?;
-        validate_db9_request_expression_surface(&self.req)?;
+        if self.missing_values.is_none() {
+            self.missing_values = Some(validate_db9_request_expression_surface(&self.req)?);
+        }
         match self.req.get_scan().get_kind() {
             Db9ScanKind::Db9ScanKindTable => Ok(()),
             Db9ScanKind::Db9ScanKindIndex
@@ -2005,7 +2014,11 @@ fn decode_column_missing_value(column: &Db9ColumnInfo) -> Result<Option<StoredVa
     Ok(Some(value))
 }
 
-fn materialize_logical_row(table: &Db9TableInfo, mut row: StoredRow) -> Result<StoredRow> {
+fn materialize_logical_row(
+    table: &Db9TableInfo,
+    missing_values: &[Option<StoredValue>],
+    mut row: StoredRow,
+) -> Result<StoredRow> {
     if row.values.len() > table.get_columns().len() {
         return Err(Error::Other(format!(
             "DB9 physical row width {} exceeds table schema width {}",
@@ -2013,8 +2026,18 @@ fn materialize_logical_row(table: &Db9TableInfo, mut row: StoredRow) -> Result<S
             table.get_columns().len()
         )));
     }
-    for column in &table.get_columns()[row.values.len()..] {
-        let value = decode_column_missing_value(column)?.ok_or_else(|| {
+    if missing_values.len() != table.get_columns().len() {
+        return Err(Error::Other(format!(
+            "DB9 logical missing-value metadata width {} does not match table schema width {}",
+            missing_values.len(),
+            table.get_columns().len()
+        )));
+    }
+    for (column, value) in table.get_columns()[row.values.len()..]
+        .iter()
+        .zip(&missing_values[row.values.len()..])
+    {
+        let value = value.clone().ok_or_else(|| {
             Error::Other(format!(
                 "DB9 physical row is missing column '{}' without a logical missing value",
                 column.get_name()
@@ -5449,7 +5472,10 @@ where
                 self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);
                 decode_stored_row(kv.value(), self.max_stored_row_decode_bytes())?
             };
-            let row = materialize_logical_row(self.req.get_table(), row)?;
+            let missing_values = self.missing_values.as_deref().ok_or_else(|| {
+                Error::Other("DB9 request was not validated before row execution".to_owned())
+            })?;
+            let row = materialize_logical_row(self.req.get_table(), missing_values, row)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);

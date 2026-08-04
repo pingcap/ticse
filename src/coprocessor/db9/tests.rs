@@ -5161,13 +5161,22 @@ fn short_rows_must_be_materialized_before_expression_evaluation() {
     assert!(error.to_string().contains("logical row width 1"));
 }
 
+fn test_materialize_logical_row(table: &Db9TableInfo, row: StoredRow) -> Result<StoredRow> {
+    let missing_values = table
+        .get_columns()
+        .iter()
+        .map(decode_column_missing_value)
+        .collect::<Result<Vec<_>>>()?;
+    materialize_logical_row(table, &missing_values, row)
+}
+
 #[test]
 fn typed_missing_columns_are_materialized_before_filters() {
     let mut table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt32]);
     let mut missing = Db9Value::default();
     missing.set_int32_value(42);
     table.mut_columns()[1].set_missing_value(missing);
-    let row = materialize_logical_row(
+    let row = test_materialize_logical_row(
         &table,
         StoredRow {
             values: vec![StoredValue::Int64(7)],
@@ -5820,7 +5829,7 @@ fn logical_row_materializes_typed_missing_suffix_values_before_execution() {
     missing.set_int64_value(42);
     table.mut_columns()[1].set_missing_value(missing);
 
-    let row = materialize_logical_row(
+    let row = test_materialize_logical_row(
         &table,
         StoredRow {
             values: vec![StoredValue::Int64(7)],
@@ -5844,7 +5853,7 @@ fn logical_row_distinguishes_explicit_null_from_absent_missing_value() {
     missing.set_null_value(Db9Null::default());
     table.mut_columns()[1].set_missing_value(missing);
 
-    let row = materialize_logical_row(
+    let row = test_materialize_logical_row(
         &table,
         StoredRow {
             values: vec![StoredValue::Int64(7)],
@@ -5862,7 +5871,7 @@ fn logical_row_rejects_short_rows_without_a_typed_missing_value() {
         ("added", Db9TypeKind::Db9TypeKindInt64),
     ]);
 
-    let error = materialize_logical_row(
+    let error = test_materialize_logical_row(
         &table,
         StoredRow {
             values: vec![StoredValue::Int64(7)],
