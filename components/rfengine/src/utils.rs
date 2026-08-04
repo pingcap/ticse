@@ -1,6 +1,9 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::path::{Path, PathBuf};
+use std::{
+    convert::TryFrom,
+    path::{Path, PathBuf},
+};
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -37,10 +40,38 @@ pub fn region_state_key(version: u64) -> Bytes {
     key.freeze()
 }
 
+pub(crate) fn lz4_compressed_size_bound(uncompressed_len: usize) -> std::io::Result<usize> {
+    let input_len = i32::try_from(uncompressed_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("LZ4 input is too large: {uncompressed_len}"),
+        )
+    })?;
+    let compress_bound = unsafe { lz4::liblz4::LZ4_compressBound(input_len) };
+    if compress_bound <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("LZ4 input is too large: {uncompressed_len}"),
+        ));
+    }
+    4usize.checked_add(compress_bound as usize).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("LZ4 output size overflows usize: {uncompressed_len}"),
+        )
+    })
+}
+
 pub fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> std::io::Result<usize> {
-    let compress_bound: i32 = unsafe { lz4::liblz4::LZ4_compressBound(uncompressed.len() as i32) };
+    let compress_bound = lz4_compressed_size_bound(uncompressed.len())?;
     let existed_bytes = compressed_buf.len();
-    compressed_buf.resize(existed_bytes + 4 + compress_bound as usize, 0);
+    let output_len = existed_bytes.checked_add(compress_bound).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "LZ4 output size overflows usize",
+        )
+    })?;
+    compressed_buf.resize(output_len, 0);
     let size = lz4::block::compress_to_buffer(
         uncompressed,
         None,

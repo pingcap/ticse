@@ -921,6 +921,8 @@ durability and retention implications.
   with DFS multipart upload while the compact worker builds the object; the DFS
   worker only completes the prepared multipart upload after writing snapshot
   meta.
+- Objects below the configured threshold may also use multipart when inline
+  preparation cannot fit the shared lightweight-backup memory budget.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
 
 ### `snapshot_rlog_multipart_upload_concurrency`
@@ -974,7 +976,10 @@ durability and retention implications.
 
 ### `dfs_worker_memory_limit`
 
-- Limits in-flight WAL chunk upload memory.
+- WAL uploads and snapshot preparation share one budget, with reservations held
+  for the lifetime of their retained buffers.
+- Snapshot preparation uses multipart when possible rather than exceeding the
+  budget; otherwise it fails with `MemoryLimitExceed`.
 - If too low, uploads fail with `MemoryLimitExceed` and worker goes unhealthy.
 - If too high, memory pressure may impact raft or other components.
 

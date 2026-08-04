@@ -69,7 +69,6 @@ use crate::{
 const COMPACT_RETRY_TIMES: usize = 30;
 #[cfg(test)]
 const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
-const SNAPSHOT_RLOG_META_RESERVED_SIZE: usize = 10 * 1024 * 1024;
 
 pub(crate) struct WorkerHandle {
     pub(crate) task_sender: Sender<CompactTask>,
@@ -94,10 +93,15 @@ enum SnapshotRlogObjectBuilder {
         key: String,
         object: BytesMut,
         max_object_size: usize,
+        reserved_capacity: usize,
+        object_memory_guard: MemoryLimiterGuard,
+        _scratch_memory_guard: MemoryLimiterGuard,
     },
     Multipart {
         uploader: MultiPartUploader,
         max_object_size: usize,
+        part_memory_guard: MemoryLimiterGuard,
+        _scratch_memory_guard: MemoryLimiterGuard,
     },
 }
 
@@ -106,33 +110,68 @@ impl SnapshotRlogObjectBuilder {
         dfs: Option<&Arc<dyn Dfs>>,
         key: String,
         estimated_rlog_size: usize,
+        estimated_meta_size: usize,
+        scratch_memory: usize,
         multipart_threshold: usize,
         multipart_part_size: usize,
         multipart_concurrency: usize,
         max_object_size: usize,
+        memory_limiter: &MemoryLimiter,
     ) -> Result<Self> {
-        let estimated_object_size =
-            estimated_rlog_size.saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
-        if should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold) {
-            let dfs = dfs.ok_or_else(|| {
-                Error::Dfs("snapshot rlog multipart upload requires DFS".to_string())
-            })?;
-            return Ok(Self::Multipart {
-                uploader: MultiPartUploader::new(
-                    Arc::clone(dfs),
-                    key,
-                    multipart_part_size,
-                    multipart_concurrency,
-                )
-                .map_err(Error::Dfs)?,
-                max_object_size,
+        let estimated_object_size = estimated_rlog_size.saturating_add(estimated_meta_size);
+        let use_multipart_by_size =
+            should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold);
+        if !use_multipart_by_size {
+            let inline_capacity = estimated_object_size.min(max_object_size);
+            let inline_reservation = memory_limiter.acquire(inline_capacity).and_then(|guard| {
+                memory_limiter
+                    .acquire(scratch_memory)
+                    .map(|scratch_guard| (guard, scratch_guard))
             });
+            match inline_reservation {
+                Ok((object_memory_guard, scratch_memory_guard)) => {
+                    return Ok(Self::Inline {
+                        key,
+                        object: BytesMut::with_capacity(inline_capacity),
+                        max_object_size,
+                        reserved_capacity: inline_capacity,
+                        object_memory_guard,
+                        _scratch_memory_guard: scratch_memory_guard,
+                    });
+                }
+                Err(err) if multipart_threshold == 0 => return Err(err),
+                Err(err) => {
+                    info!(
+                        "snapshot rlog inline memory reservation failed, use multipart";
+                        "estimated_object_size" => estimated_object_size,
+                        "scratch_memory" => scratch_memory,
+                        "err" => ?err,
+                    );
+                }
+            }
         }
 
-        Ok(Self::Inline {
-            key,
-            object: BytesMut::with_capacity(estimated_object_size.min(max_object_size)),
+        let dfs = dfs
+            .ok_or_else(|| Error::Dfs("snapshot rlog multipart upload requires DFS".to_string()))?;
+        let multipart_part_memory = multipart_part_size.saturating_mul(multipart_concurrency);
+        let (part_memory_guard, scratch_memory_guard) = memory_limiter
+            .acquire(multipart_part_memory)
+            .and_then(|guard| {
+                memory_limiter
+                    .acquire(scratch_memory)
+                    .map(|scratch_guard| (guard, scratch_guard))
+            })?;
+        Ok(Self::Multipart {
+            uploader: MultiPartUploader::new(
+                Arc::clone(dfs),
+                key,
+                multipart_part_size,
+                multipart_concurrency,
+            )
+            .map_err(Error::Dfs)?,
             max_object_size,
+            part_memory_guard,
+            _scratch_memory_guard: scratch_memory_guard,
         })
     }
 
@@ -164,7 +203,17 @@ impl SnapshotRlogObjectBuilder {
         }
 
         match self {
-            SnapshotRlogObjectBuilder::Inline { object, .. } => {
+            SnapshotRlogObjectBuilder::Inline {
+                object,
+                reserved_capacity,
+                ..
+            } => {
+                if object_size > *reserved_capacity {
+                    return Err(Error::MemoryLimitExceed {
+                        request: data.len(),
+                        available: reserved_capacity.saturating_sub(object.len()) as i64,
+                    });
+                }
                 object.put_slice(data);
                 Ok(())
             }
@@ -176,17 +225,53 @@ impl SnapshotRlogObjectBuilder {
 
     fn finish(self) -> Result<PreparedSnapshotRlogObject> {
         match self {
-            SnapshotRlogObjectBuilder::Inline { key, object, .. } => {
-                Ok(PreparedSnapshotRlogObject::Inline {
-                    key,
-                    data: object.freeze(),
-                })
-            }
-            SnapshotRlogObjectBuilder::Multipart { uploader, .. } => Ok(
-                PreparedSnapshotRlogObject::Multipart(uploader.finish().map_err(Error::Dfs)?),
-            ),
+            SnapshotRlogObjectBuilder::Inline {
+                key,
+                object,
+                object_memory_guard,
+                ..
+            } => Ok(PreparedSnapshotRlogObject::Inline {
+                key,
+                data: object.freeze(),
+                _memory_guard: object_memory_guard,
+            }),
+            SnapshotRlogObjectBuilder::Multipart {
+                uploader,
+                part_memory_guard,
+                ..
+            } => Ok(PreparedSnapshotRlogObject::Multipart {
+                uploader: uploader.finish().map_err(Error::Dfs)?,
+                _memory_guard: part_memory_guard,
+            }),
         }
     }
+}
+
+fn snapshot_rlog_meta_size_upper_bound(
+    keyspace_map: &HashMap<u32, Vec<(u64, &RaftLogFile)>>,
+    compression_type: CompressionType,
+) -> usize {
+    let mut rlog_meta = StoreRaftLogBackupMeta::default();
+    rlog_meta.mut_header().version = 2;
+    rlog_meta
+        .mut_header()
+        .set_compression_type(compression_type.to());
+    for (&keyspace_id, files) in keyspace_map {
+        let mut keyspace_meta = KeySpaceBackupMeta::default();
+        keyspace_meta.keyspace_id = keyspace_id;
+        for (peer_id, file) in files {
+            let mut backup_file = RaftLogBackupFile::default();
+            backup_file.peer_id = *peer_id;
+            backup_file.first_index = file.first_index;
+            backup_file.last_index = file.last_index;
+            // Actual offsets cannot encode to more bytes than u64::MAX.
+            backup_file.start_off = u64::MAX;
+            backup_file.end_off = u64::MAX;
+            keyspace_meta.mut_files().push(backup_file);
+        }
+        rlog_meta.mut_raft_logs().insert(keyspace_id, keyspace_meta);
+    }
+    rlog_meta.compute_size() as usize
 }
 
 fn build_sub_batches_for_compaction(
@@ -271,6 +356,8 @@ pub(crate) struct CompactWorker {
     snapshot_rlog_multipart_upload_concurrency: usize,
     snapshot_rlog_max_object_size: usize,
     snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
+    // Bounds memory retained while building or uploading snapshot rlog data.
+    snapshot_memory_limiter: MemoryLimiter,
 
     rate_limiter: Option<Arc<IoRateLimiter>>,
 
@@ -313,6 +400,7 @@ impl CompactWorker {
         snapshot_rlog_multipart_upload_concurrency: usize,
         snapshot_rlog_max_object_size: usize,
         snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
+        snapshot_memory_limiter: MemoryLimiter,
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
@@ -345,6 +433,7 @@ impl CompactWorker {
             snapshot_rlog_multipart_upload_concurrency,
             snapshot_rlog_max_object_size,
             snapshot_rlog_multipart_dfs,
+            snapshot_memory_limiter,
             rate_limiter,
             rlog_file_size,
             #[cfg(any(test, feature = "testexport"))]
@@ -817,7 +906,8 @@ impl CompactWorker {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
         let mut keyspace_map: HashMap<u32, Vec<(u64, &RaftLogFile)>> = HashMap::default();
-        let mut raft_log_size: usize = 0;
+        let mut estimated_rlog_size: usize = 0;
+        let mut scratch_memory: usize = 0;
         for peer in manifest.get_peers() {
             let peer_id = peer.get_peer_id();
             let keyspace_id = Self::get_keyspace_id_from_peer(store_id, peer);
@@ -851,7 +941,19 @@ impl CompactWorker {
                         })?
                         .len() as usize
                 };
-                raft_log_size = raft_log_size.saturating_add(rlog_size);
+                let estimated_file_size = match self.rlog_compression_type {
+                    CompressionType::Lz4Compression => lz4_compressed_size_bound(rlog_size)?,
+                    CompressionType::NoCompression => rlog_size,
+                };
+                estimated_rlog_size = estimated_rlog_size.saturating_add(estimated_file_size);
+                let compressed_buffer_size =
+                    if self.rlog_compression_type == CompressionType::Lz4Compression {
+                        estimated_file_size
+                    } else {
+                        0
+                    };
+                let file_scratch_memory = rlog_size.saturating_add(compressed_buffer_size);
+                scratch_memory = scratch_memory.max(file_scratch_memory);
             }
             keyspace_map
                 .entry(keyspace_id)
@@ -861,14 +963,19 @@ impl CompactWorker {
 
         let delayed_to_epoch_id = get_delayed_to_epoch_id(manifest);
         let object_key = snapshot_rlog_key(store_id, delayed_to_epoch_id);
+        let estimated_meta_size =
+            snapshot_rlog_meta_size_upper_bound(&keyspace_map, self.rlog_compression_type);
         let mut object = SnapshotRlogObjectBuilder::new(
             self.snapshot_rlog_multipart_dfs.as_ref(),
             object_key,
-            raft_log_size,
+            estimated_rlog_size,
+            estimated_meta_size,
+            scratch_memory,
             self.snapshot_rlog_multipart_upload_threshold,
             self.snapshot_rlog_multipart_upload_part_size,
             self.snapshot_rlog_multipart_upload_concurrency,
             self.snapshot_rlog_max_object_size,
+            &self.snapshot_memory_limiter,
         )?;
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 2;
@@ -901,7 +1008,7 @@ impl CompactWorker {
                 };
                 let compressed_data = match self.rlog_compression_type {
                     CompressionType::Lz4Compression => {
-                        let mut chunk = Vec::with_capacity(data.len());
+                        let mut chunk = Vec::with_capacity(lz4_compressed_size_bound(data.len())?);
                         compress_lz4(&data, &mut chunk)?;
                         Cow::Owned(chunk)
                     }
@@ -1330,13 +1437,79 @@ mod tests {
 
     #[test]
     fn test_snapshot_rlog_object_builder_reports_oversize() {
-        let mut builder =
-            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, 0, 1, 1, 3).unwrap();
+        let memory_limiter = MemoryLimiter::new(3);
+        let mut builder = SnapshotRlogObjectBuilder::new(
+            None,
+            "rlog".to_string(),
+            3,
+            0,
+            0,
+            0,
+            1,
+            1,
+            3,
+            &memory_limiter,
+        )
+        .unwrap();
 
         builder.put_slice(b"abc").unwrap();
         let err = builder.put_slice(b"d").unwrap_err();
 
         assert!(matches!(err, Error::SnapshotOversize(4)));
+    }
+
+    #[test]
+    fn test_snapshot_rlog_object_builder_falls_back_to_multipart_on_memory_pressure() {
+        let snapshot_dfs: Arc<dyn Dfs> = Arc::new(MultipartSnapshotTestDfs::new());
+        let memory_limiter = MemoryLimiter::new(3);
+
+        let builder = SnapshotRlogObjectBuilder::new(
+            Some(&snapshot_dfs),
+            "rlog".to_string(),
+            4,
+            0,
+            0,
+            usize::MAX,
+            2,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+            &memory_limiter,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            builder,
+            SnapshotRlogObjectBuilder::Multipart { .. }
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_rlog_object_builder_rejects_inline_growth_beyond_reservation() {
+        let memory_limiter = MemoryLimiter::new(3);
+        let mut builder = SnapshotRlogObjectBuilder::new(
+            None,
+            "rlog".to_string(),
+            3,
+            0,
+            0,
+            0,
+            1,
+            1,
+            4,
+            &memory_limiter,
+        )
+        .unwrap();
+
+        builder.put_slice(b"abc").unwrap();
+        let err = builder.put_slice(b"d").unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::MemoryLimitExceed {
+                request: 1,
+                available: 0
+            }
+        ));
     }
 
     #[rstest::rstest]
@@ -1367,6 +1540,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1501,6 +1675,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1575,6 +1750,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             Some(snapshot_dfs),
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1612,6 +1788,92 @@ mod tests {
         assert!(rlog_obj.as_inline_bytes().is_none());
         assert!(store_meta.raft_meta_start_off > 0);
         assert!(rlog_obj.len() > store_meta.raft_meta_start_off as usize);
+    }
+
+    #[test]
+    fn test_backup_raft_log_files_uses_shared_memory_budget_for_fallback() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (dfs_tx, _dfs_rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let snapshot_dfs: Arc<dyn Dfs> = Arc::new(MultipartSnapshotTestDfs::new());
+
+        let peer_id = 7;
+        let first_index = 1;
+        let last_index = 10;
+        let content: Vec<u8> = (0..4096).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut raft_log_file = rfenginepb::RaftLogFile::default();
+        raft_log_file.set_first_index(first_index);
+        raft_log_file.set_last_index(last_index);
+        fs::write(
+            raft_log_file_name(tmp_path, peer_id, first_index, last_index),
+            &content,
+        )
+        .unwrap();
+
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(peer_id * 2);
+        peer.set_truncated_index(first_index);
+        peer.set_keyspace_id(1);
+        write_keyspace_state(&mut peer, 1);
+        peer.mut_files().push(raft_log_file);
+
+        let mut change_set = ChangeSet::new();
+        change_set.mut_peers().push(peer);
+
+        let mut keyspace_map = HashMap::default();
+        keyspace_map.insert(
+            1,
+            vec![(peer_id, &change_set.get_peers()[0].get_files()[0])],
+        );
+        let compressed_size_bound = lz4_compressed_size_bound(content.len()).unwrap();
+        let metadata_size_bound =
+            snapshot_rlog_meta_size_upper_bound(&keyspace_map, CompressionType::Lz4Compression);
+        let scratch_memory = content.len() + compressed_size_bound;
+        let multipart_part_size = 128;
+        let multipart_peak = scratch_memory + multipart_part_size;
+        let inline_peak = scratch_memory + compressed_size_bound + metadata_size_bound;
+        assert!(inline_peak > multipart_peak);
+
+        let memory_limiter = MemoryLimiter::new(inline_peak);
+        // Simulate WAL upload memory retained from the same backup budget. The
+        // remaining bytes fit multipart preparation exactly, but not inline.
+        let _wal_memory_guard = memory_limiter
+            .acquire(inline_peak - multipart_peak)
+            .unwrap();
+        let cfg = RfEngineConfig::default();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            &cfg,
+            rx,
+            dfs_tx,
+            manifest,
+            AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::Lz4Compression,
+            usize::MAX,
+            multipart_part_size,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+            Some(snapshot_dfs),
+            memory_limiter,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
+        );
+
+        let mut store_meta = StoreBackupMeta::default();
+        let rlog_obj = worker
+            .backup_raft_log_files(&change_set, &mut store_meta)
+            .unwrap();
+
+        assert!(rlog_obj.is_multipart());
+        assert!(store_meta.raft_meta_start_off > 0);
     }
 
     fn generate_rlog_files(
@@ -1674,6 +1936,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1873,6 +2136,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1941,6 +2205,7 @@ mod tests {
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
+            MemoryLimiter::new(i64::MAX as usize),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),

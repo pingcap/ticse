@@ -107,7 +107,11 @@ pub struct Config {
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
 
-    /// Memory limit of DFS worker.
+    /// Shared memory limit for lightweight backup work.
+    ///
+    /// In-flight WAL chunk uploads and snapshot rlog construction acquire from
+    /// the same budget. Snapshot preparation falls back to multipart upload
+    /// when an inline object and its working buffers cannot fit.
     ///
     /// Default: "10%"
     pub dfs_worker_memory_limit: AbsoluteOrPercentSize,
