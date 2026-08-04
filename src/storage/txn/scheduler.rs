@@ -2626,7 +2626,7 @@ enum PessimisticLockMode {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{sync::mpsc as std_mpsc, thread};
 
     use api_version::ApiV2;
     use futures_executor::block_on;
@@ -2642,10 +2642,13 @@ mod tests {
         storage::{
             RocksEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
-            lock_manager::{MockLockManager, WaitTimeout},
+            lock_manager::{
+                MockLockManager, WaitTimeout, lock_wait_context::LockWaitContextSharedState,
+            },
             mvcc::{self, Mutation},
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
+            types::PessimisticLockParameters,
         },
     };
 
@@ -2742,6 +2745,153 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_pipelined_determined_finish_preserves_deleted_upgrader_and_releases_latch() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let key = Key::from_raw(b"pipelined-deleted-determined");
+
+        // Install a pending shared-lock upgrader directly in the real waiting
+        // queue. The normal sole-holder protocol cannot produce Deleted while
+        // an upgrader is pending, so this scheduler seam deliberately supplies
+        // that exact outcome without fabricating an impossible RaftKV state.
+        let token = scheduler.inner.lock_mgr.allocate_token();
+        let req_states = Arc::new(LockWaitContextSharedState::new_dummy(token, key.clone()));
+        let (pending_tx, pending_rx) = std_mpsc::channel();
+        let pending_cb: PessimisticLockKeyCallback = Box::new(move |res, _| {
+            pending_tx.send(res).unwrap();
+        });
+        let entry = Box::new(LockWaitEntry {
+            key: key.clone(),
+            lock_hash: key.gen_hash(),
+            parameters: PessimisticLockParameters {
+                primary: b"upgrader-primary".to_vec(),
+                start_ts: 10.into(),
+                for_update_ts: 11.into(),
+                wait_timeout: Some(WaitTimeout::Default),
+                ..Default::default()
+            },
+            should_not_exist: false,
+            is_shared_lock: false,
+            is_lock_upgrade: true,
+            lock_wait_token: token,
+            req_states,
+            legacy_wake_up_index: None,
+            key_cb: Some(pending_cb.into()),
+        });
+        let mut current_lock = kvrpcpb::LockInfo::default();
+        current_lock.set_key(key.to_raw().unwrap());
+        current_lock.set_lock_type(kvrpcpb::Op::SharedLock);
+        assert!(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .push_lock_wait(entry, current_lock)
+        );
+
+        // Create the in-flight task explicitly so the test can model the
+        // engine event boundary: Proposed consumes the client callback but
+        // intentionally retains the same-key scheduler latch.
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+        let tag = cmd.tag();
+        let (proposed_cb, proposed_future) = paired_future_callback();
+        let mut tctx = scheduler.inner.new_task_context(
+            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(proposed_cb)),
+            None,
+        );
+        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        tctx.task.take();
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .insert(cid, tctx)
+                .is_none()
+        );
+
+        let cb = scheduler
+            .inner
+            .take_task_cb(cid)
+            .expect("Proposed should consume the request callback");
+        Scheduler::<RocksEngine, MockLockManager>::early_response(
+            cid,
+            cb,
+            ProcessResult::Res,
+            tag,
+            CommandStageKind::pipelined_write,
+        );
+        block_on(proposed_future).unwrap().unwrap();
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .get(&cid)
+                .unwrap()
+                .cb
+                .is_none()
+        );
+        assert_eq!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .get(&cid)
+                .unwrap()
+                .lock
+                .owned_count,
+            1,
+            "Proposed must retain the same-key latch until Finished"
+        );
+
+        // A determined Finished means the staged Deleted mutation is known not
+        // to be durable. Even though Proposed already took the callback,
+        // finalization must drop Deleted, preserve the exact pending token and
+        // callback, dequeue the finished task, and release its latch.
+        let mut region_error = kvproto::errorpb::Error::default();
+        region_error.mut_region_not_found().set_region_id(42);
+        scheduler.on_write_finished(
+            cid,
+            None,
+            Err(tikv_kv::ErrorInner::Request(region_error).into()),
+            vec![],
+            true,
+            false,
+            vec![],
+            vec![LockStateUpdate::Deleted(key.clone())],
+            vec![],
+            tag,
+        );
+
+        assert!(!scheduler.inner.get_task_slot(cid).contains_key(&cid));
+        let probe_cid = scheduler.inner.gen_id();
+        let mut probe_lock = Lock::new(DEFAULT_KEYSPACE_ID, std::slice::from_ref(&key), None);
+        assert!(
+            scheduler.inner.latches.acquire(&mut probe_lock, probe_cid),
+            "Finished must release the same-key latch even without a callback"
+        );
+        assert!(
+            scheduler
+                .inner
+                .latches
+                .release(&probe_lock, probe_cid, None)
+                .is_empty()
+        );
+        assert!(matches!(
+            pending_rx.try_recv(),
+            Err(std_mpsc::TryRecvError::Empty)
+        ));
+        let preserved = scheduler
+            .inner
+            .lock_wait_queues
+            .remove_by_token(&key, token)
+            .expect("determined failure must preserve the exact pending token");
+        assert_eq!(preserved.lock_wait_token, token);
+        assert!(
+            preserved.key_cb.is_some(),
+            "pending callback must be preserved"
+        );
     }
 
     #[test]

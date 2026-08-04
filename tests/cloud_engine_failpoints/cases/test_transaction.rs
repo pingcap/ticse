@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
@@ -138,15 +138,40 @@ fn scan_locks_in_range(
     resp.take_locks().into_vec()
 }
 
-fn new_shared_lock_test_cluster() -> (ServerCluster, ClusterClient) {
-    let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
-        cfg.pessimistic_txn.pipelined = false;
+fn new_shared_lock_test_cluster_with_pipelined(pipelined: bool) -> (ServerCluster, ClusterClient) {
+    let cluster = ServerCluster::new(alloc_node_id_vec(1), move |_, cfg| {
+        cfg.pessimistic_txn.pipelined = pipelined;
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
     (cluster, client)
+}
+
+fn new_shared_lock_test_cluster() -> (ServerCluster, ClusterClient) {
+    new_shared_lock_test_cluster_with_pipelined(false)
+}
+
+fn cfg_block_once_with_timeout(
+    name: &'static str,
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let release_rx = Mutex::new(Some(release_rx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        let Some(release_rx) = release_rx.lock().unwrap().take() else {
+            return;
+        };
+        if entered_tx.send(()).is_err() {
+            return;
+        }
+        // Dropping the test-side sender during unwinding also releases the
+        // blocked worker. Avoid panicking in that worker so an earlier, more
+        // useful test failure is not obscured by barrier cleanup.
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+    (entered_rx, release_tx, guard)
 }
 
 fn acquire_shared_secondary(
@@ -377,6 +402,137 @@ fn test_shared_lock_upgrade_waits_for_partial_shrink_write_success() {
 }
 
 #[test]
+fn test_determined_full_shared_wrapper_delete_preserves_durable_lock() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster();
+    let shared_key = i_to_key(640);
+    let shared_key_end = i_to_key(641);
+    let primary_h = i_to_key(650);
+    let primary_x = i_to_key(651);
+    let start_h = client.get_ts();
+    let for_update_h = client.get_ts();
+
+    // Create the sole durable shared holder. A pending shared upgrader cannot
+    // naturally coexist with this topology: the sole holder's exclusive
+    // request takes the fast upgrade path instead of entering lock wait.
+    acquire_shared_secondary(&mut client, &primary_h, &shared_key, start_h, for_update_h);
+    must_shared_lock_holders(&mut client, &shared_key, &shared_key_end, &[start_h]);
+
+    let start_x = client.get_ts();
+    let for_update_x = client.get_ts();
+    let (_, primary_errors) = client
+        .kv_pessimistic_lock(
+            primary_x.clone().into(),
+            vec![primary_x.clone().into()],
+            start_x,
+            3000,
+            for_update_x,
+            None,
+        )
+        .unwrap();
+    assert!(primary_errors.is_empty(), "{:?}", primary_errors);
+
+    // The first external-X request writes shrink-only and returns KeyIsLocked;
+    // the second request then installs a real ordinary waiter. Keeping that
+    // waiter makes this integration exercise the existing released_locks
+    // recovery in addition to the durable full-delete failure.
+    let (_, first_errors) = client
+        .kv_pessimistic_lock(
+            primary_x.clone().into(),
+            vec![shared_key.clone().into()],
+            start_x,
+            3000,
+            for_update_x,
+            Some(30_000),
+        )
+        .unwrap();
+    assert_key_is_locked(&first_errors);
+
+    let mut wait_client = client.clone();
+    let wait_primary = primary_x.clone();
+    let wait_key = shared_key.clone();
+    let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+    let wait_task = thread::spawn(move || {
+        let result = wait_client.kv_pessimistic_lock(
+            wait_primary.into(),
+            vec![wait_key.into()],
+            start_x,
+            3000,
+            for_update_x,
+            Some(30_000),
+        );
+        wait_tx.send(result).unwrap();
+    });
+    let store_id = client.get_stores()[0];
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&shared_key).unwrap();
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, true);
+
+    // This rollback would delete the whole wrapper, but the determined
+    // RaftKV failure happens before proposal. Durable storage must retain H.
+    // The legacy waiter may already receive the early released_locks retry;
+    // the same-key latch makes that safe by delaying its re-read until this
+    // failed writer has completed.
+    let failure = FailpointGuard::new().cfg("raftkv_early_error_report", "return");
+    let failed = raw_pessimistic_rollback(&mut client, &shared_key, start_h, for_update_h);
+    assert!(failed.has_region_error(), "{:?}", failed);
+    assert!(
+        failed.get_region_error().has_region_not_found(),
+        "{:?}",
+        failed
+    );
+    must_shared_lock_holders(&mut client, &shared_key, &shared_key_end, &[start_h]);
+    let (_, errors) = wait_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("early full-delete notification should retry external X")
+        .unwrap();
+    assert_pessimistic_retry(&errors);
+    wait_task.join().unwrap();
+
+    // Reissuing the waiter after the determined failure must observe the old
+    // durable shrink-only wrapper and enter real wait again. This is the
+    // released_locks recovery contract: retry re-reads storage rather than
+    // trusting the optimistic release notification.
+    let mut wait_client = client.clone();
+    let wait_primary = primary_x.clone();
+    let wait_key = shared_key.clone();
+    let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+    let wait_task = thread::spawn(move || {
+        let result = wait_client.kv_pessimistic_lock(
+            wait_primary.into(),
+            vec![wait_key.into()],
+            start_x,
+            3000,
+            for_update_x,
+            Some(30_000),
+        );
+        wait_tx.send(result).unwrap();
+    });
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, true);
+
+    // The successful retry may still issue released_locks before its engine
+    // write is known durable; the same-key latch keeps X's next re-read behind
+    // this rollback. Once the synchronous rollback returns, first confirm the
+    // wrapper is durably deleted, then consume the legacy PessimisticRetry,
+    // which may already have arrived.
+    drop(failure);
+    let succeeded = raw_pessimistic_rollback(&mut client, &shared_key, start_h, for_update_h);
+    assert!(!succeeded.has_region_error(), "{:?}", succeeded);
+    assert!(succeeded.get_errors().is_empty(), "{:?}", succeeded);
+    let max_ts = client.get_ts().into_inner();
+    let locks = scan_locks_in_range(&mut client, &shared_key, &shared_key_end, max_ts, 10);
+    assert!(locks.is_empty(), "wrapper should be deleted: {:?}", locks);
+
+    let (_, errors) = wait_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("successful full-delete retry should notify external X")
+        .unwrap();
+    assert_pessimistic_retry(&errors);
+    wait_task.join().unwrap();
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, false);
+    cluster.stop();
+}
+
+#[test]
 fn test_undetermined_holder_removal_retries_pending_upgrader() {
     test_util::init_log_for_test();
     let (mut cluster, mut client) = new_shared_lock_test_cluster();
@@ -454,6 +610,126 @@ fn test_undetermined_holder_removal_retries_pending_upgrader() {
         )
         .unwrap();
     assert_key_is_locked(&errors);
+    cluster.stop();
+}
+
+#[test]
+fn test_pipelined_undetermined_shared_update_retries_after_proposed_response() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client) = new_shared_lock_test_cluster_with_pipelined(true);
+    let shared_key = i_to_key(660);
+    let shared_key_end = i_to_key(661);
+    let primary_u = i_to_key(670);
+    let primary_h = i_to_key(671);
+    let start_u = client.get_ts();
+    let for_update_u = client.get_ts();
+    let start_h = client.get_ts();
+    let for_update_h = client.get_ts();
+
+    // Build a production-reachable pending upgrade: U first marks the shared
+    // wrapper shrink-only, then its second exclusive request waits for H.
+    acquire_shared_secondary(&mut client, &primary_u, &shared_key, start_u, for_update_u);
+    acquire_shared_secondary(&mut client, &primary_h, &shared_key, start_h, for_update_h);
+    mark_shared_wrapper_shrink_only(&mut client, &primary_u, &shared_key, start_u, for_update_u);
+    let mut upgrade_client = client.clone();
+    let upgrade_key = shared_key.clone();
+    let upgrade_primary = primary_u.clone();
+    let (upgrade_tx, upgrade_rx) = mpsc::sync_channel(1);
+    let upgrade_task = thread::spawn(move || {
+        let result = upgrade_client.kv_pessimistic_lock(
+            upgrade_primary.into(),
+            vec![upgrade_key.into()],
+            start_u,
+            3000,
+            for_update_u,
+            Some(30_000),
+        );
+        upgrade_tx.send(result).unwrap();
+    });
+    let store_id = client.get_stores()[0];
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&shared_key).unwrap();
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, true);
+
+    // A current shared holder may refresh its sub-lock even after the wrapper
+    // becomes shrink-only. That real write carries both a Present lock update
+    // and the OnProposed response policy needed to cover the pipelined seam.
+    let refreshed_for_update_h = client.get_ts();
+    assert!(refreshed_for_update_h > for_update_h);
+    let (proposed_entered, release_proposed, _proposed_guard) =
+        cfg_block_once_with_timeout("before_pipelined_write_finish");
+    let _undetermined_guard =
+        FailpointGuard::new().cfg("applied_cb_return_undetermined_err", "return()");
+    let mut refresh_client = client.clone();
+    let refresh_key = shared_key.clone();
+    let refresh_primary = primary_h.clone();
+    let (refresh_tx, refresh_rx) = mpsc::sync_channel(1);
+    let refresh_task = thread::spawn(move || {
+        let result = refresh_client.kv_shared_pessimistic_lock(
+            refresh_primary.into(),
+            vec![refresh_key.into()],
+            start_h,
+            3000,
+            refreshed_for_update_h,
+            None,
+        );
+        refresh_tx.send(result).unwrap();
+    });
+
+    // The scheduler has observed Proposed but cannot consume the request
+    // callback until the test releases this barrier. The original upgrader
+    // must still be pending at that exact event boundary.
+    proposed_entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("pipelined shared refresh should reach Proposed");
+    assert_matches!(refresh_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_matches!(upgrade_rx.try_recv(), Err(TryRecvError::Empty));
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, true);
+
+    // Proposed returns success to H and consumes the task callback. The later
+    // undetermined Finished must nevertheless finalize lock updates: it may
+    // conservatively retry U, but must not apply the uncertain Present view or
+    // leave U stuck merely because the callback is already gone.
+    release_proposed
+        .send(())
+        .expect("Proposed barrier should still be installed");
+    let (_, refresh_errors) = refresh_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Proposed should return the pipelined shared refresh")
+        .unwrap();
+    assert!(refresh_errors.is_empty(), "{:?}", refresh_errors);
+    refresh_task.join().unwrap();
+
+    let (_, upgrade_errors) = upgrade_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("undetermined Finished should retry the pending upgrader")
+        .unwrap();
+    assert_pessimistic_retry(&upgrade_errors);
+    upgrade_task.join().unwrap();
+    wait_for_lock_wait_entry(&client, store_id, keyspace_id, &shared_key, false);
+
+    // Raft applied the shared refresh before reporting uncertainty, so durable
+    // state keeps both holders and H's newer for-update-ts. The queue metadata
+    // intentionally does not speculate from that uncertain callback; its
+    // preserve-then-converge contract is covered by the queue unit test.
+    let max_ts = client.get_ts().into_inner();
+    let locks = scan_locks_in_range(&mut client, &shared_key, &shared_key_end, max_ts, 10);
+    assert_eq!(locks.len(), 1, "locks {locks:?}");
+    assert_eq!(locks[0].get_lock_type(), Op::SharedLock);
+    let holder_h = locks[0]
+        .get_shared_lock_infos()
+        .iter()
+        .find(|holder| holder.get_lock_version() == start_h.into_inner())
+        .expect("durable wrapper should still contain H");
+    assert_eq!(
+        holder_h.get_lock_for_update_ts(),
+        refreshed_for_update_h.into_inner()
+    );
+    must_shared_lock_holders(
+        &mut client,
+        &shared_key,
+        &shared_key_end,
+        &[start_u, start_h],
+    );
     cluster.stop();
 }
 
