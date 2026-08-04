@@ -427,8 +427,22 @@ fn request_key_span(raw_key_ranges: &[(Vec<u8>, Vec<u8>)]) -> Option<(&[u8], &[u
     Some((start, end))
 }
 
+fn is_point_span(start_key: &[u8], end_key: &[u8]) -> bool {
+    !start_key.is_empty() && start_key == end_key
+}
+
 fn is_point_range(key_range: &KeyRange) -> bool {
-    !key_range.get_start_key().is_empty() && key_range.get_start_key() == key_range.get_end_key()
+    is_point_span(key_range.get_start_key(), key_range.get_end_key())
+}
+
+fn should_replace_hottest_range(
+    candidate_cpu_time: CpuTime,
+    candidate_is_point: bool,
+    current_cpu_time: CpuTime,
+    current_is_point: bool,
+) -> bool {
+    candidate_cpu_time > current_cpu_time
+        || candidate_cpu_time == current_cpu_time && current_is_point && !candidate_is_point
 }
 
 impl AutoSplitController {
@@ -595,7 +609,17 @@ impl AutoSplitController {
                 let hottest_key_range_cpu_time = hottest_key_range_cpu_time_map
                     .entry(*region_id)
                     .or_insert_with(|| CpuTime(0));
-                if cpu_time > hottest_key_range_cpu_time {
+                let candidate_is_point = is_point_span(raw_key_span.0, raw_key_span.1);
+                let current_is_point = region_cpu_map
+                    .get(region_id)
+                    .and_then(|(_, key_range)| key_range.as_ref())
+                    .is_some_and(is_point_range);
+                if should_replace_hottest_range(
+                    *cpu_time,
+                    candidate_is_point,
+                    *hottest_key_range_cpu_time,
+                    current_is_point,
+                ) {
                     region_cpu_map
                         .entry(*region_id)
                         .and_modify(|(_, old_key_range)| {
@@ -807,10 +831,10 @@ impl AutoSplitController {
             }
         }
 
-        // Check if the top CPU usage region could be split.
+        // Check if a CPU fallback Region could be split.
         // TODO: avoid unnecessary split by introducing the feedback mechanism from PD.
         if !top_cpu_usage.is_empty() {
-            // Only split the top CPU region when the gRPC poll is not busy.
+            // Only split the highest-CPU eligible Region when the gRPC poll is not busy.
             if !is_grpc_poll_busy {
                 // Calculate by using the latest CPU usage.
                 top_cpu_usage.sort_unstable_by(|a, b| {
@@ -2075,6 +2099,43 @@ mod tests {
             Some((b"a".as_slice(), b"".as_slice()))
         );
         assert_eq!(request_key_span(&[]), None);
+    }
+
+    #[test]
+    fn test_hottest_range_prefers_non_point_on_cpu_tie() {
+        let tied_cpu = CpuTime(100);
+        let point = true;
+        let non_point = false;
+
+        assert!(should_replace_hottest_range(
+            tied_cpu, non_point, tied_cpu, point
+        ));
+        assert!(!should_replace_hottest_range(
+            tied_cpu, point, tied_cpu, non_point
+        ));
+        assert!(!should_replace_hottest_range(
+            tied_cpu, non_point, tied_cpu, non_point
+        ));
+        assert!(should_replace_hottest_range(
+            CpuTime(101),
+            point,
+            tied_cpu,
+            non_point,
+        ));
+    }
+
+    #[test]
+    fn test_collect_cpu_stats_prefers_non_point_on_cpu_tie() {
+        let point_range = build_key_range(b"p", b"p", false);
+        let scan_range = build_key_range(b"a", b"z", false);
+        let cpu_stats = gen_cpu_stats(1, vec![point_range, scan_range.clone()], vec![100, 100]);
+        let (mut ctx, _, cpu_stats_receiver) =
+            new_auto_split_controller_ctx(vec![], vec![cpu_stats]);
+        let mut controller = AutoSplitController::default();
+
+        let region_cpu_map = controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+
+        assert_eq!(region_cpu_map[&RegionId(1)].1, Some(scan_range));
     }
 
     #[test]

@@ -297,8 +297,10 @@ pub struct TagInfos {
     pub store_id: u64,
     pub region_id: u64,
     pub peer_id: u64,
-    /// Forward `[start, end)` ranges in raw outer-key form. An empty end is
-    /// unbounded. Only read requests contain ranges.
+    /// Raw outer-key spans for read requests. Non-empty `(k, k)` represents an
+    /// exact point. Other pairs represent forward `[start, end)` ranges, with
+    /// an empty end meaning unbounded. `(empty, empty)` retains the unbounded
+    /// range meaning, so an API v1 empty-key point is indistinguishable here.
     pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     pub extra_attachment: Arc<Vec<u8>>,
 }
