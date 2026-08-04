@@ -49,7 +49,7 @@ impl FtsBruteForceReader<()> {
     /// only carry column IDs, while `FtsQueryInfo.columns` is the legacy
     /// single-column entry. `source_schema` provides the complete table schema
     /// needed to recover their `ColumnInfo`s for physical reads.
-    pub fn build_inner_schema_with_source(
+    pub fn build_inner_schema(
         schema: &Schema,
         source_schema: &Schema,
         query: &clara_fts::Query,
@@ -337,7 +337,7 @@ mod tests {
     static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(10_000);
 
     fn build_inner_schema(schema: &Schema, query: &clara_fts::Query) -> Schema {
-        FtsBruteForceReader::build_inner_schema_with_source(schema, schema, query).unwrap()
+        FtsBruteForceReader::build_inner_schema(schema, schema, query).unwrap()
     }
 
     fn index_field(column_id: i64, analyzer_type: FullTextAnalyzerType) -> FullTextIndexFieldDef {
@@ -487,7 +487,7 @@ mod tests {
             .fts_score_column(false)
             .schema();
         let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
-        let inner_schema = FtsBruteForceReader::build_inner_schema_with_source(
+        let inner_schema = FtsBruteForceReader::build_inner_schema(
             &query_schema,
             &table_schema,
             &query,
@@ -631,7 +631,7 @@ mod tests {
             .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
             .unwrap();
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema_with_source(
+        let inner_schema = FtsBruteForceReader::build_inner_schema(
             &query_schema,
             &table_schema,
             &query,
@@ -715,7 +715,7 @@ mod tests {
             .resolve_with_index_layout(&index_fields, &layout)
             .unwrap();
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema_with_source(
+        let inner_schema = FtsBruteForceReader::build_inner_schema(
             &query_schema,
             &table_schema,
             &query,
@@ -796,7 +796,7 @@ mod tests {
             .unwrap();
         assert_eq!(query.document_fields().unwrap().len(), 2);
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema_with_source(
+        let inner_schema = FtsBruteForceReader::build_inner_schema(
             &query_schema,
             &table_schema,
             &query,

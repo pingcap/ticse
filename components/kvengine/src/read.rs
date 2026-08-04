@@ -2023,7 +2023,7 @@ impl SnapAccessCore {
                 )
             })?;
         let schema_row =
-            FtsBruteForceReader::build_inner_schema_with_source(&output_schema, table_schema, query)?;
+            FtsBruteForceReader::build_inner_schema(&output_schema, table_schema, query)?;
         let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
