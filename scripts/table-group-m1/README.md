@@ -1041,6 +1041,43 @@ refresh. Consumers must keep this contract:
 - The benchmark uses the explicit `bench:v1.12.0` wrapper and official go-tpc v1.0.12 payload at source commit `688d62f3be7ea6b68c2bb5fbbeb925bde681fb05` and binary SHA-256 `864cf82c57ffdfb74a8d75644dcf3b4943ca264e16f684618f340bb0e9ce719d`.
 - Any source, tool, topology, resource, dataset, or run-profile change creates a new experiment ID. Existing sealed bundles are never rewritten.
 
+## Repository References And Preservation
+
+The step-by-step procedure above depends on the following retained branches. The
+full commit IDs were verified with `git ls-remote` on 2026-08-04. Fetch the
+listed branch and verify its commit before building; do not substitute a moving
+default branch or an unpinned local checkout.
+
+| Component | Retained repository | Branch | Commit |
+| --- | --- | --- | --- |
+| CSE / embedded SQL | [tidbcloud/cloud-storage-engine](https://github.com/tidbcloud/cloud-storage-engine/tree/codex/table-group-m1) | `codex/table-group-m1` | `70b3da2df55eedf069efd01330f7163afbfb7dea` |
+| PD | [dbsid/pd](https://github.com/dbsid/pd/tree/codex/table-group-m1) | `codex/table-group-m1` | `3768d7db25656c2cb5f578904e21be034bed9ecf` |
+| TiUP | [dbsid/tiup](https://github.com/dbsid/tiup/tree/codex/table-group-m1) | `codex/table-group-m1` | `9f6ebb7edc26ca0ba53b9f4a70de22388f865910` |
+| go-tpc | [dbsid/go-tpc](https://github.com/dbsid/go-tpc/tree/codex/table-group-m1) | `codex/table-group-m1` | `e93d1899f0615750c65ee2d62a4a9436b8f549c9` |
+| TiProxy | [dbsid/tiproxy](https://github.com/dbsid/tiproxy/tree/codex/table-group-m1) | `codex/table-group-m1` | `08abc4590125b43c5033b628115c85f076773d0b` |
+| kvproto transaction protocol | [dbsid/kvproto](https://github.com/dbsid/kvproto/tree/codex/table-group-m1-txn-protocol-v1) | `codex/table-group-m1-txn-protocol-v1` | `8a3d9d56c2bb32a24e858af8a2628a6f152e9e79` |
+
+The TiDB Rust parser/planner/executor source remains an upstream design
+reference at [pingcap/tidb `hparser-integration/rust`](https://github.com/pingcap/tidb/tree/hparser-integration/rust).
+It is not part of the retained product branch set: the local TiDB checkout is
+an intentionally dirty `release-8.5` worktree, so no unreviewed TiDB commit is
+claimed or pushed here.
+
+A preservation check from any clean clone is:
+
+```bash
+git ls-remote https://github.com/tidbcloud/cloud-storage-engine.git refs/heads/codex/table-group-m1
+git ls-remote https://github.com/dbsid/pd.git refs/heads/codex/table-group-m1
+git ls-remote https://github.com/dbsid/tiup.git refs/heads/codex/table-group-m1
+git ls-remote https://github.com/dbsid/go-tpc.git refs/heads/codex/table-group-m1
+git ls-remote https://github.com/dbsid/tiproxy.git refs/heads/codex/table-group-m1
+git ls-remote https://github.com/dbsid/kvproto.git refs/heads/codex/table-group-m1-txn-protocol-v1
+```
+
+The output must match the commit column exactly. Keep this README and the
+referenced branches together when archiving a benchmark bundle; the branch
+names alone are not sufficient provenance.
+
 ## Evidence Layout
 
 Evidence is retained under:
