@@ -18,6 +18,10 @@ pub struct FtsBruteForceReader<R> {
     // The inner reader always reads every FTS source column.
     inner_reader: R,
     document_builder: super::BruteDocumentBuilder,
+    // FTS source columns referenced by the match expression but absent from the
+    // TableScan projection. They are appended to each read block so
+    // `document_builder` can assemble the full document, then stripped before
+    // returning rows to the caller.
     extra_source_columns: Vec<tipb::ColumnInfo>,
     // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
