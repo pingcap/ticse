@@ -1744,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn test_undetermined_lock_update_retries_without_installing_staged_state() {
+    fn test_undetermined_lock_update_preserves_waiter_view_until_confirmed_update() {
         let lock_mgr = MockLockManager::new();
         let queues = LockWaitQueues::new(lock_mgr.clone());
         let upgrader = queues.mock_upgrade_wait(b"k-uncertain-present", 10, 5);
@@ -1755,17 +1755,39 @@ mod tests {
         let refresh_count = lock_mgr.update_wait_for_event_count();
 
         let staged = queues.make_shared_wrapper(b"k-uncertain-present", &[10]);
-        queues.retry_pending_upgraders(vec![LockStateUpdate::Present(staged)]);
+        queues.retry_pending_upgraders(vec![LockStateUpdate::Present(staged.clone())]);
 
         let err = upgrader
             .wait_for_result_timeout(Duration::from_secs(1))
             .expect("pending upgrader should be retried")
             .unwrap_err();
         expect_write_conflict(&err.0, 0, 0);
+
+        // An undetermined outcome only retries the transaction that can safely
+        // re-read storage. It must leave the ordinary waiter's current-lock and
+        // wait-for metadata on the last confirmed durable view, and must not
+        // wake that waiter from an unconfirmed holder shrink.
         assert_eq!(queues.current_lock(b"k-uncertain-present"), durable_view);
         assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
         assert!(queues.pending_upgrader(b"k-uncertain-present").is_none());
         assert_eq!(queues.get_queue_length_of_key(b"k-uncertain-present"), 1);
+        assert!(
+            waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+
+        // A later confirmed event is the convergence point. It may refresh the
+        // conservative waiter metadata, but still must not complete an ordinary
+        // waiter merely because a shared holder disappeared from the wrapper.
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(staged.clone())]);
+        assert_eq!(queues.current_lock(b"k-uncertain-present"), staged);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count + 1);
+        assert!(
+            waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
         assert_eq!(
             queues
                 .must_pop(b"k-uncertain-present", 40, 0)
