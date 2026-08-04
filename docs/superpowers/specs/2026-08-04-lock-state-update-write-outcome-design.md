@@ -4,12 +4,12 @@ Status: Draft for review
 
 Date: 2026-08-04
 
-This design makes shared lock wrapper mutations visible to the lock waiting
-queue only after the storage engine reports a successful write. A determined
-write failure discards the staged update. An undetermined write result also
-discards the untrusted state, but it returns any affected pending upgrader with
-`PessimisticRetry` so that the client can re-read durable state after the
-writer releases the same-key latch.
+This design makes mutations of an existing shared lock wrapper visible through
+`lock_updates` only after the storage engine reports a successful write. A
+determined write failure discards the staged update. An undetermined write
+result also discards the untrusted state, but it returns any affected pending
+upgrader with `PessimisticRetry` so that the client can re-read durable state
+after the writer releases the same-key latch.
 
 The change is deliberately narrow. Existing early wakeups from
 `released_locks` and existing handling of `new_acquired_locks` keep their
@@ -536,9 +536,10 @@ that materially helps diagnosis, but it must not log raw keys. Expected token
 misses should not produce warning-level logs.
 
 Successful writes preserve the intended targeted-wakeup behavior. Determined
-failures stop exposing unpersisted wrapper state. Undetermined failures may add
-one `PessimisticRetry` in an extreme path, which the client already understands
-and which the user has accepted as the complexity-reducing tradeoff.
+failures stop exposing unpersisted existing-wrapper mutations from
+`lock_updates`. Undetermined failures may add one `PessimisticRetry` in an
+extreme path, which the client already understands and which the user has
+accepted as the complexity-reducing tradeoff.
 
 ## Acceptance criteria
 
