@@ -5888,6 +5888,18 @@ fn logical_row_rejects_short_rows_without_a_typed_missing_value() {
 
 #[test]
 fn request_surface_rejects_malformed_or_mistyped_missing_values() {
+    let mut missing_type =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+    let mut added = Db9ColumnInfo::default();
+    added.set_name("added".to_owned());
+    let mut explicit_null = Db9Value::default();
+    explicit_null.set_null_value(Db9Null::default());
+    added.set_missing_value(explicit_null);
+    missing_type.mut_table().mut_columns().push(added);
+    let error = validate_db9_request_expression_surface(&missing_type)
+        .expect_err("every table column must carry data type metadata");
+    assert!(error.to_string().contains("missing data type metadata"));
+
     let mut missing_payload = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
     missing_payload.mut_columns()[0].set_missing_value(Db9Value::default());
     let mut request = Db9DagRequest::default();

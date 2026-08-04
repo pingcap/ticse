@@ -1992,6 +1992,12 @@ fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
 }
 
 fn decode_column_missing_value(column: &Db9ColumnInfo) -> Result<Option<StoredValue>> {
+    if !column.has_data_type() {
+        return Err(Error::Other(format!(
+            "DB9 column '{}' is missing data type metadata",
+            column.get_name()
+        )));
+    }
     if !column.has_missing_value() {
         return Ok(None);
     }
