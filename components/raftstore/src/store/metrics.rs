@@ -294,9 +294,15 @@ make_static_metric! {
         unable_to_split_cpu_top,
         // CPU fallback selected a current Region bucket boundary.
         fallback_bucket,
+        // CPU fallback selected a current WRITE SST start key.
+        fallback_sst,
+        // CPU fallback selected a current WRITE SST block start key.
+        fallback_block,
         // CPU fallback could not find a usable split boundary.
         fallback_no_candidate,
-        // CPU range fallback was dropped before candidate selection.
+        // CPU fallback could not load the selected SST's current index.
+        fallback_index_error,
+        // CPU fallback could not reach current-Peer split validation.
         fallback_dispatch_failed,
     }
 

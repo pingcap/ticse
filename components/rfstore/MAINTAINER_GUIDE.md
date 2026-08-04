@@ -1136,11 +1136,16 @@ Flow stats reporting.
   to Region encoding, intersects it with the current Region, and first uses a
   current bucket boundary strictly inside that range. A non-point range without
   an internal bucket boundary uses the middle boundary from the current Region.
-  A range outside the current Region and bucket metadata without an internal
-  boundary produce no candidate. Analyze and checksum requests carry no ranges
-  in their resource-metering tags, and the load-split CPU collector ignores
-  records without ranges. Dispatch failures before candidate selection are
-  counted separately from final Raft split failures.
+  If the current Region has no usable internal bucket boundary, a background
+  worker checks current WRITE SST start keys across the whole Region and, only
+  when needed, one SST's current block index. The result returns through the
+  current peer FSM for leader, epoch, Region-bound, and split-precondition
+  validation. A recorded range that no longer overlaps the current Region,
+  incomplete SST metadata, and index errors produce no candidate. Analyze and
+  checksum requests carry no ranges in their resource-metering tags, and the
+  load-split CPU collector ignores records without ranges. Dispatch failures
+  before current-Peer split validation are counted separately from final Raft
+  split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

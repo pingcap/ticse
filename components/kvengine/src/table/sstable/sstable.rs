@@ -548,19 +548,27 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
+    /// Loads the current-version block index.
+    ///
+    /// When `fill_cache` is false, an existing cached index is reused, but a
+    /// cache miss is loaded without inserting the result into the shared block
+    /// cache.
+    pub fn try_load_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
         let key = self.index_cache_key();
         let (offset, length) = (self.footer.index_offset, self.footer.index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load index"))
+            self.init_index(offset, length).map(Arc::new)
         }
+    }
+
+    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
+        self.try_load_index(fill_cache).expect("load index")
     }
 
     pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
@@ -930,18 +938,56 @@ impl Index {
 
     fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
         let encoded_len = data.len();
-        let _checksum = data.get_u32_le();
-        assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
+        if data.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        data.advance(4); // The checksum is validated before parsing the index.
+        let format = data.get_u32_le();
+        if format != INDEX_FORMAT_V1 {
+            return Err(table::Error::Other(format!(
+                "unsupported index format {}",
+                format
+            )));
+        }
         let num_blocks = data.get_u32_le() as usize;
-        let block_key_offs = data.slice(..num_blocks * 4);
+        let block_key_offs_len = num_blocks
+            .checked_mul(4)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let block_addrs_len = num_blocks
+            .checked_mul(block_addr_size)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let fixed_fields_len = block_key_offs_len
+            .checked_add(block_addrs_len)
+            .and_then(|len| len.checked_add(2))
+            .ok_or(table::Error::InvalidFileSize)?;
+        if data.len() < fixed_fields_len {
+            return Err(table::Error::InvalidFileSize);
+        }
+
+        let block_key_offs = data.slice(..block_key_offs_len);
         data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * block_addr_size);
+        let block_addrs = data.slice(..block_addrs_len);
         data.advance(block_addrs.len());
         let common_prefix_len = data.get_u16_le() as usize;
+        if data.len() < common_prefix_len + 4 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let common_prefix = data.slice(..common_prefix_len);
         data.advance(common_prefix.len());
         let block_key_len = data.get_u32_le() as usize;
+        if data.len() != block_key_len {
+            return Err(table::Error::InvalidFileSize);
+        }
         let block_keys = data.slice(..block_key_len);
+
+        let mut previous_off = 0;
+        for (index, offset) in block_key_offs.chunks_exact(4).enumerate() {
+            let offset = LittleEndian::read_u32(offset) as usize;
+            if (index == 0 && offset != 0) || offset < previous_off || offset > block_key_len {
+                return Err(table::Error::InvalidFileSize);
+            }
+            previous_off = offset;
+        }
         Ok(Self {
             common_prefix,
             block_key_offs,
@@ -1630,6 +1676,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_index_rejects_malformed_encoding() {
+        assert!(matches!(
+            Index::new(Bytes::new()),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+
+        let mut data = vec![0; 12];
+        LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1);
+        LittleEndian::write_u32(&mut data[8..12], 1);
+        assert!(matches!(
+            Index::new(data.into()),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+
+        let mut data = vec![0; 12];
+        LittleEndian::write_u32(&mut data[4..8], INDEX_FORMAT_V1 + 1);
+        assert!(matches!(
+            Index::new(data.into()),
+            Err(crate::table::Error::Other(_))
+        ));
+    }
+
     #[maybe_async::both]
     async fn build_test_table_with_cache(
         kvs: &Vec<(String, String)>,
@@ -1898,16 +1967,47 @@ mod tests {
 
         // A cache-neutral load (fill_cache=false) must not retain the index in
         // the shared block cache: each call returns a fresh transient index.
-        let first = table.load_index(false);
-        let second = table.load_index(false);
+        let first = table.try_load_index(false).unwrap();
+        let second = table.try_load_index(false).unwrap();
         assert!(first.num_blocks() > 0);
         assert!(!Arc::ptr_eq(&first, &second));
 
         // fill_cache=true caches it; a later fill_cache=false reuses the cached
         // entry instead of inserting a new one.
         let cached = table.load_index(true);
-        let reused = table.load_index(false);
+        let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
+    }
+
+    #[maybe_async::test]
+    async fn test_try_load_index_returns_checksum_error() {
+        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = new_table_builder_for_test(file_id);
+        for (key, value) in generate_key_values("key", 200) {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(&value_buf),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut file_data = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut file_data).unwrap();
+
+        let clean_file = Arc::new(file::InMemFile::new(file_id, file_data.clone().into()).await);
+        let clean_table =
+            SsTable::new(clean_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        file_data[clean_table.index_offset() as usize] ^= 1;
+
+        let corrupted_file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
+        let corrupted_table =
+            SsTable::new(corrupted_file, BlockCache::None, EncryptionState::Disabled).unwrap();
+        assert!(matches!(
+            corrupted_table.try_load_index(false),
+            Err(crate::table::Error::InvalidChecksum(_))
+        ));
     }
 
     #[maybe_async::test]

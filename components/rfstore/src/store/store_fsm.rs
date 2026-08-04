@@ -95,6 +95,7 @@ struct Workers {
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
+    on_stop_hooks: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 pub struct RaftBatchSystem {
@@ -248,6 +249,9 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let split_check_runner = SplitCheckRunner::new(self.router.clone());
+        let split_check_scheduler = background_worker.start("split-check", split_check_runner);
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
@@ -255,7 +259,12 @@ impl RaftBatchSystem {
             read_worker,
             disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
+            on_stop_hooks: vec![],
         };
+        let split_check_scheduler_for_stop = split_check_scheduler.clone();
+        workers.on_stop_hooks.push(Box::new(move || {
+            split_check_scheduler_for_stop.stop();
+        }));
         let pd_scheduler = workers.pd_worker.scheduler();
         let cold_store_liveness = Arc::default();
         let ctx = GlobalContext {
@@ -270,6 +279,7 @@ impl RaftBatchSystem {
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            split_check_scheduler,
             read_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -470,6 +480,9 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
+        for hook in workers.on_stop_hooks.drain(..) {
+            hook();
+        }
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
@@ -1105,6 +1118,7 @@ pub(crate) struct GlobalContext {
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) split_check_scheduler: Scheduler<SplitCheckTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,

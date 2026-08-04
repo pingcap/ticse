@@ -580,6 +580,14 @@ Why:
 - Separating old-version blocks reduces read amplification for latest reads;
 - Filter and block cache allow high QPS on read-heavy workloads.
 
+Approximate range half-split selection uses only current WRITE SST metadata.
+It first chooses the middle distinct SST start key strictly inside the requested
+range. If none exists, it reads the current index of the overlapping loaded SST
+with the largest `kv_size` and chooses the middle block start key in the range.
+The index load is cache-neutral on a miss. Related unloaded SSTs, index errors,
+or a range without an internal boundary produce no candidate; row data is never
+scanned.
+
 ### 10.4 File Types
 
 kvengine uses multiple file types with different lifecycles:
