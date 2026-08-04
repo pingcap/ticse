@@ -1,203 +1,171 @@
-<svg viewBox="0 0 1280 860" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description">
-  <title id="title">Table Group M1 architecture without TiDB</title>
-  <desc id="description">MySQL clients connect through TiProxy directly to CSE stores. Table Group fragments keep rows and local indexes in unsplittable Regions so a single-fragment transaction executes on the leader with local cache access and strict one-participant 1PC.</desc>
-  <style>
-    text { font-family: Verdana, sans-serif; letter-spacing: 0; }
-    .title { fill: #f8fafc; font-size: 18px; font-weight: 700; }
-    .subtitle { fill: #94a3b8; font-size: 10px; }
-    .name { fill: #f8fafc; font-size: 12px; font-weight: 600; }
-    .label { fill: #cbd5e1; font-size: 9px; }
-    .tiny { fill: #94a3b8; font-size: 8px; }
-    .accent { fill: #67e8f9; font-size: 9px; font-weight: 600; }
-    .good { fill: #6ee7b7; font-size: 9px; font-weight: 600; }
-    .warning { fill: #fbbf24; font-size: 9px; font-weight: 600; }
-  </style>
-  <defs>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
-    </pattern>
-    <marker id="arrow-cyan" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-      <polygon points="0 0, 10 3.5, 0 7" fill="#22d3ee"/>
-    </marker>
-    <marker id="arrow-emerald" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-      <polygon points="0 0, 10 3.5, 0 7" fill="#34d399"/>
-    </marker>
-    <marker id="arrow-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-      <polygon points="0 0, 10 3.5, 0 7" fill="#fbbf24"/>
-    </marker>
-    <marker id="arrow-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/>
-    </marker>
-  </defs>
-
-  <rect width="1280" height="860" fill="#0f172a"/>
-  <rect width="1280" height="860" fill="url(#grid)"/>
-
-  <text x="36" y="38" class="title">Table Group M1: SQL execution moves into CSE</text>
-  <text x="36" y="58" class="subtitle">No TiDB compute tier in the candidate path; placement is the unit of locality.</text>
-
-  <!-- Boundaries -->
-  <rect x="560" y="86" width="684" height="550" rx="12" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="8,4"/>
-  <text x="576" y="105" class="warning">3-STORE CSE CLUSTER / 3 REPLICAS</text>
-  <rect x="578" y="305" width="648" height="306" rx="10" fill="none" stroke="#a78bfa" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="594" y="325" fill="#c4b5fd" font-size="9" font-weight="600">TABLE GROUP PHYSICAL PLACEMENT</text>
-
-  <!-- Connection layer -->
-  <path d="M 216 161 L 286 161" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-cyan)"/>
-  <path d="M 496 161 L 548 161 L 548 173 L 590 173" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-cyan)"/>
-  <path d="M 548 173 L 548 173 L 800 173" fill="none" stroke="#22d3ee" stroke-width="1.4" stroke-opacity="0.75" marker-end="url(#arrow-cyan)"/>
-  <path d="M 548 173 L 548 173 L 1010 173" fill="none" stroke="#22d3ee" stroke-width="1.4" stroke-opacity="0.75" marker-end="url(#arrow-cyan)"/>
-  <path d="M 394 274 L 394 344 L 576 344" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
-  <path d="M 494 234 L 540 234 L 540 125 L 902 125" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
-
-  <path d="M 680 245 L 680 350" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
-  <path d="M 890 245 L 890 350" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
-  <path d="M 1100 245 L 1100 350" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
-
-  <path d="M 770 424 L 800 424" fill="none" stroke="#64748b" stroke-width="1.1" stroke-dasharray="4,4" marker-end="url(#arrow-slate)"/>
-  <path d="M 980 424 L 1010 424" fill="none" stroke="#64748b" stroke-width="1.1" stroke-dasharray="4,4" marker-end="url(#arrow-slate)"/>
-  <path d="M 680 497 L 680 685" fill="none" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.7" marker-end="url(#arrow-slate)"/>
-  <path d="M 890 497 L 890 685" fill="none" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.7" marker-end="url(#arrow-slate)"/>
-  <path d="M 1100 497 L 1100 685" fill="none" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.7" marker-end="url(#arrow-slate)"/>
-
-  <!-- Opaque masks -->
-  <rect x="36" y="121" width="180" height="80" rx="6" fill="#0f172a"/>
-  <rect x="286" y="121" width="210" height="80" rx="6" fill="#0f172a"/>
-  <rect x="286" y="226" width="210" height="48" rx="6" fill="#0f172a"/>
-  <rect x="36" y="226" width="180" height="48" rx="6" fill="#0f172a"/>
-  <rect x="590" y="121" width="180" height="124" rx="6" fill="#0f172a"/>
-  <rect x="800" y="121" width="180" height="124" rx="6" fill="#0f172a"/>
-  <rect x="1010" y="121" width="180" height="124" rx="6" fill="#0f172a"/>
-  <rect x="590" y="350" width="180" height="147" rx="6" fill="#0f172a"/>
-  <rect x="800" y="350" width="180" height="147" rx="6" fill="#0f172a"/>
-  <rect x="1010" y="350" width="180" height="147" rx="6" fill="#0f172a"/>
-  <rect x="590" y="522" width="600" height="66" rx="6" fill="#0f172a"/>
-  <rect x="628" y="685" width="524" height="78" rx="6" fill="#0f172a"/>
-  <rect x="36" y="318" width="496" height="445" rx="8" fill="#0f172a"/>
-
-  <!-- Client and routing boxes -->
-  <rect x="36" y="121" width="180" height="80" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
-  <text x="126" y="150" class="name" text-anchor="middle">MySQL clients</text>
-  <text x="126" y="170" class="label" text-anchor="middle">go-tpc / Sysbench / app</text>
-  <text x="126" y="186" class="tiny" text-anchor="middle">unchanged SQL + txn boundaries</text>
-
-  <rect x="286" y="121" width="210" height="80" rx="6" fill="rgba(251,146,60,0.22)" stroke="#fb923c" stroke-width="1.5"/>
-  <text x="391" y="150" class="name" text-anchor="middle">TiProxy</text>
-  <text x="391" y="170" class="label" text-anchor="middle">MySQL entry point</text>
-  <text x="391" y="186" class="tiny" text-anchor="middle">session route to fragment leader</text>
-  <text x="250" y="150" class="accent" text-anchor="middle">MySQL</text>
-  <text x="528" y="150" class="accent" text-anchor="middle">MySQL</text>
-
-  <rect x="286" y="226" width="210" height="48" rx="6" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1.2"/>
-  <text x="391" y="247" class="name" text-anchor="middle">PD</text>
-  <text x="391" y="263" class="tiny" text-anchor="middle">group / fragment / Region authority</text>
-
-  <rect x="36" y="226" width="180" height="48" rx="6" fill="rgba(136,19,55,0.35)" stroke="#fb7185" stroke-width="1.2"/>
-  <text x="126" y="247" fill="#fda4af" font-size="11" font-weight="600" text-anchor="middle">TiDB tier removed</text>
-  <text x="126" y="263" class="tiny" text-anchor="middle">no separate SQL compute process</text>
-
-  <!-- CSE stores -->
-  <rect x="590" y="121" width="180" height="124" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
-  <text x="680" y="145" class="name" text-anchor="middle">CSE store 1</text>
-  <text x="680" y="165" class="label" text-anchor="middle">embedded MySQL</text>
-  <text x="680" y="181" class="label" text-anchor="middle">planner + executor</text>
-  <line x1="606" y1="192" x2="754" y2="192" stroke="#166534" stroke-width="1"/>
-  <text x="680" y="209" class="good" text-anchor="middle">local txn + leader cache</text>
-  <text x="680" y="226" class="tiny" text-anchor="middle">Raft / kvengine / NVMe</text>
-
-  <rect x="800" y="121" width="180" height="124" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
-  <text x="890" y="145" class="name" text-anchor="middle">CSE store 2</text>
-  <text x="890" y="165" class="label" text-anchor="middle">embedded MySQL</text>
-  <text x="890" y="181" class="label" text-anchor="middle">planner + executor</text>
-  <line x1="816" y1="192" x2="964" y2="192" stroke="#166534" stroke-width="1"/>
-  <text x="890" y="209" class="good" text-anchor="middle">local txn + leader cache</text>
-  <text x="890" y="226" class="tiny" text-anchor="middle">Raft / kvengine / NVMe</text>
-
-  <rect x="1010" y="121" width="180" height="124" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
-  <text x="1100" y="145" class="name" text-anchor="middle">CSE store 3</text>
-  <text x="1100" y="165" class="label" text-anchor="middle">embedded MySQL</text>
-  <text x="1100" y="181" class="label" text-anchor="middle">planner + executor</text>
-  <line x1="1026" y1="192" x2="1174" y2="192" stroke="#166534" stroke-width="1"/>
-  <text x="1100" y="209" class="good" text-anchor="middle">local txn + leader cache</text>
-  <text x="1100" y="226" class="tiny" text-anchor="middle">Raft / kvengine / NVMe</text>
-
-  <!-- Fragment boxes -->
-  <rect x="590" y="350" width="180" height="147" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="680" y="375" class="name" text-anchor="middle">Fragment 0</text>
-  <text x="680" y="395" class="label" text-anchor="middle">one unsplittable Region</text>
-  <text x="680" y="415" class="tiny" text-anchor="middle">table / partition rows</text>
-  <text x="680" y="431" class="tiny" text-anchor="middle">+ local secondary indexes</text>
-  <line x1="606" y1="443" x2="754" y2="443" stroke="#6d28d9" stroke-width="1"/>
-  <text x="680" y="461" class="good" text-anchor="middle">leader-local execution</text>
-  <text x="680" y="479" class="good" text-anchor="middle">one participant -> 1PC</text>
-
-  <rect x="800" y="350" width="180" height="147" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="890" y="375" class="name" text-anchor="middle">Fragment 1</text>
-  <text x="890" y="395" class="label" text-anchor="middle">one unsplittable Region</text>
-  <text x="890" y="415" class="tiny" text-anchor="middle">table / partition rows</text>
-  <text x="890" y="431" class="tiny" text-anchor="middle">+ local secondary indexes</text>
-  <line x1="816" y1="443" x2="964" y2="443" stroke="#6d28d9" stroke-width="1"/>
-  <text x="890" y="461" class="label" text-anchor="middle">independent Region leader</text>
-  <text x="890" y="479" class="tiny" text-anchor="middle">replicated across 3 stores</text>
-
-  <rect x="1010" y="350" width="180" height="147" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="1100" y="375" class="name" text-anchor="middle">Fragment N</text>
-  <text x="1100" y="395" class="label" text-anchor="middle">one unsplittable Region</text>
-  <text x="1100" y="415" class="tiny" text-anchor="middle">table / partition rows</text>
-  <text x="1100" y="431" class="tiny" text-anchor="middle">+ local secondary indexes</text>
-  <line x1="1026" y1="443" x2="1174" y2="443" stroke="#6d28d9" stroke-width="1"/>
-  <text x="1100" y="461" class="label" text-anchor="middle">independent Region leader</text>
-  <text x="1100" y="479" class="tiny" text-anchor="middle">replicated across 3 stores</text>
-
-  <rect x="590" y="522" width="600" height="66" rx="6" fill="rgba(30,41,59,0.55)" stroke="#64748b" stroke-width="1"/>
-  <text x="890" y="545" class="name" text-anchor="middle">Cross-fragment transaction</text>
-  <text x="890" y="563" class="label" text-anchor="middle">not a local 1PC; one participant per touched fragment</text>
-  <text x="890" y="579" class="tiny" text-anchor="middle">physical-object co-location still avoids row/index fan-out across many small Regions</text>
-
-  <!-- Placement policy panel -->
-  <rect x="36" y="318" width="496" height="445" rx="8" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="56" y="346" class="name">Placement contract</text>
-
-  <circle cx="62" cy="385" r="10" fill="rgba(8,51,68,0.5)" stroke="#22d3ee"/>
-  <text x="62" y="389" fill="#67e8f9" font-size="9" font-weight="700" text-anchor="middle">1</text>
-  <text x="84" y="382" class="accent">Default / non-partitioned table</text>
-  <text x="84" y="400" class="label">implicit one-fragment Table Group</text>
-  <text x="84" y="416" class="tiny">rows + local indexes -> one protected Region</text>
-
-  <circle cx="62" cy="461" r="10" fill="rgba(76,29,149,0.5)" stroke="#a78bfa"/>
-  <text x="62" y="465" fill="#c4b5fd" font-size="9" font-weight="700" text-anchor="middle">2</text>
-  <text x="84" y="458" fill="#c4b5fd" font-size="9" font-weight="600">Partitioned table</text>
-  <text x="84" y="476" class="label">each partition + its local indexes is one fragment</text>
-  <text x="84" y="492" class="tiny">each fragment owns one protected Region</text>
-
-  <circle cx="62" cy="537" r="10" fill="rgba(6,78,59,0.5)" stroke="#34d399"/>
-  <text x="62" y="541" fill="#6ee7b7" font-size="9" font-weight="700" text-anchor="middle">3</text>
-  <text x="84" y="534" class="good">Local transaction fast path</text>
-  <text x="84" y="552" class="label">route once, plan and execute inside leader CSE</text>
-  <text x="84" y="568" class="tiny">process-local cache + no TiDB/CSE execution RPC</text>
-
-  <circle cx="62" cy="613" r="10" fill="rgba(120,53,15,0.5)" stroke="#fbbf24"/>
-  <text x="62" y="617" fill="#fcd34d" font-size="9" font-weight="700" text-anchor="middle">4</text>
-  <text x="84" y="610" class="warning">Strict one-participant 1PC</text>
-  <text x="84" y="628" class="label">all keys stay in the pinned fragment Region</text>
-  <text x="84" y="644" class="tiny">commit completes only after local Raft apply</text>
-
-  <line x1="56" y1="677" x2="512" y2="677" stroke="#334155"/>
-  <text x="56" y="702" class="name">Result</text>
-  <text x="56" y="723" class="label">fewer Region participants, fewer tiny RPCs, warmer cache</text>
-  <text x="56" y="741" class="tiny">M1 benchmark profiles fail closed on locality drift; they do not hide it with fallback.</text>
-
-  <!-- Shared persistence -->
-  <rect x="628" y="685" width="524" height="78" rx="6" fill="rgba(76,29,149,0.32)" stroke="#a78bfa" stroke-width="1.4"/>
-  <text x="890" y="714" class="name" text-anchor="middle">Shared durable object storage</text>
-  <text x="890" y="734" class="label" text-anchor="middle">CSE local NVMe remains cache and working storage</text>
-  <text x="890" y="750" class="tiny" text-anchor="middle">Raft replication preserves transactional correctness and availability</text>
-
-  <!-- Legend -->
-  <line x1="590" y1="808" x2="628" y2="808" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-cyan)"/>
-  <text x="638" y="812" class="tiny">SQL request path</text>
-  <line x1="775" y1="808" x2="813" y2="808" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
-  <text x="823" y="812" class="tiny">leader-local path</text>
-  <line x1="960" y1="808" x2="998" y2="808" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow-amber)"/>
-  <text x="1008" y="812" class="tiny">control metadata</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1210 1580" role="img" aria-labelledby="title description">
+  <title id="title">Table Group M1 architecture: MySQL clients through TiProxy to multiple CSE clusters</title>
+  <desc id="description">A vertical SQL path from MySQL clients through multiple TiProxy nodes into multiple CSE clusters, each with three Raft replicas. SQL execution, local transactions and cache stay in CSE; PD supplies control metadata.</desc>
+  <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="currentColor"/></marker></defs>
+  <style>text { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif; letter-spacing: 0; }</style>
+  <rect width="1210" height="1580" fill="#0b121a"/>
+  <line x1="40" y1="150" x2="40" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="80" y1="150" x2="80" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="120" y1="150" x2="120" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="160" y1="150" x2="160" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="200" y1="150" x2="200" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="240" y1="150" x2="240" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="280" y1="150" x2="280" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="320" y1="150" x2="320" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="360" y1="150" x2="360" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="400" y1="150" x2="400" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="440" y1="150" x2="440" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="480" y1="150" x2="480" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="520" y1="150" x2="520" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="560" y1="150" x2="560" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="600" y1="150" x2="600" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="640" y1="150" x2="640" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="680" y1="150" x2="680" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="720" y1="150" x2="720" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="760" y1="150" x2="760" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="800" y1="150" x2="800" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="840" y1="150" x2="840" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="880" y1="150" x2="880" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="920" y1="150" x2="920" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="960" y1="150" x2="960" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1000" y1="150" x2="1000" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1040" y1="150" x2="1040" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1080" y1="150" x2="1080" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1120" y1="150" x2="1120" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1160" y1="150" x2="1160" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="1200" y1="150" x2="1200" y2="1490" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="160" x2="1178" y2="160" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="200" x2="1178" y2="200" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="240" x2="1178" y2="240" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="280" x2="1178" y2="280" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="320" x2="1178" y2="320" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="360" x2="1178" y2="360" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="400" x2="1178" y2="400" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="440" x2="1178" y2="440" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="480" x2="1178" y2="480" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="520" x2="1178" y2="520" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="560" x2="1178" y2="560" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="600" x2="1178" y2="600" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="640" x2="1178" y2="640" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="680" x2="1178" y2="680" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="720" x2="1178" y2="720" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="760" x2="1178" y2="760" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="800" x2="1178" y2="800" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="840" x2="1178" y2="840" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="880" x2="1178" y2="880" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="920" x2="1178" y2="920" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="960" x2="1178" y2="960" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1000" x2="1178" y2="1000" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1040" x2="1178" y2="1040" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1080" x2="1178" y2="1080" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1120" x2="1178" y2="1120" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1160" x2="1178" y2="1160" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1200" x2="1178" y2="1200" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1240" x2="1178" y2="1240" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1280" x2="1178" y2="1280" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1320" x2="1178" y2="1320" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1360" x2="1178" y2="1360" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1400" x2="1178" y2="1400" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1440" x2="1178" y2="1440" stroke="#1e2b35" stroke-width="1"/>
+  <line x1="32" y1="1480" x2="1178" y2="1480" stroke="#1e2b35" stroke-width="1"/>
+  <polyline points="40,44 40,90" fill="none" stroke="#bda2ff" stroke-width="8"/>
+  <text x="62" y="64" fill="#edf5f4" font-size="34" font-weight="700" text-anchor="start">Table Group M1:</text>
+  <rect x="430" y="28" width="275" height="58" rx="8" fill="#5ee3ad" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="567.5" y="64" fill="#0b121a" font-size="30" font-weight="700" text-anchor="middle">SQL in CSE</text>
+  <text x="64" y="107" fill="#93a6aa" font-size="14" font-weight="400" text-anchor="start">MySQL clients -&gt; TiProxy pool -&gt; multiple CSE clusters, each with three Raft replicas</text>
+  <text x="1135" y="64" fill="#5ee3ad" font-size="20" font-weight="700" text-anchor="end">@CSE / M1</text>
+  <rect x="32" y="150" width="1146" height="1340" rx="22" fill="#101923" stroke="#5c6265" stroke-width="2"/>
+  <rect x="82" y="210" width="1046" height="170" rx="12" fill="#0d2630" stroke="#67e8f9" stroke-width="2"/>
+  <rect x="98" y="196" width="225" height="25" rx="0" fill="#0b121a" stroke="#0b121a" stroke-width="0"/>
+  <text x="106" y="209" fill="#67e8f9" font-size="13" font-weight="700" text-anchor="start">01 / MYSQL CLIENTS</text>
+  <rect x="110" y="254" width="260" height="94" rx="8" fill="#102e3a" stroke="#67e8f9" stroke-width="2"/>
+  <text x="126" y="285" fill="#edf5f4" font-size="18" font-weight="700" text-anchor="start">go-tpc</text>
+  <text x="126" y="312" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">TPCC / prepared SQL</text>
+  <rect x="420" y="254" width="260" height="94" rx="8" fill="#102e3a" stroke="#67e8f9" stroke-width="2"/>
+  <text x="436" y="285" fill="#edf5f4" font-size="18" font-weight="700" text-anchor="start">sysbench</text>
+  <text x="436" y="312" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">OLTP read / write mix</text>
+  <rect x="730" y="254" width="260" height="94" rx="8" fill="#102e3a" stroke="#67e8f9" stroke-width="2"/>
+  <text x="746" y="285" fill="#edf5f4" font-size="18" font-weight="700" text-anchor="start">MySQL apps</text>
+  <text x="746" y="312" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">unchanged txn boundaries</text>
+  <rect x="82" y="470" width="1046" height="205" rx="12" fill="#2a1c1a" stroke="#f6a65b" stroke-width="2"/>
+  <rect x="98" y="456" width="210" height="25" rx="0" fill="#0b121a" stroke="#0b121a" stroke-width="0"/>
+  <text x="106" y="469" fill="#f6a65b" font-size="13" font-weight="700" text-anchor="start">02 / TIPROXY POOL</text>
+  <rect x="110" y="530" width="260" height="105" rx="8" fill="#33211e" stroke="#f6a65b" stroke-width="2"/>
+  <text x="126" y="561" fill="#ffd2aa" font-size="18" font-weight="700" text-anchor="start">TiProxy 1</text>
+  <text x="126" y="589" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">pool + fragment leader route</text>
+  <rect x="420" y="530" width="260" height="105" rx="8" fill="#33211e" stroke="#f6a65b" stroke-width="2"/>
+  <text x="436" y="561" fill="#ffd2aa" font-size="18" font-weight="700" text-anchor="start">TiProxy 2</text>
+  <text x="436" y="589" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">pool + fragment leader route</text>
+  <rect x="730" y="530" width="260" height="105" rx="8" fill="#33211e" stroke="#f6a65b" stroke-width="2"/>
+  <text x="746" y="561" fill="#ffd2aa" font-size="18" font-weight="700" text-anchor="start">TiProxy N</text>
+  <text x="746" y="589" fill="#93a6aa" font-size="12" font-weight="400" text-anchor="start">horizontal scale / no TiDB hop</text>
+  <polyline points="240,348 240,530" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="550,348 550,530" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="860,348 860,530" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="82" y="770" width="1046" height="520" rx="14" fill="#0c2421" stroke="#5ee3ad" stroke-width="2"/>
+  <rect x="98" y="754" width="410" height="25" rx="0" fill="#0b121a" stroke="#0b121a" stroke-width="0"/>
+  <text x="106" y="767" fill="#5ee3ad" font-size="13" font-weight="700" text-anchor="start">03 / MULTIPLE CSE CLUSTERS / 3 REPLICAS EACH</text>
+  <rect x="110" y="835" width="490" height="420" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="128" y="871" fill="#edf5f4" font-size="17" font-weight="700" text-anchor="start">CSE cluster A / TPCC</text>
+  <text x="128" y="900" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">selected fragment executes at its leader</text>
+  <rect x="128" y="935" width="140" height="235" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="198.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A1</text>
+  <text x="198.0" y="1002" fill="#5ee3ad" font-size="11" font-weight="700" text-anchor="middle">leader / SQL + txn</text>
+  <text x="198.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">planner + executor</text>
+  <text x="198.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">local cache + 1PC</text>
+  <rect x="286" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="356.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A2</text>
+  <text x="356.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
+  <text x="356.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
+  <text x="356.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
+  <rect x="444" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="514.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica A3</text>
+  <text x="514.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
+  <text x="514.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
+  <text x="514.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
+  <polyline points="198,935 198,920 356,920 356,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="198,935 198,914 514,914 514,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="630" y="835" width="490" height="420" rx="9" fill="#102a26" stroke="#5ee3ad" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="648" y="871" fill="#edf5f4" font-size="17" font-weight="700" text-anchor="start">CSE cluster B / Sysbench</text>
+  <text x="648" y="900" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">independent Table Group authority</text>
+  <rect x="648" y="935" width="140" height="235" rx="7" fill="#103e35" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="718.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B1</text>
+  <text x="718.0" y="1002" fill="#5ee3ad" font-size="11" font-weight="700" text-anchor="middle">leader / SQL + txn</text>
+  <text x="718.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">planner + executor</text>
+  <text x="718.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">local cache + 1PC</text>
+  <rect x="806" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="876.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B2</text>
+  <text x="876.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
+  <text x="876.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
+  <text x="876.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
+  <rect x="964" y="935" width="140" height="235" rx="7" fill="#1b244c" stroke="#bda2ff" stroke-width="2"/>
+  <text x="1034.0" y="967" fill="#edf5f4" font-size="14" font-weight="700" text-anchor="middle">Replica B3</text>
+  <text x="1034.0" y="1002" fill="#bda2ff" font-size="11" font-weight="700" text-anchor="middle">follower</text>
+  <text x="1034.0" y="1051" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">Raft apply</text>
+  <text x="1034.0" y="1065" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="middle">durable copy</text>
+  <polyline points="718,935 718,920 876,920 876,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="718,935 718,914 1034,914 1034,935" fill="none" stroke="#bda2ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="240,635 380,635 380,720 350,720 350,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="550,635 550,720 350,720 350,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <polyline points="860,635 860,720 870,720 870,835" fill="none" stroke="#67e8f9" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="110" y="695" width="250" height="58" rx="7" fill="#211d14" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="124" y="716" fill="#f4ca65" font-size="13" font-weight="700" text-anchor="start">PD control plane</text>
+  <text x="124" y="736" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">table / Region / leader mapping;</text>
+  <text x="124" y="750" fill="#93a6aa" font-size="10" font-weight="400" text-anchor="start">metadata only</text>
+  <polyline points="360,724 420,724 420,635" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
+  <polyline points="360,724 510,724 510,835" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
+  <polyline points="360,724 760,724 760,835" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
+  <rect x="82" y="1340" width="1046" height="150" rx="12" fill="#0e211d" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="605.0" y="1382" fill="#5ee3ad" font-size="20" font-weight="700" text-anchor="middle">LOCAL CACHE + STRICT ONE-PARTICIPANT 1PC</text>
+  <text x="605.0" y="1416" fill="#edf5f4" font-size="13" font-weight="400" text-anchor="middle">Table rows + local indexes stay in one protected fragment. Leader CSE owns planner, executor, local transaction, cache and Raft</text>
+  <text x="605.0" y="1433" fill="#edf5f4" font-size="13" font-weight="400" text-anchor="middle">apply. Cross-fragment work is explicit and is not eligible for local 1PC.</text>
+  <polyline points="350,1255 350,1340" fill="none" stroke="#5ee3ad" stroke-width="2"/>
+  <polyline points="870,1255 870,1340" fill="none" stroke="#5ee3ad" stroke-width="2"/>
+  <polyline points="400,1522 432,1522" fill="none" stroke="#67e8f9" stroke-width="2"/>
+  <text x="440" y="1520" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">request / routing path</text>
+  <polyline points="630,1522 662,1522" fill="none" stroke="#5ee3ad" stroke-width="2"/>
+  <text x="670" y="1520" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">replica / local</text>
+  <text x="670" y="1535" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">execution</text>
+  <polyline points="860,1522 892,1522" fill="none" stroke="#f4ca65" stroke-width="2" stroke-dasharray="8 7"/>
+  <text x="900" y="1520" fill="#93a6aa" font-size="11" font-weight="400" text-anchor="start">control metadata</text>
 </svg>

@@ -4,7 +4,7 @@ This directory freezes and validates the TiUP nightly TPCC baseline used by the 
 
 ## Table Group M1 Architecture
 
-![Table Group M1 architecture without TiDB](diagram/table-group-m1-architecture.svg)
+![Table Group M1 architecture without TiDB](diagram/table-group-m1-architecture.gif)
 
 The candidate architecture removes the TiDB compute tier. A MySQL client
 connects to TiProxy, and TiProxy connects over the MySQL protocol directly to
@@ -37,8 +37,15 @@ of hiding locality loss behind a remote fallback. The current branch validates
 this contract for the fixed TPCC and Sysbench catalogs; it does not claim a
 general unrestricted SQL surface.
 
-The source SVG is [`diagram/table-group-m1-architecture.svg`](diagram/table-group-m1-architecture.svg),
-with a [2560x1720 PNG rendering](diagram/table-group-m1-architecture@2x.png).
+The architecture source is rendered in the Lanshu dark-sketch grammar. The
+[static SVG](diagram/table-group-m1-architecture.svg) is the lightweight
+fallback, the [animated GIF](diagram/table-group-m1-architecture.gif) shows
+request and replication flow, and the [2560x3160 PNG rendering](diagram/table-group-m1-architecture@2x.png)
+is suitable for zoomed inspection. The diagram remains editable through the
+[Excalidraw source](diagram/table-group-m1-architecture.excalidraw); its
+[declarative spec](diagram/table-group-m1-architecture.spec.json) and
+[renderer](diagram/render_table_group_m1_diagram.py) preserve the geometry for
+future topology changes.
 
 ## Web3 Q1/Q2 Locality Gate
 

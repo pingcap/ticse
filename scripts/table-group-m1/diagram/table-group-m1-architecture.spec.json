@@ -1,0 +1,46 @@
+{
+  "canvas": {
+    "width": 1210,
+    "height": 1580,
+    "fps": 20,
+    "frames": 41
+  },
+  "title": "Table Group M1: SQL in CSE",
+  "subtitle": "MySQL clients -> TiProxy pool -> multiple CSE clusters, each with three Raft replicas",
+  "signature": "@CSE / M1",
+  "clients": [
+    {"title": "go-tpc", "body": "TPCC / prepared SQL"},
+    {"title": "sysbench", "body": "OLTP read / write mix"},
+    {"title": "MySQL apps", "body": "unchanged txn boundaries"}
+  ],
+  "proxies": [
+    {"title": "TiProxy 1", "body": "pool + fragment leader route"},
+    {"title": "TiProxy 2", "body": "pool + fragment leader route"},
+    {"title": "TiProxy N", "body": "horizontal scale / no TiDB hop"}
+  ],
+  "clusters": [
+    {
+      "title": "CSE cluster A / TPCC",
+      "body": "selected fragment executes at its leader",
+      "replicas": [
+        {"title": "Replica A1", "role": "leader / SQL + txn", "detail": "planner + executor\nlocal cache + 1PC"},
+        {"title": "Replica A2", "role": "follower", "detail": "Raft apply\ndurable copy"},
+        {"title": "Replica A3", "role": "follower", "detail": "Raft apply\ndurable copy"}
+      ]
+    },
+    {
+      "title": "CSE cluster B / Sysbench",
+      "body": "independent Table Group authority",
+      "replicas": [
+        {"title": "Replica B1", "role": "leader / SQL + txn", "detail": "planner + executor\nlocal cache + 1PC"},
+        {"title": "Replica B2", "role": "follower", "detail": "Raft apply\ndurable copy"},
+        {"title": "Replica B3", "role": "follower", "detail": "Raft apply\ndurable copy"}
+      ]
+    }
+  ],
+  "control": {
+    "title": "PD control plane",
+    "body": "table / Region / leader mapping; metadata only",
+    "result": "Table rows + local indexes stay in one protected fragment. Leader CSE owns planner, executor, local transaction, cache and Raft apply. Cross-fragment work is explicit and is not eligible for local 1PC."
+  }
+}
