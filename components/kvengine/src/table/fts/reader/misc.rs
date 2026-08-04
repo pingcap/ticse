@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use async_trait::async_trait;
-use clara_fts::Query;
-use tantivy::TantivyDocument;
+use clara_fts::{BruteScoredSearcher, Query};
+use tantivy::{TantivyDocument, query::DocumentEvaluation};
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -163,6 +163,18 @@ pub(crate) fn build_legacy_brute_document(
     let mut document = TantivyDocument::new();
     document.add_text(binding.field(), text);
     Ok(document)
+}
+
+pub(crate) fn evaluate_legacy_brute_text(
+    query: &Query,
+    searcher: &mut BruteScoredSearcher,
+    text: &str,
+) -> Result<DocumentEvaluation> {
+    let document = build_legacy_brute_document(query, text)
+        .map_err(|error| Error::Other(error.to_string()))?;
+    searcher
+        .evaluate_document(&document)
+        .map_err(|error| Error::Other(error.to_string()))
 }
 
 /// A wrapper reader that drops nullable property of the virtual score column.

@@ -27,8 +27,8 @@ pub struct FtsBruteForceReader<R> {
     // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
     query: clara_fts::Query,
-    // Temporary buffers reused between reads to avoid extra allocations.
-    score_buffer: Vec<f32>,
+    /// A reusable buffer that records whether each row matches. Match state
+    /// cannot be inferred from the score because Match(0.0) is valid.
     matched_buffer: Vec<bool>,
 }
 
@@ -113,17 +113,8 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             string_fn,
             brute_searcher,
             query: query.clone(),
-            score_buffer: Vec::new(),
             matched_buffer: Vec::new(),
         })
-    }
-
-    fn evaluate_text_document(&mut self, text: &str) -> Result<DocumentEvaluation> {
-        let document = super::build_legacy_brute_document(&self.query, text)
-            .map_err(|error| Error::Other(error.to_string()))?;
-        self.brute_searcher
-            .evaluate_document(&document)
-            .map_err(|error| Error::Other(error.to_string()))
     }
 
     /// `read_with_score` handles the case where fts_type is
@@ -152,26 +143,28 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             &block.columns[block.columns.len() - 1]
         };
 
-        self.score_buffer.clear();
-        self.score_buffer.resize(rows, 0.0);
+        self.matched_buffer.clear();
+        self.matched_buffer.resize(rows, false);
         for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                let Ok(fts_text) = (self.string_fn)(fts_data) else {
-                    continue;
-                };
-                if fts_text.is_empty() {
-                    continue;
+            let fts_text = fts_col
+                .get_value(row)
+                .and_then(|fts_data| (self.string_fn)(fts_data).ok())
+                .filter(|fts_text| !fts_text.is_empty());
+            let score = if let Some(fts_text) = fts_text {
+                if let DocumentEvaluation::Match(score) = super::evaluate_legacy_brute_text(
+                    &self.query,
+                    &mut self.brute_searcher,
+                    fts_text.as_ref(),
+                )? {
+                    self.matched_buffer[row] = true;
+                    score as f64
+                } else {
+                    0.0
                 }
-                if let DocumentEvaluation::Match(score) =
-                    self.evaluate_text_document(fts_text.as_ref())?
-                {
-                    self.score_buffer[row] = score;
-                }
-            }
-        }
-        for row in 0..rows {
-            let score_f64 = self.score_buffer[row] as f64;
-            score_col.push_value(&score_f64.to_le_bytes());
+            } else {
+                0.0
+            };
+            score_col.push_value(&score.to_le_bytes());
         }
 
         // When fts_col_idx is None, the last column of block.columns is the fts_col
@@ -181,8 +174,10 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         }
         block.columns.push(score_col);
 
-        // Keep only rows that have matching scores
-        block.retain_rows(|row_idx| self.score_buffer[row_idx] > 0.0);
+        // Match state is independent of the score value. In particular,
+        // filter-mode ConstScoreQuery returns Match(0.0).
+        let matched = &self.matched_buffer;
+        block.retain_rows(|row_idx| matched[row_idx]);
 
         Ok((block.length(), drained))
     }
@@ -220,9 +215,11 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
                 if fts_text.is_empty() {
                     continue;
                 }
-                if let DocumentEvaluation::Match(_) =
-                    self.evaluate_text_document(fts_text.as_ref())?
-                {
+                if let DocumentEvaluation::Match(_) = super::evaluate_legacy_brute_text(
+                    &self.query,
+                    &mut self.brute_searcher,
+                    fts_text.as_ref(),
+                )? {
                     self.matched_buffer[row] = true;
                 }
             }
@@ -272,7 +269,6 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
 
     #[inline]
     fn reset(&mut self) {
-        self.score_buffer.clear();
         self.matched_buffer.clear();
         self.inner_reader.reset();
     }
@@ -330,7 +326,9 @@ mod tests {
         },
         fts::{
             iter::{CommonPk, IntPk},
-            test_util::{SchemaBuilder, new_block, new_columnar},
+            test_util::{
+                SchemaBuilder, make_standard_filter_match_expr_query, new_block, new_columnar,
+            },
         },
         schema_file::Schema,
     };
@@ -422,6 +420,52 @@ mod tests {
         for idx in 0..score_col.length() {
             assert!(score_col.get_value(idx).unwrap().get_f64_le() > 0.0);
         }
+    }
+
+    #[tokio::test]
+    async fn read_with_score_keeps_zero_score_matches() {
+        let table_id = 150;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .fts_score_column(false)
+            .schema();
+        let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
+        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.handles.get_int_handle_value(0), 1);
+        assert_eq!(
+            block
+                .columns
+                .last()
+                .unwrap()
+                .get_value(0)
+                .unwrap()
+                .get_f64_le(),
+            0.0
+        );
     }
 
     #[tokio::test]
