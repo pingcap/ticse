@@ -1561,14 +1561,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
     }
 }
 
-#[rstest]
-#[case::enable_key_off(true)]
-#[case::disable_key_off(false)]
-fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
-    #[case] enable_inner_key_off: bool,
-) {
-    ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 256, "");
+fn new_approx_split_test_shard(engine: &TestEngine) -> (Shard, ShardRange) {
     let base_shard = engine.get_shard(1).unwrap();
     let range = ShardRange::new(
         &engine.key_builder.i_to_outer_key(30),
@@ -1584,6 +1577,18 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
         &engine.master_key,
         engine.encryption_key_manager.clone(),
     );
+    (shard, range)
+}
+
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
+    #[case] enable_inner_key_off: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
@@ -1690,6 +1695,80 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn test_approx_split_uses_loaded_l0() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+
+    let mut begin = [0; NUM_CFS];
+    let mut end = [0; NUM_CFS];
+    begin[WRITE_CF] = 300;
+    end[WRITE_CF] = 550;
+    let file = new_l0table_file(&engine, 31, begin, end, 131, [false; NUM_CFS]);
+    let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_l0_tbls(vec![l0]);
+    shard.set_data_opt(builder.build(), false);
+
+    match shard
+        .approx_split(&outer_key(100), &outer_key(500))
+        .unwrap()
+        .unwrap()
+    {
+        ApproxSplitKey::Sst(key) => assert_eq!(
+            key.into_encoded(),
+            txn_types::Key::from_raw(&outer_key(300)).into_encoded()
+        ),
+        ApproxSplitKey::Block(_) => panic!("loaded L0 start key must participate"),
+    }
+}
+
+#[test]
+fn test_approx_split_uses_ia_sst_index() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+
+    let local = new_table(&engine, 32, 20, 580, 132, false, &mut saved_vals);
+    let manager = engine.new_ia_manager(
+        crate::ia::util::IaManagerOptionsBuilder::default()
+            .build()
+            .unwrap(),
+    );
+    let ia = test_ia_file::convert_local_sst_to_ia(&local, manager);
+    assert!(!ia.is_sync());
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(ia, 1);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    match shard
+        .approx_split(&outer_key(100), &outer_key(500))
+        .unwrap()
+        .unwrap()
+    {
+        ApproxSplitKey::Block(key) => {
+            let key = key.into_encoded();
+            assert!(txn_types::Key::from_raw(&outer_key(100)).into_encoded() < key);
+            assert!(key < txn_types::Key::from_raw(&outer_key(500)).into_encoded());
+        }
+        ApproxSplitKey::Sst(_) => panic!("IA SST start is outside the requested range"),
+    }
 }
 
 #[test]

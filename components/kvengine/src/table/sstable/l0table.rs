@@ -466,6 +466,7 @@ impl L0Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::file::InMemFile;
 
     #[test]
     fn test_l0_builder_basic() {
@@ -496,6 +497,52 @@ mod tests {
         let value = Value::new_with_version(b"test_value2", 1);
         builder2.add(0, key, &value, None).unwrap();
         assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
+    }
+
+    #[test]
+    fn test_l0_rejects_footer_outside_cf_segment() {
+        let mut builder = L0Builder::new(1, 64, 1.into(), ChecksumType::Crc32c, None);
+        let value = Value::new_with_version(b"value", 1);
+        builder
+            .add(
+                WRITE_CF,
+                InnerKey::from_inner_buf(b"write-key"),
+                &value,
+                None,
+            )
+            .unwrap();
+        builder
+            .add(
+                crate::LOCK_CF,
+                InnerKey::from_inner_buf(b"lock-key"),
+                &value,
+                None,
+            )
+            .unwrap();
+        let (_, data) = builder.finish().unwrap();
+        let mut data = data.to_vec();
+
+        let cf_offsets_offset = data.len() - L0_FOOTER_SIZE - 4 * NUM_CFS;
+        let write_start = LittleEndian::read_u32(&data[cf_offsets_offset..]) as usize;
+        let write_end = LittleEndian::read_u32(&data[cf_offsets_offset + 4..]) as usize;
+        let write_size = write_end - write_start;
+        let footer_offset = write_end - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&data[footer_offset..write_end]);
+
+        // Point the WRITE footer into the following CF. It is inside the L0 file but
+        // outside the WRITE SST segment.
+        footer.properties_offset = (write_size + 1) as u32;
+        assert!(write_start + (footer.properties_offset as usize) < cf_offsets_offset);
+        let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
+        footer.marshal(&mut footer_data);
+        data[footer_offset..write_end].copy_from_slice(&footer_data);
+
+        let file = Arc::new(InMemFile::new(1, data.into()));
+        assert!(matches!(
+            L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled),
+            Err(Error::InvalidFileSize)
+        ));
     }
 
     #[test]
