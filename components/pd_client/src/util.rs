@@ -693,6 +693,12 @@ fn should_retry_sync_request_error(err: &Error, retry: usize) -> bool {
     retry > 0 && err.retryable()
 }
 
+// `Incompatible` is an expected compatibility signal, not a request failure.
+// Return it to the caller for fallback without emitting a misleading error log.
+fn should_log_sync_request_error(err: &Error) -> bool {
+    !matches!(err, Error::Incompatible)
+}
+
 fn retry_sync_request<F, R, Reconnect>(
     mut retry: usize,
     mut request: F,
@@ -708,7 +714,9 @@ where
                 return Ok(r);
             }
             Err(e) => {
-                error!(?e; "request failed");
+                if should_log_sync_request_error(&e) {
+                    error!(?e; "request failed");
+                }
                 if !should_retry_sync_request_error(&e, retry) {
                     return Err(e);
                 }
@@ -1567,6 +1575,9 @@ mod test {
             &Error::KeyspaceNotFound(7),
             1
         ));
+
+        assert!(should_log_sync_request_error(&grpc_err));
+        assert!(!should_log_sync_request_error(&Error::Incompatible));
     }
 
     #[test]
