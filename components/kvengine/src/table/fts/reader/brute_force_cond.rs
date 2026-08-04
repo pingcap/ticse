@@ -5,6 +5,7 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 use async_trait::async_trait;
 use bytes::Buf;
 use clara_fts::{BruteScoredSearcher, Query};
+use tantivy::query::DocumentEvaluation;
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -27,20 +28,22 @@ const SCORE_COLUMN_IDX: usize = 1;
 const TOPK_BUFFER_LIMIT: u32 = 50_000;
 
 /// A conditional brute force reader that only performs brute force FTS on rows
-/// whose score column is NULL using the text column. Rows with NULL or zero
-/// score are filtered out.
+/// whose score column is NULL using the text column. Rows that remain NULL
+/// because the query did not match are filtered out.
 ///
 /// This reader has the same output schema as the inner reader's schema. It
 /// requires inner reader to have schema = (NullableText, NullableScore). Other
 /// schema is not valid. This reader will always fill in the score column as not
-/// NULL value (as NULL or zero score rows are filtered out).
+/// NULL for matching rows. A zero score is a valid match result for filter-mode
+/// queries.
 pub struct FtsBruteForceCondReader<R> {
     inner: R,
     top_k: Option<u32>,
     query: Query,
     string_fn: StringifyFn,
     brute_searcher: BruteScoredSearcher,
-    /// A reusable buffer to store brute search results.
+    /// Fallback matches retained for block-local TopK selection and
+    /// score-column updates.
     score_results: Vec<clara_fts::ScoredResult>,
     /// A reusable buffer to mark which rows to keep.
     keep_rows: Vec<bool>,
@@ -138,29 +141,13 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
     }
 
     /// Given a block with possibly NULL scores, fill in the scores using
-    /// brute force search on text column, and filter out rows with NULL or zero
-    /// scores.
+    /// brute force search on text column, and filter out rows that do not
+    /// match.
     fn transform_block(&mut self, block: &mut Block) -> Result<usize> {
         let rows = block.length();
         if rows == 0 {
             return Ok(0);
         }
-
-        // Fast path: when global BM25 stats are prepared (from indexed sources),
-        // score unindexed rows using the same weights so their scores are on the
-        // same scale as indexed hits.
-        if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
-            && self.query.prepared_bm25().is_some()
-        {
-            return self.transform_block_bm25_prepared(block);
-        }
-
-        self.transform_block_fallback(block)
-    }
-
-    fn transform_block_bm25_prepared(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
 
         let mut has_unindexed = false;
         {
@@ -183,8 +170,11 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     continue;
                 }
 
-                let score = self.brute_searcher.score_document(fts_text.as_ref());
-                if score > 0.0 {
+                if let DocumentEvaluation::Match(score) = super::evaluate_legacy_brute_text(
+                    &self.query,
+                    &mut self.brute_searcher,
+                    fts_text.as_ref(),
+                )? {
                     self.score_results.push(clara_fts::ScoredResult {
                         doc_id: row as u32,
                         score,
@@ -220,91 +210,9 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             }
 
             self.keep_rows.clear();
-            self.keep_rows.resize(rows, true);
+            self.keep_rows.resize(rows, false);
             for row in 0..rows {
-                if score_col.is_null(row) {
-                    self.keep_rows[row] = false;
-                    continue;
-                }
-                let score = score_col.get_not_null_value(row).get_f64_le();
-                if score <= 0.0 {
-                    self.keep_rows[row] = false;
-                }
-            }
-        }
-
-        block.retain_rows(|row| self.keep_rows[row]);
-        Ok(block.length())
-    }
-
-    fn transform_block_fallback(&mut self, block: &mut Block) -> Result<usize> {
-        let rows = block.length();
-        debug_assert!(rows > 0);
-        let mut has_unindexed = false;
-        {
-            let score_col = &block.columns[SCORE_COLUMN_IDX];
-            let text_col = &block.columns[TEXT_COLUMN_IDX];
-
-            self.brute_searcher.clear();
-            for row in 0..rows {
-                if !score_col.is_null(row) {
-                    self.brute_searcher.add_null(); // This makes DocId aligned with row index.
-                    continue;
-                }
-                has_unindexed = true;
-                if let Some(fts_data) = text_col.get_value(row) {
-                    match (self.string_fn)(fts_data) {
-                        Ok(fts_text) if !fts_text.is_empty() => {
-                            self.brute_searcher.add_document(fts_text.as_ref())
-                        }
-                        _ => self.brute_searcher.add_null(),
-                    }
-                } else {
-                    self.brute_searcher.add_null();
-                }
-            }
-        }
-        if !has_unindexed {
-            return Ok(block.length());
-        }
-        {
-            let score_col = &mut block.columns[SCORE_COLUMN_IDX];
-            self.score_results.clear();
-            self.brute_searcher
-                .search(&mut self.score_results)
-                .map_err(|e| Error::Other(e.to_string()))?;
-
-            if let Some(top_k) = self.top_k {
-                if self.score_results.len() > top_k as usize {
-                    self.score_results
-                        .select_nth_unstable_by(top_k as usize, |a, b| {
-                            b.score.partial_cmp(&a.score).unwrap()
-                        });
-                    self.score_results.truncate(top_k as usize);
-                }
-            }
-
-            for result in &self.score_results {
-                let doc_id = result.doc_id as usize;
-                // Update score column in place.
-                score_col.set_null(doc_id, false);
-                let score_bytes = (result.score as f64).to_le_bytes();
-                score_col
-                    .mut_not_null_value(doc_id)
-                    .copy_from_slice(&score_bytes);
-            }
-
-            self.keep_rows.clear();
-            self.keep_rows.resize(rows, true);
-            for row in 0..rows {
-                if score_col.is_null(row) {
-                    self.keep_rows[row] = false;
-                    continue;
-                }
-                let score = score_col.get_not_null_value(row).get_f64_le();
-                if score <= 0.0 {
-                    self.keep_rows[row] = false;
-                }
+                self.keep_rows[row] = !score_col.is_null(row);
             }
         }
 
@@ -547,7 +455,7 @@ mod tests {
         fts::{
             IntPk,
             reader::VIRTUAL_SCORE_COLUMN_ID,
-            test_util::{SchemaBuilder, new_block},
+            test_util::{SchemaBuilder, make_standard_filter_match_expr_query, new_block},
         },
         schema_file::Schema,
     };
@@ -563,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fills_scores_and_filters_non_positive_rows() {
+    async fn fills_scores_and_filters_unmatched_rows() {
         let schema = build_schema();
         let block = new_block::<IntPk>(&schema, |row| {
             row(1, 10, false, |datum| {
@@ -599,13 +507,17 @@ mod tests {
         .unwrap();
 
         let mut output = reader.read_all().await;
-        assert_eq!(output.length(), 2);
+        assert_eq!(output.length(), 3);
 
         output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(1, 10, false, |datum| {
                 datum.null();
                 datum(0.9);
+            });
+            row(2, 10, false, |datum| {
+                datum.null();
+                datum(0.0);
             });
             row(3, 9, false, |datum| {
                 datum("rust search");
@@ -620,7 +532,37 @@ mod tests {
         );
         let score_col = &output.columns[SCORE_COLUMN_IDX];
         assert_eq!(score_col.get_not_null_value(0).get_f64_le(), 0.9);
-        assert!(score_col.get_not_null_value(1).get_f64_le() > 0.0);
+        assert_eq!(score_col.get_not_null_value(1).get_f64_le(), 0.0);
+        assert!(score_col.get_not_null_value(2).get_f64_le() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn keeps_zero_score_const_matches() {
+        let schema = build_schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum("rust match");
+                datum.null();
+            });
+            row(2, 10, false, |datum| {
+                datum("unrelated topic");
+                datum.null();
+            });
+        });
+        let query = make_standard_filter_match_expr_query("rust", TEXT_COL_ID, 1).unwrap();
+        let mut reader =
+            FtsBruteForceCondReader::new(MockColumnarFilterReader::new(schema, block), &query)
+                .unwrap();
+
+        let output = reader.read_all().await;
+        assert_eq!(output.length(), 1);
+        assert_eq!(output.handles.get_int_handle_value(0), 1);
+        assert_eq!(
+            output.columns[SCORE_COLUMN_IDX]
+                .get_not_null_value(0)
+                .get_f64_le(),
+            0.0
+        );
     }
 
     #[tokio::test]
@@ -676,7 +618,7 @@ mod tests {
             });
             row(2, 5, false, |datum| {
                 datum.null();
-                datum(0.0);
+                datum.null();
             });
         });
         let mut reader = FtsBruteForceCondReader::new(
@@ -737,12 +679,16 @@ mod tests {
         .unwrap();
 
         let mut output = reader.read_all().await;
-        assert_eq!(output.length(), 3);
+        assert_eq!(output.length(), 4);
         output.sort();
         let expected = new_block::<IntPk>(reader.get_schema(), |row| {
             row(1, 11, false, |datum| {
                 datum("already_scored");
                 datum(0.5);
+            });
+            row(2, 11, false, |datum| {
+                datum("bad score");
+                datum(-0.2);
             });
             row(3, 11, false, |datum| {
                 datum("rust journey");
@@ -757,8 +703,9 @@ mod tests {
 
         let score_col = &output.columns[SCORE_COLUMN_IDX];
         assert_eq!(score_col.get_not_null_value(0).get_f64_le(), 0.5);
-        assert!(score_col.get_not_null_value(1).get_f64_le() > 0.0);
+        assert_eq!(score_col.get_not_null_value(1).get_f64_le(), -0.2);
         assert!(score_col.get_not_null_value(2).get_f64_le() > 0.0);
+        assert!(score_col.get_not_null_value(3).get_f64_le() > 0.0);
     }
 
     #[test]

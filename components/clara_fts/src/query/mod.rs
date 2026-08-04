@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashSet,
     sync::{Arc, OnceLock},
 };
 
@@ -11,7 +11,7 @@ use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
     schema::{Field, Schema},
-    tokenizer::{TextAnalyzer, TokenizerManager},
+    tokenizer::TokenizerManager,
 };
 
 mod bm25;
@@ -57,10 +57,11 @@ struct QueryPhysicalContext {
 
 struct QueryCore {
     info: tipb::FtsQueryInfo,
-    field: Field,
 
-    /// Executable query for indexed search. `None` is only valid when
-    /// `match_expr` is present and still needs index-layout resolution.
+    /// Executable query for indexed search and single-document evaluation.
+    ///
+    /// `None` is only valid when `match_expr` is present and still needs
+    /// index-layout resolution.
     tantivy_query: Option<Box<dyn TantivyQuery + 'static>>,
 
     /// Parsed match-expression metadata when this query uses the new
@@ -73,38 +74,20 @@ struct QueryCore {
     /// It is absent only on unresolved match-expression placeholders.
     physical_context: Option<QueryPhysicalContext>,
 
-    /// For BruteScoredSearcher:
-    /// The tokenizer used to tokenize the query text. Currently it is also used
-    /// to tokenize the document text.
-    query_tokenizer: TextAnalyzer,
-
-    /// For BruteScoredSearcher:
-    /// Pre-tokenized query terms with their indices (deduplicated order of
-    /// appearance).
-    query_tokens: HashMap<String, /* token_index */ usize>,
-
-    /// Query terms aligned to `query_tokens`'s `token_index`.
+    /// Deduplicated terms that may request BM25 document frequencies.
     ///
-    /// This is used for BM25 global statistics accumulation without repeatedly
-    /// constructing Tantivy `Term`s on hot paths.
-    query_terms_by_token_idx: Vec<Term>,
-
-    /// Deduplicated terms whose Tantivy weights require BM25 statistics.
+    /// Terms are sorted by Tantivy's [`Term`] order. Each term's index is its
+    /// canonical slot in BM25 document-frequency arrays and supports direct
+    /// binary lookup.
     bm25_terms: Vec<Term>,
 
-    /// Physical fields whose token totals are required by BM25.
+    /// Deduplicated physical fields that may request BM25 token totals.
+    ///
+    /// Fields are sorted by Tantivy's [`Field`] order for deterministic
+    /// iteration.
     bm25_fields: Vec<Field>,
 
-    /// For BruteScoredSearcher:
-    /// Occurrence count per token, aligned with `query_tokens` order.
-    /// Tantivy is calculating BM25 by summing token scores and if there are
-    /// duplicate tokens in the query, they will be counted multiple times.
-    /// We provide the same score as Tantivy. The number of occurs for each
-    /// token in the query: `[Token0, Token1, ...]` if there are duplicate
-    /// token in one query they will be counted here.
-    token_occurs: Vec<u32>,
-
-    /// Prepared global BM25 statistics for this query (if available).
+    /// Prepared shard BM25 statistics for this query (if available).
     ///
     /// When present, indexed search will use this as Tantivy's
     /// `Bm25StatisticsProvider` so that scores from different indexes are on
@@ -171,10 +154,8 @@ impl Query {
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
 
         let mut subqueries = Vec::new();
-        let mut query_tokens = HashMap::new();
-        let mut query_terms_by_token_idx = Vec::new();
-        let mut token_occurs = Vec::new();
-        let mut token_idx = 0usize;
+        let mut bm25_terms = Vec::new();
+        let mut seen_bm25_terms = HashSet::new();
         let field = selected_field.field();
         let record_option = if selected_field.enable_bm25() {
             tantivy::schema::IndexRecordOption::WithFreqs
@@ -188,40 +169,18 @@ impl Query {
                 let text = std::mem::take(&mut token.text);
 
                 let term = tantivy::Term::from_field_text(field, &text);
-                let term_query = TermQuery::new(term, record_option);
+                let term_query = TermQuery::new(term.clone(), record_option);
                 let boxed: Box<dyn TantivyQuery + 'static> = Box::new(term_query);
                 subqueries.push((Occur::Should, boxed));
 
-                let entry = query_tokens.entry(text);
-                match entry {
-                    Entry::Occupied(e) => {
-                        token_occurs[*e.get()] += 1;
-                    }
-                    Entry::Vacant(e) => {
-                        debug_assert_eq!(
-                            query_terms_by_token_idx.len(),
-                            token_idx,
-                            "token_index must be contiguous starting from 0"
-                        );
-                        query_terms_by_token_idx
-                            .push(tantivy::Term::from_field_text(field, e.key().as_str()));
-                        e.insert(token_idx);
-                        token_idx += 1;
-                        token_occurs.push(1);
-                    }
+                if info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
+                    && seen_bm25_terms.insert(term.clone())
+                {
+                    bm25_terms.push(term);
                 }
             }
         }
-        debug_assert_eq!(
-            query_terms_by_token_idx.len(),
-            query_tokens.len(),
-            "query_terms_by_token_idx must align with query_tokens"
-        );
-        let bm25_terms = if info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
-            query_terms_by_token_idx.clone()
-        } else {
-            Vec::new()
-        };
+        bm25_terms.sort_unstable();
         let bm25_fields = (!bm25_terms.is_empty())
             .then_some(field)
             .into_iter()
@@ -232,7 +191,6 @@ impl Query {
 
         Ok(Query(Arc::new(QueryCore {
             info,
-            field,
             tantivy_query: Some(Box::new(BooleanQuery::new(subqueries))),
             match_expr: None,
             physical_context: Some(QueryPhysicalContext {
@@ -240,12 +198,8 @@ impl Query {
                 tokenizers,
                 document_fields: vec![QueryDocumentField { column_id, field }],
             }),
-            query_tokenizer: tokenizer,
-            query_tokens,
-            query_terms_by_token_idx,
             bm25_terms,
             bm25_fields,
-            token_occurs,
             prepared_bm25: OnceLock::new(),
         })))
     }
@@ -325,21 +279,13 @@ impl Query {
         info: tipb::FtsQueryInfo,
         match_expr: FtsMatchExpr,
     ) -> Result<Self> {
-        let tokenizer = crate::TOKENIZERS
-            .get("STANDARD_V1")
-            .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
         Ok(Query(Arc::new(QueryCore {
             info,
-            field: crate::SINGLE_TEXT_FIELD,
             tantivy_query: None,
             match_expr: Some(match_expr),
             physical_context: None,
-            query_tokenizer: tokenizer,
-            query_tokens: HashMap::new(),
-            query_terms_by_token_idx: Vec::new(),
             bm25_terms: Vec::new(),
             bm25_fields: Vec::new(),
-            token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
     }
@@ -362,12 +308,8 @@ impl Query {
             tracked_index_fields,
             index_layout,
         )?;
-        let tokenizer = crate::TOKENIZERS
-            .get("STANDARD_V1")
-            .ok_or_else(|| anyhow!("missing STANDARD_V1 tokenizer"))?;
         Ok(Query(Arc::new(QueryCore {
             info,
-            field: crate::SINGLE_TEXT_FIELD,
             tantivy_query: Some(lowered.query),
             match_expr: Some(match_expr),
             physical_context: Some(QueryPhysicalContext {
@@ -375,19 +317,10 @@ impl Query {
                 tokenizers,
                 document_fields: lowered.document_fields,
             }),
-            query_tokenizer: tokenizer,
-            query_tokens: HashMap::new(),
-            query_terms_by_token_idx: Vec::new(),
             bm25_terms: lowered.bm25_terms,
             bm25_fields: lowered.bm25_fields,
-            token_occurs: Vec::new(),
             prepared_bm25: OnceLock::new(),
         })))
-    }
-
-    #[inline]
-    pub fn tokenizer(&self) -> &TextAnalyzer {
-        &self.0.query_tokenizer
     }
 
     #[inline]
@@ -398,11 +331,6 @@ impl Query {
     #[inline]
     pub fn uses_match_expr(&self) -> bool {
         self.0.match_expr.is_some()
-    }
-
-    #[inline]
-    pub fn field(&self) -> Field {
-        self.0.field
     }
 
     #[inline]
@@ -435,48 +363,27 @@ impl Query {
         Ok(self.physical_context()?.document_fields.as_slice())
     }
 
-    /// Returns the deduplicated query tokens with their indices.
-    #[inline]
-    pub fn query_tokens(&self) -> &HashMap<String, usize> {
-        &self.0.query_tokens
-    }
-
-    /// Returns query terms aligned to `query_tokens`'s `token_index`.
-    ///
-    /// This is primarily used to avoid repeatedly constructing Tantivy `Term`s
-    /// on hot paths (e.g. BM25 statistics accumulation across indexes).
-    #[inline]
-    pub fn query_terms_by_token_idx(&self) -> &[Term] {
-        self.0.query_terms_by_token_idx.as_ref()
-    }
-
-    /// Returns the deduplicated terms whose weights require global BM25
-    /// statistics.
+    /// Returns deduplicated, sorted terms that may request BM25 document
+    /// frequencies.
     #[inline]
     pub fn bm25_terms(&self) -> &[Term] {
         &self.0.bm25_terms
     }
 
-    /// Returns the physical fields that require global BM25 token totals.
+    /// Returns deduplicated, sorted fields that may request BM25 token totals.
     #[inline]
     pub fn bm25_fields(&self) -> &[Field] {
         &self.0.bm25_fields
     }
 
-    /// Returns occurrence counts per token aligned to `query_tokens` ordering.
-    #[inline]
-    pub fn token_occurs(&self) -> &[u32] {
-        &self.0.token_occurs
-    }
-
     /// Returns the executable Tantivy query.
     ///
-    /// Match-expression queries must first be resolved against their index
-    /// layout with [`Self::resolve_with_index_layout`].
+    /// Returns an error until a match-expression query has been resolved
+    /// against an index layout.
     #[inline]
     pub fn tantivy_query(&self) -> Result<&(dyn TantivyQuery + 'static)> {
         self.0.tantivy_query.as_deref().ok_or_else(|| {
-            anyhow!("match_expr query must be resolved with an index layout before search")
+            anyhow!("match_expr query must be resolved with an index layout before execution")
         })
     }
 
@@ -497,20 +404,7 @@ impl Query {
         if self.prepared_bm25().is_some() {
             return Ok(false);
         }
-        if stats.doc_freqs_by_term_idx.len() != self.bm25_terms().len() {
-            return Err(anyhow!(
-                "doc_freqs_by_term_idx length {} does not match BM25 terms length {}",
-                stats.doc_freqs_by_term_idx.len(),
-                self.bm25_terms().len()
-            ));
-        }
-
-        let prepared = PreparedBm25Stats::new(
-            self.bm25_terms(),
-            stats.total_docs,
-            stats.total_tokens_by_field,
-            stats.doc_freqs_by_term_idx,
-        )?;
+        let prepared = PreparedBm25Stats::new(self.bm25_fields(), self.bm25_terms(), stats)?;
         Ok(self.0.prepared_bm25.set(prepared).is_ok())
     }
 }
@@ -613,7 +507,7 @@ pub mod test_util {
 #[cfg(test)]
 mod tests {
     use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
-    use tantivy::schema::Field;
+    use tantivy::{query::DocumentEvaluation, schema::Field};
 
     use super::{
         test_util::{PlainFtsQueryInfo, ngram_index_field},
@@ -721,7 +615,6 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
 
         let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
-        assert_eq!(query.field(), Field::from_field_id(1));
         assert_eq!(query.evaluation_schema()?.num_fields(), 2);
         assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
         assert_eq!(query.document_fields()?.len(), 1);
@@ -755,12 +648,10 @@ mod tests {
                 .to_string()
                 .contains("does not have a resolved physical index context")
         );
-        let unresolved_error = match query.tantivy_query() {
-            Ok(_) => panic!("expected unresolved match_expr query"),
-            Err(error) => error,
-        };
         assert!(
-            unresolved_error
+            query
+                .tantivy_query()
+                .unwrap_err()
                 .to_string()
                 .contains("must be resolved with an index layout")
         );
@@ -773,6 +664,147 @@ mod tests {
     }
 
     mod exact_tests;
+
+    #[test]
+    fn test_match_expr_multi_field_brute_score_matches_index() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            standard_index_field(202, true),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "rust language"),
+            (Field::from_field_id(1), "search engine"),
+        ])?;
+        writer.add_document_fields([
+            (Field::from_field_id(0), "rust language"),
+            (Field::from_field_id(1), "database"),
+        ])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "search",
+            vec![field_ref(202, "STANDARD_V1")],
+        ));
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "rust",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        assert_eq!(query.document_fields()?.len(), 2);
+        assert_eq!(
+            query
+                .document_fields()?
+                .iter()
+                .map(|binding| binding.field().field_id())
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            query
+                .bm25_fields()
+                .iter()
+                .map(|field| field.field_id())
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(query.bm25_terms().is_sorted());
+        assert_eq!(
+            query
+                .bm25_terms()
+                .iter()
+                .map(|term| term.field().field_id())
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        let mut stats = Bm25Stats::empty(&query);
+        reader.accumulate_bm25_stats(&query, &mut stats)?;
+        assert!(query.prepare_bm25_once(stats)?);
+        let mut indexed_results = Vec::new();
+        reader.search(&query, &mut indexed_results)?;
+
+        let mut first_document = tantivy::TantivyDocument::new();
+        first_document.add_text(Field::from_field_id(0), "rust language");
+        first_document.add_text(Field::from_field_id(1), "search engine");
+        let mut second_document = tantivy::TantivyDocument::new();
+        second_document.add_text(Field::from_field_id(0), "rust language");
+        second_document.add_text(Field::from_field_id(1), "database");
+        let mut brute = crate::BruteScoredSearcher::new(&query)?;
+        let first_evaluation = brute.evaluate_document(&first_document)?;
+        let second_evaluation = brute.evaluate_document(&second_document)?;
+
+        assert_eq!(indexed_results.len(), 1);
+        let DocumentEvaluation::Match(brute_score) = first_evaluation else {
+            panic!("first document should match");
+        };
+        assert_eq!(second_evaluation, DocumentEvaluation::NoMatch);
+        assert!((indexed_results[0].score - brute_score).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_prefix_matches_with_brute_force() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchPrefix,
+            "inherit",
+            "rus",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+
+        let mut brute = crate::BruteScoredSearcher::new(&query)?;
+        let mut matching_document = tantivy::TantivyDocument::new();
+        matching_document.add_text(Field::from_field_id(0), "rust");
+        let mut non_matching_document = tantivy::TantivyDocument::new();
+        non_matching_document.add_text(Field::from_field_id(0), "database");
+        assert_eq!(
+            brute.evaluate_document(&matching_document)?,
+            DocumentEvaluation::Match(1.0)
+        );
+        assert_eq!(
+            brute.evaluate_document(&non_matching_document)?,
+            DocumentEvaluation::NoMatch
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_match_expr_rejects_scored_multi_token_prefix() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let index_fields = vec![standard_index_field(101, true)];
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        info.mut_match_expr().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchPrefix,
+            "inherit",
+            "rust search",
+            vec![field_ref(101, "STANDARD_V1")],
+        ));
+
+        let error = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+            Ok(_) => panic!("expected scored multi-token prefix query to fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("scored multi-token FTS prefix query")
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_match_expr_ngram_terms_use_and() -> Result<()> {
@@ -836,30 +868,13 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, 0);
         assert_eq!(results[0].score, 0.0);
-        Ok(())
-    }
 
-    #[test]
-    fn test_match_expr_rejects_scored_multi_token_prefix() -> Result<()> {
-        let layout = crate::IndexLayout::from_field_names(["0"]);
-        let index_fields = vec![standard_index_field(101, true)];
-        let mut info = PlainFtsQueryInfo::default().as_query_info();
-        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
-        info.mut_match_expr().push(match_leaf(
-            tipb::ScalarFuncSig::FtsMatchPrefix,
-            "inherit",
-            "rust search",
-            vec![field_ref(101, "STANDARD_V1")],
-        ));
-
-        let error = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
-            Ok(_) => panic!("expected scored multi-token prefix query to fail"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("scored multi-token FTS prefix query")
+        let mut document = tantivy::TantivyDocument::new();
+        document.add_text(Field::from_field_id(0), "rust search");
+        let mut brute = crate::BruteScoredSearcher::new(&query)?;
+        assert_eq!(
+            brute.evaluate_document(&document)?,
+            DocumentEvaluation::Match(0.0)
         );
         Ok(())
     }

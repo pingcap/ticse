@@ -119,6 +119,15 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
             .get("PATH_HIERARCHY_V1_FIELD_1")
             .is_some()
     );
+
+    let mut document = tantivy::TantivyDocument::new();
+    document.add_text(Field::from_field_id(0), "/src/pkg/main.go");
+    document.add_text(Field::from_field_id(1), "/src/pkg/main.go");
+    let mut brute = crate::BruteScoredSearcher::new(&query)?;
+    assert_eq!(
+        brute.evaluate_document(&document)?,
+        DocumentEvaluation::Match(1.0)
+    );
     Ok(())
 }
 
