@@ -94,8 +94,14 @@ impl<S: Store> Storage for TikvStorage<S> {
             .next_entry()
             .await
             .map_err(Error::from)?;
-        Ok(entry.map(|(key, entry)| OwnedKvPairEntry {
-            key: key.into_raw().unwrap(),
+        let Some((key, entry)) = entry else {
+            return Ok(None);
+        };
+        let key = key
+            .into_raw()
+            .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?;
+        Ok(Some(OwnedKvPairEntry {
+            key,
             value: entry.value,
             commit_ts: entry.commit_ts.map(|ts| ts.into_inner()),
         }))
@@ -112,7 +118,15 @@ impl<S: Store> Storage for TikvStorage<S> {
             .next()
             .await
             .map_err(Error::from)?;
-        let kv = kv.map(|(k, v)| (k.into_raw().unwrap(), v));
+        let kv = match kv {
+            Some((key, value)) => {
+                let key = key
+                    .into_raw()
+                    .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?;
+                Some((key, value))
+            }
+            None => None,
+        };
         if let Some((ref key, ref value)) = kv.as_ref() {
             let read_ts = self.store.get_read_ts();
             let snap_info = self
