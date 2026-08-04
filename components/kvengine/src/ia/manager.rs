@@ -681,6 +681,8 @@ impl IaManagerCore {
     // Tokio semaphores support adding permits. Shrinking would need to revoke
     // permits that may already be held, so the admission limit intentionally
     // stays at its high-water mark while the queue trim enforces the live cap.
+    // TODO: Replace this grow-only semaphore with a resizable weighted limiter
+    // so online shrink can also lower the memory admission limit.
     fn grow_local_segment_memory_cap(&self, small_queue_cap: i64) -> Result<()> {
         let new_cap =
             Self::calc_local_segment_memory_cap_for_small_queue(&self.opts, small_queue_cap)?;
