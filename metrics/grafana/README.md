@@ -41,11 +41,13 @@ uv sync
 # Generate JSON
 .venv/bin/generate-dashboard -o tikv_details.json tikv_details.dashboard.py
 .venv/bin/generate-dashboard -o tikv_details_serverless.json tikv_details_serverless.dashboard.py
+python tenant_resource_diagnosis.py -o tenant_resource_diagnosis.json
 
 # Checksum (run from repo root to match the Docker-generated path prefix)
 cd ../..
 sha256sum ./metrics/grafana/tikv_details.json > metrics/grafana/tikv_details.json.sha256
 sha256sum ./metrics/grafana/tikv_details_serverless.json > metrics/grafana/tikv_details_serverless.json.sha256
+sha256sum ./metrics/grafana/tenant_resource_diagnosis.json > metrics/grafana/tenant_resource_diagnosis.json.sha256
 ```
 
 #### Adding Dependencies
@@ -66,8 +68,21 @@ uv add <package-name>
 | `tikv_details_serverless.json` | Generated serverless JSON — do not edit manually |
 | `tikv_details_serverless.json.sha256` | SHA256 checksum of `tikv_details_serverless.json` (generated alongside the JSON) |
 | `pyproject.toml` | Project metadata and dependency declarations |
-| `tenant_resource_diagnosis.py` | Standalone tenant/RU/TiKV resource-diagnosis dashboard template |
-| `tenant_resource_diagnosis.json` | Generated tenant resource-diagnosis dashboard |
+| `tenant_resource_diagnosis.py` | Standalone Shared Resource One Page dashboard generator |
+| `tenant_resource_diagnosis.json` | Generated Shared Resource One Page dashboard |
+| `tenant_resource_diagnosis.json.sha256` | SHA256 checksum of the generated dashboard |
+
+## Shared Resource One Page
+
+The standalone dashboard connects logical-cluster TiDB service health, query
+latency, RU demand, and logical coprocessor response throughput with the shared
+physical TiKV CPU, IO, storage wait, unified read-pool, and keyspace-fairness
+signals. Select `k8s_cluster` and the physical `tidb_cluster` first, then use
+`cluster_id`, `tikv_instance`, and `keyspace_id` for attribution and drill-down.
+
+All-cluster and all-keyspace views use bounded Top-N queries where appropriate.
+For high-cardinality production deployments, precompute the expensive overview
+queries with recording rules rather than relying on dashboard Top-N alone.
 
 ## Keyspace fair read-pool panels
 
