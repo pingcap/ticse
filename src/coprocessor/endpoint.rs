@@ -2278,7 +2278,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.get_start_ts(),
     );
     let is_cache_enabled = req.get_is_cache_enabled();
-    let data_version = snap.ext().get_data_version();
     let request_type = req.get_tp();
     let req_ctx: ReqContext;
     let mut handler = match request_type {
@@ -2353,7 +2352,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 max_resp_size,
                 ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
             )
-            .data_version(data_version)
             .build::<F>()?
         }
         REQ_TYPE_DB9_DAG => {

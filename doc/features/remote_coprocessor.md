@@ -90,18 +90,16 @@ so the version is naturally preserved.
 
 Remote coprocessor execution is different because TiKV serializes a `SnapAccess`
 into ChangeSet bytes plus memtable data, and the worker reconstructs a new
-snapshot before executing the DAG. The serialized ChangeSet must therefore carry
-the same snapshot data version:
+snapshot before executing the DAG. The ChangeSet does not transport the
+captured `write_sequence`: `Snapshot.data_sequence` represents persisted shard
+data and must not be reused as an in-memory apply sequence.
 
-- `Snapshot.base_version` is copied from the source `SnapAccess`.
-- `Snapshot.data_sequence` is copied from the source `SnapAccess.write_sequence`.
-- `Shard::new_for_ingest` installs `Snapshot.data_sequence` as the reconstructed
-  shard's `write_sequence`.
-
-Without this propagation, the remote worker can return `cache_last_version = 0`
-or another stale value even though TiKV validates the next request against the
-live store snapshot's actual apply index. That mismatch makes every repeated
-request miss the coprocessor cache.
+Instead, the production TiKV offload path keeps the source `SnapAccess` in
+`RemoteDagDispatcher`. The worker reports `can_be_cached` after newer-MVCC-state
+checks. Once the response returns, `RemoteDagDispatcher::handle_request`
+overwrites `cache_last_version` with the retained snapshot's
+`write_sequence`. That is the same captured applied index used by local cache
+validation, without extending or overloading the worker snapshot protocol.
 
 Remote workers do not perform the cache-hit fast path. In the TiKV offload
 route, the TiKV endpoint checks unary `CachedRequestHandler` eligibility after
@@ -110,7 +108,8 @@ cache-valid unary request never reaches `tikv-worker`. Streaming requests do
 not use `CachedRequestHandler`; they follow normal local or remote execution and
 can only return ordinary response chunks. The rebuilt offload request only
 preserves `Request.is_cache_enabled`; this lets a normal remote DAG response run
-newer-timestamp checks and return `can_be_cached` with `cache_last_version`.
+newer-timestamp checks and return `can_be_cached`. The origin dispatcher adds
+`cache_last_version` before responding to TiDB.
 
 Normal responses are admitted to TiDB's cache only when TiKV sets
 `can_be_cached`. CloudStore therefore opts into newer-timestamp checking for DAG

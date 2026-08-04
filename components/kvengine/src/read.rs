@@ -1207,13 +1207,10 @@ impl SnapAccessCore {
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
-        // Not necessary but just keep fields consistency.
-        snap.set_base_version(self.base_version);
-        // Marshaled remote snapshots must carry the captured `write_sequence`
-        // as `Snapshot.data_sequence`. Worker-reconstructed snapshots expose
-        // `data_sequence` as the snapshot data version used by
-        // coprocessor cache validation.
-        snap.set_data_sequence(self.write_sequence);
+        // NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
+        // get the accurate data sequence of ShardMeta from Shard.
+        //
+        // snap.set_data_sequence(X);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
@@ -4565,7 +4562,7 @@ mod tests {
     }
 
     #[test]
-    fn test_marshal_preserves_snapshot_data_version() {
+    fn test_marshal_does_not_encode_write_sequence_as_data_sequence() {
         let mut properties = kvenginepb::Properties::new();
         properties.shard_id = 1;
         let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
@@ -4602,7 +4599,7 @@ mod tests {
 
         assert_eq!(change_set.get_sequence(), 57);
         assert_eq!(snapshot.get_base_version(), 13);
-        assert_eq!(snapshot.get_data_sequence(), 89);
+        assert_eq!(snapshot.get_data_sequence(), 0);
     }
 
     fn new_snap_access_with_sst(sst: SsTable) -> SnapAccess {

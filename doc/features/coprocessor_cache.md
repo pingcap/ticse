@@ -2,7 +2,7 @@
 
 This note explains how TiDB coprocessor cache works when the TiKV side is
 Cloud Storage Engine (CSE). It focuses on the TiKV/CSE implementation, including
-remote coprocessor execution, snapshot data-version propagation, cache
+remote coprocessor execution, snapshot data-version ownership, cache
 admission, and common debugging checks.
 
 ## Goal
@@ -66,23 +66,29 @@ index:
 - This value changes when the region applies new data, so it is a conservative
   invalidation token for cached coprocessor results.
 
-CSE remote coprocessor execution needs extra care because the worker does not
-always execute directly on the original TiKV snapshot. TiKV serializes a
-`kvengine::SnapAccess` into ChangeSet bytes plus memtable data, and the worker
-reconstructs a new snapshot before running the DAG. The serialized snapshot must
-therefore preserve the original snapshot data version:
+CSE remote coprocessor execution needs extra care because the worker executes on
+a reconstructed snapshot. TiKV serializes a `kvengine::SnapAccess` into
+ChangeSet bytes plus memtable data, but that message does not carry the captured
+`write_sequence` used as the coprocessor cache token. In particular,
+`Snapshot.data_sequence` describes persisted shard data and must not be
+overloaded with the in-memory `write_sequence`.
 
-- `components/kvengine/src/read.rs` copies `SnapAccess.base_version` into
-  `Snapshot.base_version`.
-- `components/kvengine/src/read.rs` copies `SnapAccess.write_sequence` into
-  `Snapshot.data_sequence`.
-- `components/kvengine/src/shard.rs` installs `Snapshot.data_sequence` as the
-  reconstructed shard's `write_sequence`.
+The production offload path therefore keeps cache-version ownership at the
+origin TiKV:
 
-That makes the reconstructed worker snapshot expose the same data version that
-the TiKV-side validator uses for later requests. If the worker returned
-`cache_last_version = 0` or another stale value, TiDB would send that stale
-version on the next request and every validation would miss.
+- `RemoteDagDispatcher` retains the exact `SnapAccess` used to serialize the
+  remote request.
+- The worker executes the DAG and decides `Response.can_be_cached` by checking
+  for hidden newer MVCC state. It does not supply the authoritative
+  `cache_last_version`.
+- After decoding a successful worker response,
+  `RemoteDagDispatcher::handle_request` sets `Response.cache_last_version` from
+  `SnapAccess::get_write_sequence()` when cache admission is enabled.
+
+This is the same captured applied index that the origin `RegionSnapshot`
+exposes through `SnapshotExt::get_data_version()`. The version cannot drift
+between request serialization and response handling, and no cache-specific
+sequence field needs to be added to the worker snapshot protocol.
 
 ## Local TiKV Path
 
@@ -132,8 +138,9 @@ reconstructs a snapshot and calls `parse_request_and_handle_remote_cop`.
 
 The direct remote-coprocessor route does not use the generic
 `CachedRequestHandler` fast path. It executes the request normally on the worker
-snapshot. If the request is cache-enabled, the normal response can still carry
-`can_be_cached` and `cache_last_version`.
+snapshot. This legacy route also has no origin-side `RemoteDagDispatcher` to
+stamp the captured applied index, so it is not part of the supported CSE
+coprocessor-cache metadata path.
 
 ### TiKV Offload To Remote Worker
 
@@ -157,9 +164,12 @@ remote execution.
 
 The rebuilt offload request still preserves cache enablement, but not the match
 version. Preserving `Request.is_cache_enabled` lets the normal worker-side DAG
-execution run newer-timestamp checks and return `can_be_cached` with the
-snapshot `cache_last_version`. The worker does not compare
-`cache_if_match_version` and does not return `CachedRequestHandler`.
+execution run newer-timestamp checks and return `can_be_cached`. The worker does
+not compare `cache_if_match_version`, does not return `CachedRequestHandler`,
+and does not need the origin snapshot's `write_sequence`. When the worker
+response returns, `RemoteDagDispatcher::handle_request` stamps
+`cache_last_version` from the retained origin snapshot before TiKV responds to
+TiDB.
 
 DB9 DAG requests still do not participate in this generic DAG cache metadata
 path.
@@ -263,8 +273,8 @@ When debugging a miss, inspect these layers in order:
 2. TiKV must preserve that value in `ReqContext.cache_match_version`.
 3. If the request is offloaded, `build_remote_dag_request` must preserve cache
    enablement for normal response admission.
-4. The snapshot used by the worker must expose the same data version that TiKV
-   returns as `cache_last_version`.
+4. `RemoteDagDispatcher::handle_request` must overwrite the worker response's
+   `cache_last_version` with the retained origin snapshot's `write_sequence`.
 5. For unary requests, the local endpoint must choose `CachedRequestHandler`
    before constructing a remote handler when the versions match. Streaming
    requests must not choose `CachedRequestHandler`.
@@ -278,20 +288,23 @@ The focused tests for this behavior are:
 
 - `test_build_remote_dag_request_preserves_cache_enablement` in
   `src/coprocessor/remote_dispatcher.rs`
+- `test_set_remote_cache_last_version_uses_dispatch_snapshot` in
+  `src/coprocessor/remote_dispatcher.rs`
 - `test_cache_hit_skips_remote_coprocessor_dispatch` in
   `src/coprocessor/endpoint.rs`
 - `test_cloud_store_enables_newer_ts_cacheability_check` in
   `src/storage/txn/cloud_store.rs`
-- `test_marshal_preserves_snapshot_data_version` in
+- `test_marshal_does_not_encode_write_sequence_as_data_sequence` in
   `components/kvengine/src/read.rs`
 
 Useful targeted commands:
 
 ```bash
 cargo test -p tikv test_build_remote_dag_request_preserves_cache_enablement
+cargo test -p tikv test_set_remote_cache_last_version_uses_dispatch_snapshot
 cargo test -p tikv test_cache_hit_skips_remote_coprocessor_dispatch
 cargo test -p tikv test_cloud_store_enables_newer_ts_cacheability_check
-cargo test -p kvengine test_marshal_preserves_snapshot_data_version
+cargo test -p kvengine test_marshal_does_not_encode_write_sequence_as_data_sequence
 ```
 
 For a live local NextGen stack, the practical validation is two identical

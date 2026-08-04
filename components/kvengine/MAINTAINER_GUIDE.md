@@ -458,19 +458,23 @@ Why:
   preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
-- Marshaled remote snapshots must carry the captured `base_version` and
-  `write_sequence` as `Snapshot.base_version` and `Snapshot.data_sequence`.
-  Worker-reconstructed snapshots expose `data_sequence` as the snapshot data
-  version used by coprocessor cache validation, so this must reflect the
-  `SnapAccess` capture point rather than a later live shard sequence.
+- Marshaled remote-read snapshots intentionally leave both
+  `Snapshot.base_version` and `Snapshot.data_sequence` unset. These fields
+  describe persisted shard snapshot metadata, while this ChangeSet contains a
+  range-selected read view and `SnapAccess` cannot report an accurate persisted
+  `data_sequence`. Do not encode the captured in-memory `write_sequence` into
+  either field. The origin TiKV retains `SnapAccess` and stamps remote
+  coprocessor `cache_last_version` after worker execution instead.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:
 
 - Remote coprocessor requests must be self-contained;
-- Coprocessor cache responses produced by a remote worker must return the same
-  data version that TiKV will compare on the next request;
+- Worker reconstruction must not depend on the omitted persisted-version
+  fields for remote-read correctness;
+- Coprocessor cache validation tokens must come from the origin snapshot, not
+  the worker reconstruction;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging

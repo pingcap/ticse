@@ -980,6 +980,16 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
+fn set_remote_cache_last_version(
+    resp: &mut Response,
+    is_cache_enabled: bool,
+    snapshot_write_sequence: u64,
+) {
+    if is_cache_enabled {
+        resp.set_cache_last_version(snapshot_write_sequence);
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1116,6 +1126,15 @@ impl RequestHandler for RemoteDagDispatcher {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
+                // The worker snapshot message does not carry the origin
+                // shard's write sequence. Stamp the cache token from the exact
+                // snapshot used to build this remote request so a later local
+                // cache validation compares like-for-like.
+                set_remote_cache_last_version(
+                    &mut resp,
+                    self.req.get_is_cache_enabled(),
+                    self.snap.get_write_sequence(),
+                );
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
@@ -2199,6 +2218,18 @@ mod tests {
 
         assert!(req.get_is_cache_enabled());
         assert_eq!(req.get_cache_if_match_version(), 0);
+    }
+
+    #[test]
+    fn test_set_remote_cache_last_version_uses_dispatch_snapshot() {
+        let mut resp = Response::default();
+        resp.set_cache_last_version(7);
+
+        set_remote_cache_last_version(&mut resp, true, 89);
+        assert_eq!(resp.get_cache_last_version(), 89);
+
+        set_remote_cache_last_version(&mut resp, false, 144);
+        assert_eq!(resp.get_cache_last_version(), 89);
     }
 
     #[test]
