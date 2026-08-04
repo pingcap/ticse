@@ -1192,8 +1192,10 @@ Why:
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
 - A new remote segment larger than the live small queue is rejected before
-  cache admission. Existing and restart-restored main-store segments remain
-  readable and are governed by normal main-queue trimming.
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish

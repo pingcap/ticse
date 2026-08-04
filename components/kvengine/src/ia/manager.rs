@@ -380,7 +380,7 @@ pub struct IaManagerCore {
 
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
 
-    // Serializes updates to queue capacities and new remote-segment admission.
+    // Serializes updates to queue capacities.
     queue_cap_update_lock: Mutex<()>,
 
     // Live S3-FIFO queue capacities after dynamic adjustment. Unlike the max
@@ -499,6 +499,9 @@ impl IaManagerCore {
             collect_ia_remote_read_stats.hit();
             return Ok(());
         }
+        // This is the admission boundary for a new remote read. Once it
+        // passes, an online shrink does not cancel it; S3-FIFO will trim the
+        // fetched item against the latest live cap after insertion.
         self.validate_new_segment_size(ident)?;
 
         let data = {
@@ -510,12 +513,6 @@ impl IaManagerCore {
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
-            }
-            // The live cap may have shrunk while this request waited for
-            // another loader of the same segment.
-            if let Err(err) = self.validate_new_segment_size(ident) {
-                self.loading_segments.remove(&ident);
-                return Err(err);
             }
 
             let (data, memory_permit) = self
@@ -557,10 +554,6 @@ impl IaManagerCore {
         data: Bytes,
         memory_permit: OwnedSemaphorePermit,
     ) -> Result<()> {
-        let _guard = self.queue_cap_update_lock.lock();
-        // The cap may have shrunk while the remote read was in flight.
-        self.validate_new_segment_size(ident)?;
-
         self.segments
             .set_segment_data(ident, FileSegmentData::in_memory(data, memory_permit));
         if let Err(err) = self.fifo.read(ident, false) {
@@ -1903,7 +1896,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_remote_read_rechecks_item_size_after_loading_wait() {
+    fn test_remote_read_admitted_before_shrink_finishes_and_is_trimmed() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1947,7 +1940,8 @@ pub mod tests {
             mgr_for_read
                 .read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true)
                 .await
-                .unwrap_err()
+                .unwrap();
+            buf
         });
 
         let wait_deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -1970,51 +1964,14 @@ pub mod tests {
 
         mgr.core.update_queue_cap_limits(64, 1000).unwrap();
         drop(loading_guard);
-        let err = mgr.runtime_handle().block_on(read_handle).unwrap();
-        assert!(format!("{err:?}").contains("capacity: 64"));
-        assert!(!mgr.core.loading_segments.contains_key(&ident));
-        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
-    }
+        let buf = mgr.runtime_handle().block_on(read_handle).unwrap();
+        assert_eq!(buf, [1; 65]);
 
-    #[test]
-    fn test_remote_item_admission_rechecks_cap_after_fetch() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
+        let mgr_for_flush = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
             .unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(IaCapacity::Manual {
-                small_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 128,
-                },
-                main_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 1000,
-                },
-            })
-            .segment_size(1)
-            .dfs_concurrency(1, 1)
-            .dynamic_capacity(false)
-            .build()
-            .unwrap();
-        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
-        let ident = FileSegmentIdent::new(1, 0, 65);
-        let memory_permit = mgr
-            .core
-            .local_segment_memory_limiter
-            .clone()
-            .try_acquire_many_owned(65)
-            .unwrap();
-        mgr.core.update_queue_cap_limits(64, 1000).unwrap();
 
-        let err = mgr
-            .core
-            .admit_remote_segment(ident, Bytes::from(vec![1; 65]), memory_permit)
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("capacity: 64"));
         assert!(mgr.core.segments.get_segment(ident).is_none());
         let mgr_for_get = mgr.clone();
         assert!(
@@ -2026,6 +1983,52 @@ pub mod tests {
         assert_eq!(
             mgr.core.local_segment_memory_limiter.available_permits(),
             256
+        );
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 65);
+    }
+
+    #[test]
+    fn test_remote_item_admission_rolls_back_when_fifo_stopped() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .build()
+            .unwrap();
+        let mut mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        let ident = FileSegmentIdent::new(1, 0, 10);
+        let memory_permit = mgr
+            .core
+            .local_segment_memory_limiter
+            .clone()
+            .try_acquire_many_owned(10)
+            .unwrap();
+        Arc::get_mut(&mut mgr.core).unwrap().fifo.stop();
+
+        let err = mgr
+            .core
+            .admit_remote_segment(ident, Bytes::from(vec![1; 10]), memory_permit)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("send failed"));
+        assert!(mgr.core.segments.get_segment(ident).is_none());
+        assert_eq!(
+            mgr.core.local_segment_memory_limiter.available_permits(),
+            200
         );
     }
 
