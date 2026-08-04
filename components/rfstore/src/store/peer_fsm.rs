@@ -153,6 +153,31 @@ fn new_read_index_request(
     cmd
 }
 
+fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>, Vec<u8>)> {
+    let encoded_start = encode_bytes_maybe_empty(raw_range.get_start_key());
+    let encoded_end = encode_bytes_maybe_empty(raw_range.get_end_key());
+    let is_point = !raw_range.get_start_key().is_empty()
+        && raw_range.get_start_key() == raw_range.get_end_key();
+    if is_point {
+        if encoded_start.as_slice() < region.get_start_key()
+            || !region.get_end_key().is_empty() && encoded_start.as_slice() >= region.get_end_key()
+        {
+            return None;
+        }
+        return Some((encoded_start.clone(), encoded_start));
+    }
+
+    let start = cmp::max(encoded_start.as_slice(), region.get_start_key()).to_vec();
+    let end = if encoded_end.is_empty() {
+        region.get_end_key().to_vec()
+    } else if region.get_end_key().is_empty() {
+        encoded_end
+    } else {
+        cmp::min(encoded_end.as_slice(), region.get_end_key()).to_vec()
+    };
+    (end.is_empty() || start < end).then_some((start, end))
+}
+
 fn find_bucket_split_key(
     region: &Region,
     bucket_meta: Option<&BucketMeta>,
@@ -179,29 +204,25 @@ fn find_bucket_split_key(
 
     // Resource tags carry raw outer keys while Region and bucket boundaries
     // use TiKV's memcomparable encoding.
-    let encoded_start = encode_bytes_maybe_empty(raw_range.get_start_key());
-    let encoded_end = encode_bytes_maybe_empty(raw_range.get_end_key());
-    let start = cmp::max(encoded_start.as_slice(), region.get_start_key()).to_vec();
-    let end = if encoded_end.is_empty() {
-        region.get_end_key().to_vec()
-    } else if region.get_end_key().is_empty() {
-        encoded_end
-    } else {
-        cmp::min(encoded_end.as_slice(), region.get_end_key()).to_vec()
-    };
-    if !end.is_empty() && start >= end {
-        return None;
-    }
+    let (start, end) = intersect_raw_range(region, raw_range)?;
 
     // The first and last entries are Region bounds, not split candidates.
     let internal_keys = &keys[1..keys.len() - 1];
-    let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
-    let last = if end.is_empty() {
-        internal_keys.len()
-    } else {
-        internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
-    };
-    (first < last).then(|| internal_keys[first + (last - first) / 2].clone())
+    if end.is_empty() || start < end {
+        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+        let last = if end.is_empty() {
+            internal_keys.len()
+        } else {
+            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+        };
+        if first < last {
+            return Some(internal_keys[first + (last - first) / 2].clone());
+        }
+    }
+
+    // The Region is already CPU hot. If its preferred request span is too
+    // narrow, use the middle current bucket boundary rather than skipping it.
+    internal_keys.get(internal_keys.len() / 2).cloned()
 }
 
 pub struct PeerFsm {
@@ -4169,6 +4190,23 @@ mod tests {
     }
 
     #[test]
+    fn test_find_bucket_split_key_falls_back_to_region_buckets() {
+        let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+
+        assert_eq!(
+            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"d", b"e")),
+            Some(encode_bytes(b"f"))
+        );
+        assert_eq!(
+            find_bucket_split_key(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            Some(encode_bytes(b"f"))
+        );
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"z")).is_none());
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"z", b"zz")).is_none());
+    }
+
+    #[test]
     fn test_find_bucket_split_key_rejects_unusable_bucket_metadata() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
         let (region, mut buckets) = region_with_buckets(&keys);
@@ -4180,6 +4218,9 @@ mod tests {
 
         buckets.region_epoch.set_version(7);
         buckets.keys.swap(1, 2);
+        assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
+
+        let (region, buckets) = region_with_buckets(&[b"b".to_vec(), b"z".to_vec()]);
         assert!(find_bucket_split_key(&region, Some(&buckets), &raw_range(b"c", b"i")).is_none());
     }
 

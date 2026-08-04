@@ -1065,10 +1065,11 @@ Flow stats reporting.
   next real heartbeat still needs a full interval.
 - The same always-on resource-metering collector feeds heartbeat observability
   and load-based split. Load split must not register or toggle a second
-  collector. Its region and hottest-range calculations use unified-read CPU
-  time, and disabling or semantically reconfiguring detection discards queued
-  samples and prior recorder history. Resource tags provide forward raw
-  outer-key `[start, end)` ranges, with an empty end meaning unbounded.
+  collector. Its Region and request-range calculations use unified-read CPU
+  time. A request contributes its CPU once; multiple forward raw outer-key
+  ranges are represented by their minimum start and maximum end, with an empty
+  end meaning unbounded. Disabling or semantically reconfiguring detection
+  discards queued samples and prior recorder history.
 - A load-split config or read-pool-size change drains observations already in
   the bounded channels, primes a new thread-CPU baseline, and skips that
   detection tick. A TLS or resource-metering window already in progress can
@@ -1086,11 +1087,14 @@ Flow stats reporting.
 - CPU-range fallback candidates are routed through the current peer FSM after
   the PD Region refresh. The peer revalidates leadership and epoch, converts
   the recorded raw outer-key range to Region encoding, intersects it with the
-  current Region, and uses a current bucket boundary strictly inside that
-  range. A range without such a boundary is skipped. Analyze and checksum
-  requests carry no ranges in their resource-metering tags, and the load-split
-  CPU collector ignores records without ranges. Dispatch failures before
-  candidate selection are counted separately from final Raft split failures.
+  current Region, and first uses a current bucket boundary strictly inside that
+  range. If the range is a point or has no internal bucket boundary, it uses the
+  middle boundary from the current Region instead. A range outside the current
+  Region and bucket metadata without an internal boundary produce no candidate.
+  Analyze and checksum requests carry no ranges in their resource-metering
+  tags, and the load-split CPU collector ignores records without ranges.
+  Dispatch failures before candidate selection are counted separately from
+  final Raft split failures.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

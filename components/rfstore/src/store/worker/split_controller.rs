@@ -411,6 +411,22 @@ pub struct AutoSplitController {
     grpc_thread_usage_vec: Vec<ThreadUsage>,
 }
 
+fn request_key_span(raw_key_ranges: &[(Vec<u8>, Vec<u8>)]) -> Option<(&[u8], &[u8])> {
+    let (first_start, first_end) = raw_key_ranges.first()?;
+    let mut start = first_start.as_slice();
+    let mut end = first_end.as_slice();
+    for (next_start, next_end) in &raw_key_ranges[1..] {
+        if next_start.as_slice() < start {
+            start = next_start;
+        }
+        // An empty end is unbounded and therefore greater than every finite end.
+        if !end.is_empty() && (next_end.is_empty() || next_end.as_slice() > end) {
+            end = next_end;
+        }
+    }
+    Some((start, end))
+}
+
 impl AutoSplitController {
     pub fn new(
         config_manager: SplitConfigManager,
@@ -548,20 +564,15 @@ impl AutoSplitController {
                             cpu_time.0 += record.unified_read_cpu_time as f64
                         })
                         .or_insert_with(|| (CpuUsage(record.unified_read_cpu_time as f64), None));
-                    // Calculate the (Region ID, Key Range) -> Unified Read CPU Time.
-                    // Adds the full unified-read CPU time to every key range in the tag.
-                    // For multi-range requests (e.g. batch_get, coprocessor) this might
-                    // overestimate each range.
-                    // Such over-estimation is consistent with classical TiKV.
-                    // One possible alternative is to divide the CPU time by the number of ranges.
-                    tag.raw_key_ranges.iter().for_each(|raw_key_range| {
-                        region_key_range_cpu_time_map
-                            .entry((RegionId(tag.region_id), raw_key_range))
-                            .and_modify(|cpu_time: &mut CpuTime| {
-                                cpu_time.0 += record.unified_read_cpu_time
-                            })
-                            .or_insert_with(|| CpuTime(record.unified_read_cpu_time));
-                    })
+                    // CPU is measured for the whole request, not for each range. Represent
+                    // a multi-range request once by the span covering all of its ranges.
+                    let raw_key_span = request_key_span(&tag.raw_key_ranges).unwrap();
+                    region_key_range_cpu_time_map
+                        .entry((RegionId(tag.region_id), raw_key_span))
+                        .and_modify(|cpu_time: &mut CpuTime| {
+                            cpu_time.0 += record.unified_read_cpu_time
+                        })
+                        .or_insert_with(|| CpuTime(record.unified_read_cpu_time));
                 });
             collect_interval_ms += cpu_stats.duration.as_millis();
         });
@@ -576,7 +587,7 @@ impl AutoSplitController {
         // Choose the hottest key range for each Region.
         region_key_range_cpu_time_map
             .iter()
-            .for_each(|((region_id, raw_key_range), cpu_time)| {
+            .for_each(|((region_id, raw_key_span), cpu_time)| {
                 let hottest_key_range_cpu_time = hottest_key_range_cpu_time_map
                     .entry(*region_id)
                     .or_insert_with(|| CpuTime(0));
@@ -585,7 +596,7 @@ impl AutoSplitController {
                         .entry(*region_id)
                         .and_modify(|(_, old_key_range)| {
                             *old_key_range =
-                                Some(build_key_range(&raw_key_range.0, &raw_key_range.1, false));
+                                Some(build_key_range(raw_key_span.0, raw_key_span.1, false));
                         });
                     *hottest_key_range_cpu_time = *cpu_time;
                 }
@@ -1874,18 +1885,20 @@ mod tests {
             extra_attachment: Arc::new(vec![]),
         });
 
+        // The multi-range request is represented once by its [a, d) span.
         // (ab_cpu, cd_cpu, multi_cpu, empty_cpu, expected_hottest_key_range)
         let test_cases: Vec<(u32, u32, u32, u32, Option<KeyRange>)> = vec![
             (300, 150, 50, 50, Some(build_key_range(b"a", b"b", false))),
             (150, 300, 50, 50, Some(build_key_range(b"c", b"d", false))),
-            (150, 50, 300, 50, Some(build_key_range(b"a", b"b", false))),
-            (50, 150, 300, 50, Some(build_key_range(b"c", b"d", false))),
+            (150, 50, 300, 50, Some(build_key_range(b"a", b"d", false))),
+            (50, 150, 300, 50, Some(build_key_range(b"a", b"d", false))),
             (150, 50, 50, 300, Some(build_key_range(b"a", b"b", false))),
             (100, 0, 0, 0, Some(build_key_range(b"a", b"b", false))),
             (50, 0, 0, 50, Some(build_key_range(b"a", b"b", false))),
             (50, 0, 0, 100, Some(build_key_range(b"a", b"b", false))),
-            (50, 0, 50, 0, Some(build_key_range(b"a", b"b", false))),
-            (0, 50, 50, 0, Some(build_key_range(b"c", b"d", false))),
+            (50, 0, 60, 0, Some(build_key_range(b"a", b"d", false))),
+            (0, 50, 60, 0, Some(build_key_range(b"a", b"d", false))),
+            (0, 0, 100, 0, Some(build_key_range(b"a", b"d", false))),
             (0, 0, 0, 100, None),
             (0, 0, 0, 0, None),
         ];
@@ -1948,6 +1961,35 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn test_request_key_span_handles_order_and_unbounded_end() {
+        let ranges = vec![
+            (b"m".to_vec(), b"n".to_vec()),
+            (b"a".to_vec(), b"b".to_vec()),
+            (b"x".to_vec(), b"z".to_vec()),
+        ];
+        assert_eq!(
+            request_key_span(&ranges),
+            Some((b"a".as_slice(), b"z".as_slice()))
+        );
+
+        let points = vec![
+            (b"z".to_vec(), b"z".to_vec()),
+            (b"a".to_vec(), b"a".to_vec()),
+        ];
+        assert_eq!(
+            request_key_span(&points),
+            Some((b"a".as_slice(), b"z".as_slice()))
+        );
+
+        let unbounded = vec![(b"m".to_vec(), Vec::new()), (b"a".to_vec(), b"b".to_vec())];
+        assert_eq!(
+            request_key_span(&unbounded),
+            Some((b"a".as_slice(), b"".as_slice()))
+        );
+        assert_eq!(request_key_span(&[]), None);
     }
 
     #[test]
