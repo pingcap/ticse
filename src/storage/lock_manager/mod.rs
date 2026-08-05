@@ -138,6 +138,9 @@ pub trait LockManager: Clone + Send + Sync + 'static {
     ///
     /// If the lock is the first lock the transaction waits for, it won't result
     /// in deadlock.
+    ///
+    /// If this wait is a shared-lock upgrade, it remains visible to the waiter
+    /// manager but does not participate in deadlock detection.
     fn wait_for(
         &self,
         token: LockWaitToken,
@@ -147,6 +150,7 @@ pub trait LockManager: Clone + Send + Sync + 'static {
         start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
         is_first_lock: bool,
+        is_lock_upgrade: bool,
         timeout: Option<WaitTimeout>,
         cancel_callback: CancellationCallback,
         diag_ctx: DiagnosticContext,
@@ -172,10 +176,17 @@ pub trait LockManager: Clone + Send + Sync + 'static {
 }
 
 // For test
+struct MockWaiter {
+    wait_info: KeyLockWaitInfo,
+    #[allow(dead_code)]
+    is_lock_upgrade: bool,
+    cancel_callback: CancellationCallback,
+}
+
 #[derive(Clone)]
 pub struct MockLockManager {
     allocated_token: Arc<AtomicU64>,
-    waiters: Arc<Mutex<HashMap<LockWaitToken, (KeyLockWaitInfo, CancellationCallback)>>>,
+    waiters: Arc<Mutex<HashMap<LockWaitToken, MockWaiter>>>,
     update_wait_for_event_count: Arc<AtomicUsize>,
 }
 
@@ -210,13 +221,19 @@ impl LockManager for MockLockManager {
         _start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
         _is_first_lock: bool,
+        is_lock_upgrade: bool,
         _timeout: Option<WaitTimeout>,
         cancel_callback: CancellationCallback,
         _diag_ctx: DiagnosticContext,
     ) {
-        self.waiters
-            .lock()
-            .insert(token, (wait_info, cancel_callback));
+        self.waiters.lock().insert(
+            token,
+            MockWaiter {
+                wait_info,
+                is_lock_upgrade,
+                cancel_callback,
+            },
+        );
     }
 
     fn update_wait_for(&self, updated_items: Vec<UpdateWaitForEvent>) {
@@ -242,16 +259,16 @@ impl MockLockManager {
 
     pub fn simulate_timeout_all(&self) {
         let mut map = self.waiters.lock();
-        for (_, (wait_info, cancel_callback)) in map.drain() {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
-            cancel_callback(StorageError::from(TxnError::from(error)));
+        for (_, waiter) in map.drain() {
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(waiter.wait_info.lock_info));
+            (waiter.cancel_callback)(StorageError::from(TxnError::from(error)));
         }
     }
 
     pub fn simulate_timeout(&self, token: LockWaitToken) {
-        if let Some((wait_info, cancel_callback)) = self.waiters.lock().remove(&token) {
-            let error = MvccError::from(MvccErrorInner::KeyIsLocked(wait_info.lock_info));
-            cancel_callback(StorageError::from(TxnError::from(error)));
+        if let Some(waiter) = self.waiters.lock().remove(&token) {
+            let error = MvccError::from(MvccErrorInner::KeyIsLocked(waiter.wait_info.lock_info));
+            (waiter.cancel_callback)(StorageError::from(TxnError::from(error)));
         }
     }
 
@@ -261,5 +278,13 @@ impl MockLockManager {
             .iter()
             .map(|(&token, _)| token)
             .collect()
+    }
+
+    #[cfg(test)]
+    pub fn is_lock_upgrade(&self, token: LockWaitToken) -> Option<bool> {
+        self.waiters
+            .lock()
+            .get(&token)
+            .map(|waiter| waiter.is_lock_upgrade)
     }
 }
