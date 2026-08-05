@@ -779,53 +779,26 @@ impl<L: LockManager> LockWaitQueues<L> {
     }
 
     pub fn apply_lock_state_updates(&self, updates: Vec<LockStateUpdate>) {
-        let mut update_events = vec![];
         let mut pending_wakeups = vec![];
 
-        // First collect waiter refreshes and pending-upgrader wakeups from the shared
-        // wrapper state changes, then apply those side effects after the scan.
         for update in updates {
             match update {
                 LockStateUpdate::Present(lock_info) => {
                     let key = Key::from_raw(lock_info.get_key());
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         key_state.current_lock = lock_info;
-                        let mut token_to_wake = None;
                         if let Some(pending_upgrader) = key_state.pending_upgrader {
                             if let Some(wakeup_kind) = Self::pending_upgrader_wakeup_kind(
                                 &key_state.current_lock,
                                 pending_upgrader.start_ts,
                             ) {
                                 key_state.pending_upgrader = None;
-                                token_to_wake = Some(pending_upgrader.token);
                                 pending_wakeups.push((
                                     key.clone(),
                                     pending_upgrader.token,
                                     wakeup_kind,
                                 ));
                             }
-                        }
-                        update_events.reserve(key_state.queue.len());
-                        for (&token, entry) in key_state.queue.iter() {
-                            // This pending upgrader will be removed and finished through
-                            // `pending_wakeups` below, so it should not receive a normal
-                            // wait-for refresh in this pass.
-                            if token_to_wake == Some(token) {
-                                continue;
-                            }
-                            update_events.push(UpdateWaitForEvent {
-                                token,
-                                start_ts: entry.parameters.start_ts,
-                                is_first_lock: entry.parameters.is_first_lock,
-                                wait_info: KeyLockWaitInfo {
-                                    key: key.clone(),
-                                    lock_digest: LockDigest {
-                                        ts: key_state.current_lock.lock_version.into(),
-                                        hash: entry.lock_hash,
-                                    },
-                                    lock_info: key_state.current_lock.clone(),
-                                },
-                            });
                         }
                     }
                 }
@@ -841,10 +814,6 @@ impl<L: LockManager> LockWaitQueues<L> {
                     }
                 }
             }
-        }
-
-        if !update_events.is_empty() {
-            self.inner.lock_mgr.update_wait_for(update_events);
         }
 
         for (key, token, wakeup_kind) in pending_wakeups {
@@ -1704,9 +1673,44 @@ mod tests {
     }
 
     #[test]
+    fn test_confirmed_partial_shrink_updates_queue_without_refreshing_waiters() {
+        let lock_mgr = MockLockManager::new();
+        let queues = LockWaitQueues::new(lock_mgr.clone());
+        let upgrader = queues.mock_upgrade_wait(b"k-partial-shrink", 10, 5);
+        let waiter = queues.mock_lock_wait(b"k-partial-shrink", 30, 5, false);
+
+        let durable_view = queues.make_shared_wrapper(b"k-partial-shrink", &[10, 20, 40]);
+        queues.update_lock_wait(vec![durable_view]);
+        let refresh_count = lock_mgr.update_wait_for_event_count();
+
+        let confirmed_view = queues.make_shared_wrapper(b"k-partial-shrink", &[10, 40]);
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed_view.clone())]);
+
+        assert_eq!(queues.current_lock(b"k-partial-shrink"), confirmed_view);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
+        assert_eq!(queues.get_queue_length_of_key(b"k-partial-shrink"), 2);
+        let pending = queues.pending_upgrader(b"k-partial-shrink").unwrap();
+        assert_eq!(pending.start_ts, 10.into());
+        assert_eq!(pending.token, upgrader.token);
+        assert!(
+            upgrader
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+        assert!(
+            waiter
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_shared_lock_upgrade_pending_upgrader_gets_directed_retry_when_only_holder_remains() {
-        let queues = LockWaitQueues::new(MockLockManager::new());
-        let handle = queues.mock_upgrade_wait(b"k-ready", 10, 5);
+        let lock_mgr = MockLockManager::new();
+        let queues = LockWaitQueues::new(lock_mgr.clone());
+        let upgrader = queues.mock_upgrade_wait(b"k-ready", 10, 5);
+        let waiter = queues.mock_lock_wait(b"k-ready", 20, 5, false);
+        let refresh_count = lock_mgr.update_wait_for_event_count();
 
         let mut lock_info = queues.make_lock_info_pb(b"k-ready", 0);
         lock_info.set_lock_type(kvrpcpb::Op::SharedLock);
@@ -1716,12 +1720,17 @@ mod tests {
 
         queues.apply_lock_state_updates(vec![LockStateUpdate::Present(lock_info)]);
 
-        let err = handle
+        let err = upgrader
             .wait_for_result_timeout(Duration::from_secs(1))
-            .expect("pending upgrader should be completed")
+            .expect("pending upgrader did not complete")
             .unwrap_err();
         expect_write_conflict(&err.0, 0, 0);
-        queues.must_not_contain_key(b"k-ready");
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
+        assert_eq!(queues.get_queue_length_of_key(b"k-ready"), 1);
+        assert_eq!(
+            queues.must_pop(b"k-ready", 30, 40).lock_wait_token,
+            waiter.token
+        );
     }
 
     #[test]
@@ -1777,12 +1786,12 @@ mod tests {
                 .is_none()
         );
 
-        // A later confirmed event is the convergence point. It may refresh the
-        // conservative waiter metadata, but still must not complete an ordinary
-        // waiter merely because a shared holder disappeared from the wrapper.
+        // A later confirmed event converges queue state and can drive a pending
+        // upgrader. It must not replace the ordinary waiter's original detector and
+        // cleanup snapshot.
         queues.apply_lock_state_updates(vec![LockStateUpdate::Present(staged.clone())]);
         assert_eq!(queues.current_lock(b"k-uncertain-present"), staged);
-        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count + 1);
+        assert_eq!(lock_mgr.update_wait_for_event_count(), refresh_count);
         assert!(
             waiter
                 .wait_for_result_timeout(Duration::from_millis(100))
