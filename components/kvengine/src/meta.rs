@@ -1699,16 +1699,16 @@ impl ShardMeta {
         blob_files
     }
 
-    // Find the appropriate ingest level by checking from top level (0) down to
-    // bottom level. This conservative variant considers every CF and is kept
-    // for legacy BR ingest, which may emit L0 files.
+    /// Finds the appropriate ingest level by checking from top level (0) down
+    /// to bottom level. This conservative variant considers every CF and is
+    /// kept for legacy BR ingest, which may emit L0 files.
     pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
         self.get_ingest_level_inner(table_bound, None)
     }
 
-    // Find the appropriate WRITE_CF ingest level while ignoring L1+ files in
-    // other CFs. L0 is always considered because its FileMeta uses cf = -1 and
-    // does not retain which CFs are present in the physical file.
+    /// Finds the appropriate WRITE_CF ingest level while ignoring L1+ files
+    /// in other CFs. L0 is always considered because its FileMeta uses cf = -1
+    /// and does not retain which CFs are present in the physical file.
     pub fn get_write_cf_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
         self.get_ingest_level_inner(table_bound, Some(WRITE_CF as i8))
     }
