@@ -31,6 +31,7 @@ pub const HIGH_PRI: i32 = -1;
 const CPU_CORES_QUOTA_ENV_VAR_KEY: &str = "TIKV_CPU_CORES_QUOTA";
 
 static GLOBAL_MEMORY_USAGE: AtomicU64 = AtomicU64::new(0);
+static MEMORY_USAGE_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static MEMORY_USAGE_HIGH_WATER: AtomicU64 = AtomicU64::new(u64::MAX);
 static MEMORY_USAGE_THROTTLING_LEVEL: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -158,6 +159,16 @@ pub fn record_global_memory_usage() {
 #[cfg(not(target_os = "linux"))]
 pub fn record_global_memory_usage() {
     GLOBAL_MEMORY_USAGE.store(0, Ordering::Release);
+}
+
+/// Registers the effective process memory limit after config validation.
+pub fn register_memory_usage_limit(limit: u64) {
+    MEMORY_USAGE_LIMIT.store(limit, Ordering::Release);
+}
+
+/// Returns the currently registered effective process memory limit.
+pub fn memory_usage_limit() -> u64 {
+    MEMORY_USAGE_LIMIT.load(Ordering::Acquire)
 }
 
 /// Register the high water mark so that `memory_usage_reaches_high_water` is

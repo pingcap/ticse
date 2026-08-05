@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    convert::{TryFrom, TryInto},
+    convert::TryInto,
     fmt::Debug,
     fs,
     io::{Read, Seek, SeekFrom},
@@ -133,50 +133,40 @@ pub(crate) fn should_use_snapshot_rlog_multipart_upload(
 }
 
 pub(crate) enum PreparedSnapshotRlogObject {
-    Inline {
-        key: String,
-        data: Bytes,
-        // Keep the reservation until the inline object has been uploaded and
-        // dropped by the DFS worker.
-        _memory_guard: MemoryLimiterGuard,
-    },
-    Multipart {
-        uploader: MultiPartUploader,
-        // A partial final part can retain capacity until multipart completion.
-        _memory_guard: MemoryLimiterGuard,
-    },
+    Inline { key: String, data: Bytes },
+    Multipart(MultiPartUploader),
 }
 
 impl PreparedSnapshotRlogObject {
     pub(crate) fn key(&self) -> &str {
         match self {
             PreparedSnapshotRlogObject::Inline { key, .. } => key,
-            PreparedSnapshotRlogObject::Multipart { uploader, .. } => uploader.key(),
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.key(),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
             PreparedSnapshotRlogObject::Inline { data, .. } => data.len(),
-            PreparedSnapshotRlogObject::Multipart { uploader, .. } => uploader.len(),
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.len(),
         }
     }
 
     pub(crate) fn is_multipart(&self) -> bool {
-        matches!(self, PreparedSnapshotRlogObject::Multipart { .. })
+        matches!(self, PreparedSnapshotRlogObject::Multipart(_))
     }
 
     #[cfg(test)]
     pub(crate) fn as_inline_bytes(&self) -> Option<&Bytes> {
         match self {
             PreparedSnapshotRlogObject::Inline { data, .. } => Some(data),
-            PreparedSnapshotRlogObject::Multipart { .. } => None,
+            PreparedSnapshotRlogObject::Multipart(_) => None,
         }
     }
 
     fn persist_to_dfs(self, dfs: Arc<dyn Dfs>) -> Result<()> {
         match self {
-            PreparedSnapshotRlogObject::Inline { key, data, .. } => {
+            PreparedSnapshotRlogObject::Inline { key, data } => {
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
                 let res = dfs.put_objects(vec![(key, data)]).map_err(Error::Dfs);
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
@@ -184,9 +174,7 @@ impl PreparedSnapshotRlogObject {
             }
             // Multipart parts were uploaded by the compact worker. The DFS
             // worker only completes the prepared multipart upload here.
-            PreparedSnapshotRlogObject::Multipart { uploader, .. } => {
-                uploader.complete().map_err(Error::Dfs)
-            }
+            PreparedSnapshotRlogObject::Multipart(upload) => upload.complete().map_err(Error::Dfs),
         }
     }
 }
@@ -206,7 +194,7 @@ pub(crate) struct LightweightBackupConfig {
 
     pub(crate) rlog_cache_capacity: usize,
     pub(crate) rlog_cache_size_threshold: usize,
-    pub(crate) memory_limiter: MemoryLimiter,
+    pub(crate) memory_limit: usize,
 
     pub(crate) flush_chunk_interval: Option<ReadableDuration>,
 }
@@ -237,7 +225,7 @@ impl LightweightBackupConfig {
             rlog_compression_type,
             rlog_cache_capacity,
             rlog_cache_size_threshold,
-            memory_limiter: MemoryLimiter::new(memory_limit),
+            memory_limit,
             flush_chunk_interval,
         }
     }
@@ -369,7 +357,7 @@ impl ObjectStorageWorker {
     ) -> Self {
         info!("dfs worker config: {:?}", config);
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
-        let memory_limiter = config.memory_limiter.clone();
+        let memory_limiter = MemoryLimiter::new(config.memory_limit);
         Self {
             config,
             epoch_id,
@@ -725,7 +713,7 @@ impl ObjectStorageWorker {
         let chunk = self.take_chunk_data()?;
         let wal_chunk = self.new_wal_chunk(true);
         let fs = self.dfs.clone();
-        let mem_limiter = self.memory_limiter.clone();
+        let mut mem_limiter = self.memory_limiter.clone();
         let stat = Arc::clone(&self.statistic);
         let handle = self.dfs.get_runtime().spawn_blocking(move || {
             let length = chunk.len();
@@ -1065,7 +1053,7 @@ impl ObjectStorageWorker {
         // chunk_res return only compress_lz4 error which is very unlikely.
         // So we keep the the error handling logic in one place for simplicity.
         let fs = self.dfs.clone();
-        let mem_limiter = self.memory_limiter.clone();
+        let mut mem_limiter = self.memory_limiter.clone();
         let stat = Arc::clone(&self.statistic);
         let handle = {
             self.dfs.get_runtime().spawn_blocking(move || {
@@ -1307,39 +1295,30 @@ impl Healthy {
     }
 }
 
-/// A concurrency-safe byte budget released by [`MemoryLimiterGuard`] on drop.
-#[derive(Clone, Debug)]
-pub(crate) struct MemoryLimiter {
+#[derive(Clone)]
+struct MemoryLimiter {
     available: Arc<AtomicI64>, // Use i64 to avoid overflow.
 }
 
 impl MemoryLimiter {
-    /// Creates a limiter, saturating unsupported capacities at `i64::MAX`.
-    pub(crate) fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
-            available: Arc::new(AtomicI64::new(i64::try_from(cap).unwrap_or(i64::MAX))),
+            available: Arc::new(AtomicI64::new(cap as i64)),
         }
     }
 
-    /// Acquires `request` bytes until the returned guard is dropped.
-    pub(crate) fn acquire(&self, request: usize) -> Result<MemoryLimiterGuard> {
-        if request > i64::MAX as usize {
-            return Err(Error::MemoryLimitExceed {
-                request,
-                available: self.available.load(Ordering::Acquire),
-            });
-        }
-        let request_i64 = request as i64;
-        match self
-            .available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |available| {
-                (available >= request_i64).then_some(available - request_i64)
-            }) {
-            Ok(_) => Ok(MemoryLimiterGuard {
+    // Mutable ref to ensure that it's used in single threading-context. As the
+    // get-and-set is not atomic.
+    fn acquire(&mut self, request: usize) -> Result<MemoryLimiterGuard> {
+        let available = self.available.load(Ordering::Acquire);
+        if available >= request as i64 {
+            self.available.fetch_sub(request as i64, Ordering::AcqRel);
+            Ok(MemoryLimiterGuard {
                 limiter: self.clone(),
                 request,
-            }),
-            Err(available) => Err(Error::MemoryLimitExceed { request, available }),
+            })
+        } else {
+            Err(Error::MemoryLimitExceed { request, available })
         }
     }
 
@@ -1348,8 +1327,7 @@ impl MemoryLimiter {
     }
 }
 
-/// Returns acquired bytes to a [`MemoryLimiter`] when dropped.
-pub(crate) struct MemoryLimiterGuard {
+struct MemoryLimiterGuard {
     limiter: MemoryLimiter,
     request: usize,
 }
@@ -1529,13 +1507,11 @@ mod tests {
     #[test]
     fn test_prepared_snapshot_rlog_object_uploads_inline_with_put() {
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let memory_limiter = MemoryLimiter::new(4);
 
         let dfs_for_upload: Arc<dyn Dfs> = dfs.clone();
         PreparedSnapshotRlogObject::Inline {
             key: "rlog".to_string(),
             data: Bytes::from_static(b"1234"),
-            _memory_guard: memory_limiter.acquire(4).unwrap(),
         }
         .persist_to_dfs(dfs_for_upload)
         .unwrap();
@@ -1552,19 +1528,15 @@ mod tests {
     #[test]
     fn test_prepared_snapshot_rlog_object_completes_multipart() {
         let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let memory_limiter = MemoryLimiter::new(2);
 
         let dfs_for_upload: Arc<dyn Dfs> = dfs.clone();
         let mut uploader =
             MultiPartUploader::new(dfs_for_upload, "rlog".to_string(), 2, 1).unwrap();
         uploader.upload_part(b"1234").unwrap();
         let dfs_for_upload: Arc<dyn Dfs> = dfs.clone();
-        PreparedSnapshotRlogObject::Multipart {
-            uploader: uploader.finish().unwrap(),
-            _memory_guard: memory_limiter.acquire(2).unwrap(),
-        }
-        .persist_to_dfs(dfs_for_upload)
-        .unwrap();
+        PreparedSnapshotRlogObject::Multipart(uploader.finish().unwrap())
+            .persist_to_dfs(dfs_for_upload)
+            .unwrap();
 
         assert_eq!(
             dfs.calls(),
@@ -1599,24 +1571,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn test_memory_limiter_clones_share_budget() {
-        let limiter = MemoryLimiter::new(10);
-        let shared_limiter = limiter.clone();
-        let guard = limiter.acquire(6).unwrap();
-
-        assert!(matches!(
-            shared_limiter.acquire(5),
-            Err(Error::MemoryLimitExceed {
-                request: 5,
-                available: 4
-            })
-        ));
-
-        drop(guard);
-        shared_limiter.acquire(10).unwrap();
     }
 
     #[test]

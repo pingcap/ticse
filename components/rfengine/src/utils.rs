@@ -704,6 +704,12 @@ mod tests {
         assert_eq!(compressed_with_data.len(), size + 6);
         assert_eq!(&compressed_with_data[0..6], b"header".as_slice());
         assert_eq!(&compressed_with_data[6..], compressed.as_slice());
+
+        let bound = super::lz4_compressed_size_bound(data.len()).unwrap();
+        let mut preallocated = Vec::with_capacity(bound);
+        let capacity = preallocated.capacity();
+        super::compress_lz4(&data, &mut preallocated).unwrap();
+        assert_eq!(preallocated.capacity(), capacity);
     }
 
     #[test]

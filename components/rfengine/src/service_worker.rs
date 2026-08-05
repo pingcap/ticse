@@ -32,9 +32,7 @@ use crate::{
     BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
     MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
-    dfs_worker::{
-        Healthy, LightweightBackupConfig, MemoryLimiter, ObjectStorageTask, ObjectStorageWorker,
-    },
+    dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -171,10 +169,6 @@ impl ServiceWorker {
             .unwrap_or(MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize);
         let snapshot_rlog_multipart_dfs =
             lightweight_backup.as_ref().map(|(_, dfs)| Arc::clone(dfs));
-        let backup_memory_limiter = lightweight_backup
-            .as_ref()
-            .map(|(config, _)| config.memory_limiter.clone())
-            .unwrap_or_else(|| MemoryLimiter::new(0));
         let mut compact_worker = CompactWorker::new(
             dir.clone(),
             cfg,
@@ -189,7 +183,6 @@ impl ServiceWorker {
             snapshot_rlog_multipart_upload_concurrency,
             snapshot_rlog_max_object_size,
             snapshot_rlog_multipart_dfs,
-            backup_memory_limiter,
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,
