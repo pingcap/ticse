@@ -1436,6 +1436,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let lock_digest = lock_info.lock_digest;
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
+        let is_lock_upgrade = lock_info.is_lock_upgrade;
         let wait_timeout = lock_info.parameters.wait_timeout;
 
         txn_debug!(trace_event::types::Category::WriteDetails, "wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
@@ -1484,6 +1485,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             start_ts,
             wait_info,
             is_first_lock,
+            is_lock_upgrade,
             wait_timeout,
             lock_req_ctx.get_callback_for_cancellation(),
             diag_ctx,
@@ -2745,6 +2747,82 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_on_wait_for_lock_forwards_upgrade_classification() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let key = Key::from_raw(b"upgrade-wait-classification");
+        let wait_key = key.clone();
+        let start_ts = TimeStamp::new(10);
+
+        let cid = scheduler.inner.gen_id();
+        let cmd = commands::Pause::new(vec![key.clone()], 0, Context::default()).cmd;
+        let tag = cmd.tag();
+        let mut tctx = scheduler.inner.new_task_context(
+            Task::new(cid, TrackerToken::default(), TraceContext::default(), cmd),
+            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::PessimisticLock(
+                Box::new(|_| ()),
+            )),
+            None,
+        );
+        assert!(scheduler.inner.latches.acquire(&mut tctx.lock, cid));
+        assert!(
+            scheduler
+                .inner
+                .get_task_slot(cid)
+                .insert(cid, tctx)
+                .is_none()
+        );
+
+        let mut holder = kvrpcpb::LockInfo::default();
+        holder.set_key(key.to_raw().unwrap());
+        holder.set_lock_version(start_ts.into_inner());
+        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+
+        let mut wrapper = kvrpcpb::LockInfo::default();
+        wrapper.set_key(key.to_raw().unwrap());
+        wrapper.set_lock_type(kvrpcpb::Op::SharedLock);
+        wrapper.set_shared_lock_infos(vec![holder].into());
+
+        let parameters = PessimisticLockParameters {
+            primary: b"upgrade-primary".to_vec(),
+            start_ts,
+            for_update_ts: 11.into(),
+            wait_timeout: Some(WaitTimeout::Default),
+            ..Default::default()
+        };
+        let lock_info = WriteResultLockInfo::new(wrapper, parameters, key, false, false);
+        assert!(lock_info.is_lock_upgrade);
+
+        scheduler.on_wait_for_lock(&Context::default(), cid, lock_info, TrackerToken::default());
+
+        let tokens = scheduler.inner.lock_mgr.get_all_tokens();
+        assert_eq!(tokens.len(), 1);
+        let token = *tokens.iter().next().unwrap();
+        assert_eq!(scheduler.inner.lock_mgr.is_lock_upgrade(token), Some(true));
+
+        // Complete the empty first write batch as the normal scheduler flow does
+        // before canceling the queued lock wait.
+        scheduler.on_write_finished(
+            cid,
+            Some(ProcessResult::Res),
+            Ok(()),
+            vec![],
+            false,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            tag,
+        );
+        drop(
+            scheduler
+                .inner
+                .lock_wait_queues
+                .remove_by_token(&wait_key, token),
+        );
+        scheduler.inner.lock_mgr.simulate_timeout_all();
     }
 
     #[test]
