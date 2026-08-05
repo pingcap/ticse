@@ -6335,7 +6335,7 @@ def KvEngine() -> RowPanel:
         [
             graph_panel_histogram_quantiles(
                 title="Prepare Remote Read Requests per ChangeSet",
-                description="Remote table read attempts per completed snapshot ChangeSet; Auto-IA may issue both a meta and a full read for one file",
+                description="Remote table read attempts per completed snapshot ChangeSet; Auto-IA may issue both a meta and a full read for one file. Error aggregates contain work observed before prepare returned and may exclude reads cancelled afterward",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 metric="kv_engine_prepare_change_set_remote_read_requests",
                 label_selectors=['change_set_kind="snapshot"'],
@@ -6345,7 +6345,7 @@ def KvEngine() -> RowPanel:
             ),
             graph_panel_histogram_quantiles(
                 title="Prepare Remote Read Bytes per ChangeSet",
-                description="Bytes returned by remote table reads per completed snapshot ChangeSet, split between full-file and metadata reads",
+                description="Bytes returned by remote table reads per completed snapshot ChangeSet, split between full-file and metadata reads. Error aggregates contain work observed before prepare returned and may exclude reads cancelled afterward",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 metric="kv_engine_prepare_change_set_remote_read_bytes",
                 label_selectors=['change_set_kind="snapshot"'],
@@ -6355,7 +6355,7 @@ def KvEngine() -> RowPanel:
             ),
             graph_panel_histogram_quantiles(
                 title="Prepare Remote Read Sum per ChangeSet",
-                description="Sum of per-read wall durations for each snapshot ChangeSet; concurrent reads overlap, so this can exceed ChangeSet wall duration",
+                description="Sum of per-read wall durations for each snapshot ChangeSet; concurrent reads overlap, so this can exceed ChangeSet wall duration. Error aggregates contain work observed before prepare returned and may exclude reads cancelled afterward",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_prepare_change_set_remote_read_cumulative_duration_seconds",
                 label_selectors=['change_set_kind="snapshot"'],

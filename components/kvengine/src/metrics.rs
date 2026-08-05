@@ -9,6 +9,11 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
+fn with_zero_bucket(mut buckets: Vec<f64>) -> Vec<f64> {
+    buckets.insert(0, 0.0);
+    buckets
+}
+
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
@@ -331,6 +336,28 @@ lazy_static! {
     .unwrap();
 }
 
+#[cfg(test)]
+mod tests {
+    use prometheus::{Histogram, HistogramOpts, core::Collector, exponential_buckets};
+
+    use super::with_zero_bucket;
+
+    #[test]
+    fn test_zero_bucket_preserves_zero_observations() {
+        let histogram = Histogram::with_opts(
+            HistogramOpts::new("test_zero_bucket", "test")
+                .buckets(with_zero_bucket(exponential_buckets(1.0, 2.0, 4).unwrap())),
+        )
+        .unwrap();
+        histogram.observe(0.0);
+
+        let families = histogram.collect();
+        let buckets = families[0].get_metric()[0].get_histogram().get_bucket();
+        assert_eq!(buckets[0].get_upper_bound(), 0.0);
+        assert_eq!(buckets[0].get_cumulative_count(), 1);
+    }
+}
+
 lazy_static! {
     pub static ref ENGINE_GET_DURATION: Histogram = register_histogram!(
         "kv_engine_get_duration_seconds",
@@ -542,7 +569,7 @@ lazy_static! {
             "kv_engine_prepare_change_set_remote_read_requests",
             "Histogram of remote table read attempts per completed ChangeSet",
             &["change_set_kind", "result", "read_kind"],
-            exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768 requests
+            with_zero_bucket(exponential_buckets(1.0, 2.0, 16).unwrap()) // 0, 1 ~ 32768 requests
         )
         .unwrap();
     pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES: HistogramVec =
@@ -550,7 +577,7 @@ lazy_static! {
             "kv_engine_prepare_change_set_remote_read_bytes",
             "Histogram of bytes returned by remote table reads per completed ChangeSet",
             &["change_set_kind", "result", "read_kind"],
-            exponential_buckets(1024.0, 4.0, 16).unwrap() // 1KiB ~ 1PiB
+            with_zero_bucket(exponential_buckets(1024.0, 4.0, 16).unwrap()) // 0, 1KiB ~ 1TiB
         )
         .unwrap();
     pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION: HistogramVec =
@@ -558,7 +585,7 @@ lazy_static! {
             "kv_engine_prepare_change_set_remote_read_cumulative_duration_seconds",
             "Histogram of the sum of remote table read durations per completed ChangeSet; concurrent reads overlap in ChangeSet wall time",
             &["change_set_kind", "result", "read_kind"],
-            exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+            with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
         )
         .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
