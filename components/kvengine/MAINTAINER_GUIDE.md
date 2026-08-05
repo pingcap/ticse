@@ -622,9 +622,9 @@ Why:
 - An ingest id property deduplicates repeated ingestion.
 - Legacy BR conversion sets the ingest id property and does not run the
   load-data apply-time overlap check. Its level selector must not place an SST
-  below the topmost existing WRITE_CF level, so an in-flight compaction cannot
-  create a same-level conflict before the ingest ChangeSet applies. L0 remains
-  conservative because its physical file can contain multiple CFs.
+  below the topmost existing SST level across all CFs, preserving the original
+  conservative guard against an in-flight compaction creating a same-level
+  conflict before the ingest ChangeSet applies.
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
