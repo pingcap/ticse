@@ -1722,7 +1722,7 @@ impl ShardMeta {
                 .filter(|f| {
                     f.file_type == FileType::Sst
                         && f.level == level
-                        && (level == 0 || target_cf.map_or(true, |cf| f.cf == cf))
+                        && (level == 0 || target_cf.is_none_or(|cf| f.cf == cf))
                 })
                 .any(|file| table_bound.overlap_bound(file.data_bound()));
 
