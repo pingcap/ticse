@@ -1465,10 +1465,10 @@ pub struct UnifiedReadPoolConfig {
     pub use_tokio: bool,
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
-    /// Forces synchronous transactional KvGet requests into the unified read
-    /// pool instead of executing them inline in the request future.
+    /// Whether synchronous transactional KvGet requests may execute inline in
+    /// the gRPC request future instead of the unified read pool.
     #[online_config(skip)]
-    pub force_sync_kv_get: bool,
+    pub enable_grpc_kv_get: bool,
     #[online_config(submodule)]
     pub keyspace_fairness: FairnessConfig,
 }
@@ -1540,7 +1540,7 @@ impl Default for UnifiedReadPoolConfig {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
-            force_sync_kv_get: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         }
     }
@@ -1551,12 +1551,12 @@ mod unified_read_pool_tests {
     use super::*;
 
     #[test]
-    fn test_force_sync_kv_get_serde() {
+    fn test_enable_grpc_kv_get_serde() {
         let default: UnifiedReadPoolConfig = toml::from_str("").unwrap();
-        assert!(!default.force_sync_kv_get);
+        assert!(!default.enable_grpc_kv_get);
 
-        let forced: UnifiedReadPoolConfig = toml::from_str("force-sync-kv-get = true").unwrap();
-        assert!(forced.force_sync_kv_get);
+        let enabled: UnifiedReadPoolConfig = toml::from_str("enable-grpc-kv-get = true").unwrap();
+        assert!(enabled.enable_grpc_kv_get);
     }
 
     #[test]
@@ -1569,7 +1569,7 @@ mod unified_read_pool_tests {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
-            force_sync_kv_get: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
@@ -1963,7 +1963,7 @@ mod readpool_tests {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
-            force_sync_kv_get: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();
