@@ -1699,16 +1699,22 @@ impl ShardMeta {
         blob_files
     }
 
-    // Find the appropriate ingest level by checking from top level (0) down to
-    // bottom level. Top-down approach: find the first level with overlap and
-    // ingest at the previous level
+    // Find the appropriate WRITE_CF ingest level by checking from top level
+    // (0) down to bottom level. Top-down approach: find the first level with
+    // overlap and ingest at the previous level.
     pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
         // Check each level from 0 to bottom level to find the first level with overlap
         for level in 0..=WRITE_CF_BOTTOM_LEVEL as u8 {
             let has_overlap = self
                 .files
                 .values()
-                .filter(|f| f.file_type == FileType::Sst && f.level == level)
+                .filter(|f| {
+                    // L0 files contain all CFs and use cf = -1 in FileMeta.
+                    // L1+ overlap is only meaningful within WRITE_CF.
+                    f.file_type == FileType::Sst
+                        && f.level == level
+                        && (level == 0 || f.cf == WRITE_CF as i8)
+                })
                 .any(|file| table_bound.overlap_bound(file.data_bound()));
 
             if has_overlap {
@@ -2806,6 +2812,35 @@ mod tests {
             // Algorithm finds overlap at level 1, returns level 0
             assert_get_ingest_level("2800", "3200", 0);
         }
+    }
+
+    #[test]
+    fn test_ingest_level_ignores_other_cfs() {
+        let table_bound = || {
+            DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )
+        };
+
+        // L1+ overlap is only meaningful within WRITE_CF. An EXTRA_CF L1 file
+        // must not force a WRITE_CF ingest to L0.
+        let meta = make_meta_with_files(&[(1, EXTRA_CF as i32, 1, b"1000", b"2000")]);
+        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
+
+        // Ignore the EXTRA_CF L1 file and choose the level above the actual
+        // WRITE_CF overlap at L2.
+        let meta = make_meta_with_files(&[
+            (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
+            (2, WRITE_CF as i32, 2, b"1000", b"2000"),
+        ]);
+        assert_eq!(meta.get_ingest_level(table_bound()), 1);
+
+        // L0 files contain all CFs and use cf = -1 in FileMeta, so their
+        // overlap must still be considered.
+        let meta = make_meta_with_files(&[(1, -1, 0, b"1000", b"2000")]);
+        assert_eq!(meta.get_ingest_level(table_bound()), 0);
     }
 
     // See issue #572
