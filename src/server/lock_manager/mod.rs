@@ -646,7 +646,7 @@ mod tests {
         );
         wait_for_detector(&lock_mgr);
 
-        let (upgrade_waiter, _, upgrade_future) =
+        let (upgrade_waiter, _, mut upgrade_future) =
             new_shared_test_waiter(10.into(), &[10, 20], b"shared-key");
         let upgrade_token = lock_mgr.allocate_token();
         lock_mgr.wait_for(
@@ -664,6 +664,7 @@ mod tests {
         );
         wait_for_detector(&lock_mgr);
         wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
 
         lock_mgr.remove_lock_wait(upgrade_token);
         block_on(upgrade_future).unwrap_err();
