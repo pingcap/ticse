@@ -359,14 +359,12 @@ impl WaitTable {
 
         assert_eq!(waiter.wait_info.key, update_event.wait_info.key);
 
-        // NOTE: `maybe_shared_lock_shrink` should be false currently. Because
-        // update_waiter is only triggered by UpdateWaitForEvent from
-        // LockWaitQueues::update_lock_wait, which is fed by `new_acquired_locks`.
-        // Shared-lock shrink (e.g. rollback/commit removing a sub-lock) writes
-        // SharedLocks with `is_new = false`, so it doesn't enter `new_locks`
-        // and thus won't emit update_wait_for events. However, if the production
-        // pipeline starts reporting shared-lock updates in the future, we should update
-        // the waiter even when the ts is unchanged.
+        // This path is fed by `new_acquired_locks` through
+        // `LockWaitQueues::update_lock_wait`. Existing shared-wrapper mutations use
+        // `LockStateUpdate` and intentionally do not emit `UpdateWaitForEvent` because
+        // replacing a waiter's holder snapshot without reconciling detector edges can
+        // leave stale edges after cleanup. Any future holder-set refresh must update
+        // the detector graph before replacing `wait_info`.
         let maybe_shared_lock_shrink = waiter.wait_info.lock_info.is_shared_lock()
             && update_event.wait_info.lock_info.is_shared_lock();
         if !maybe_shared_lock_shrink
