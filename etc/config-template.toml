@@ -108,6 +108,11 @@
 ## Whether to enable keyspace-level metrics for the YATP read pool.
 # enable-yatp-keyspace-metrics = false
 
+## Forces synchronous transactional KvGet requests into the unified read pool
+## instead of executing them inline in the request future. This startup-only
+## option is intended for controlled execution-path comparisons.
+# force-sync-kv-get = false
+
 [readpool.unified.keyspace-fairness]
 ## Whether to enable keyspace fairness scheduling in the unified read pool.
 # enabled = false

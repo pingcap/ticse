@@ -749,7 +749,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     },
                 ))
             };
-            if is_sync && !read_pool.uses_fair_global_cpu_gate() {
+            if is_sync && !read_pool.should_spawn_sync_kv_get() {
                 task(None).in_resource_metering_tag(resource_tag).await
             } else {
                 let stage_scheduled_ts = Instant::now();
@@ -3470,6 +3470,7 @@ mod tests {
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
+            force_sync_kv_get: false,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics: None,
@@ -3564,6 +3565,7 @@ mod tests {
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
+            force_sync_kv_get: false,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics: None,

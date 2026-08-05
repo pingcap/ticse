@@ -103,6 +103,7 @@ impl BenchPool {
             pool,
             keyspace_fair_queue,
             fair_global_cpu_admission_controller: None,
+            force_sync_kv_get: false,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics,
