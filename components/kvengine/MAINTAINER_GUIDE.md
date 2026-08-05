@@ -1025,10 +1025,11 @@ Invariants:
   Tantivy query and analyzer configuration.
 - Whole-table fallback resolves an unresolved match-expression query from the
   tracked index's physical layout even when columnar reads are disabled or the
-  indexed reader cannot be constructed. An unresolved tracked layout is an error;
-  the layout must never be inferred from the number
-  of fields in the current schema because legacy and ordinal layouts are both
-  valid for single- and multi-field definitions.
+  indexed reader cannot be constructed. An unresolved tracked layout is an
+  error; the layout must never be inferred from the number of fields in the
+  current schema. The legacy layout is exactly one text `"body"` field using a
+  standard or multilingual analyzer. Ordinal layout supports one or more
+  physical fields and is required for multi-field definitions.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.

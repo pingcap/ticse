@@ -2554,10 +2554,11 @@ fn exact_index_field(column_id: i64) -> FullTextIndexFieldDef {
     index_field
 }
 
-fn unresolved_exact_match_expr_query(
+fn unresolved_match_expr_query(
     query: impl Into<serde_json::Value>,
     column_id: i64,
     index_id: i64,
+    index_field: &str,
 ) -> clara_fts::Query {
     let mut info = PlainFtsQueryInfo {
         column_id,
@@ -2577,7 +2578,7 @@ fn unresolved_exact_match_expr_query(
             "query": query.into(),
             "fields": [{
                 "col_id": column_id,
-                "index_field": "EXACT_VALUE_V1",
+                "index_field": index_field,
             }],
         }))
         .unwrap(),
@@ -2633,7 +2634,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
     builder.set_fts_levels(FtsLevels::default());
     shard.set_data(builder.build());
 
-    let query = unresolved_exact_match_expr_query(7, source_column_id, index_id);
+    let query = unresolved_match_expr_query(7, source_column_id, index_id, "EXACT_VALUE_V1");
 
     // The exact source column is not projected, so document construction must use
     // the table schema. An unresolved match_expr must not guess the physical layout
@@ -2701,26 +2702,22 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
 }
 
 #[test]
-fn test_fts_reader_fallback_uses_tracked_legacy_field_layout() {
+fn test_fts_reader_fallback_resolves_tracked_legacy_body_layout() {
     ::test_util::init_log_for_test();
 
     let table_id = 153;
     let index_id = 1;
-    let first_source_column_id = 2;
-    let second_source_column_id = 3;
+    let payload_column_id = 1;
+    let source_column_id = 2;
+    // A legacy layout is exactly one text source mapped to the physical
+    // `body` field. Multi-field and typed exact layouts are ordinal-only.
     let mut index_def = FullTextIndexDef::new();
     index_def.set_index_id(index_id);
-    index_def.set_index_fields(
-        vec![
-            exact_index_field(first_source_column_id),
-            exact_index_field(second_source_column_id),
-        ]
-        .into(),
-    );
+    index_def.set_col_id(source_column_id);
+    index_def.set_parser_type("STANDARD_V1".to_string());
     let table_schema = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
-        .column(first_source_column_id, FieldTypeTp::LongLong)
-        .column(second_source_column_id, FieldTypeTp::LongLong)
+        .column(payload_column_id, FieldTypeTp::LongLong)
+        .column(source_column_id, FieldTypeTp::String)
         .fts_index(index_def.clone())
         .schema();
 
@@ -2732,6 +2729,18 @@ fn test_fts_reader_fallback_uses_tracked_legacy_field_layout() {
     let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+    let mem = new_write_batch()
+        .table::<IntPk>(&table_schema, |row| {
+            row.v2(1, 10, |datum| {
+                datum(101);
+                datum("rust language");
+            });
+            row.v2(2, 10, |datum| {
+                datum(202);
+                datum("search engine");
+            });
+        })
+        .finish_as_cf();
     let mut fts_levels = FtsLevels::default();
     fts_levels.track_index_meta(
         table_id,
@@ -2745,20 +2754,38 @@ fn test_fts_reader_fallback_uses_tracked_legacy_field_layout() {
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
     builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_mem_tbls(vec![mem]);
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let query = unresolved_exact_match_expr_query(7, second_source_column_id, index_id);
+    let query = unresolved_match_expr_query("rust", source_column_id, index_id, "STANDARD_V1");
+    let output_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(payload_column_id, FieldTypeTp::LongLong)
+        .fts_index(index_def)
+        .schema();
     let snap = SnapAccess::new(&shard);
     let runtime = engine.fs.get_runtime().handle().clone();
-    let error = match snap.new_fts_reader(&runtime, table_id, query, table_schema, 20, None, None) {
-        Ok(_) => panic!("fallback match_expr ignored the tracked legacy field layout"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains(&format!(
-        "missing tracked FTS field for column {} and index_field EXACT_VALUE_V1",
-        second_source_column_id
-    )));
+    let mut reader = snap
+        .new_fts_reader(
+            &runtime,
+            table_id,
+            query,
+            output_schema.clone(),
+            20,
+            None,
+            None,
+        )
+        .unwrap();
+    let output = block_on(async {
+        reader.set_unbounded_handle_range().await.unwrap();
+        reader.read_all().await
+    });
+    let expected = new_block::<IntPk>(&output_schema, |row| {
+        row(1, 10, false, |datum| {
+            datum(101);
+        });
+    });
+    assert!(output.eq(&expected));
 }
 
 #[test]
