@@ -95,7 +95,12 @@ impl FtsBruteForceCondReader<()> {
             source_column.set_flag(text_flag.bits() as i32);
             columns.push(source_column);
         }
-        let opt_score_col = {
+        // The conditional path always needs an internal score column, including
+        // for FtsQueryTypeNoScore. A non-NULL score marks a row already evaluated
+        // by the index, while a NULL score marks a row that still requires
+        // brute-force fallback. FtsJoinReader omits this internal column from the
+        // final output of a no-score request.
+        let score_col = {
             if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
                 let col = query_schema.columns.last().unwrap();
                 debug_assert_eq!(col.get_column_id(), super::VIRTUAL_SCORE_COLUMN_ID);
@@ -106,7 +111,7 @@ impl FtsBruteForceCondReader<()> {
             col.set_tp(FieldTypeTp::Float as i32);
             col
         };
-        columns.push(opt_score_col);
+        columns.push(score_col);
         Ok(Schema::new(SchemaBuf::new(
             query_schema.table_id,
             query_schema.handle_column.clone(),
