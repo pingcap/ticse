@@ -554,12 +554,6 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
-The routing metric `tikv_coprocessor_remote_decision_total` records exactly one
-primary reason per request that reaches routing. Remote reasons distinguish
-normal block size and range-count eligibility, long-query and lazy-pattern
-eligibility, load-aware force thresholds for size and ranges, busy CPU, and
-unavailable CPU signals. Local decisions use `cpu_idle`.
-
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
