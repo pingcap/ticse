@@ -425,6 +425,8 @@ impl RemoteContext {
         &self,
         blocks_size: usize,
         num_ranges: usize,
+        has_real_blocks_size: bool,
+        eligibility_reason: RemoteDecisionReason,
     ) -> Option<RemoteDecisionReason> {
         if !self.load_aware_config.enabled {
             return None;
@@ -433,7 +435,13 @@ impl RemoteContext {
         if num_ranges >= self.load_aware_config.force_offload_num_ranges {
             Some(RemoteDecisionReason::ForceNumRanges)
         } else if blocks_size >= self.load_aware_config.force_offload_blocks_size {
-            Some(RemoteDecisionReason::ForceBlocksSize)
+            // Preserve the existing force-offload behavior for large-range requests,
+            // but do not attribute it to a block size that was never measured.
+            Some(if has_real_blocks_size {
+                RemoteDecisionReason::ForceBlocksSize
+            } else {
+                eligibility_reason
+            })
         } else {
             None
         }
@@ -443,10 +451,16 @@ impl RemoteContext {
         &self,
         blocks_size: usize,
         num_ranges: usize,
+        has_real_blocks_size: bool,
         eligibility_reason: RemoteDecisionReason,
     ) -> bool {
         matches!(
-            self.remote_decision_for_request(blocks_size, num_ranges, eligibility_reason),
+            self.remote_decision_for_request(
+                blocks_size,
+                num_ranges,
+                has_real_blocks_size,
+                eligibility_reason,
+            ),
             RemoteDecision::Remote(_)
         )
     }
@@ -455,13 +469,19 @@ impl RemoteContext {
         &self,
         blocks_size: usize,
         num_ranges: usize,
+        has_real_blocks_size: bool,
         eligibility_reason: RemoteDecisionReason,
     ) -> RemoteDecision {
         if !self.load_aware_config.enabled {
             record_remote_decision(eligibility_reason, true, None);
             return RemoteDecision::Remote(eligibility_reason);
         }
-        if let Some(reason) = self.force_offload_reason(blocks_size, num_ranges) {
+        if let Some(reason) = self.force_offload_reason(
+            blocks_size,
+            num_ranges,
+            has_real_blocks_size,
+            eligibility_reason,
+        ) {
             record_remote_decision(reason, true, None);
             return RemoteDecision::Remote(reason);
         }
@@ -603,7 +623,12 @@ pub(crate) fn try_remote_dag_handler(
     if blocks_size < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
+    if !remote_ctx.should_remote_based_on_load(
+        blocks_size,
+        ranges.len(),
+        has_real_blocks_size,
+        eligibility_reason,
+    ) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -673,7 +698,12 @@ pub(crate) fn try_remote_db9_handler(
     if blocks_size < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
+    if !remote_ctx.should_remote_based_on_load(
+        blocks_size,
+        ranges.len(),
+        has_real_blocks_size,
+        eligibility_reason,
+    ) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -2101,7 +2131,7 @@ mod tests {
             RemoteDecisionReason::LazyPatternDuration,
         ] {
             assert_eq!(
-                remote_ctx.remote_decision_for_request(200, 1, reason),
+                remote_ctx.remote_decision_for_request(200, 1, true, reason),
                 RemoteDecision::Remote(reason)
             );
         }
@@ -2131,7 +2161,7 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2141,7 +2171,7 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2151,7 +2181,7 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.80);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2161,7 +2191,7 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2194,21 +2224,21 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(400, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(400, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(800, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(800, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
 
         remote_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
@@ -2233,7 +2263,12 @@ mod tests {
         );
         no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            no_signal_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            no_signal_ctx.remote_decision_for_request(
+                200,
+                1,
+                true,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(
@@ -2266,8 +2301,37 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 4, RemoteDecisionReason::NumRanges,),
+            remote_ctx.remote_decision_for_request(200, 4, false, RemoteDecisionReason::NumRanges,),
             RemoteDecision::Remote(RemoteDecisionReason::ForceNumRanges)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_does_not_report_unmeasured_blocks_size() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                100,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(100, 2, false, RemoteDecisionReason::NumRanges,),
+            RemoteDecision::Remote(RemoteDecisionReason::NumRanges)
         );
     }
 
@@ -2328,7 +2392,7 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2345,7 +2409,7 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1, RemoteDecisionReason::BlocksSize,),
+            remote_ctx.remote_decision_for_request(200, 1, true, RemoteDecisionReason::BlocksSize,),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(

@@ -278,6 +278,7 @@ impl Tikv for CopService {
             match future.await {
                 Ok(mut result) => {
                     let scan_stats = result.scan_stats;
+                    record_remote_cop_scan_stats(scan_stats);
                     if let Err(err) = sink.success(result.response.consume()).await {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                             .response_send_error
@@ -285,7 +286,6 @@ impl Tikv for CopService {
                         record_remote_cop_outcome(request_type, "failure");
                         return Err(err);
                     }
-                    record_remote_cop_scan_stats(scan_stats);
                     record_remote_cop_outcome(request_type, "success");
                 }
                 Err(err) => {
