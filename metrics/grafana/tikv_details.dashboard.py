@@ -4910,7 +4910,7 @@ def CoprocessorDetail() -> RowPanel:
         [
             graph_panel(
                 title="Remote Copr Offload Reasons",
-                description="The QPS of TiKV remote coprocessor decisions that choose remote execution, by low-cardinality reason",
+                description="The QPS of remote execution decisions by primary reason: size/range eligibility, long-query or lazy-pattern eligibility, load-aware force thresholds, or CPU state",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
