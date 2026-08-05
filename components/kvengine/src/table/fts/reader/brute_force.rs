@@ -57,10 +57,16 @@ impl FtsBruteForceReader<()> {
         let mut new_inner = (*schema.inner).clone();
         if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             // In FtsQueryTypeWithScore, the last column is score_col, need to remove
-            debug_assert_eq!(
-                new_inner.columns.last().unwrap().get_column_id(),
-                VIRTUAL_SCORE_COLUMN_ID
-            );
+            let Some(last_column) = new_inner.columns.last() else {
+                return Err(Error::Other(
+                    "FtsQueryTypeWithScore schema must have at least 1 column".to_string(),
+                ));
+            };
+            if last_column.get_column_id() != VIRTUAL_SCORE_COLUMN_ID {
+                return Err(Error::Other(
+                    "FtsQueryTypeWithScore schema must have score column".to_string(),
+                ));
+            }
             new_inner.columns.pop();
         }
         for column_id in super::document_column_ids(query)? {
