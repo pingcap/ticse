@@ -18,7 +18,7 @@ use kvproto::{
 use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopScanStats,
-    parse_request_and_handle_remote_cop,
+    parse_request_and_handle_remote_cop, remote_cop_request_type,
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
@@ -30,10 +30,6 @@ use crate::{
     metrics::*,
     server::{Context, get_cop_req_tag},
 };
-
-pub(crate) fn remote_cop_request_type(req: &Request) -> &'static str {
-    tikv::coprocessor::remote_cop_request_type(req)
-}
 
 pub(crate) fn record_remote_cop_outcome(request_type: &str, outcome: &str) {
     REMOTE_COPR_REQUESTS_COUNTER_VEC

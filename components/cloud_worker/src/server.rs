@@ -44,7 +44,7 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, remote_cop_request_type,
         remote_dispatcher::decode_remote_cop_request,
     },
     server::status_server::StatusServer,
@@ -70,9 +70,7 @@ use crate::{
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
-    remote_cop::{
-        record_remote_cop_outcome, record_remote_cop_scan_stats, remote_cop_request_type,
-    },
+    remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
