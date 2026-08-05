@@ -119,7 +119,7 @@ pub(crate) fn open_ia_file_from_sst(t: &SsTable, mgr: IaManager) -> IaFile {
         )
         .unwrap();
     let meta_file = InMemFile::new(t.id(), meta_data);
-    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None).unwrap()
+    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true).unwrap()
 }
 
 pub(crate) fn convert_local_sst_to_ia(t: &SsTable, mgr: IaManager) -> SsTable {
@@ -174,7 +174,8 @@ fn test_open_for_sst_with_tiny_meta_matches() {
         .as_ref()
         .expect("segment offsets should be present");
     assert!(!segment_offsets.is_empty());
-    let ia_with_tiny = IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta)).unwrap();
+    let ia_with_tiny =
+        IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta), true).unwrap();
 
     assert_eq!(ia_file.id, ia_with_tiny.id);
     assert_eq!(ia_file.size, ia_with_tiny.size);
@@ -389,6 +390,7 @@ fn test_ia_prefetch_and_read_record_remote_miss_once_and_executor_hit() {
                     0,
                     Deadline::from_now(Duration::from_secs(3)),
                     None,
+                    true,
                 )
                 .await
                 .unwrap();

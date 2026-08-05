@@ -1,0 +1,23 @@
+[package]
+name = "yatp-sim"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "3.2", features = ["derive"] }
+cpu-time = { workspace = true }
+kvproto = { workspace = true }
+libc = { workspace = true }
+prometheus = { workspace = true }
+rand = { workspace = true }
+resource_control = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tikv = { workspace = true, default-features = false }
+tikv_util = { workspace = true }
+toml = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+yatp = { workspace = true }

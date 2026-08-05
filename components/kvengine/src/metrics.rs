@@ -368,6 +368,11 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    pub static ref ENGINE_CACHE_LOOKUP: IntCounter = register_int_counter!(
+        "kv_engine_cache_lookup",
+        "Total number of block cache lookups",
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",

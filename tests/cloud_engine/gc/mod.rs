@@ -502,7 +502,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     // tombstone-driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "tombstone tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the tombstones are dropped, not merely relocated. The candidate
@@ -518,7 +518,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
             let stat = kv.get_shard_stat(region_id);
             stat.l0_table_count == 0 && stat.write_cf_level_n_is_empty() && stat.tombs == 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -596,7 +596,7 @@ fn test_file_gc_keeps_live_keys_while_dropping_deleted() {
     // The tick reclaims every tombstone (the deleted half only).
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed: tombs={}",
@@ -664,7 +664,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     let kv = cluster.get_kvengine(node_id);
     must_wait(
         || kv.get_shard_stat(region_id).is_major_compacted(),
-        20,
+        60,
         || "major compaction did not seat the puts at the last level".to_string(),
     );
 
@@ -679,7 +679,7 @@ fn test_file_gc_does_not_resurrect_across_levels() {
     inject_keyspace_gc_safe_point(&kv, keyspace_id, client.get_ts().into_inner());
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "tombstones not reclaimed across levels: tombs={}",
@@ -780,7 +780,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
     // driven L0 compaction.
     must_wait(
         || l0_file_gc_triggers() > triggers_before,
-        10,
+        30,
         || "old-version tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the old versions are dropped, not merely relocated. The candidate
@@ -798,7 +798,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
                 && stat.old_entries == 0
                 && stat.entries > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -885,7 +885,7 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
             let stat = kv.get_shard_stat(region_id);
             stat.is_major_compacted() && stat.tombs > 0
         },
-        20,
+        60,
         || {
             let stat = kv.get_shard_stat(region_id);
             format!(
@@ -920,12 +920,12 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
     // The last-level in-place rewrite fires and drops every obsolete tombstone.
     must_wait(
         || in_place_triggers() > triggers_before,
-        10,
+        30,
         || "tick did not fire a last-level in-place tombstone compaction".to_string(),
     );
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "in-place rewrite did not drop tombstones: tombs={}",

@@ -17,6 +17,7 @@ failpoints = ["tikv/failpoints"]
 cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
+testexport = ["tikv/testexport"]
 
 [dependencies]
 clap = "2.32"
