@@ -620,6 +620,14 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Its level selector must not place an SST
+  below the topmost existing WRITE_CF level, so an in-flight compaction cannot
+  create a same-level conflict before the ingest ChangeSet applies. L0 remains
+  conservative because its physical file can contain multiple CFs.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance

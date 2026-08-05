@@ -1046,7 +1046,7 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level(DataBound::new(
+                    let level = meta.get_ingest_level_legacy(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
                         true,

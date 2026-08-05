@@ -1699,21 +1699,11 @@ impl ShardMeta {
         blob_files
     }
 
-    /// Finds the appropriate ingest level by checking from top level (0) down
-    /// to bottom level. This conservative variant considers every CF and is
-    /// kept for legacy BR ingest, which may emit L0 files.
+    /// Finds the appropriate WRITE_CF ingest level by checking from top level
+    /// (0) down to bottom level. L1+ files in other CFs are ignored. L0 is
+    /// always considered because its FileMeta uses cf = -1 and does not retain
+    /// which CFs are present in the physical file.
     pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
-        self.get_ingest_level_inner(table_bound, None)
-    }
-
-    /// Finds the appropriate WRITE_CF ingest level while ignoring L1+ files
-    /// in other CFs. L0 is always considered because its FileMeta uses cf = -1
-    /// and does not retain which CFs are present in the physical file.
-    pub fn get_write_cf_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
-        self.get_ingest_level_inner(table_bound, Some(WRITE_CF as i8))
-    }
-
-    fn get_ingest_level_inner(&self, table_bound: DataBound<'_>, target_cf: Option<i8>) -> u32 {
         // Check each level from 0 to bottom level to find the first level with overlap
         for level in 0..=WRITE_CF_BOTTOM_LEVEL as u8 {
             let has_overlap = self
@@ -1722,7 +1712,7 @@ impl ShardMeta {
                 .filter(|f| {
                     f.file_type == FileType::Sst
                         && f.level == level
-                        && (level == 0 || target_cf.is_none_or(|cf| f.cf == cf))
+                        && (level == 0 || f.cf == WRITE_CF as i8)
                 })
                 .any(|file| table_bound.overlap_bound(file.data_bound()));
 
@@ -1734,6 +1724,35 @@ impl ShardMeta {
 
         // No overlap found at any level, ingest at the bottom level
         WRITE_CF_BOTTOM_LEVEL
+    }
+
+    /// Finds the ingest level for legacy BR without skipping below the topmost
+    /// existing WRITE_CF level. Legacy BR does not revalidate overlap at apply
+    /// time, so this conservative placement prevents an in-flight compaction
+    /// from producing conflicting files below that level. L0 is always
+    /// considered because its FileMeta does not retain per-CF membership.
+    pub(crate) fn get_ingest_level_legacy(&self, table_bound: DataBound<'_>) -> u32 {
+        let mut ingest_level = self
+            .files
+            .values()
+            .filter(|f| f.file_type == FileType::Sst && (f.level == 0 || f.cf == WRITE_CF as i8))
+            .map(|f| f.level)
+            .min()
+            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
+        if ingest_level == 0 {
+            return 0;
+        }
+        let overlap = self
+            .files
+            .values()
+            .filter(|f| {
+                f.file_type == FileType::Sst && f.level == ingest_level && f.cf == WRITE_CF as i8
+            })
+            .any(|file| table_bound.overlap_bound(file.data_bound()));
+        if overlap {
+            ingest_level -= 1;
+        }
+        ingest_level as u32
     }
 
     pub(crate) fn data_version(&self) -> u64 {
@@ -2824,7 +2843,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_cf_ingest_level_ignores_other_cfs() {
+    fn test_ingest_level_ignores_other_cfs() {
         let table_bound = || {
             DataBound::new(
                 InnerKey::from_inner_buf(b"1500"),
@@ -2836,13 +2855,11 @@ mod tests {
         // L1+ overlap is only meaningful within WRITE_CF. An EXTRA_CF L1 file
         // must not force a WRITE_CF ingest to L0.
         let meta = make_meta_with_files(&[(1, EXTRA_CF as i32, 1, b"1000", b"2000")]);
+        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
         assert_eq!(
-            meta.get_write_cf_ingest_level(table_bound()),
+            meta.get_ingest_level_legacy(table_bound()),
             WRITE_CF_BOTTOM_LEVEL
         );
-        // Legacy BR keeps the conservative cross-CF behavior because it does
-        // not have committed-state overlap revalidation for L1+ ingest.
-        assert_eq!(meta.get_ingest_level(table_bound()), 0);
 
         // Ignore the EXTRA_CF L1 file and choose the level above the actual
         // WRITE_CF overlap at L2.
@@ -2850,12 +2867,51 @@ mod tests {
             (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
             (2, WRITE_CF as i32, 2, b"1000", b"2000"),
         ]);
-        assert_eq!(meta.get_write_cf_ingest_level(table_bound()), 1);
+        assert_eq!(meta.get_ingest_level(table_bound()), 1);
 
         // L0 FileMeta uses cf = -1 and cannot identify which CFs are present,
         // so its overlap must still be considered.
         let meta = make_meta_with_files(&[(1, -1, 0, b"1000", b"2000")]);
-        assert_eq!(meta.get_write_cf_ingest_level(table_bound()), 0);
+        assert_eq!(meta.get_ingest_level(table_bound()), 0);
+        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
+    }
+
+    #[test]
+    fn test_legacy_ingest_level_stays_at_topmost_write_cf_level() {
+        let table_bound = || {
+            DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )
+        };
+
+        // The regular selector can skip below a non-overlapping L1 file and
+        // place at the bottom level. Legacy BR must stay at L1 to avoid racing
+        // with a compaction whose output is not visible yet.
+        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"3000", b"4000")]);
+        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
+        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 1);
+
+        // An overlap at the topmost WRITE_CF level moves legacy ingest one
+        // level up.
+        let meta = make_meta_with_files(&[(1, WRITE_CF as i32, 1, b"1000", b"2000")]);
+        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
+
+        // L1+ files in another CF cannot conflict with the converted legacy
+        // BR output, which is always in WRITE_CF.
+        let meta = make_meta_with_files(&[
+            (1, EXTRA_CF as i32, 1, b"1000", b"2000"),
+            (2, WRITE_CF as i32, 2, b"3000", b"4000"),
+        ]);
+        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 2);
+
+        // Any L0 file keeps legacy ingest at L0 even when its range does not
+        // overlap, because L0 does not retain per-CF membership and legacy BR
+        // has no apply-time overlap revalidation.
+        let meta = make_meta_with_files(&[(1, -1, 0, b"3000", b"4000")]);
+        assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
+        assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
     }
 
     // See issue #572

@@ -2419,7 +2419,7 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_inner_buf(table_create.get_biggest()),
                 true,
             );
-            let ingest_level = shard_meta.get_write_cf_ingest_level(table_bound);
+            let ingest_level = shard_meta.get_ingest_level(table_bound);
 
             // L0 uses a different file format incompatible with regular SST ingestion.
             // Trigger compaction to move data to L3, then client can retry.
