@@ -960,7 +960,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
-                storage.get_batch_get_fairness_checkpoint_keys(),
+                storage.get_read_reschedule_config(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
@@ -1019,11 +1019,14 @@ impl TikvServer {
             resource_tag_factory,
             self.security_mgr.clone(),
         );
+        copr.set_read_reschedule_config(storage.get_read_reschedule_config());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
-        copr.set_remote_url(kvengine_config.clone());
-        copr.set_resource_controller(self.resource_controller.clone());
+        copr.configure_remote_coprocessor(
+            kvengine_config.clone(),
+            self.resource_controller.clone(),
+        );
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,

@@ -840,6 +840,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -850,6 +852,9 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
@@ -1320,6 +1325,10 @@ Why:
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
+- Block-cache lookup and miss counters cover data blocks, filters, and indexes.
+  Quick-cache probes increment lookup once, backing initialization increments
+  miss once, and disabled caches increment neither, so interval deltas preserve
+  `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
