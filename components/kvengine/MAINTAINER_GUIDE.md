@@ -1354,17 +1354,48 @@ Why:
   the end-to-end prepare duration. A failed ChangeSet can abort outstanding
   reads, so its per-ChangeSet aggregates describe work observed by completion,
   while per-read `cancelled` series records later task cancellation.
-- The aggregation allocates one shared stats object per ChangeSet. Each remote
-  read adds a coarse timestamp, fixed-label counter/histogram observations, and
-  three relaxed atomic additions; ChangeSet histograms are observed once at
-  completion. The aggregation labels only ChangeSet kind, result, and
-  `full`/`meta` read kind; prepare mode remains on the existing end-to-end
-  metrics instead of multiplying these histograms. It adds no logs, tracing
-  spans, storage IO, or network requests.
+- Completed ChangeSets also observe DFS size-lookup request count and cumulative
+  duration. This is the prepare-scoped outer `fs.size` cost used before local
+  full-file loads; S3's existing `head` latency/request metrics remain the
+  backend-wide source of truth and are not duplicated with another backend
+  label here. As with remote-read aggregates, failed ChangeSets contain only
+  size lookups observed before prepare returned and can omit work cancelled
+  afterward.
+- Per-ChangeSet materialization metrics count remotely loaded engine files,
+  record the bytes scheduled for local materialization, and sum the serial
+  service time from `recv_file_data` entering local materialization through
+  `ChangeSet::add_file`. This sum can overlap remote reads that are still
+  running, so it is service demand rather than ChangeSet wall time and must not
+  be added to the concurrent remote-read duration sum. For failed ChangeSets,
+  request count and scheduled bytes include attempts that entered
+  materialization, while duration contains only work observed before prepare
+  returned. The older per-file `kv_engine_prepare_materialize_*` metrics retain
+  their write-helper boundary and do not include reopen or `add_file`.
+- The materialization stage histogram accumulates fixed `temp_create`, `write`,
+  `sync`, `rename`, `direct_write`, `reopen`, and `add_file` stages once per
+  completed ChangeSet. `sync` is zero when the conditional sync is skipped.
+  `direct_write` covers the opaque `DirectWriter::write_to_file` call because
+  its internal create/write/sync work cannot be split without changing that
+  abstraction. Parsing/validation between reopen and `add_file` is included in
+  the materialization total but is not assigned to a guessed stage.
+- The aggregation allocates one shared fixed-size stats object per ChangeSet.
+  Each remote read adds three relaxed atomic additions; each size lookup adds
+  two; and each serial materialization adds three plus one for each stage that
+  executes. Precise monotonic timestamps are used for the new sub-millisecond
+  stages. Prometheus histograms are observed only at ChangeSet completion, so
+  stage timing does not perform per-file label lookup. Labels are limited to
+  ChangeSet kind, result, read kind, and fixed stage. Prepare mode remains on
+  the existing end-to-end metrics instead of multiplying these histograms. The
+  aggregation adds no logs, tracing spans, storage IO, or network requests.
 - These prepare-scoped metrics cover `load_remote_table` and
   `load_remote_table_meta`. They do not claim attribution for txn-file loads,
-  DFS size lookups, limiter waits, or the backend selected inside
-  `RemoteCachedDfs`; use their existing component metrics for correlation.
+  limiter waits, or the backend selected inside `RemoteCachedDfs`; use their
+  existing component metrics for correlation. Prepare-scoped DFS size lookup
+  aggregates cover only `load_file_from_remote` calls that need a size hint.
+- Snapshot ChangeSet ingestion exposes the wall duration of the narrow
+  `Engine::ingest` boundary. It includes building/installing the kvengine shard
+  and refreshing shard state, but excludes prepare, later Raft-log catch-up,
+  and PD's AddLearner/Serving transition.
 - DFS load admission exposes configured concurrency and memory capacity,
   in-flight work, current waiters, wait duration, and memory-accounting
   bypasses. An oversized or size-unknown bypass preserves liveness and means

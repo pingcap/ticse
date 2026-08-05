@@ -588,23 +588,77 @@ lazy_static! {
             with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
         )
         .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_REQUESTS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_remote_size_requests",
+            "Histogram of DFS size lookup attempts per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1.0, 2.0, 16).unwrap()) // 0, 1 ~ 32768 requests
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_CUMULATIVE_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_remote_size_cumulative_duration_seconds",
+            "Histogram of the sum of DFS size lookup durations per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_REQUESTS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_materialize_requests",
+            "Histogram of remotely loaded files entering serial local materialization per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1.0, 2.0, 16).unwrap()) // 0, 1 ~ 32768 requests
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_materialize_bytes",
+            "Histogram of bytes scheduled for serial local materialization per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1024.0, 4.0, 16).unwrap()) // 0, 1KiB ~ 1TiB
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_CUMULATIVE_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_materialize_cumulative_duration_seconds",
+            "Histogram of serial local materialization service demand per completed ChangeSet; it may overlap unfinished remote reads",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_materialize_stage_cumulative_duration_seconds",
+            "Histogram of cumulative serial local materialization duration by fixed stage per completed ChangeSet",
+            &["change_set_kind", "result", "stage"],
+            with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
+        )
+        .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_materialize_bytes_total",
-        "Bytes successfully materialized to local files while preparing engine files",
+        "Bytes successfully written to local files while preparing engine files",
         &["operation", "file_type"],
     )
     .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_TOTAL: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_materialize_total",
-        "Number of local file materialization attempts while preparing engine files",
+        "Number of local file write attempts while preparing engine files",
         &["operation", "file_type", "result"],
     )
     .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_DURATION: HistogramVec = register_histogram_vec!(
         "kv_engine_prepare_materialize_duration_seconds",
-        "Histogram of local file materialization duration while preparing engine files",
+        "Histogram of local file write duration while preparing engine files",
         &["operation", "file_type", "result"],
         exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+    )
+    .unwrap();
+    pub static ref ENGINE_SNAPSHOT_INGEST_DURATION: Histogram = register_histogram!(
+        "kv_engine_snapshot_ingest_duration_seconds",
+        "Histogram of Engine::ingest wall duration for snapshot ChangeSets",
+        exponential_buckets(0.00005, 2.0, 24).unwrap() // 50us ~ 839s
     )
     .unwrap();
     pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(

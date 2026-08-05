@@ -41,9 +41,15 @@ use crate::{
     meta::FileMeta,
     metrics::{
         ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC, ENGINE_PREPARE_CHANGE_SET_DURATION,
-        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES,
+        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES,
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_CUMULATIVE_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_REQUESTS,
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES,
         ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION,
-        ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS, ENGINE_PREPARE_CHANGE_SET_TOTAL,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_CUMULATIVE_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_REQUESTS, ENGINE_PREPARE_CHANGE_SET_TOTAL,
         ENGINE_PREPARE_MATERIALIZE_BYTES, ENGINE_PREPARE_MATERIALIZE_DURATION,
         ENGINE_PREPARE_MATERIALIZE_TOTAL, ENGINE_PREPARE_REMOTE_READ_BYTES,
         ENGINE_PREPARE_REMOTE_READ_DURATION, ENGINE_PREPARE_REMOTE_READ_TOTAL, PREPARE_COUNTER_VEC,
@@ -78,7 +84,7 @@ struct PrepareChangeSetMetrics {
     change_set_kind: &'static str,
     prepare_mode: &'static str,
     result: &'static str,
-    remote_read_stats: Arc<PrepareRemoteReadStats>,
+    stats: Arc<PrepareChangeSetStats>,
 }
 
 impl PrepareChangeSetMetrics {
@@ -96,7 +102,7 @@ impl PrepareChangeSetMetrics {
             change_set_kind,
             prepare_mode,
             result: "error",
-            remote_read_stats: Arc::new(PrepareRemoteReadStats::default()),
+            stats: Arc::new(PrepareChangeSetStats::default()),
         }
     }
 
@@ -117,7 +123,7 @@ impl Drop for PrepareChangeSetMetrics {
             .with_label_values(&[self.change_set_kind, self.prepare_mode, self.result])
             .observe(self.started_at.saturating_elapsed_secs());
         for read_kind in [RemoteReadKind::Full, RemoteReadKind::Meta] {
-            let (requests, bytes, duration_micros) = self.remote_read_stats.get(read_kind);
+            let (requests, bytes, duration_micros) = self.stats.get_remote_read(read_kind);
             let labels = [self.change_set_kind, self.result, read_kind.metric_label()];
             ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS
                 .with_label_values(&labels)
@@ -128,6 +134,27 @@ impl Drop for PrepareChangeSetMetrics {
             ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION
                 .with_label_values(&labels)
                 .observe(duration_micros as f64 / 1_000_000.0);
+        }
+        let labels = [self.change_set_kind, self.result];
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_REQUESTS
+            .with_label_values(&labels)
+            .observe(self.stats.remote_size_requests.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_CUMULATIVE_DURATION
+            .with_label_values(&labels)
+            .observe(self.stats.remote_size_duration_micros.load(Relaxed) as f64 / 1_000_000.0);
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_REQUESTS
+            .with_label_values(&labels)
+            .observe(self.stats.materialize_requests.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES
+            .with_label_values(&labels)
+            .observe(self.stats.materialize_bytes.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_CUMULATIVE_DURATION
+            .with_label_values(&labels)
+            .observe(self.stats.materialize_duration_micros.load(Relaxed) as f64 / 1_000_000.0);
+        for stage in MaterializeStage::ALL {
+            ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION
+                .with_label_values(&[self.change_set_kind, self.result, stage.metric_label()])
+                .observe(self.stats.materialize_stage_duration(stage) as f64 / 1_000_000.0);
         }
     }
 }
@@ -190,22 +217,72 @@ impl RemoteReadKind {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum MaterializeStage {
+    TempCreate = 0,
+    Write = 1,
+    Sync = 2,
+    Rename = 3,
+    DirectWrite = 4,
+    Reopen = 5,
+    AddFile = 6,
+}
+
+impl MaterializeStage {
+    const ALL: [Self; Self::COUNT] = [
+        Self::TempCreate,
+        Self::Write,
+        Self::Sync,
+        Self::Rename,
+        Self::DirectWrite,
+        Self::Reopen,
+        Self::AddFile,
+    ];
+    const COUNT: usize = 7;
+
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::TempCreate => "temp_create",
+            Self::Write => "write",
+            Self::Sync => "sync",
+            Self::Rename => "rename",
+            Self::DirectWrite => "direct_write",
+            Self::Reopen => "reopen",
+            Self::AddFile => "add_file",
+        }
+    }
+}
+
+fn duration_micros(started_at: Instant) -> u64 {
+    started_at
+        .saturating_elapsed()
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
+
 #[derive(Default)]
-struct PrepareRemoteReadStats {
+struct PrepareChangeSetStats {
     requests: [AtomicU64; 2],
     bytes: [AtomicU64; 2],
     duration_micros: [AtomicU64; 2],
+    remote_size_requests: AtomicU64,
+    remote_size_duration_micros: AtomicU64,
+    materialize_requests: AtomicU64,
+    materialize_bytes: AtomicU64,
+    materialize_duration_micros: AtomicU64,
+    materialize_stage_duration_micros: [AtomicU64; MaterializeStage::COUNT],
 }
 
-impl PrepareRemoteReadStats {
-    fn record(&self, read_kind: RemoteReadKind, bytes: u64, duration_micros: u64) {
+impl PrepareChangeSetStats {
+    fn record_remote_read(&self, read_kind: RemoteReadKind, bytes: u64, duration_micros: u64) {
         let index = read_kind as usize;
         self.requests[index].fetch_add(1, Relaxed);
         self.bytes[index].fetch_add(bytes, Relaxed);
         self.duration_micros[index].fetch_add(duration_micros, Relaxed);
     }
 
-    fn get(&self, read_kind: RemoteReadKind) -> (u64, u64, u64) {
+    fn get_remote_read(&self, read_kind: RemoteReadKind) -> (u64, u64, u64) {
         let index = read_kind as usize;
         (
             self.requests[index].load(Relaxed),
@@ -213,18 +290,39 @@ impl PrepareRemoteReadStats {
             self.duration_micros[index].load(Relaxed),
         )
     }
+
+    fn record_remote_size(&self, duration_micros: u64) {
+        self.remote_size_requests.fetch_add(1, Relaxed);
+        self.remote_size_duration_micros
+            .fetch_add(duration_micros, Relaxed);
+    }
+
+    fn record_materialize(&self, bytes: u64, duration_micros: u64) {
+        self.materialize_requests.fetch_add(1, Relaxed);
+        self.materialize_bytes.fetch_add(bytes, Relaxed);
+        self.materialize_duration_micros
+            .fetch_add(duration_micros, Relaxed);
+    }
+
+    fn record_materialize_stage(&self, stage: MaterializeStage, duration_micros: u64) {
+        self.materialize_stage_duration_micros[stage as usize].fetch_add(duration_micros, Relaxed);
+    }
+
+    fn materialize_stage_duration(&self, stage: MaterializeStage) -> u64 {
+        self.materialize_stage_duration_micros[stage as usize].load(Relaxed)
+    }
 }
 
 #[derive(Clone)]
-struct PrepareRemoteReadContext {
+struct PrepareFileContext {
     operation: PrepareFileOperation,
-    change_set_stats: Option<Arc<PrepareRemoteReadStats>>,
+    change_set_stats: Option<Arc<PrepareChangeSetStats>>,
 }
 
-impl PrepareRemoteReadContext {
+impl PrepareFileContext {
     fn for_change_set(
         operation: PrepareFileOperation,
-        change_set_stats: Arc<PrepareRemoteReadStats>,
+        change_set_stats: Arc<PrepareChangeSetStats>,
     ) -> Self {
         Self {
             operation,
@@ -238,10 +336,66 @@ impl PrepareRemoteReadContext {
             change_set_stats: None,
         }
     }
+
+    fn start_materialize_stage(&self) -> Option<Instant> {
+        self.change_set_stats.as_ref().map(|_| Instant::now())
+    }
+
+    fn record_materialize_stage(&self, stage: MaterializeStage, started_at: Option<Instant>) {
+        if let (Some(stats), Some(started_at)) = (&self.change_set_stats, started_at) {
+            stats.record_materialize_stage(stage, duration_micros(started_at));
+        }
+    }
+}
+
+struct PrepareRemoteSizeMetrics<'a> {
+    context: &'a PrepareFileContext,
+    started_at: Option<Instant>,
+}
+
+impl<'a> PrepareRemoteSizeMetrics<'a> {
+    fn new(context: &'a PrepareFileContext) -> Self {
+        Self {
+            context,
+            started_at: context.change_set_stats.as_ref().map(|_| Instant::now()),
+        }
+    }
+}
+
+impl Drop for PrepareRemoteSizeMetrics<'_> {
+    fn drop(&mut self) {
+        if let (Some(stats), Some(started_at)) = (&self.context.change_set_stats, self.started_at) {
+            stats.record_remote_size(duration_micros(started_at));
+        }
+    }
+}
+
+struct PrepareMaterializeMetrics<'a> {
+    context: &'a PrepareFileContext,
+    started_at: Option<Instant>,
+    bytes: u64,
+}
+
+impl<'a> PrepareMaterializeMetrics<'a> {
+    fn new(context: &'a PrepareFileContext, bytes: u64) -> Self {
+        Self {
+            context,
+            started_at: context.change_set_stats.as_ref().map(|_| Instant::now()),
+            bytes,
+        }
+    }
+}
+
+impl Drop for PrepareMaterializeMetrics<'_> {
+    fn drop(&mut self) {
+        if let (Some(stats), Some(started_at)) = (&self.context.change_set_stats, self.started_at) {
+            stats.record_materialize(self.bytes, duration_micros(started_at));
+        }
+    }
 }
 
 struct PrepareRemoteReadMetrics<'a> {
-    context: &'a PrepareRemoteReadContext,
+    context: &'a PrepareFileContext,
     file_type: FileType,
     read_kind: RemoteReadKind,
     started_at: Instant,
@@ -251,7 +405,7 @@ struct PrepareRemoteReadMetrics<'a> {
 
 impl<'a> PrepareRemoteReadMetrics<'a> {
     fn new(
-        context: &'a PrepareRemoteReadContext,
+        context: &'a PrepareFileContext,
         file_type: FileType,
         read_kind: RemoteReadKind,
     ) -> Self {
@@ -303,7 +457,7 @@ impl Drop for PrepareRemoteReadMetrics<'_> {
                 .inc_by(self.bytes);
         }
         if let Some(stats) = &self.context.change_set_stats {
-            stats.record(
+            stats.record_remote_read(
                 self.read_kind,
                 self.bytes,
                 duration.as_micros().min(u64::MAX as u128) as u64,
@@ -601,10 +755,8 @@ impl EngineCore {
             change_set_kind,
             prepare_type.prepare_mode_label(),
         );
-        let remote_read_context = PrepareRemoteReadContext::for_change_set(
-            operation,
-            prepare_metrics.remote_read_stats.clone(),
-        );
+        let file_context =
+            PrepareFileContext::for_change_set(operation, prepare_metrics.stats.clone());
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id != 0 {
@@ -662,7 +814,7 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
-            remote_read_context,
+            file_context,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -730,7 +882,7 @@ impl EngineCore {
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
-        remote_read_context: PrepareRemoteReadContext,
+        file_context: PrepareFileContext,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -842,7 +994,7 @@ impl EngineCore {
                     table_meta_file,
                     current_ts,
                     self.transition_limiter(),
-                    remote_read_context.clone(),
+                    file_context.clone(),
                     tx,
                 ),
                 runtime,
@@ -855,7 +1007,7 @@ impl EngineCore {
                     use_direct_io,
                     &result_rx,
                     encryption_state.clone(),
-                    remote_read_context.operation,
+                    &file_context,
                 )?;
             }
         }
@@ -865,7 +1017,7 @@ impl EngineCore {
                 use_direct_io,
                 &result_rx,
                 encryption_state.clone(),
-                remote_read_context.operation,
+                &file_context,
             )?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
@@ -885,12 +1037,20 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
         transition_limiter: crate::ia::transition::TransitionLimiter,
-        remote_read_context: PrepareRemoteReadContext,
+        file_context: PrepareFileContext,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
             let transition_file_size = if prepare_type.transit_from_ia() {
-                match fs.size(id, opts.with_type(fm.file_type)).await {
+                match Self::load_remote_file_size(
+                    id,
+                    fm.file_type,
+                    opts,
+                    fs.as_ref(),
+                    &file_context,
+                )
+                .await
+                {
                     Ok(total) => Some(total),
                     Err(err) => {
                         warn!(
@@ -912,7 +1072,15 @@ impl EngineCore {
             let memory_guard = if prepare_type.is_local() {
                 let total = match transition_file_size {
                     Some(total) => Some(total),
-                    None => match fs.size(id, opts.with_type(fm.file_type)).await {
+                    None => match Self::load_remote_file_size(
+                        id,
+                        fm.file_type,
+                        opts,
+                        fs.as_ref(),
+                        &file_context,
+                    )
+                    .await
+                    {
                         Ok(total) => Some(total),
                         Err(err) => {
                             ENGINE_DFS_LOAD_MEMORY_BYPASS
@@ -941,7 +1109,7 @@ impl EngineCore {
                         fm.file_type,
                         opts,
                         fs.as_ref(),
-                        &remote_read_context,
+                        &file_context,
                     )
                     .await
                     .map(|local_data| PreparedFileResult::Local { local_data })
@@ -952,7 +1120,7 @@ impl EngineCore {
                     &fm,
                     opts,
                     fs.as_ref(),
-                    &remote_read_context,
+                    &file_context,
                 )
                 .await
                 .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data }),
@@ -966,7 +1134,7 @@ impl EngineCore {
                         table_meta_file,
                         current_ts.unwrap(),
                         spec,
-                        &remote_read_context,
+                        &file_context,
                     )
                     .await
                 }
@@ -988,13 +1156,24 @@ impl EngineCore {
         // after file processing
     }
 
+    async fn load_remote_file_size(
+        id: u64,
+        file_type: FileType,
+        opts: dfs::Options,
+        fs: &dyn dfs::Dfs,
+        file_context: &PrepareFileContext,
+    ) -> dfs::Result<u64> {
+        let _metrics = PrepareRemoteSizeMetrics::new(file_context);
+        fs.size(id, opts.with_type(file_type)).await
+    }
+
     fn recv_file_data(
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
         encryption_state: EncryptionState,
-        operation: PrepareFileOperation,
+        file_context: &PrepareFileContext,
     ) -> Result<()> {
         let LoadRemoteResult {
             id,
@@ -1005,9 +1184,11 @@ impl EngineCore {
         } = result_rx.recv().unwrap()?;
         fail_point!("doing_recv_file_data");
         fail_point!("return_recv_file_data", |_| { Ok(()) });
+        let _materialize_metrics =
+            PrepareMaterializeMetrics::new(file_context, prepared.materialize_bytes());
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local { local_data } => self
-                .save_and_open_table(id, &fm, local_data, permit, use_direct_io, operation)
+                .save_and_open_table(id, &fm, local_data, permit, use_direct_io, file_context)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_files.inc();
                     Arc::new(f) as _
@@ -1019,14 +1200,14 @@ impl EngineCore {
                     table_meta_data,
                     Some(permit),
                     use_direct_io,
-                    operation,
+                    file_context,
                 )
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_ia_files.inc();
                     Arc::new(f) as _
                 })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
-                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io, operation)
+                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io, file_context)
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_auto_ia_files.inc();
                     Arc::new(f) as _
@@ -1036,7 +1217,8 @@ impl EngineCore {
             let schema_file = SchemaFile::open(file.clone())?;
             self.schema_files.insert(id, schema_file);
         }
-        cs.add_file(
+        let started_at = file_context.start_materialize_stage();
+        let result = cs.add_file(
             file.id(),
             file,
             &fm,
@@ -1048,7 +1230,9 @@ impl EngineCore {
             self.columnar_meta_cache.clone(),
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
-        )?;
+        );
+        file_context.record_materialize_stage(MaterializeStage::AddFile, started_at);
+        result?;
         // _memory_guard will be dropped here, releasing the memory after file
         // processing is complete
         Ok(())
@@ -1086,7 +1270,7 @@ impl EngineCore {
             },
             shard.get_encryption_state(),
             None,
-            PrepareRemoteReadContext::for_unloaded_tables(),
+            PrepareFileContext::for_unloaded_tables(),
         )?;
 
         // level 0
@@ -1193,6 +1377,24 @@ impl EngineCore {
         self.write_local_file_with_file_path(id, data, use_direct_io, &local_file_name)
     }
 
+    fn write_prepare_local_file(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        file_type: FileType,
+        file_context: &PrepareFileContext,
+    ) -> Result<()> {
+        let local_file_name = self.local_file_path(id, file_type);
+        self.write_prepare_local_file_with_file_path(
+            id,
+            data,
+            use_direct_io,
+            &local_file_name,
+            file_context,
+        )
+    }
+
     fn write_local_file_with_file_path(
         &self,
         id: u64,
@@ -1200,33 +1402,93 @@ impl EngineCore {
         use_direct_io: bool,
         file_path: &Path,
     ) -> Result<()> {
+        self.write_local_file_with_file_path_impl(id, data, use_direct_io, file_path, None)
+    }
+
+    fn write_prepare_local_file_with_file_path(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        file_path: &Path,
+        file_context: &PrepareFileContext,
+    ) -> Result<()> {
+        self.write_local_file_with_file_path_impl(
+            id,
+            data,
+            use_direct_io,
+            file_path,
+            Some(file_context),
+        )
+    }
+
+    fn write_local_file_with_file_path_impl(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        file_path: &Path,
+        file_context: Option<&PrepareFileContext>,
+    ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
+            let stage_started_at =
+                file_context.and_then(PrepareFileContext::start_materialize_stage);
             let mut writer =
                 file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
-            writer
+            let result = writer
                 .write_to_file(data.chunk(), &tmp_file_name)
-                .table_ctx(id, "write_local_file.direct_write_tmp")?;
+                .table_ctx(id, "write_local_file.direct_write_tmp");
+            if let Some(file_context) = file_context {
+                file_context
+                    .record_materialize_stage(MaterializeStage::DirectWrite, stage_started_at);
+            }
+            result?;
         } else {
-            let mut file = std::fs::File::create(&tmp_file_name)
-                .table_ctx(id, "write_local_file.create_tmp")?;
-            let synced_data = file_system::write_all_with_rate_limiter(
+            let stage_started_at =
+                file_context.and_then(PrepareFileContext::start_materialize_stage);
+            let result =
+                std::fs::File::create(&tmp_file_name).table_ctx(id, "write_local_file.create_tmp");
+            if let Some(file_context) = file_context {
+                file_context
+                    .record_materialize_stage(MaterializeStage::TempCreate, stage_started_at);
+            }
+            let mut file = result?;
+
+            let stage_started_at =
+                file_context.and_then(PrepareFileContext::start_materialize_stage);
+            let result = file_system::write_all_with_rate_limiter(
                 &mut file,
                 data.chunk(),
                 &self.rate_limiter,
                 256 * 1024,
             )
-            .table_ctx(id, "write_local_file.write_tmp")?;
+            .table_ctx(id, "write_local_file.write_tmp");
+            if let Some(file_context) = file_context {
+                file_context.record_materialize_stage(MaterializeStage::Write, stage_started_at);
+            }
+            let synced_data = result?;
             if synced_data < data.len() {
-                file.sync_data()
-                    .table_ctx(id, "write_local_file.sync_tmp")?;
+                let stage_started_at =
+                    file_context.and_then(PrepareFileContext::start_materialize_stage);
+                let result = file.sync_data().table_ctx(id, "write_local_file.sync_tmp");
+                if let Some(file_context) = file_context {
+                    file_context.record_materialize_stage(MaterializeStage::Sync, stage_started_at);
+                }
+                result?;
             }
         }
 
         fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
-        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        let stage_started_at = file_context.and_then(PrepareFileContext::start_materialize_stage);
+        let result =
+            std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename");
+        if let Some(file_context) = file_context {
+            file_context.record_materialize_stage(MaterializeStage::Rename, stage_started_at);
+        }
+        result?;
         let end_time = Instant::now_coarse();
         let takes_msg = format!(
             "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
@@ -1388,10 +1650,9 @@ impl EngineCore {
         ftype: FileType,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
-        remote_read_context: &PrepareRemoteReadContext,
+        file_context: &PrepareFileContext,
     ) -> Result<Bytes> {
-        let mut metrics =
-            PrepareRemoteReadMetrics::new(remote_read_context, ftype, RemoteReadKind::Full);
+        let mut metrics = PrepareRemoteReadMetrics::new(file_context, ftype, RemoteReadKind::Full);
         let result = fs
             .read_file(id, opts.with_type(ftype))
             .await
@@ -1407,12 +1668,19 @@ impl EngineCore {
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
-        operation: PrepareFileOperation,
+        file_context: &PrepareFileContext,
     ) -> Result<LocalFile> {
         let data_len = data.len() as u64;
         let started_at = Instant::now_coarse();
-        let write_result = self.write_local_file(id, data, use_direct_io, fm.file_type);
-        Self::observe_materialize(operation, fm.file_type, data_len, started_at, &write_result);
+        let write_result =
+            self.write_prepare_local_file(id, data, use_direct_io, fm.file_type, file_context);
+        Self::observe_materialize(
+            file_context.operation,
+            fm.file_type,
+            data_len,
+            started_at,
+            &write_result,
+        );
         write_result?;
         drop(permit);
 
@@ -1420,7 +1688,10 @@ impl EngineCore {
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len);
 
-        let file = self.open_local_file(id, fm.file_type, Some(data_len))?;
+        let stage_started_at = file_context.start_materialize_stage();
+        let result = self.open_local_file(id, fm.file_type, Some(data_len));
+        file_context.record_materialize_stage(MaterializeStage::Reopen, stage_started_at);
+        let file = result?;
         Ok(file)
     }
 
@@ -1430,10 +1701,10 @@ impl EngineCore {
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
-        remote_read_context: &PrepareRemoteReadContext,
+        file_context: &PrepareFileContext,
     ) -> Result<Bytes> {
         let mut metrics =
-            PrepareRemoteReadMetrics::new(remote_read_context, fm.file_type, RemoteReadKind::Meta);
+            PrepareRemoteReadMetrics::new(file_context, fm.file_type, RemoteReadKind::Meta);
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
@@ -1455,7 +1726,7 @@ impl EngineCore {
         table_meta_data: Bytes,
         permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
-        operation: PrepareFileOperation,
+        file_context: &PrepareFileContext,
     ) -> Result<IaFile> {
         let IaCtx::Enabled(ia_mgr, data_dirs) = &self.ia_ctx else {
             unreachable!("ia_ctx should be enabled");
@@ -1465,13 +1736,20 @@ impl EngineCore {
         let data_dir = get_local_dir(data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
         let started_at = Instant::now_coarse();
-        let write_result = self.write_local_file_with_file_path(
+        let write_result = self.write_prepare_local_file_with_file_path(
             id,
             table_meta_data,
             use_direct_io,
             &meta_file_path,
+            file_context,
         );
-        Self::observe_materialize(operation, fm.file_type, data_len, started_at, &write_result);
+        Self::observe_materialize(
+            file_context.operation,
+            fm.file_type,
+            data_len,
+            started_at,
+            &write_result,
+        );
         write_result?;
         drop(permit);
 
@@ -1479,12 +1757,15 @@ impl EngineCore {
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len);
 
-        let meta_file = self.open_local_file_with_file_path(
+        let stage_started_at = file_context.start_materialize_stage();
+        let result = self.open_local_file_with_file_path(
             id,
             ia_mgr.get_meta_fd_cache(),
             meta_file_path,
             Some(data_len),
-        )?;
+        );
+        file_context.record_materialize_stage(MaterializeStage::Reopen, stage_started_at);
+        let meta_file = result?;
         let table_meta_file = Arc::new(meta_file);
         Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?)
     }
@@ -1557,7 +1838,7 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
         spec: StorageClassSpec,
-        remote_read_context: &PrepareRemoteReadContext,
+        file_context: &PrepareFileContext,
     ) -> Result<PreparedFileResult> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
@@ -1565,7 +1846,7 @@ impl EngineCore {
             table_meta_file
         } else {
             let table_meta =
-                Self::load_remote_table_meta(tag, id, fm, opts, fs, remote_read_context).await?;
+                Self::load_remote_table_meta(tag, id, fm, opts, fs, file_context).await?;
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
@@ -1578,7 +1859,7 @@ impl EngineCore {
         let table_data = if target_sc.is_ia() {
             None
         } else {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs, remote_read_context).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs, file_context).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1595,7 +1876,7 @@ impl EngineCore {
         prepared: PreparedFileResult,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
-        operation: PrepareFileOperation,
+        file_context: &PrepareFileContext,
     ) -> Result<IaAutoFile> {
         let PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1608,7 +1889,7 @@ impl EngineCore {
         };
         let ia_file = if table_meta_file.path().is_none() {
             let table_meta_data = table_meta_file.read_all()?;
-            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io, operation)?
+            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io, file_context)?
         } else {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
@@ -1618,7 +1899,7 @@ impl EngineCore {
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
             let local_file =
-                self.save_and_open_table(id, fm, local_data, permit, use_direct_io, operation)?;
+                self.save_and_open_table(id, fm, local_data, permit, use_direct_io, file_context)?;
             Some(Arc::new(local_file) as _)
         } else {
             drop(permit);
@@ -1903,6 +2184,27 @@ enum PreparedFileResult {
     },
 }
 
+impl PreparedFileResult {
+    fn materialize_bytes(&self) -> u64 {
+        match self {
+            Self::Local { local_data } => local_data.len() as u64,
+            Self::Ia { table_meta_data } => table_meta_data.len() as u64,
+            Self::AutoIa {
+                table_meta_file,
+                local_data,
+                ..
+            } => {
+                let table_meta_bytes = if table_meta_file.path().is_none() {
+                    table_meta_file.size()
+                } else {
+                    0
+                };
+                table_meta_bytes + local_data.as_ref().map_or(0, |data| data.len() as u64)
+            }
+        }
+    }
+}
+
 struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
@@ -1974,9 +2276,19 @@ mod tests {
             ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["snapshot", "local", "error"]);
         let remote_read_requests = ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS
             .with_label_values(&["snapshot", "success", "full"]);
+        let remote_size_requests = ENGINE_PREPARE_CHANGE_SET_REMOTE_SIZE_REQUESTS
+            .with_label_values(&["snapshot", "success"]);
+        let materialize_requests = ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_REQUESTS
+            .with_label_values(&["snapshot", "success"]);
+        let materialize_write_duration =
+            ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION
+                .with_label_values(&["snapshot", "success", "write"]);
         let success_before = success.get();
         let error_before = error.get();
         let requests_before = remote_read_requests.get_sample_count();
+        let size_requests_before = remote_size_requests.get_sample_count();
+        let materialize_requests_before = materialize_requests.get_sample_count();
+        let materialize_write_before = materialize_write_duration.get_sample_count();
 
         {
             let mut metrics = PrepareChangeSetMetrics::new(
@@ -1985,8 +2297,13 @@ mod tests {
                 "local",
             );
             metrics
-                .remote_read_stats
-                .record(RemoteReadKind::Full, 128, 2_000_000);
+                .stats
+                .record_remote_read(RemoteReadKind::Full, 128, 2_000_000);
+            metrics.stats.record_remote_size(10_000);
+            metrics.stats.record_materialize(128, 1_000_000);
+            metrics
+                .stats
+                .record_materialize_stage(MaterializeStage::Write, 900_000);
             metrics.succeed();
         }
         {
@@ -2000,12 +2317,15 @@ mod tests {
         assert!(success.get() > success_before);
         assert!(error.get() > error_before);
         assert!(remote_read_requests.get_sample_count() > requests_before);
+        assert!(remote_size_requests.get_sample_count() > size_requests_before);
+        assert!(materialize_requests.get_sample_count() > materialize_requests_before);
+        assert!(materialize_write_duration.get_sample_count() > materialize_write_before);
     }
 
     #[test]
     fn test_prepare_remote_read_metrics_records_all_results() {
-        let stats = Arc::new(PrepareRemoteReadStats::default());
-        let context = PrepareRemoteReadContext::for_change_set(
+        let stats = Arc::new(PrepareChangeSetStats::default());
+        let context = PrepareFileContext::for_change_set(
             PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
             stats.clone(),
         );
@@ -2038,18 +2358,18 @@ mod tests {
         assert!(success.get() > success_before);
         assert!(error.get() > error_before);
         assert!(cancelled.get() > cancelled_before);
-        assert_eq!(stats.get(RemoteReadKind::Full).0, 1);
-        assert_eq!(stats.get(RemoteReadKind::Full).1, 4);
-        assert_eq!(stats.get(RemoteReadKind::Meta).0, 2);
-        assert_eq!(stats.get(RemoteReadKind::Meta).1, 8);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Full).0, 1);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Full).1, 4);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Meta).0, 2);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Meta).1, 8);
     }
 
     #[test]
     fn test_load_remote_table_metrics_cover_full_and_meta_results() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = dfs::InMemFs::new();
-        let stats = Arc::new(PrepareRemoteReadStats::default());
-        let context = PrepareRemoteReadContext::for_change_set(
+        let stats = Arc::new(PrepareChangeSetStats::default());
+        let context = PrepareFileContext::for_change_set(
             PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
             stats.clone(),
         );
@@ -2075,6 +2395,28 @@ mod tests {
             dfs::Dfs::create(&fs, 2, Bytes::from_static(b"meta"), dfs::Options::default())
                 .await
                 .unwrap();
+
+            assert_eq!(
+                EngineCore::load_remote_file_size(
+                    1,
+                    FileType::Sst,
+                    dfs::Options::default(),
+                    &fs,
+                    &context,
+                )
+                .await
+                .unwrap(),
+                4
+            );
+            EngineCore::load_remote_file_size(
+                11,
+                FileType::Sst,
+                dfs::Options::default(),
+                &fs,
+                &context,
+            )
+            .await
+            .unwrap_err();
 
             assert_eq!(
                 EngineCore::load_remote_table(
@@ -2132,10 +2474,11 @@ mod tests {
         assert!(full_error.get() > counters_before[1]);
         assert!(meta_success.get() > counters_before[2]);
         assert!(meta_error.get() > counters_before[3]);
-        assert_eq!(stats.get(RemoteReadKind::Full).0, 2);
-        assert_eq!(stats.get(RemoteReadKind::Full).1, 4);
-        assert_eq!(stats.get(RemoteReadKind::Meta).0, 2);
-        assert_eq!(stats.get(RemoteReadKind::Meta).1, 3);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Full).0, 2);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Full).1, 4);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Meta).0, 2);
+        assert_eq!(stats.get_remote_read(RemoteReadKind::Meta).1, 3);
+        assert_eq!(stats.remote_size_requests.load(Relaxed), 2);
     }
 
     #[test]
@@ -2266,9 +2609,9 @@ mod tests {
                             },
                             EncryptionState::Disabled,
                             None, // meta_pack_reader
-                            PrepareRemoteReadContext::for_change_set(
+                            PrepareFileContext::for_change_set(
                                 PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Other),
-                                Arc::new(PrepareRemoteReadStats::default()),
+                                Arc::new(PrepareChangeSetStats::default()),
                             ),
                         )
                     })

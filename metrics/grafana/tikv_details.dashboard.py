@@ -6382,6 +6382,90 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel_histogram_quantiles(
+                title="Prepare Materialize Requests per ChangeSet",
+                description="Remotely loaded files entering serial local materialization per completed snapshot ChangeSet. Failed ChangeSets contain partial work observed before prepare returned",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="kv_engine_prepare_change_set_materialize_requests",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Materialize Bytes per ChangeSet",
+                description="Bytes scheduled for serial local materialization per completed snapshot ChangeSet, including attempts that later fail",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="kv_engine_prepare_change_set_materialize_bytes",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Materialize Sum per ChangeSet",
+                description="Serial local materialization service demand from recv_file_data through ChangeSet::add_file. It may overlap unfinished remote reads and is not ChangeSet wall time; failed ChangeSets contain partial observed work",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_materialize_cumulative_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare DFS Size Sum per ChangeSet",
+                description="Sum of prepare-scoped fs.size durations before full-file reads. Correlate with the backend-wide DFS head metrics; failed ChangeSets may contain partial observed work",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_remote_size_cumulative_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Prepare Materialize Stage Sum per ChangeSet",
+                description="Cumulative serial materialization duration by fixed stage. direct_write is opaque DirectWriter work; sync is zero when skipped",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_materialize_stage_cumulative_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["stage", "result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare DFS Size Requests per ChangeSet",
+                description="Prepare-scoped fs.size attempts per completed snapshot ChangeSet; transition loads reuse a successful first lookup",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="kv_engine_prepare_change_set_remote_size_requests",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Snapshot Ingest Duration",
+                description="Wall duration of the narrow kvengine Engine::ingest boundary for snapshot ChangeSets; excludes prepare, Raft catch-up, and PD Serving transition",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_snapshot_ingest_duration_seconds",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="DFS HEAD Duration with Retry",
+                description="Existing backend-wide DFS HEAD duration including retries, for correlation with prepare-scoped fs.size demand; includes callers outside snapshot prepare",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_latency_with_retry_seconds",
+                label_selectors=['type="head"'],
+                by_labels=["file_type"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title="Prepare Snapshot Data Throughput",
                 description="DFS bytes read and local bytes materialized specifically by snapshot ChangeSet preparation",

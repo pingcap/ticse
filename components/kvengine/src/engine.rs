@@ -44,7 +44,9 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM, ENGINE_SNAPSHOT_INGEST_DURATION, PREPARE_COUNTER_VEC,
+    },
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -679,6 +681,9 @@ impl EngineCore {
     }
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
+        let _snapshot_ingest_timer = cs
+            .has_snapshot()
+            .then(|| ENGINE_SNAPSHOT_INGEST_DURATION.start_timer());
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
