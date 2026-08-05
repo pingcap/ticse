@@ -1291,7 +1291,9 @@ Why:
   process limit is the configured value multiplied by the current CPU quota.
   Increasing it wakes blocked loads immediately. Decreasing it keeps existing
   loads alive and admits new loads only after in-flight work falls below the
-  new limit.
+  new limit. Admission keeps Tokio semaphore FIFO fairness; a decrease retires
+  idle permits immediately and records a small shrink debt for active permits,
+  which are retired as they finish. New loads cannot bypass queued waiters.
 - Per-request concurrency also limits file load parallelism.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
   body streaming loops).

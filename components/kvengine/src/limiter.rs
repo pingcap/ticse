@@ -2,10 +2,7 @@
 
 use std::{
     marker::PhantomData,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -14,7 +11,7 @@ use tikv_util::{
     memory::{MemoryLimiter, MemoryLimiterGuard},
     time::{Instant, Limiter},
 };
-use tokio::sync::Notify;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
     KvEngineConfig, Options, ShardTag,
@@ -490,25 +487,40 @@ struct DfsLoadConcurrency {
 }
 
 struct DfsLoadConcurrencyInner {
-    limit: RwLock<usize>,
-    in_flight: AtomicUsize,
-    notify: Notify,
+    semaphore: Arc<Semaphore>,
+    state: Mutex<DfsLoadConcurrencyState>,
     limit_gauge: IntGauge,
     in_flight_gauge: IntGauge,
     waiting_gauge: IntGauge,
     wait_duration: Histogram,
 }
 
+struct DfsLoadConcurrencyState {
+    configured_concurrency: usize,
+    shrink_debt: usize,
+}
+
+#[must_use]
 pub(crate) struct DfsLoadLimiterPermit {
+    permit: Option<OwnedSemaphorePermit>,
     concurrency: Arc<DfsLoadConcurrencyInner>,
 }
 
 impl Drop for DfsLoadLimiterPermit {
     fn drop(&mut self) {
-        let previous = self.concurrency.in_flight.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0);
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
         self.concurrency.in_flight_gauge.dec();
-        self.concurrency.notify.notify_one();
+
+        let mut state = self.concurrency.state.lock().unwrap();
+        if state.shrink_debt > 0 {
+            state.shrink_debt -= 1;
+            permit.forget();
+            return;
+        }
+        drop(state);
+        drop(permit);
     }
 }
 
@@ -559,9 +571,11 @@ impl DfsLoadConcurrency {
         limit_gauge.set(max_concurrency as i64);
         Self {
             inner: Arc::new(DfsLoadConcurrencyInner {
-                limit: RwLock::new(max_concurrency),
-                in_flight: AtomicUsize::new(0),
-                notify: Notify::new(),
+                semaphore: Arc::new(Semaphore::new(max_concurrency)),
+                state: Mutex::new(DfsLoadConcurrencyState {
+                    configured_concurrency: max_concurrency,
+                    shrink_debt: 0,
+                }),
                 limit_gauge,
                 in_flight_gauge,
                 waiting_gauge,
@@ -570,73 +584,78 @@ impl DfsLoadConcurrency {
         }
     }
 
-    fn try_acquire(&self) -> Option<DfsLoadLimiterPermit> {
-        // Hold the read lock through the CAS so an update either happens
-        // before this admission or after it, never halfway through it.
-        let limit = self.inner.limit.read().unwrap();
-        let acquired = self
-            .inner
-            .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < *limit).then_some(current + 1)
-            })
-            .is_ok();
-        drop(limit);
-        acquired.then(|| {
-            self.inner.in_flight_gauge.inc();
-            DfsLoadLimiterPermit {
-                concurrency: self.inner.clone(),
-            }
-        })
-    }
-
     async fn acquire(&self) -> DfsLoadLimiterPermit {
-        if let Some(permit) = self.try_acquire() {
-            return permit;
-        }
-
-        let _waiting = MetricGaugeGuard::new(&self.inner.waiting_gauge);
-        let start = Instant::now();
-        loop {
-            // Register before retrying admission so a release or limit increase
-            // cannot be lost between the failed attempt and the await.
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.try_acquire() {
+        let semaphore = self.inner.semaphore.clone();
+        let permit = match semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let _waiting = MetricGaugeGuard::new(&self.inner.waiting_gauge);
+                let start = Instant::now();
+                // Tokio's semaphore queues waiters fairly, so a newly arriving
+                // load cannot take a permit already assigned to an older load.
+                let permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("DFS load concurrency semaphore is never closed");
                 self.inner
                     .wait_duration
                     .observe(start.saturating_elapsed_secs());
-                return permit;
+                permit
             }
-            notified.await;
+            Err(TryAcquireError::Closed) => {
+                unreachable!("DFS load concurrency semaphore is never closed")
+            }
+        };
+        self.inner.in_flight_gauge.inc();
+        DfsLoadLimiterPermit {
+            permit: Some(permit),
+            concurrency: self.inner.clone(),
         }
     }
 
     fn update_max_concurrency(&self, max_concurrency: usize) {
         assert!(max_concurrency > 0, "DFS load concurrency must be positive");
-        let mut limit = self.inner.limit.write().unwrap();
-        let previous = *limit;
+        let mut state = self.inner.state.lock().unwrap();
+        let previous = state.configured_concurrency;
         if previous == max_concurrency {
             return;
         }
-        *limit = max_concurrency;
+
+        if max_concurrency > previous {
+            let mut delta = max_concurrency - previous;
+            let cancelled_debt = delta.min(state.shrink_debt);
+            state.shrink_debt -= cancelled_debt;
+            delta -= cancelled_debt;
+            if delta > 0 {
+                self.inner.semaphore.add_permits(delta);
+            }
+        } else {
+            let mut delta = previous - max_concurrency;
+            while delta > 0 {
+                match self.inner.semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        permit.forget();
+                        delta -= 1;
+                    }
+                    Err(TryAcquireError::NoPermits) | Err(TryAcquireError::Closed) => break,
+                }
+            }
+            state.shrink_debt += delta;
+        }
+
+        state.configured_concurrency = max_concurrency;
         self.inner.limit_gauge.set(max_concurrency as i64);
-        drop(limit);
+        drop(state);
 
         info!(
             "update DFS load concurrency";
             "previous" => previous,
             "max_concurrency" => max_concurrency,
         );
-        if max_concurrency > previous {
-            self.inner.notify.notify_waiters();
-        }
     }
 
     fn available_permits(&self) -> usize {
-        let limit = *self.inner.limit.read().unwrap();
-        limit.saturating_sub(self.inner.in_flight.load(Ordering::Acquire))
+        self.inner.semaphore.available_permits()
     }
 }
 
@@ -1192,6 +1211,74 @@ mod tests {
         drop((first_permit, second_permit));
         assert_eq!(concurrency.available_permits(), 2);
         assert_eq!(in_flight_gauge.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_dfs_load_concurrency_does_not_bypass_waiter() {
+        let limit_gauge = IntGauge::new("test_dfs_load_fair_limit", "test").unwrap();
+        let in_flight_gauge = IntGauge::new("test_dfs_load_fair_in_flight", "test").unwrap();
+        let waiting_gauge = IntGauge::new("test_dfs_load_fair_waiting", "test").unwrap();
+        let concurrency = DfsLoadConcurrency::new_with_metrics(
+            1,
+            limit_gauge,
+            in_flight_gauge.clone(),
+            waiting_gauge.clone(),
+            Histogram::with_opts(prometheus::HistogramOpts::new(
+                "test_dfs_load_fair_wait_duration",
+                "test",
+            ))
+            .unwrap(),
+        );
+        let first_permit = concurrency.acquire().await;
+
+        let waiter_concurrency = concurrency.clone();
+        let waiter = tokio::spawn(async move { waiter_concurrency.acquire().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while waiting_gauge.get() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Releasing the permit assigns it to the queued waiter. A new caller
+        // cannot take it before the waiter is scheduled again.
+        drop(first_permit);
+        assert!(matches!(
+            concurrency.inner.semaphore.clone().try_acquire_owned(),
+            Err(TryAcquireError::NoPermits)
+        ));
+        let second_permit = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting_gauge.get(), 0);
+        assert_eq!(in_flight_gauge.get(), 1);
+
+        drop(second_permit);
+        assert_eq!(concurrency.available_permits(), 1);
+        assert_eq!(in_flight_gauge.get(), 0);
+    }
+
+    #[test]
+    fn test_dfs_load_concurrency_decrease_retires_idle_permits() {
+        let concurrency = DfsLoadConcurrency::new_with_metrics(
+            4,
+            IntGauge::new("test_dfs_load_idle_decrease_limit", "test").unwrap(),
+            IntGauge::new("test_dfs_load_idle_decrease_in_flight", "test").unwrap(),
+            IntGauge::new("test_dfs_load_idle_decrease_waiting", "test").unwrap(),
+            Histogram::with_opts(prometheus::HistogramOpts::new(
+                "test_dfs_load_idle_decrease_wait_duration",
+                "test",
+            ))
+            .unwrap(),
+        );
+
+        concurrency.update_max_concurrency(1);
+        assert_eq!(concurrency.available_permits(), 1);
+        let state = concurrency.inner.state.lock().unwrap();
+        assert_eq!(state.configured_concurrency, 1);
+        assert_eq!(state.shrink_debt, 0);
     }
 
     #[tokio::test]
