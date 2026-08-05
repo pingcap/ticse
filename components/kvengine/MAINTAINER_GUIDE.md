@@ -1032,6 +1032,9 @@ Invariants:
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
+  Source columns omitted from the TableScan projection recover their
+  `ColumnInfo` only from the complete table schema; request-level
+  `FtsQueryInfo.columns` must not replace physical schema metadata.
 - `BruteScoredSearcher` prepares each document once with Tantivy's
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the

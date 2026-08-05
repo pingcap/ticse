@@ -77,21 +77,12 @@ impl FtsBruteForceReader<()> {
             {
                 continue;
             }
-            let source_column = source_schema
-                .find_column_by_id(column_id)
-                .or_else(|| {
-                    query
-                        .info()
-                        .get_columns()
-                        .iter()
-                        .find(|column| column.get_column_id() == column_id)
-                })
-                .ok_or_else(|| {
-                    Error::Other(format!(
-                        "cannot find FTS source column {} for brute-force fallback",
-                        column_id
-                    ))
-                })?;
+            let source_column = source_schema.find_column_by_id(column_id).ok_or_else(|| {
+                Error::Other(format!(
+                    "cannot find FTS source column {} for brute-force fallback",
+                    column_id
+                ))
+            })?;
             new_inner.columns.push(source_column.clone());
         }
 
@@ -346,6 +337,30 @@ mod tests {
         FtsBruteForceReader::build_inner_schema(schema, schema, query).unwrap()
     }
 
+    #[test]
+    fn build_inner_schema_rejects_source_column_missing_from_table_schema() {
+        let table_id = 99;
+        let source_column_id = 7;
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: source_column_id,
+            index_id: 1,
+            ..Default::default()
+        });
+
+        let error = match FtsBruteForceReader::build_inner_schema(&schema, &schema, &query) {
+            Ok(_) => panic!("missing source column unexpectedly used query metadata"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&format!(
+            "cannot find FTS source column {} for brute-force fallback",
+            source_column_id
+        )));
+    }
+
     fn index_field(column_id: i64, analyzer_type: FullTextAnalyzerType) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(column_id);
@@ -493,12 +508,8 @@ mod tests {
             .fts_score_column(false)
             .schema();
         let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
-        let inner_schema = FtsBruteForceReader::build_inner_schema(
-            &query_schema,
-            &table_schema,
-            &query,
-        )
-        .unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -637,12 +648,8 @@ mod tests {
             .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
             .unwrap();
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema(
-            &query_schema,
-            &table_schema,
-            &query,
-        )
-        .unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         assert_eq!(
             inner_schema
                 .columns
@@ -721,12 +728,8 @@ mod tests {
             .resolve_with_index_layout(&index_fields, &layout)
             .unwrap();
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema(
-            &query_schema,
-            &table_schema,
-            &query,
-        )
-        .unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -802,12 +805,8 @@ mod tests {
             .unwrap();
         assert_eq!(query.document_fields().unwrap().len(), 2);
 
-        let inner_schema = FtsBruteForceReader::build_inner_schema(
-            &query_schema,
-            &table_schema,
-            &query,
-        )
-        .unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         assert_eq!(
             inner_schema
                 .columns
@@ -857,7 +856,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = build_inner_schema(&query_schema, &query);
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -904,7 +904,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = build_inner_schema(&query_schema, &query);
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -956,7 +957,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = build_inner_schema(&query_schema, &query);
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
