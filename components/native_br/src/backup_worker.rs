@@ -788,8 +788,13 @@ impl Drop for SlowBackupCompletion {
 /// Slow backups allocate their timestamps after registering a blocker. While
 /// any blocker exists, successful backup timestamps are accumulated without
 /// advancing the barrier. The final blocker releases the maximum accumulated
-/// timestamp. Updates issued by other `BackupRunner` instances are outside
-/// this state.
+/// timestamp.
+///
+/// The deployment routes every cluster backup request to one designated cloud
+/// worker and its single `BackupRunner`; other cloud-worker instances do not
+/// accept backup requests for that cluster. This type intentionally relies on
+/// that single-owner invariant and does not coordinate across processes. It
+/// must be redesigned before routing backup requests to multiple workers.
 #[derive(Default)]
 struct BackupGcBarrier {
     slow_backup_blockers: usize,

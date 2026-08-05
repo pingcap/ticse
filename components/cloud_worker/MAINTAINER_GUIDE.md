@@ -711,6 +711,12 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
+Cluster backup ownership is an exception to the general multi-worker deployment
+model: all periodic, instant, and slow backup requests for a cluster are routed
+to one designated cloud worker and its single `BackupWorker`. Other cloud-worker
+instances do not accept cluster backup requests. Backup naming, V1X backup task
+state, and the slow-backup GC barrier intentionally rely on this invariant.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.

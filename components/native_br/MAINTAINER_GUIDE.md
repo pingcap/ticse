@@ -139,6 +139,20 @@ This is the only "map" section; details are elsewhere.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
+
+### Backup request ownership invariant
+
+The current deployment routes all cluster backup requests to one designated
+cloud worker and its single `BackupWorker` / `BackupRunner`. Other cloud-worker
+instances may serve other subsystems, but they do not accept periodic, instant,
+or slow backup requests for that cluster.
+
+This single-owner invariant is why backup-name reservations, V1X backup task
+state, and the slow-backup GC barrier are process-local. Do not evaluate those
+mechanisms as if multiple cloud workers could concurrently own cluster backup
+requests. If backup routing is changed to allow multiple owners, these three
+mechanisms must first be redesigned around cluster-wide coordination.
+
 ## Lightweight backup: correctness and operational behavior
 
 Lightweight backup is the "source of truth" for restore flows in this crate.
