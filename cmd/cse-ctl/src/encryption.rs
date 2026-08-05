@@ -253,7 +253,7 @@ fn load_keyspace_by_name(ctx: &CtlContext, keyspace_name: &str) -> KeyspaceMeta 
 fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
     ensure_non_system_keyspace(keyspace_id);
 
-    let meta = match ctx.pd_client.load_keyspace_by_id(keyspace_id) {
+    match ctx.pd_client.load_keyspace_by_id(keyspace_id) {
         Ok(meta) => meta,
         Err(e) => {
             exit_with_error(&format!(
@@ -261,8 +261,7 @@ fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
                 keyspace_id, e
             ));
         }
-    };
-    meta
+    }
 }
 
 fn resolved_keyspace_from_meta(meta: KeyspaceMeta) -> ResolvedKeyspace {
