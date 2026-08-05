@@ -63,9 +63,18 @@ impl FtsBruteForceCondReader<()> {
     /// Generates an inner schema for reading the physical source columns and a
     /// trailing nullable score required by this reader.
     ///
+    /// Unlike [`super::FtsBruteForceReader::build_inner_schema`], this schema
+    /// does not retain the TableScan projection. The conditional path merges
+    /// indexed and unindexed rows before filtering, so reading every projected
+    /// column at this stage would increase the amount of data read for rows
+    /// that may later be filtered out. It therefore reads only the FTS source
+    /// columns needed to evaluate fallback rows, plus the score column used to
+    /// distinguish indexed rows. [`super::FtsJoinReader`] fills the TableScan
+    /// projection by handle after filtering.
+    ///
     /// IMPORTANT: query_schema and query must be first validated before calling
     /// this function.
-    pub fn build_inner_schema_with_source(
+    pub fn build_inner_schema(
         query_schema: &Schema,
         source_schema: &Schema,
         query: &Query,
@@ -74,13 +83,6 @@ impl FtsBruteForceCondReader<()> {
         for column_id in super::document_column_ids(query)? {
             let mut source_column = source_schema
                 .find_column_by_id(column_id)
-                .or_else(|| {
-                    query
-                        .info()
-                        .get_columns()
-                        .iter()
-                        .find(|column| column.get_column_id() == column_id)
-                })
                 .cloned()
                 .ok_or_else(|| {
                     Error::Other(format!(
@@ -489,6 +491,39 @@ mod tests {
             .column(TEXT_COL_ID, FieldTypeTp::String)
             .fts_score_column(true)
             .schema()
+    }
+
+    #[test]
+    fn build_inner_schema_rejects_source_column_missing_from_source_schema() {
+        let query_schema = build_schema();
+        let source_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: TEXT_COL_ID,
+            index_id: 1,
+            ..Default::default()
+        });
+        assert!(
+            query
+                .info()
+                .get_columns()
+                .iter()
+                .any(|column| column.get_column_id() == TEXT_COL_ID),
+            "test query must carry request-level column metadata",
+        );
+
+        let error = match FtsBruteForceCondReader::build_inner_schema(
+            &query_schema,
+            &source_schema,
+            &query,
+        ) {
+            Ok(_) => panic!("missing source column unexpectedly used query metadata"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&format!(
+            "cannot find FTS source column {} for conditional fallback",
+            TEXT_COL_ID
+        )));
     }
 
     fn prefix_query() -> Query {

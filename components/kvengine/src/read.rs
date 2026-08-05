@@ -2192,7 +2192,7 @@ impl SnapAccessCore {
         // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
         // except `fts_levels.pending_l0_ids` which are explicitly not covered.
         //
-        let read_row_schema = FtsBruteForceCondReader::build_inner_schema_with_source(
+        let read_row_schema = FtsBruteForceCondReader::build_inner_schema(
             &output_schema,
             &delta_index_schema,
             &query,
