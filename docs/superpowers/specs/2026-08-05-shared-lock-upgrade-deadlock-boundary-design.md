@@ -124,7 +124,7 @@ without expanding the old graph-consistency obligation.
 | --- | --- | --- | --- |
 | Ordinary | Unchanged | Generic path | Unchanged |
 | Shared external | Per-holder edges | None | Original snapshot |
-| Pending upgrader | None | Queue state only | Detector no-op |
+| Pending upgrader | None | Queue state only | Not scheduled |
 
 ## Selected design
 
@@ -188,7 +188,14 @@ let should_detect_deadlock = !is_first_lock && !is_lock_upgrade;
 
 An upgrade waiter still enters the waiter manager. It retains timeout,
 cancellation, diagnostics, and lock-wait accounting. It does not call
-`DetectorScheduler::detect`.
+`DetectorScheduler::detect`. The derived Boolean is stored with the waiter so
+its removal paths also know whether detector cleanup is valid.
+
+Detector cleanup identity contains the waiter timestamp, holder timestamp, and
+key hash, but not `LockWaitToken`. Cleanup from a detector-inert waiter could
+therefore remove a later ordinary waiter's edge that reused the same identity.
+Timeout, directed removal, and shared-waiter deadlock handling enqueue cleanup
+only when deadlock detection was enabled for that waiter.
 
 The implementation must not infer upgrade status from the shape of
 `LockInfo.shared_lock_infos` at the server boundary. The storage command has
@@ -246,15 +253,17 @@ The change must not register a waiter when `push_lock_wait` returns `false`.
 In [`LockManager::wait_for`](../../../src/server/lock_manager/mod.rs), register
 every accepted request with the waiter manager as before. Call the detector
 only when the request is neither a first-lock wait nor an upgrade wait.
+Pass the derived `should_detect_deadlock` value to the waiter manager as
+internal `deadlock_detection_enabled` state. Do not pass the upgrade
+classification itself beyond this boundary.
 
 Add a concise comment that states the policy reason: complete maintenance of
 an upgrade waiter's dynamic shared-holder graph is outside the version-1
 scope, and skipping registration prevents self and stale-holder edges while
 directed retry and timeout preserve progress.
 
-Do not pass `is_lock_upgrade` into `Waiter`, waiter-manager tasks, or
-`UpdateWaitForEvent`. The flag has served its purpose once the server lock
-manager decides whether to call the detector.
+Do not add detector eligibility to `UpdateWaitForEvent`. Generic waiter refresh
+behavior remains unchanged.
 
 ### Lock waiting queue
 
@@ -295,10 +304,11 @@ Do not modify [`deadlock.rs`](../../../src/server/lock_manager/deadlock.rs) or
 [`LockInfoExt`](../../../components/txn_types/src/lock.rs).
 
 An ordinary external waiter must continue to expand a shared wrapper into one
-edge per holder. Cleanup must continue to iterate the original shared snapshot
-defensively. There is no global self-holder filter because an upgrade waiter
-never calls `detect`, and cleanup remains safe and idempotent when no edge was
-registered.
+edge per holder. Its cleanup must continue to iterate the original shared
+snapshot defensively. There is no global self-holder filter because an upgrade
+waiter never calls `detect`. Detector-inert waiters do not enqueue cleanup;
+cleanup without their own registration is unsafe when a later waiter has
+reused the same detector identity.
 
 ## Data flow
 
@@ -333,11 +343,11 @@ successful queue insertion
         v
 register waiter-manager timeout/cancel state
         |
-        +-- ordinary non-first wait -> register detector edges
+        +-- ordinary non-first wait -> enable cleanup; register detector edges
         |
-        +-- first-lock wait --------> no detector edges
+        +-- first-lock wait --------> disable cleanup; no detector edges
         |
-        `-- upgrade wait -----------> no detector edges
+        `-- upgrade wait -----------> disable cleanup; no detector edges
 ```
 
 ## Concurrency and failure semantics
@@ -351,9 +361,8 @@ For holders `{U, H1, H2}` with pending upgrader `U`, a successful shrink to
 any registered waiter.
 
 A later successful shrink to `{U}` takes the pending upgrader and returns
-`PessimisticRetry`. The upgrader's waiter-manager cleanup can use its original
-snapshot, but no detector edge exists for that request, so cleanup is an
-idempotent no-op.
+`PessimisticRetry`. The waiter manager removes the upgrader normally but does
+not enqueue detector cleanup because detection was disabled for that request.
 
 ### Successful lost-holder or deletion result
 
@@ -406,6 +415,9 @@ token after releasing the `DashMap` guard.
   completion from removing it.
 - If multiple updates race, only the first successful `take` of
   `pending_upgrader` can produce a callback.
+- A waiter enqueues detector cleanup only when its initial deadlock detection
+  was enabled. An old detector-inert waiter's timeout or directed removal
+  cannot remove a later edge that reused its detector identity.
 
 Expected token misses must not produce warning-level logs.
 
@@ -486,8 +498,15 @@ matrix:
 Build a potential cycle in which `H` already waits for `U`, then register `U`
 as an upgrade waiter on a wrapper containing `H`. `U` must remain a normal
 waiter rather than receiving a deadlock error. Remove it explicitly and verify
-normal waiter cleanup. An ordinary non-upgrade control case must still detect
+normal waiter removal. An ordinary non-upgrade control case must still detect
 the equivalent cycle.
+
+Also register a later ordinary waiter with the same waiter timestamp, holder
+timestamp, and key hash as a detector-inert upgrade waiter. After directed
+removal and, separately, timeout of the upgrade waiter, detect the reverse edge
+and verify that it still completes a real cycle. These tests exercise the real
+waiter-manager and detector workers and fail if either inert cleanup path is
+unconditional.
 
 Use existing worker validation or task barriers when available. Do not base a
 negative deadlock assertion only on an arbitrary sleep.
@@ -601,6 +620,7 @@ The implementation is complete when all of these properties hold:
 - A non-first ordinary waiter retains its existing deadlock detection
   behavior.
 - An `is_lock_upgrade` waiter never calls detector registration.
+- First-lock and upgrade waiters never enqueue per-wait detector cleanup.
 - An upgrade waiter still enters the waiter manager and retains timeout,
   cancellation, diagnostics, and accounting.
 - A successful `LockStateUpdate` still updates confirmed queue state.

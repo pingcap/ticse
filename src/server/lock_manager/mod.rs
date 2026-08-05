@@ -271,6 +271,11 @@ impl LockManagerTrait for LockManager {
         // but the waiter_mgr haven't processed it, subsequent WakeUp msgs may be lost.
         self.waiter_count.fetch_add(1, Ordering::SeqCst);
 
+        // Complete maintenance of an upgrade waiter's dynamic shared-holder graph is
+        // outside the version-1 scope. Keep it in the waiter manager for progress and
+        // diagnostics, but omit detector registration to avoid self and stale edges.
+        let should_detect_deadlock = !is_first_lock && !is_lock_upgrade;
+
         self.waiter_mgr_scheduler.wait_for(
             token,
             region_id,
@@ -278,15 +283,12 @@ impl LockManagerTrait for LockManager {
             term,
             start_ts,
             wait_info.clone(),
+            should_detect_deadlock,
             timeout,
             cancel_callback,
             diag_ctx.clone(),
         );
 
-        // Complete maintenance of an upgrade waiter's dynamic shared-holder graph is
-        // outside the version-1 scope. Keep it in the waiter manager for progress and
-        // diagnostics, but omit detector registration to avoid self and stale edges.
-        let should_detect_deadlock = !is_first_lock && !is_lock_upgrade;
         if should_detect_deadlock {
             self.detector_scheduler
                 .detect(start_ts, wait_info, diag_ctx);
@@ -416,6 +418,57 @@ mod tests {
         );
         waiter.wait_info.lock_info = wrapper.clone();
         (waiter, wrapper, future)
+    }
+
+    fn assert_wait_edge_forms_cycle(
+        lock_mgr: &LockManager,
+        waiter_ts: TimeStamp,
+        holder_ts: TimeStamp,
+        edge_key: &[u8],
+    ) {
+        let reverse_key = b"reverse-edge";
+        let (reverse_waiter, reverse_lock_info, mut reverse_future) =
+            new_test_waiter_with_key(holder_ts, waiter_ts, reverse_key);
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            reverse_waiter.start_ts,
+            reverse_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            reverse_waiter.cancel_callback,
+            diag_ctx(reverse_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(lock_mgr);
+        wait_for_waiter_manager(lock_mgr);
+
+        let error = reverse_future
+            .try_recv()
+            .unwrap()
+            .expect("the reused wait edge should complete the cycle");
+        expect_deadlock(
+            error,
+            holder_ts,
+            reverse_lock_info,
+            Key::from_raw(edge_key).gen_hash(),
+            &[
+                (
+                    waiter_ts.into_inner(),
+                    holder_ts.into_inner(),
+                    edge_key,
+                    b"",
+                ),
+                (
+                    holder_ts.into_inner(),
+                    waiter_ts.into_inner(),
+                    reverse_key,
+                    b"",
+                ),
+            ],
+        );
     }
 
     #[test]
@@ -671,6 +724,115 @@ mod tests {
 
         lock_mgr.remove_lock_wait(holder_token);
         block_on(holder_future).unwrap_err();
+        assert!(!lock_mgr.has_waiter());
+    }
+
+    #[test]
+    fn test_removing_detector_inert_upgrade_preserves_later_edge() {
+        let lock_mgr = start_lock_manager();
+        let waiter_ts = TimeStamp::new(10);
+        let holder_ts = TimeStamp::new(20);
+        let edge_key = b"reused-removal-edge";
+
+        let (upgrade_waiter, _, mut upgrade_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let upgrade_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            upgrade_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            upgrade_waiter.start_ts,
+            upgrade_waiter.wait_info,
+            false,
+            true,
+            Some(WaitTimeout::Default),
+            upgrade_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
+
+        let (later_waiter, _, later_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let later_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            later_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            later_waiter.start_ts,
+            later_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            later_waiter.cancel_callback,
+            diag_ctx(edge_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(&lock_mgr);
+        wait_for_waiter_manager(&lock_mgr);
+
+        lock_mgr.remove_lock_wait(upgrade_token);
+        block_on(upgrade_future).unwrap_err();
+        wait_for_detector(&lock_mgr);
+
+        assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
+
+        lock_mgr.remove_lock_wait(later_token);
+        block_on(later_future).unwrap_err();
+        assert!(!lock_mgr.has_waiter());
+    }
+
+    #[test]
+    fn test_timing_out_detector_inert_upgrade_preserves_later_edge() {
+        let lock_mgr = start_lock_manager();
+        let waiter_ts = TimeStamp::new(10);
+        let holder_ts = TimeStamp::new(20);
+        let edge_key = b"reused-timeout-edge";
+
+        let (upgrade_waiter, upgrade_lock_info, upgrade_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        lock_mgr.wait_for(
+            lock_mgr.allocate_token(),
+            1,
+            RegionEpoch::default(),
+            1,
+            upgrade_waiter.start_ts,
+            upgrade_waiter.wait_info,
+            false,
+            true,
+            Some(WaitTimeout::Millis(1000)),
+            upgrade_waiter.cancel_callback,
+            DiagnosticContext::default(),
+        );
+        wait_for_waiter_manager(&lock_mgr);
+
+        let (later_waiter, _, later_future) =
+            new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
+        let later_token = lock_mgr.allocate_token();
+        lock_mgr.wait_for(
+            later_token,
+            1,
+            RegionEpoch::default(),
+            1,
+            later_waiter.start_ts,
+            later_waiter.wait_info,
+            false,
+            false,
+            Some(WaitTimeout::Default),
+            later_waiter.cancel_callback,
+            diag_ctx(edge_key, b"", INVALID_TRACKER_TOKEN),
+        );
+        wait_for_detector(&lock_mgr);
+        wait_for_waiter_manager(&lock_mgr);
+
+        expect_key_is_locked(block_on(upgrade_future).unwrap(), upgrade_lock_info);
+        wait_for_detector(&lock_mgr);
+
+        assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
+
+        lock_mgr.remove_lock_wait(later_token);
+        block_on(later_future).unwrap_err();
         assert!(!lock_mgr.has_waiter());
     }
 
