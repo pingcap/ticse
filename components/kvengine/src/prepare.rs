@@ -41,9 +41,12 @@ use crate::{
     meta::FileMeta,
     metrics::{
         ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC, ENGINE_PREPARE_CHANGE_SET_DURATION,
-        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_TOTAL,
+        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS, ENGINE_PREPARE_CHANGE_SET_TOTAL,
         ENGINE_PREPARE_MATERIALIZE_BYTES, ENGINE_PREPARE_MATERIALIZE_DURATION,
-        ENGINE_PREPARE_MATERIALIZE_TOTAL, ENGINE_PREPARE_REMOTE_READ_BYTES, PREPARE_COUNTER_VEC,
+        ENGINE_PREPARE_MATERIALIZE_TOTAL, ENGINE_PREPARE_REMOTE_READ_BYTES,
+        ENGINE_PREPARE_REMOTE_READ_DURATION, ENGINE_PREPARE_REMOTE_READ_TOTAL, PREPARE_COUNTER_VEC,
     },
     table::{
         BoundedDataSet, Error as TableError,
@@ -75,6 +78,7 @@ struct PrepareChangeSetMetrics {
     change_set_kind: &'static str,
     prepare_mode: &'static str,
     result: &'static str,
+    remote_read_stats: Arc<PrepareRemoteReadStats>,
 }
 
 impl PrepareChangeSetMetrics {
@@ -92,6 +96,7 @@ impl PrepareChangeSetMetrics {
             change_set_kind,
             prepare_mode,
             result: "error",
+            remote_read_stats: Arc::new(PrepareRemoteReadStats::default()),
         }
     }
 
@@ -111,6 +116,19 @@ impl Drop for PrepareChangeSetMetrics {
         ENGINE_PREPARE_CHANGE_SET_DURATION
             .with_label_values(&[self.change_set_kind, self.prepare_mode, self.result])
             .observe(self.started_at.saturating_elapsed_secs());
+        for read_kind in [RemoteReadKind::Full, RemoteReadKind::Meta] {
+            let (requests, bytes, duration_micros) = self.remote_read_stats.get(read_kind);
+            let labels = [self.change_set_kind, self.result, read_kind.metric_label()];
+            ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS
+                .with_label_values(&labels)
+                .observe(requests as f64);
+            ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES
+                .with_label_values(&labels)
+                .observe(bytes as f64);
+            ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION
+                .with_label_values(&labels)
+                .observe(duration_micros as f64 / 1_000_000.0);
+        }
     }
 }
 
@@ -152,6 +170,144 @@ impl PrepareFileOperation {
         match self {
             Self::ChangeSet(kind) => kind.metric_label(),
             Self::UnloadedTables => "unloaded_tables",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum RemoteReadKind {
+    Full = 0,
+    Meta = 1,
+}
+
+impl RemoteReadKind {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Meta => "meta",
+        }
+    }
+}
+
+#[derive(Default)]
+struct PrepareRemoteReadStats {
+    requests: [AtomicU64; 2],
+    bytes: [AtomicU64; 2],
+    duration_micros: [AtomicU64; 2],
+}
+
+impl PrepareRemoteReadStats {
+    fn record(&self, read_kind: RemoteReadKind, bytes: u64, duration_micros: u64) {
+        let index = read_kind as usize;
+        self.requests[index].fetch_add(1, Relaxed);
+        self.bytes[index].fetch_add(bytes, Relaxed);
+        self.duration_micros[index].fetch_add(duration_micros, Relaxed);
+    }
+
+    fn get(&self, read_kind: RemoteReadKind) -> (u64, u64, u64) {
+        let index = read_kind as usize;
+        (
+            self.requests[index].load(Relaxed),
+            self.bytes[index].load(Relaxed),
+            self.duration_micros[index].load(Relaxed),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct PrepareRemoteReadContext {
+    operation: PrepareFileOperation,
+    change_set_stats: Option<Arc<PrepareRemoteReadStats>>,
+}
+
+impl PrepareRemoteReadContext {
+    fn for_change_set(
+        operation: PrepareFileOperation,
+        change_set_stats: Arc<PrepareRemoteReadStats>,
+    ) -> Self {
+        Self {
+            operation,
+            change_set_stats: Some(change_set_stats),
+        }
+    }
+
+    fn for_unloaded_tables() -> Self {
+        Self {
+            operation: PrepareFileOperation::UnloadedTables,
+            change_set_stats: None,
+        }
+    }
+}
+
+struct PrepareRemoteReadMetrics<'a> {
+    context: &'a PrepareRemoteReadContext,
+    file_type: FileType,
+    read_kind: RemoteReadKind,
+    started_at: Instant,
+    result: &'static str,
+    bytes: u64,
+}
+
+impl<'a> PrepareRemoteReadMetrics<'a> {
+    fn new(
+        context: &'a PrepareRemoteReadContext,
+        file_type: FileType,
+        read_kind: RemoteReadKind,
+    ) -> Self {
+        Self {
+            context,
+            file_type,
+            read_kind,
+            started_at: Instant::now_coarse(),
+            result: "cancelled",
+            bytes: 0,
+        }
+    }
+
+    fn complete(&mut self, result: &Result<Bytes>) {
+        match result {
+            Ok(data) => {
+                self.result = "success";
+                self.bytes = data.len() as u64;
+            }
+            Err(_) => self.result = "error",
+        }
+    }
+
+    fn record_bytes(&mut self, bytes: usize) {
+        self.bytes = bytes as u64;
+    }
+}
+
+impl Drop for PrepareRemoteReadMetrics<'_> {
+    fn drop(&mut self) {
+        let duration = self.started_at.saturating_elapsed();
+        let labels = [
+            self.context.operation.metric_label(),
+            self.read_kind.metric_label(),
+            self.result,
+        ];
+        ENGINE_PREPARE_REMOTE_READ_TOTAL
+            .with_label_values(&labels)
+            .inc();
+        ENGINE_PREPARE_REMOTE_READ_DURATION
+            .with_label_values(&labels)
+            .observe(duration.as_secs_f64());
+        if self.bytes > 0 {
+            ENGINE_PREPARE_REMOTE_READ_BYTES
+                .with_label_values(&[
+                    self.context.operation.metric_label(),
+                    self.file_type.suffix(),
+                ])
+                .inc_by(self.bytes);
+        }
+        if let Some(stats) = &self.context.change_set_stats {
+            stats.record(
+                self.read_kind,
+                self.bytes,
+                duration.as_micros().min(u64::MAX as u128) as u64,
+            );
         }
     }
 }
@@ -445,6 +601,10 @@ impl EngineCore {
             change_set_kind,
             prepare_type.prepare_mode_label(),
         );
+        let remote_read_context = PrepareRemoteReadContext::for_change_set(
+            operation,
+            prepare_metrics.remote_read_stats.clone(),
+        );
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id != 0 {
@@ -502,7 +662,7 @@ impl EngineCore {
             prepare_type,
             encryption_state.clone(),
             meta_pack_reader,
-            operation,
+            remote_read_context,
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -570,7 +730,7 @@ impl EngineCore {
         shard_prepare_type: FilePrepareType,
         encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
-        operation: PrepareFileOperation,
+        remote_read_context: PrepareRemoteReadContext,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -682,7 +842,7 @@ impl EngineCore {
                     table_meta_file,
                     current_ts,
                     self.transition_limiter(),
-                    operation,
+                    remote_read_context.clone(),
                     tx,
                 ),
                 runtime,
@@ -695,7 +855,7 @@ impl EngineCore {
                     use_direct_io,
                     &result_rx,
                     encryption_state.clone(),
-                    operation,
+                    remote_read_context.operation,
                 )?;
             }
         }
@@ -705,7 +865,7 @@ impl EngineCore {
                 use_direct_io,
                 &result_rx,
                 encryption_state.clone(),
-                operation,
+                remote_read_context.operation,
             )?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
@@ -725,7 +885,7 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
         transition_limiter: crate::ia::transition::TransitionLimiter,
-        operation: PrepareFileOperation,
+        remote_read_context: PrepareRemoteReadContext,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
@@ -776,15 +936,26 @@ impl EngineCore {
             };
             let res = match prepare_type {
                 FilePrepareType::Local { .. } => {
-                    Self::load_remote_table(id, fm.file_type, opts, fs.as_ref(), operation)
-                        .await
-                        .map(|local_data| PreparedFileResult::Local { local_data })
+                    Self::load_remote_table(
+                        id,
+                        fm.file_type,
+                        opts,
+                        fs.as_ref(),
+                        &remote_read_context,
+                    )
+                    .await
+                    .map(|local_data| PreparedFileResult::Local { local_data })
                 }
-                FilePrepareType::Ia => {
-                    Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref(), operation)
-                        .await
-                        .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
-                }
+                FilePrepareType::Ia => Self::load_remote_table_meta(
+                    tag,
+                    id,
+                    &fm,
+                    opts,
+                    fs.as_ref(),
+                    &remote_read_context,
+                )
+                .await
+                .map(|table_meta_data| PreparedFileResult::Ia { table_meta_data }),
                 FilePrepareType::AutoIa(spec) => {
                     Self::load_remote_auto_ia_file(
                         tag,
@@ -795,7 +966,7 @@ impl EngineCore {
                         table_meta_file,
                         current_ts.unwrap(),
                         spec,
-                        operation,
+                        &remote_read_context,
                     )
                     .await
                 }
@@ -915,7 +1086,7 @@ impl EngineCore {
             },
             shard.get_encryption_state(),
             None,
-            PrepareFileOperation::UnloadedTables,
+            PrepareRemoteReadContext::for_unloaded_tables(),
         )?;
 
         // level 0
@@ -1217,16 +1388,16 @@ impl EngineCore {
         ftype: FileType,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
-        operation: PrepareFileOperation,
+        remote_read_context: &PrepareRemoteReadContext,
     ) -> Result<Bytes> {
-        let data = fs
+        let mut metrics =
+            PrepareRemoteReadMetrics::new(remote_read_context, ftype, RemoteReadKind::Full);
+        let result = fs
             .read_file(id, opts.with_type(ftype))
             .await
-            .map_err(Error::from)?;
-        ENGINE_PREPARE_REMOTE_READ_BYTES
-            .with_label_values(&[operation.metric_label(), ftype.suffix()])
-            .inc_by(data.len() as u64);
-        Ok(data)
+            .map_err(Error::from);
+        metrics.complete(&result);
+        result
     }
 
     fn save_and_open_table(
@@ -1259,16 +1430,22 @@ impl EngineCore {
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
-        operation: PrepareFileOperation,
+        remote_read_context: &PrepareRemoteReadContext,
     ) -> Result<Bytes> {
+        let mut metrics =
+            PrepareRemoteReadMetrics::new(remote_read_context, fm.file_type, RemoteReadKind::Meta);
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        let data = fs.read_file(id, opts).await.map_err(Error::from)?;
-        ENGINE_PREPARE_REMOTE_READ_BYTES
-            .with_label_values(&[operation.metric_label(), fm.file_type.suffix()])
-            .inc_by(data.len() as u64);
-        validate_table_meta_off(tag, id, fm, data)
+        let result = match fs.read_file(id, opts).await.map_err(Error::from) {
+            Ok(data) => {
+                metrics.record_bytes(data.len());
+                validate_table_meta_off(tag, id, fm, data)
+            }
+            Err(err) => Err(err),
+        };
+        metrics.complete(&result);
+        result
     }
 
     fn save_and_open_ia_file(
@@ -1380,14 +1557,15 @@ impl EngineCore {
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
         spec: StorageClassSpec,
-        operation: PrepareFileOperation,
+        remote_read_context: &PrepareRemoteReadContext,
     ) -> Result<PreparedFileResult> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
-            let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs, operation).await?;
+            let table_meta =
+                Self::load_remote_table_meta(tag, id, fm, opts, fs, remote_read_context).await?;
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
@@ -1400,7 +1578,7 @@ impl EngineCore {
         let table_data = if target_sc.is_ia() {
             None
         } else {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs, operation).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs, remote_read_context).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1794,8 +1972,11 @@ mod tests {
             ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["snapshot", "local", "success"]);
         let error =
             ENGINE_PREPARE_CHANGE_SET_TOTAL.with_label_values(&["snapshot", "local", "error"]);
+        let remote_read_requests = ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS
+            .with_label_values(&["snapshot", "success", "full"]);
         let success_before = success.get();
         let error_before = error.get();
+        let requests_before = remote_read_requests.get_sample_count();
 
         {
             let mut metrics = PrepareChangeSetMetrics::new(
@@ -1803,6 +1984,9 @@ mod tests {
                 ChangeSetPrepareKind::Snapshot,
                 "local",
             );
+            metrics
+                .remote_read_stats
+                .record(RemoteReadKind::Full, 128, 2_000_000);
             metrics.succeed();
         }
         {
@@ -1815,6 +1999,143 @@ mod tests {
 
         assert!(success.get() > success_before);
         assert!(error.get() > error_before);
+        assert!(remote_read_requests.get_sample_count() > requests_before);
+    }
+
+    #[test]
+    fn test_prepare_remote_read_metrics_records_all_results() {
+        let stats = Arc::new(PrepareRemoteReadStats::default());
+        let context = PrepareRemoteReadContext::for_change_set(
+            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
+            stats.clone(),
+        );
+        let success =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "full", "success"]);
+        let error =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "meta", "error"]);
+        let cancelled =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "meta", "cancelled"]);
+        let success_before = success.get();
+        let error_before = error.get();
+        let cancelled_before = cancelled.get();
+
+        {
+            let mut metrics =
+                PrepareRemoteReadMetrics::new(&context, FileType::Sst, RemoteReadKind::Full);
+            metrics.complete(&Ok(Bytes::from_static(b"data")));
+        }
+        {
+            let mut metrics =
+                PrepareRemoteReadMetrics::new(&context, FileType::Sst, RemoteReadKind::Meta);
+            metrics.record_bytes(8);
+            metrics.complete(&Err(Error::RemoteRead("test error".to_owned())));
+        }
+        {
+            let _metrics =
+                PrepareRemoteReadMetrics::new(&context, FileType::Sst, RemoteReadKind::Meta);
+        }
+
+        assert!(success.get() > success_before);
+        assert!(error.get() > error_before);
+        assert!(cancelled.get() > cancelled_before);
+        assert_eq!(stats.get(RemoteReadKind::Full).0, 1);
+        assert_eq!(stats.get(RemoteReadKind::Full).1, 4);
+        assert_eq!(stats.get(RemoteReadKind::Meta).0, 2);
+        assert_eq!(stats.get(RemoteReadKind::Meta).1, 8);
+    }
+
+    #[test]
+    fn test_load_remote_table_metrics_cover_full_and_meta_results() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = dfs::InMemFs::new();
+        let stats = Arc::new(PrepareRemoteReadStats::default());
+        let context = PrepareRemoteReadContext::for_change_set(
+            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
+            stats.clone(),
+        );
+        let full_success =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "full", "success"]);
+        let full_error =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "full", "error"]);
+        let meta_success =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "meta", "success"]);
+        let meta_error =
+            ENGINE_PREPARE_REMOTE_READ_TOTAL.with_label_values(&["snapshot", "meta", "error"]);
+        let counters_before = [
+            full_success.get(),
+            full_error.get(),
+            meta_success.get(),
+            meta_error.get(),
+        ];
+
+        runtime.block_on(async {
+            dfs::Dfs::create(&fs, 1, Bytes::from_static(b"full"), dfs::Options::default())
+                .await
+                .unwrap();
+            dfs::Dfs::create(&fs, 2, Bytes::from_static(b"meta"), dfs::Options::default())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                EngineCore::load_remote_table(
+                    1,
+                    FileType::Sst,
+                    dfs::Options::default(),
+                    &fs,
+                    &context,
+                )
+                .await
+                .unwrap(),
+                Bytes::from_static(b"full")
+            );
+            EngineCore::load_remote_table(
+                11,
+                FileType::Sst,
+                dfs::Options::default(),
+                &fs,
+                &context,
+            )
+            .await
+            .unwrap_err();
+
+            let meta = FileMeta {
+                file_type: FileType::Blob,
+                table_meta_off: 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                EngineCore::load_remote_table_meta(
+                    ShardTag::new(1, IdVer::new(1, 1)),
+                    2,
+                    &meta,
+                    dfs::Options::default(),
+                    &fs,
+                    &context,
+                )
+                .await
+                .unwrap(),
+                Bytes::from_static(b"eta")
+            );
+            EngineCore::load_remote_table_meta(
+                ShardTag::new(1, IdVer::new(1, 1)),
+                12,
+                &meta,
+                dfs::Options::default(),
+                &fs,
+                &context,
+            )
+            .await
+            .unwrap_err();
+        });
+
+        assert!(full_success.get() > counters_before[0]);
+        assert!(full_error.get() > counters_before[1]);
+        assert!(meta_success.get() > counters_before[2]);
+        assert!(meta_error.get() > counters_before[3]);
+        assert_eq!(stats.get(RemoteReadKind::Full).0, 2);
+        assert_eq!(stats.get(RemoteReadKind::Full).1, 4);
+        assert_eq!(stats.get(RemoteReadKind::Meta).0, 2);
+        assert_eq!(stats.get(RemoteReadKind::Meta).1, 3);
     }
 
     #[test]
@@ -1945,7 +2266,10 @@ mod tests {
                             },
                             EncryptionState::Disabled,
                             None, // meta_pack_reader
-                            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Other),
+                            PrepareRemoteReadContext::for_change_set(
+                                PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Other),
+                                Arc::new(PrepareRemoteReadStats::default()),
+                            ),
                         )
                     })
                 })

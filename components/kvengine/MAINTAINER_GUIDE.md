@@ -1337,13 +1337,40 @@ Why:
   snapshot, restore, other ChangeSet, and unloaded-table traffic. The snapshot
   series isolates scale-out/recovery file traffic from the DFS metrics shared
   by all callers.
+- Prepare remote-table-read duration and result metrics split full-file reads
+  from table-metadata reads. Results are the fixed `success`, `error`, and
+  `cancelled` values; `cancelled` means the read future was dropped before it
+  returned. The duration covers the complete `load_remote_table` or
+  `load_remote_table_meta` call, including body download and metadata
+  validation, while S3 response-header latency stops before body download.
+- Completed ChangeSets observe distributions of remote-table-read request
+  count, bytes returned by DFS, and cumulative read duration for `full` and
+  `meta` reads.
+  Auto-IA can issue both kinds for one file, so request count is not a unique
+  file count. Cumulative duration is the sum of individual read wall times, not
+  ChangeSet wall time; concurrent reads overlap and can make the sum larger than
+  the end-to-end prepare duration. A failed ChangeSet can abort outstanding
+  reads, so its per-ChangeSet aggregates describe work observed by completion,
+  while per-read `cancelled` series records later task cancellation.
+- The aggregation allocates one shared stats object per ChangeSet. Each remote
+  read adds a coarse timestamp, fixed-label counter/histogram observations, and
+  three relaxed atomic additions; ChangeSet histograms are observed once at
+  completion. The aggregation labels only ChangeSet kind, result, and
+  `full`/`meta` read kind; prepare mode remains on the existing end-to-end
+  metrics instead of multiplying these histograms. It adds no logs, tracing
+  spans, storage IO, or network requests.
+- These prepare-scoped metrics cover `load_remote_table` and
+  `load_remote_table_meta`. They do not claim attribution for txn-file loads,
+  DFS size lookups, limiter waits, or the backend selected inside
+  `RemoteCachedDfs`; use their existing component metrics for correlation.
 - DFS load admission exposes configured concurrency and memory capacity,
   in-flight work, current waiters, wait duration, and memory-accounting
   bypasses. An oversized or size-unknown bypass preserves liveness and means
   the memory usage gauge is not a strict upper bound for that load.
 - S3 GET metrics expose bounded error classes and client-observed
   request-to-response-header latency. The latter includes client and network
-  time and must not be interpreted as AWS S3 server-side FirstByteLatency.
+  time, is shared by all DFS callers, and must not be interpreted as AWS S3
+  server-side FirstByteLatency or as prepare-only attribution.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

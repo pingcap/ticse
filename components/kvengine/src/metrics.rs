@@ -524,6 +524,43 @@ lazy_static! {
         &["operation", "file_type"],
     )
     .unwrap();
+    pub static ref ENGINE_PREPARE_REMOTE_READ_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_prepare_remote_read_total",
+        "Number of remote table read attempts while preparing engine files",
+        &["operation", "read_kind", "result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_REMOTE_READ_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_prepare_remote_read_duration_seconds",
+        "Histogram of remote table read duration while preparing engine files",
+        &["operation", "read_kind", "result"],
+        exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+    )
+    .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_REQUESTS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_remote_read_requests",
+            "Histogram of remote table read attempts per completed ChangeSet",
+            &["change_set_kind", "result", "read_kind"],
+            exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768 requests
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_remote_read_bytes",
+            "Histogram of bytes returned by remote table reads per completed ChangeSet",
+            &["change_set_kind", "result", "read_kind"],
+            exponential_buckets(1024.0, 4.0, 16).unwrap() // 1KiB ~ 1PiB
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_REMOTE_READ_CUMULATIVE_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_remote_read_cumulative_duration_seconds",
+            "Histogram of the sum of remote table read durations per completed ChangeSet; concurrent reads overlap in ChangeSet wall time",
+            &["change_set_kind", "result", "read_kind"],
+            exponential_buckets(0.001, 2.0, 24).unwrap() // 1ms ~ 2.3h
+        )
+        .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_materialize_bytes_total",
         "Bytes successfully materialized to local files while preparing engine files",

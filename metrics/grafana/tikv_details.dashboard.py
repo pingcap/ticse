@@ -6188,33 +6188,6 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
-                title="S3 GET Error Rate",
-                description="S3 GET failures by bounded error class and whether the failed attempt was retried or terminal",
-                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_dfs_s3_get_error_total",
-                            by_labels=["file_type", "error_class", "outcome"],
-                        ),
-                        legend_format="{{file_type}}-{{error_class}}-{{outcome}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="S3 GET Response Header Latency",
-                description="Client-observed latency from request start to successful response headers; excludes body download and is not AWS S3 server-side FirstByteLatency",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                metric="kv_engine_dfs_s3_get_response_header_latency_seconds",
-                by_labels=["file_type"],
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel_histogram_quantiles(
                 title="DFS Load Memory Wait Duration",
                 description="Wait duration when acquiring DFS load memory (only recorded when memory is not immediately available)",
@@ -6317,13 +6290,93 @@ def KvEngine() -> RowPanel:
                     ),
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel_histogram_quantiles(
                 title="Prepare ChangeSet Duration",
-                description="End-to-end duration of preparing a ChangeSet",
+                description="End-to-end wall duration of preparing a ChangeSet",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_prepare_change_set_duration_seconds",
-                by_labels=["change_set_kind", "prepare_mode", "result"],
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["prepare_mode", "result"],
                 hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Remote Read Duration",
+                description="Per-read wall duration for snapshot ChangeSet remote table full-file and metadata reads, including body download and validation",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_remote_read_duration_seconds",
+                label_selectors=['operation="snapshot"'],
+                by_labels=["read_kind", "result"],
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Materialize Duration",
+                description="Per-file duration of writing remotely loaded snapshot ChangeSet data to local storage",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_materialize_duration_seconds",
+                label_selectors=['operation="snapshot"'],
+                by_labels=["file_type", "result"],
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="S3 GET Response Header Latency",
+                description="All-caller S3 request-to-response-header latency for correlation; excludes body download and is not AWS S3 server-side FirstByteLatency",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_s3_get_response_header_latency_seconds",
+                by_labels=["file_type"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Prepare Remote Read Requests per ChangeSet",
+                description="Remote table read attempts per completed snapshot ChangeSet; Auto-IA may issue both a meta and a full read for one file",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="kv_engine_prepare_change_set_remote_read_requests",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["read_kind", "result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Remote Read Bytes per ChangeSet",
+                description="Bytes returned by remote table reads per completed snapshot ChangeSet, split between full-file and metadata reads",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="kv_engine_prepare_change_set_remote_read_bytes",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["read_kind", "result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Remote Read Sum per ChangeSet",
+                description="Sum of per-read wall durations for each snapshot ChangeSet; concurrent reads overlap, so this can exceed ChangeSet wall duration",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_remote_read_cumulative_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["read_kind", "result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel(
+                title="S3 GET Error Rate",
+                description="All-caller S3 GET failures for correlation, by bounded error class and retried or terminal outcome",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_s3_get_error_total",
+                            by_labels=["file_type", "error_class", "outcome"],
+                        ),
+                        legend_format="{{file_type}}-{{error_class}}-{{outcome}}",
+                        additional_groupby=True,
+                    ),
+                ],
             ),
         ]
     )
@@ -6353,14 +6406,6 @@ def KvEngine() -> RowPanel:
                         additional_groupby=True,
                     ),
                 ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="Prepare Snapshot Materialize Duration",
-                description="Duration of writing a remotely loaded snapshot ChangeSet file to local storage",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                metric="kv_engine_prepare_materialize_duration_seconds",
-                label_selectors=['operation="snapshot"'],
-                by_labels=["file_type", "result"],
             ),
         ]
     )
