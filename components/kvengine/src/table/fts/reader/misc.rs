@@ -452,10 +452,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsDropScoreNullableReade
 mod tests {
     use clara_fts::{
         BruteScoredSearcher, FTS_MATCH_EXPR_METADATA_VERSION, IndexLayout, Query,
-        test_util::PlainFtsQueryInfo,
+        SingleFieldLayout, test_util::PlainFtsQueryInfo,
     };
     use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
-    use tantivy::query::DocumentEvaluation;
+    use tantivy::{query::DocumentEvaluation, schema::Field};
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 
     use super::{BruteDocumentBuilder, FtsDropScoreNullableReader};
@@ -587,14 +587,13 @@ mod tests {
         });
 
         let index_fields = vec![exact_index_field(TEXT_COL_ID)];
-        let query = make_exact_match_expr_query(
-            "",
-            TEXT_COL_ID,
-            1,
-            &index_fields,
-            &IndexLayout::from_field_names(["0"]),
-        )
-        .unwrap();
+        let index_layout = IndexLayout::new(vec![SingleFieldLayout::new_with_field_and_bm25(
+            Field::from_field_id(0),
+            "0",
+            false,
+        )]);
+        let query =
+            make_exact_match_expr_query("", TEXT_COL_ID, 1, &index_fields, &index_layout).unwrap();
         let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
         let mut searcher = BruteScoredSearcher::new(&query).unwrap();
 
