@@ -558,7 +558,6 @@ pub(crate) fn try_remote_dag_handler(
             remote_ctx,
             worker_addr,
             tag,
-            query_digest,
             req_ctx.deadline,
         )
         .into_boxed(),
@@ -626,7 +625,6 @@ pub(crate) fn try_remote_db9_handler(
             remote_ctx,
             worker_addr,
             tag,
-            query_digest,
             req_ctx.deadline,
         )
         .into_boxed(),
@@ -992,7 +990,6 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
-    query_digest: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
 }
@@ -1006,7 +1003,6 @@ impl RemoteDagDispatcher {
         remote_ctx: RemoteContext,
         worker_addr: String,
         tag: String,
-        query_digest: String,
         deadline: Deadline,
     ) -> Self {
         Self {
@@ -1017,7 +1013,6 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
-            query_digest,
             exec_details: None,
             deadline,
         }
@@ -1082,9 +1077,7 @@ impl RemoteDagDispatcher {
                         retry_state.retryable_errors,
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
-                        dur_left,
-                        ;
-                        "query_digest" => &self.query_digest,
+                        dur_left
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1128,19 +1121,13 @@ impl RequestHandler for RemoteDagDispatcher {
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
-                error!(
-                    "{} remote coprocessor failed, error {}", self.tag, e;
-                    "query_digest" => &self.query_digest,
-                );
+                error!("{} remote coprocessor failed, error {}", self.tag, e);
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
             Err(e) => {
-                error!(
-                    "{} remote coprocessor failed, error {:?}", self.tag, e;
-                    "query_digest" => &self.query_digest,
-                );
+                error!("{} remote coprocessor failed, error {:?}", self.tag, e);
                 Err(e)
             }
         }

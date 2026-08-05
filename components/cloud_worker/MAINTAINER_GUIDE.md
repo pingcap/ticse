@@ -367,7 +367,7 @@ Key metrics:
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)
-- query digest decoded from the request resource group tag
+- query digest on successful remote-coprocessor send/finish logs
 - snapshot duration
 - prefetch duration
 - processing duration

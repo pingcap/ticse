@@ -689,10 +689,7 @@ async fn handle_remote_coprocessor_internal(
                     }
                 }
                 Err(err) => {
-                    error!(
-                        "{} prefetch failed, error {:?}", tag, err;
-                        "query_digest" => &query_digest,
-                    );
+                    error!("{} prefetch failed, error {:?}", tag, err);
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
                         "prefetch segments failed"
@@ -700,10 +697,7 @@ async fn handle_remote_coprocessor_internal(
                 }
             }
             if deadline.check().is_err() {
-                info!("prefetch timeout";
-                    "tag" => tag,
-                    "query_digest" => &query_digest,
-                );
+                info!("prefetch timeout"; "tag" => tag);
                 return http_response!(
                     http::StatusCode::SERVICE_UNAVAILABLE,
                     "prefetch segments timeout"
@@ -744,7 +738,6 @@ async fn handle_remote_coprocessor_internal(
             if is_strict_file_memory_quota_err(&err) {
                 warn!("remote coprocessor hit strict file memory quota limit";
                     "tag" => &tag,
-                    "query_digest" => &query_digest,
                     "err" => ?err,
                 );
                 let body = hyper::Body::from(format!("{}", err));
@@ -753,10 +746,7 @@ async fn handle_remote_coprocessor_internal(
                     .body(body)
                     .unwrap());
             }
-            error!(
-                "{} remote coprocessor failed, error {:?}", tag, err;
-                "query_digest" => &query_digest,
-            );
+            error!("{} remote coprocessor failed, error {:?}", tag, err);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
                 let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
@@ -816,10 +806,7 @@ async fn handle_remote_coprocessor_internal(
         match response.write_to_bytes() {
             Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
             Err(err) => {
-                error!(
-                    "{} serialize response failed, error {:?}", tag, err;
-                    "query_digest" => &query_digest,
-                );
+                error!("{} serialize response failed, error {:?}", tag, err);
                 http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{:?}", err)
