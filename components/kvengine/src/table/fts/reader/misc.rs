@@ -193,10 +193,10 @@ struct BruteDocumentColumn {
 /// Builds Tantivy documents from the physical source columns required by a
 /// resolved FTS query.
 ///
-/// NULL and empty text values, unsupported text collations, and text decoding
-/// failures are materialized as explicit non-searchable [`OwnedValue::Null`]
-/// fields. This keeps malformed fields aligned with index-build behavior while
-/// still allowing the query to evaluate other valid fields in the same row.
+/// NULL values and text decoding failures are materialized as explicit
+/// non-searchable [`OwnedValue::Null`] fields. Successfully decoded text,
+/// including an empty string, remains searchable. Unsupported text collations
+/// follow index-build behavior and materialize as empty text.
 pub(crate) struct BruteDocumentBuilder {
     columns: Vec<BruteDocumentColumn>,
 }
@@ -259,8 +259,8 @@ impl BruteDocumentBuilder {
             let value = match (raw, column.field_type) {
                 (None, _) => OwnedValue::Null,
                 (Some(raw), clara_fts::PhysicalFieldType::Text) => match (column.stringify)(raw) {
-                    Ok(text) if !text.is_empty() => OwnedValue::Str(text.into_owned()),
-                    _ => OwnedValue::Null,
+                    Ok(text) => OwnedValue::Str(text.into_owned()),
+                    Err(_) => OwnedValue::Null,
                 },
                 (Some(raw), _) => {
                     clara_fts::exact_value_from_column_buffer(&column.column_info, raw)
@@ -464,7 +464,7 @@ mod tests {
         fts::{
             IntPk,
             reader::VIRTUAL_SCORE_COLUMN_ID,
-            test_util::{SchemaBuilder, new_block},
+            test_util::{SchemaBuilder, make_exact_match_expr_query, new_block},
         },
     };
 
@@ -478,6 +478,15 @@ mod tests {
         option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
         option.set_enable_bm25(true);
         field.set_index_field_option(option);
+        field
+    }
+
+    fn exact_index_field(column_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(column_id);
+        field
+            .mut_index_field_option()
+            .set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
         field
     }
 
@@ -564,6 +573,43 @@ mod tests {
             }
         }
         assert_eq!(matched_rows, vec![0]);
+    }
+
+    #[test]
+    fn exact_empty_text_is_distinct_from_null() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(TEXT_COL_ID, FieldTypeTp::VarString)
+            .schema();
+        let block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| datum(""));
+            row(2, 10, false, |datum| datum.null());
+            row(3, 10, false, |datum| datum("non-empty"));
+        });
+
+        let index_fields = vec![exact_index_field(TEXT_COL_ID)];
+        let query = make_exact_match_expr_query(
+            "",
+            TEXT_COL_ID,
+            1,
+            &index_fields,
+            &IndexLayout::from_field_names(["0"]),
+        )
+        .unwrap();
+        let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
+        let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+
+        let empty_document = builder.build(&block, 0).unwrap();
+        assert!(matches!(
+            searcher.evaluate_document(&empty_document).unwrap(),
+            DocumentEvaluation::Match(_)
+        ));
+        for row in 1..block.length() {
+            let document = builder.build(&block, row).unwrap();
+            assert_eq!(
+                searcher.evaluate_document(&document).unwrap(),
+                DocumentEvaluation::NoMatch
+            );
+        }
     }
 
     #[test]
