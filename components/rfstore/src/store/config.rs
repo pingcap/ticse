@@ -612,10 +612,11 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
-    /// Discount factor for IA kv size when folding it into approximate kv size.
-    /// `0.0` disables discounting and preserves separate IA reporting; any
-    /// non-zero value keeps the legacy discounted single-bucket accounting.
-    // TODO: Deprecate this when metering no longer relies on it.
+    // Deprecated! This configuration no longer has any effect.
+    // It is retained so old configuration files continue to be accepted.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
@@ -784,7 +785,7 @@ impl Default for Config {
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
-            ia_kv_size_discount: 0.5,
+            ia_kv_size_discount: 0.0,
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
