@@ -6781,6 +6781,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6821,6 +6822,7 @@ mod tests {
             start_ts: TimeStamp,
             wait_info: KeyLockWaitInfo,
             is_first_lock: bool,
+            is_lock_upgrade: bool,
             timeout: Option<WaitTimeout>,
             cancel_callback: CancellationCallback,
             diag_ctx: DiagnosticContext,
@@ -6835,6 +6837,7 @@ mod tests {
                     start_ts,
                     wait_info,
                     is_first_lock,
+                    is_lock_upgrade,
                     timeout,
                     cancel_callback,
                     diag_ctx,
@@ -6888,6 +6891,7 @@ mod tests {
             _start_ts: TimeStamp,
             _wait_info: KeyLockWaitInfo,
             _is_first_lock: bool,
+            _is_lock_upgrade: bool,
             _timeout: Option<WaitTimeout>,
             _cancel_callback: CancellationCallback,
             _diag_ctx: DiagnosticContext,
@@ -7105,6 +7109,7 @@ mod tests {
                 start_ts,
                 wait_info,
                 is_first_lock,
+                is_lock_upgrade,
                 timeout,
                 cancel_callback,
                 diag_ctx,
@@ -7125,7 +7130,8 @@ mod tests {
                         hash: Key::from_raw(&k).gen_hash(),
                     }
                 );
-                assert_eq!(is_first_lock, true);
+                assert!(is_first_lock);
+                assert!(!is_lock_upgrade);
                 assert_eq!(timeout, Some(WaitTimeout::Millis(100)));
             }
 
