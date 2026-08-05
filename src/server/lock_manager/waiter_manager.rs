@@ -116,6 +116,7 @@ pub enum Task {
         // which txn waits for the lock
         start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
+        deadlock_detection_enabled: bool,
         timeout: WaitTimeout,
         cancel_callback: CancellationCallback,
         diag_ctx: DiagnosticContext,
@@ -202,6 +203,7 @@ pub(crate) struct Waiter {
     // term: u64,
     pub(crate) start_ts: TimeStamp,
     pub(crate) wait_info: KeyLockWaitInfo,
+    deadlock_detection_enabled: bool,
     pub(crate) cancel_callback: CancellationCallback,
     pub diag_ctx: DiagnosticContext,
     delay: Delay,
@@ -216,6 +218,7 @@ impl Waiter {
         _term: u64,
         start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
+        deadlock_detection_enabled: bool,
         cancel_callback: CancellationCallback,
         deadline: Instant,
         diag_ctx: DiagnosticContext,
@@ -224,6 +227,7 @@ impl Waiter {
         Self {
             start_ts,
             wait_info,
+            deadlock_detection_enabled,
             cancel_callback,
             delay: Delay::new(deadline),
             diag_ctx,
@@ -439,6 +443,7 @@ impl Scheduler {
         term: u64,
         start_ts: TimeStamp,
         wait_info: KeyLockWaitInfo,
+        deadlock_detection_enabled: bool,
         timeout: WaitTimeout,
         cancel_callback: CancellationCallback,
         diag_ctx: DiagnosticContext,
@@ -450,6 +455,7 @@ impl Scheduler {
             term,
             start_ts,
             wait_info,
+            deadlock_detection_enabled,
             timeout,
             cancel_callback,
             diag_ctx,
@@ -540,8 +546,11 @@ impl WaiterManager {
             let mut wait_table = wait_table.borrow_mut();
             if let Some(waiter) = wait_table.take_waiter(token) {
                 let start_ts = waiter.start_ts;
+                let deadlock_detection_enabled = waiter.deadlock_detection_enabled;
                 let wait_info = waiter.cancel_for_timeout();
-                detector_scheduler.clean_up_wait_for(start_ts, wait_info);
+                if deadlock_detection_enabled {
+                    detector_scheduler.clean_up_wait_for(start_ts, wait_info);
+                }
             }
         });
         self.wait_table.borrow_mut().add_waiter(token, waiter);
@@ -559,9 +568,12 @@ impl WaiterManager {
             return;
         };
         let start_ts = waiter.start_ts;
+        let deadlock_detection_enabled = waiter.deadlock_detection_enabled;
         let wait_info = waiter.cancel_for_finished();
-        self.detector_scheduler
-            .clean_up_wait_for(start_ts, wait_info);
+        if deadlock_detection_enabled {
+            self.detector_scheduler
+                .clean_up_wait_for(start_ts, wait_info);
+        }
     }
 
     fn handle_update_wait_for(&mut self, events: Vec<UpdateWaitForEvent>) {
@@ -601,7 +613,7 @@ impl WaiterManager {
             .borrow_mut()
             .take_waiter_by_lock_digest(lock, waiter_ts);
         if let Some(waiter) = waiter {
-            if waiter.wait_info.lock_info.is_shared_lock() {
+            if waiter.deadlock_detection_enabled && waiter.wait_info.lock_info.is_shared_lock() {
                 self.detector_scheduler
                     .clean_up_wait_for(waiter_ts, waiter.wait_info.clone());
             }
@@ -630,6 +642,7 @@ impl FutureRunnable<Task> for WaiterManager {
                 term,
                 start_ts,
                 wait_info,
+                deadlock_detection_enabled,
                 timeout,
                 cancel_callback,
                 diag_ctx,
@@ -641,6 +654,7 @@ impl FutureRunnable<Task> for WaiterManager {
                     term,
                     start_ts,
                     wait_info,
+                    deadlock_detection_enabled,
                     cancel_callback,
                     self.normalize_deadline(timeout),
                     diag_ctx,
@@ -705,6 +719,7 @@ pub mod tests {
                 lock_info: Default::default(),
             },
             cancel_callback: Box::new(|_| ()),
+            deadlock_detection_enabled: true,
             diag_ctx: DiagnosticContext::default(),
             delay: Delay::new(Instant::now()),
             start_waiting_time: Instant::now(),
@@ -824,6 +839,7 @@ pub mod tests {
                 lock_digest: lock,
                 lock_info: info.clone(),
             },
+            true,
             cb,
             Instant::now() + Duration::from_millis(3000),
             DiagnosticContext::default(),
@@ -1159,6 +1175,7 @@ pub mod tests {
             1,
             waiter.start_ts,
             waiter.wait_info,
+            true,
             WaitTimeout::Millis(1000),
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -1178,6 +1195,7 @@ pub mod tests {
             1,
             waiter.start_ts,
             waiter.wait_info,
+            true,
             WaitTimeout::Millis(100),
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -1197,6 +1215,7 @@ pub mod tests {
             1,
             waiter.start_ts,
             waiter.wait_info,
+            true,
             WaitTimeout::Millis(3000),
             waiter.cancel_callback,
             DiagnosticContext::default(),
@@ -1228,6 +1247,7 @@ pub mod tests {
             1,
             waiter.start_ts,
             waiter.wait_info,
+            true,
             WaitTimeout::Millis(1000),
             waiter.cancel_callback,
             DiagnosticContext::default(),
