@@ -75,7 +75,7 @@ impl Ticker {
         }
     }
 
-    pub(crate) fn update_peer_ticker(&mut self, config: &Config) {
+    pub(crate) fn update_peer_ticker(&mut self, config: &Config, region_id: u64) {
         let base_interval = config.raft_base_tick_interval.as_millis();
         self.update_peer_ticker_interval(
             PEER_TICK_SPLIT_CHECK,
@@ -84,21 +84,24 @@ impl Ticker {
                 base_interval,
             ),
         );
-        self.update_peer_ticker_interval(
+        self.update_peer_ticker_interval_staggered(
             PEER_TICK_PD_HEARTBEAT,
             interval_to_tick_count(config.pd_heartbeat_tick_interval.as_millis(), base_interval),
+            region_id,
         );
-        self.update_peer_ticker_interval(
+        self.update_peer_ticker_interval_staggered(
             PEER_TICK_MAINTENANCE,
             interval_to_tick_count(config.maintenance_tick_interval.as_millis(), base_interval),
+            region_id,
         );
         self.update_peer_ticker_interval(
             PEER_TICK_RAFT_LOG_GC,
             interval_to_tick_count(config.raft_log_gc_tick_interval.as_millis(), base_interval),
         );
-        self.update_peer_ticker_interval(
+        self.update_peer_ticker_interval_staggered(
             PEER_TICK_CHECK_LONG,
             interval_to_tick_count(config.peer_long_check_interval.as_millis(), base_interval),
+            region_id,
         );
         self.update_peer_ticker_interval(
             PEER_TICK_REACTIVATE_MEMORY_LOCK,
@@ -179,6 +182,19 @@ impl Ticker {
         sched.run_at = self.tick + sched.interval;
     }
 
+    /// Schedules the first run at a deterministic offset within the interval.
+    /// Peers are spread by region ID while later runs keep the regular
+    /// interval.
+    pub(crate) fn schedule_staggered(&mut self, tick: PeerTick, region_id: u64) {
+        let sched = &mut self.schedules[tick.idx];
+        if sched.interval == 0 {
+            sched.run_at = 0;
+            return;
+        }
+        self.tick_flag |= 1 << tick.idx;
+        sched.run_at = self.tick + staggered_delay(region_id, sched.interval);
+    }
+
     fn is_on_schedule(&self, idx: usize) -> bool {
         let sched = &self.schedules[idx];
         sched.run_at == self.tick
@@ -206,6 +222,24 @@ impl Ticker {
         self.update_ticker_interval(tick.idx, interval);
     }
 
+    fn update_peer_ticker_interval_staggered(
+        &mut self,
+        tick: PeerTick,
+        interval: u64,
+        region_id: u64,
+    ) {
+        let sched = &mut self.schedules[tick.idx];
+        if sched.interval == interval {
+            return;
+        }
+        sched.interval = interval;
+        if interval == 0 {
+            sched.run_at = 0;
+            return;
+        }
+        sched.run_at = self.tick + staggered_delay(region_id, interval);
+    }
+
     #[inline]
     pub(crate) fn update_store_ticker_interval(&mut self, tick: StoreTick, interval: u64) {
         self.update_ticker_interval(tick.idx, interval);
@@ -230,6 +264,12 @@ impl Ticker {
 
         sched.run_at = new_run_at;
     }
+}
+
+#[inline]
+fn staggered_delay(region_id: u64, interval: u64) -> u64 {
+    debug_assert!(interval > 0);
+    u64::from(crc32c::crc32c(&region_id.to_le_bytes())) % interval + 1
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -347,9 +387,48 @@ mod tests {
         ticker.schedule(PEER_TICK_SPLIT_CHECK);
 
         cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
-        ticker.update_peer_ticker(&cfg);
+        ticker.update_peer_ticker(&cfg, 1);
         ticker.tick_clock();
 
         assert!(ticker.is_on_tick(PEER_TICK_SPLIT_CHECK));
+    }
+
+    #[test]
+    fn test_staggered_peer_tick_uses_region_id_offset() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(1);
+        cfg.pd_heartbeat_tick_interval = ReadableDuration::secs(60);
+        let region_id = 42;
+        let mut ticker = Ticker::new(&cfg);
+
+        ticker.schedule_staggered(PEER_TICK_PD_HEARTBEAT, region_id);
+
+        let schedule = &ticker.schedules[PEER_TICK_PD_HEARTBEAT.idx];
+        assert_eq!(
+            schedule.run_at,
+            ticker.tick + staggered_delay(region_id, schedule.interval)
+        );
+        assert!(schedule.run_at > ticker.tick);
+        assert!(schedule.run_at <= ticker.tick + schedule.interval);
+    }
+
+    #[test]
+    fn test_staggered_peer_tick_rephases_after_interval_change() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(1);
+        cfg.maintenance_tick_interval = ReadableDuration::secs(60);
+        let region_id = 42;
+        let mut ticker = Ticker::new(&cfg);
+        ticker.schedule_staggered(PEER_TICK_MAINTENANCE, region_id);
+
+        cfg.maintenance_tick_interval = ReadableDuration::secs(30);
+        ticker.update_peer_ticker(&cfg, region_id);
+
+        let schedule = &ticker.schedules[PEER_TICK_MAINTENANCE.idx];
+        assert_eq!(schedule.interval, 30);
+        assert_eq!(
+            schedule.run_at,
+            ticker.tick + staggered_delay(region_id, schedule.interval)
+        );
     }
 }

@@ -1,7 +1,7 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, RwLock},
 };
@@ -14,7 +14,8 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
-    AsyncFetchInfo, Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
+    AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE,
+    TRUNCATE_ALL_INDEX, WriteBatch,
     bg_service_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
@@ -234,6 +235,53 @@ impl RaftPeers {
             true
         });
         states
+    }
+
+    /// Collects at most `limit` distinct raft/region state versions older than
+    /// `current_version` for a peer.
+    pub fn collect_obsolete_state_versions(
+        &self,
+        peer_id: u64,
+        current_version: u64,
+        limit: usize,
+    ) -> Vec<u64> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let peers = self.peers.pin();
+        let Some(peer_data) = peers.get(&peer_id) else {
+            return Vec::new();
+        };
+        let peer_data = peer_data.read().unwrap();
+        let states = &peer_data.meta.states;
+        let mut versions = BTreeSet::new();
+
+        let version_state_ranges = [
+            (
+                Bytes::from_static(&[RAFT_STATE_KEY_BYTE]),
+                Bytes::from_static(&[REGION_META_KEY_BYTE]),
+            ),
+            (
+                Bytes::from_static(&[REGION_META_KEY_BYTE]),
+                Bytes::from_static(&[REGION_META_KEY_BYTE + 1]),
+            ),
+        ];
+        for (start, end) in version_state_ranges {
+            for (key, _) in states.range(start..end) {
+                if key.len() != 5 {
+                    continue;
+                }
+                let version = u64::from(u32::from_be_bytes([key[1], key[2], key[3], key[4]]));
+                if version >= current_version {
+                    break;
+                }
+                versions.insert(version);
+                if versions.len() == limit {
+                    return versions.into_iter().collect();
+                }
+            }
+        }
+        versions.into_iter().collect()
     }
 
     /// Iterates stats of all regions in order or in desc order if `desc` is
@@ -552,10 +600,95 @@ pub(crate) fn find_offload_index(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{collections::VecDeque, path::PathBuf};
 
     use super::*;
-    use crate::{RaftLogOp, log_batch::RaftLogs};
+    use crate::{RaftLogOp, WriteBatch, log_batch::RaftLogs, raft_state_key, region_state_key};
+
+    #[test]
+    fn test_collect_obsolete_state_versions() {
+        let peers = RaftPeers::new(PathBuf::new(), Default::default());
+        let peer_id = 10;
+        let region_id = 20;
+        let keyspace_id = 30;
+        let mut wb = WriteBatch::new();
+        for version in 1..=5001 {
+            wb.set_state(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &raft_state_key(version),
+                b"raft",
+            );
+            wb.set_state(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &region_state_key(version),
+                b"region",
+            );
+        }
+        peers.apply(&wb, 0);
+
+        let first_batch = peers.collect_obsolete_state_versions(peer_id, 5001, 4096);
+        assert_eq!(first_batch, (1..=4096).collect::<Vec<_>>());
+        let mut gc_wb = WriteBatch::new();
+        for version in first_batch {
+            gc_wb.set_state(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &raft_state_key(version),
+                &[],
+            );
+            gc_wb.set_state(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &region_state_key(version),
+                &[],
+            );
+        }
+        peers.apply(&gc_wb, 0);
+        assert_eq!(
+            peers.collect_obsolete_state_versions(peer_id, 5001, 4096),
+            (4097..=5000).collect::<Vec<_>>()
+        );
+        assert!(peers.get_state(peer_id, &raft_state_key(5001)).is_some());
+        assert!(peers.get_state(peer_id, &region_state_key(5001)).is_some());
+        assert!(
+            peers
+                .collect_obsolete_state_versions(peer_id, 1, 4096)
+                .is_empty()
+        );
+        assert!(
+            peers
+                .collect_obsolete_state_versions(peer_id, 5001, 0)
+                .is_empty()
+        );
+
+        let orphan_peer_id = 11;
+        let mut wb = WriteBatch::new();
+        wb.set_state(
+            orphan_peer_id,
+            region_id,
+            keyspace_id,
+            &raft_state_key(1),
+            b"raft",
+        );
+        wb.set_state(
+            orphan_peer_id,
+            region_id,
+            keyspace_id,
+            &region_state_key(2),
+            b"region",
+        );
+        peers.apply(&wb, 0);
+        assert_eq!(
+            peers.collect_obsolete_state_versions(orphan_peer_id, 3, 4096),
+            vec![1, 2]
+        );
+    }
 
     #[test]
     fn test_find_offload_index() {

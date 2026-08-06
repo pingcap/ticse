@@ -235,7 +235,10 @@ Batching in the raft worker.
 
 Tick segmentation.
 - Peer ticks are segmented by region id hash.
-- This spreads tick work over multiple loops.
+- Base tick delivery is spread over multiple loops. The initial PD heartbeat,
+  maintenance, and long-check schedules are additionally placed at a stable
+  region-id-hashed offset across their own intervals; interval changes
+  recompute the offset, while subsequent runs retain the regular cadence.
 - Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as
@@ -867,6 +870,10 @@ Dependency mechanics.
 - rfengine stores dependent relationships between region ids.
 - `remove_dependent` is called after preprocess is persisted.
 - When dependents drop to zero, `StoreMsg::DependentsEmpty` is emitted.
+- The long-check tick only garbage-collects versioned region/raft state when
+  the dependent set is strictly empty. It writes tombstones for at most 4096
+  distinct old versions through the normal rfengine write batch, retaining the
+  current version and retrying any remainder on later ticks.
 
 Truncation and destroy gates.
 - Raft log truncation checks `has_dependents` before truncating.

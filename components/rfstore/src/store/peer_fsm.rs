@@ -90,6 +90,8 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+// Each version can have both a raft state key and a region state key.
+const OBSOLETE_VERSION_GC_BATCH_SIZE: usize = 4096;
 
 fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
     let mut tracked_indexes = TrackedFtsIndexMap::default();
@@ -439,7 +441,8 @@ impl<'a> PeerMsgHandler<'a> {
             "tag" => self.peer.tag(),
         );
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
-        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
+        let region_id = self.region_id();
+        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg, region_id);
         self.ticker.tick_clock();
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
@@ -468,12 +471,16 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn start(&mut self) {
+        let region_id = self.region_id();
         self.ticker.schedule(PEER_TICK_RAFT);
-        self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
+        self.ticker
+            .schedule_staggered(PEER_TICK_PD_HEARTBEAT, region_id);
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
-        self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        self.ticker
+            .schedule_staggered(PEER_TICK_MAINTENANCE, region_id);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
-        self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.ticker
+            .schedule_staggered(PEER_TICK_CHECK_LONG, region_id);
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
@@ -3008,7 +3015,60 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
         self.on_check_peer_stale_state();
-        self.on_check_failed_compaction()
+        self.on_check_failed_compaction();
+        self.gc_obsolete_version_states();
+    }
+
+    fn gc_obsolete_version_states(&mut self) {
+        let peer = &self.fsm.peer;
+        let region_id = peer.region().get_id();
+        if !peer.is_initialized()
+            || peer.is_applying_snapshot()
+            || peer.has_pending_snapshot()
+            || peer.pending_merge_state.is_some()
+            || self.ctx.global.engines.raft.has_dependents(region_id)
+        {
+            return;
+        }
+        let Some(shard_meta) = peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let peer_id = peer.peer_id();
+        let current_version = shard_meta.ver;
+        let keyspace_id = shard_meta.range.keyspace_id;
+        let versions = self
+            .ctx
+            .global
+            .engines
+            .raft
+            .collect_obsolete_state_versions(
+                peer_id,
+                current_version,
+                OBSOLETE_VERSION_GC_BATCH_SIZE,
+            );
+        if versions.is_empty() {
+            return;
+        }
+
+        for &version in &versions {
+            for key in [
+                rfengine::raft_state_key(version),
+                rfengine::region_state_key(version),
+            ] {
+                self.ctx
+                    .raft_wb
+                    .set_state(peer_id, region_id, keyspace_id, &key, &[]);
+            }
+        }
+        info!(
+            "gc obsolete rfengine state versions";
+            "tag" => peer.tag(),
+            "peer_id" => peer_id,
+            "current_version" => current_version,
+            "first_version" => versions.first().unwrap(),
+            "last_version" => versions.last().unwrap(),
+            "version_count" => versions.len(),
+        );
     }
 
     fn on_check_failed_compaction(&mut self) {

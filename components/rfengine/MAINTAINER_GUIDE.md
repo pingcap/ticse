@@ -81,6 +81,16 @@ Invariant:
 - A peer's in-memory `keyspace_id` is updated by manifest or state keys.
 - Keyspace is used for snapshot grouping and restore filtering.
 
+### Versioned peer state
+
+- Raft state and region state keys encode the region version.
+- `collect_obsolete_state_versions` returns a bounded, deduplicated set of
+  versions older than the caller-provided current version, including versions
+  represented by only one of the two state-key types.
+- RfEngine only identifies candidates. The rfstore caller owns dependency and
+  lifecycle safety checks and persists paired empty-value tombstones through
+  the normal write path.
+
 ### Truncated index and tombstones
 
 - `truncated_idx` is the smallest index that may still be retained.
