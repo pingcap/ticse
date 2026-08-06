@@ -129,6 +129,12 @@ pub enum ErrorInner {
         reason: kvrpcpb::LockUpgradeConflictReason,
     },
 
+    #[error(
+        "shared lock lost during upgrade, start_ts:{}, key:{}",
+        .start_ts, log_wrappers::Value::key(.key)
+    )]
+    SharedLockLost { start_ts: TimeStamp, key: Vec<u8> },
+
     #[error("key {} already exists", log_wrappers::Value::key(.key))]
     AlreadyExist { key: Vec<u8> },
 
@@ -271,6 +277,10 @@ impl ErrorInner {
                 owner_start_ts: *owner_start_ts,
                 key: key.to_owned(),
                 reason: reason.to_owned(),
+            }),
+            ErrorInner::SharedLockLost { start_ts, key } => Some(ErrorInner::SharedLockLost {
+                start_ts: *start_ts,
+                key: key.to_owned(),
             }),
             ErrorInner::AlreadyExist { key } => Some(ErrorInner::AlreadyExist { key: key.clone() }),
             ErrorInner::DefaultNotFound { key } => Some(ErrorInner::DefaultNotFound {
@@ -448,6 +458,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::WriteConflict { .. } => error_code::storage::WRITE_CONFLICT,
             ErrorInner::Deadlock { .. } => error_code::storage::DEADLOCK,
             ErrorInner::LockUpgradeConflict { .. } => error_code::storage::UNKNOWN,
+            ErrorInner::SharedLockLost { .. } => error_code::storage::SHARED_LOCK_LOST,
             ErrorInner::AlreadyExist { .. } => error_code::storage::ALREADY_EXIST,
             ErrorInner::DefaultNotFound { .. } => error_code::storage::DEFAULT_NOT_FOUND,
             ErrorInner::CommitTsExpired { .. } => error_code::storage::COMMIT_TS_EXPIRED,
