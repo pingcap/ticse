@@ -3255,7 +3255,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
 
     let table_schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
-        .column(text_col_id, FieldTypeTp::String)
+        .column_not_null(text_col_id, FieldTypeTp::String)
         .fts_index(FullTextIndexDef {
             index_id,
             col_id: text_col_id,
@@ -3463,7 +3463,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     });
     let scored_schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
-        .column(text_col_id, FieldTypeTp::String)
+        .column_not_null(text_col_id, FieldTypeTp::String)
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
@@ -3577,7 +3577,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     });
     let noscore_schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
-        .column(text_col_id, FieldTypeTp::String)
+        .column_not_null(text_col_id, FieldTypeTp::String)
         .schema();
     crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
     let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {

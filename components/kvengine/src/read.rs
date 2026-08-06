@@ -61,8 +61,8 @@ use crate::{
             RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
         },
         fts::{
-            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
-            FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
+            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
+            validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -2173,7 +2173,7 @@ impl SnapAccessCore {
 
         // FTS reader chain overview (handles are int/common depending on schema):
         //
-        //   A) Indexed hits (source columns=NULL, Score=from index)
+        //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
         //      FtsIndexReader -> FtsIndexColumnarReader
         //
         //   B) Unindexed data (source columns=from data, Score=NULL)
@@ -2181,12 +2181,12 @@ impl SnapAccessCore {
         //
         //   (A + B) -> ColumnarMergeReader
         //      -> ColumnarMvccReader
-        //      -> FtsBruteForceCondReader  (fill Score for rows with Score=NULL)
-        //      -> FtsDropScoreNullableReader     (Score becomes NOT NULL)
-        //      -> FtsJoinReader            (fill missing/NULL columns from row iter)
+        //      -> FtsBruteForceCondReader  (filter and consume query source columns)
+        //      -> FtsJoinReader            (load the final projection from row storage)
         //
         // Reader schema flow:
-        //   inner: (NullableSourceColumn..., NullableScore)
+        //   merge/MVCC: (QuerySourceColumn..., NullableScore)
+        //   conditional output: (NonNullableScore) or no data columns
         //   join output: `output_schema`
         //
         // Note: FTS index only covers columnar L0s up to `fts_levels.l0_snap_version`,
@@ -2220,15 +2220,16 @@ impl SnapAccessCore {
         let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
         let mvcc = ColumnarMvccReader::new(Box::new(merged), &read_row_schema, read_ts);
 
-        // Do a conditional brute force after MVCC, drop nullable score, then join to
-        // output schema.
+        // Do conditional brute force after MVCC. It consumes query source
+        // columns and returns only handle/version plus an optional non-null
+        // score. Join then loads all projected physical columns from row
+        // storage.
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
-        let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
 
         let row_iter =
             runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
         let join = FtsJoinReader::new(
-            drop_score_null,
+            cond,
             vec![row_iter],
             output_schema,
             self.data.blob_tbl_map.clone(),
