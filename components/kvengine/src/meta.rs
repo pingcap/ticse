@@ -1745,7 +1745,9 @@ impl ShardMeta {
         let overlap = self
             .files
             .values()
-            .filter(|f| f.level == ingest_level && f.cf == WRITE_CF as i8)
+            .filter(|f| {
+                f.file_type == FileType::Sst && f.level == ingest_level && f.cf == WRITE_CF as i8
+            })
             .any(|file| table_bound.overlap_bound(file.data_bound()));
         if overlap {
             ingest_level -= 1;
@@ -2907,6 +2909,29 @@ mod tests {
         let meta = make_meta_with_files(&[(1, -1, 0, b"3000", b"4000")]);
         assert_eq!(meta.get_ingest_level(table_bound()), WRITE_CF_BOTTOM_LEVEL);
         assert_eq!(meta.get_ingest_level_legacy(table_bound()), 0);
+    }
+
+    #[test]
+    fn test_legacy_ingest_level_ignores_columnar_overlap() {
+        let table_bound = || {
+            DataBound::new(
+                InnerKey::from_inner_buf(b"1500"),
+                InnerKey::from_inner_buf(b"1600"),
+                true,
+            )
+        };
+
+        for level in [1, 2] {
+            let mut meta = make_meta_with_files(&[(1, WRITE_CF as i32, level, b"3000", b"4000")]);
+            let mut columnar = pb::ColumnarCreate::new();
+            columnar.set_id(2);
+            columnar.set_level(level);
+            columnar.set_smallest(b"1000".to_vec());
+            columnar.set_biggest(b"2000".to_vec());
+            meta.add_file(2, FileMeta::from_columnar_table(&columnar));
+
+            assert_eq!(meta.get_ingest_level_legacy(table_bound()), level);
+        }
     }
 
     // See issue #572
