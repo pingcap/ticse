@@ -917,13 +917,9 @@ durability and retention implications.
 - Only used when lightweight backup is enabled.
 - The default is 4 GiB, below S3's 5 GiB single PUT object limit.
 - `0` disables multipart upload.
-- When non-zero, snapshot rlog objects at or above this threshold are uploaded
-  with DFS multipart upload while the compact worker builds the object; the DFS
-  worker only completes the prepared multipart upload after writing snapshot
-  meta.
-- Below-threshold objects use multipart only when it lowers projected peak and
-  inline would exceed the effective memory limit; preparation fails if the
-  selected mode would cross the emergency guard.
+- Snapshot rlog objects at or above a non-zero threshold use DFS multipart
+  upload; below-threshold objects may also use it to reduce projected peak
+  memory. The DFS worker completes the upload after writing snapshot meta.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
 
 ### `snapshot_rlog_multipart_upload_concurrency`
