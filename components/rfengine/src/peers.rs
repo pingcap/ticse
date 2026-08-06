@@ -687,6 +687,23 @@ mod tests {
             peers.collect_obsolete_state_versions(orphan_peer_id, 3, 4096),
             vec![1, 2]
         );
+
+        let region_state_only_peer_id = 12;
+        let mut wb = WriteBatch::new();
+        for version in 1..=3 {
+            wb.set_state(
+                region_state_only_peer_id,
+                region_id,
+                keyspace_id,
+                &region_state_key(version),
+                b"region",
+            );
+        }
+        peers.apply(&wb, 0);
+        assert_eq!(
+            peers.collect_obsolete_state_versions(region_state_only_peer_id, 4, 2),
+            vec![1, 2]
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -90,7 +90,8 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
-// Each version can have both a raft state key and a region state key.
+// Bound each peer's tick to about 8K tombstones because every version can have
+// both a raft state key and a region state key. Later ticks continue the GC.
 const OBSOLETE_VERSION_GC_BATCH_SIZE: usize = 4096;
 
 fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
@@ -3016,16 +3017,19 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
         self.on_check_peer_stale_state();
         self.on_check_failed_compaction();
-        self.gc_obsolete_version_states();
+        self.gc_obsolete_state_versions();
     }
 
-    fn gc_obsolete_version_states(&mut self) {
+    fn gc_obsolete_state_versions(&mut self) {
         let peer = &self.fsm.peer;
         let region_id = peer.region().get_id();
         if !peer.is_initialized()
             || peer.is_applying_snapshot()
             || peer.has_pending_snapshot()
             || peer.pending_merge_state.is_some()
+            // Restart recovery still needs the parent version's states until
+            // the current shard completes its initial flush.
+            || !peer.get_store().initial_flushed()
             || self.ctx.global.engines.raft.has_dependents(region_id)
         {
             return;
@@ -3055,9 +3059,13 @@ impl<'a> PeerMsgHandler<'a> {
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                self.ctx
-                    .raft_wb
-                    .set_state(peer_id, region_id, keyspace_id, &key, &[]);
+                self.ctx.raft_wb.set_state_bytes(
+                    peer_id,
+                    region_id,
+                    keyspace_id,
+                    key,
+                    Bytes::new(),
+                );
             }
         }
         debug!(
