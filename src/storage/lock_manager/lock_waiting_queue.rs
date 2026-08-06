@@ -396,7 +396,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                 }),
             )),
             PendingUpgraderWakeupKind::SharedLockLost => StorageError::from(TxnError::from(
-                MvccError::from(MvccErrorInner::PessimisticLockNotFound {
+                MvccError::from(MvccErrorInner::SharedLockLost {
                     start_ts: lock_wait_entry.parameters.start_ts,
                     key: lock_wait_entry.key.into_raw().unwrap(),
                 }),
@@ -1259,14 +1259,14 @@ mod tests {
         }
     }
 
-    fn expect_pessimistic_lock_not_found(
+    fn expect_shared_lock_lost(
         err: &StorageError,
         expect_start_ts: impl Into<TimeStamp>,
         expect_key: &[u8],
     ) {
         match &*err.0 {
             StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
-                box MvccErrorInner::PessimisticLockNotFound { start_ts, key },
+                box MvccErrorInner::SharedLockLost { start_ts, key },
             )))) => {
                 assert_eq!(*start_ts, expect_start_ts.into());
                 assert_eq!(key, expect_key);
@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_lock_upgrade_pending_upgrader_gets_not_found_before_wrapper_release() {
+    fn test_pending_upgrader_reports_shared_lock_lost_on_wrapper_delete() {
         let queues = LockWaitQueues::new(MockLockManager::new());
         let upgrader = queues.mock_upgrade_wait(b"k-delete", 10, 5);
         let waiter = queues.mock_lock_wait(b"k-delete", 20, 5, false);
@@ -1745,11 +1745,39 @@ mod tests {
             .wait_for_result_timeout(Duration::from_secs(1))
             .expect("pending upgrader should be completed")
             .unwrap_err();
-        expect_pessimistic_lock_not_found(&err.0, 10, b"k-delete");
+        expect_shared_lock_lost(&err.0, 10, b"k-delete");
 
         assert_eq!(queues.get_queue_length_of_key(b"k-delete"), 1);
         let popped = queues.must_pop(b"k-delete", 30, 40);
         assert_eq!(popped.lock_wait_token, waiter.token);
+    }
+
+    #[test]
+    fn test_pending_upgrader_reports_shared_lock_lost_on_holder_removal() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"k-holder-removed", 10, 5);
+        let confirmed = queues.make_shared_wrapper(b"k-holder-removed", &[20]);
+
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed)]);
+
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_shared_lock_lost(&err.0, 10, b"k-holder-removed");
+        assert!(queues.pending_upgrader(b"k-holder-removed").is_none());
+        assert_eq!(queues.entry_count(), 0);
+    }
+
+    #[test]
+    fn test_pending_upgrader_reports_shared_lock_lost_on_non_shared_replacement() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"k-replaced", 10, 5);
+        let confirmed = queues.make_lock_info_pb(b"k-replaced", 20);
+
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(confirmed)]);
+
+        let err = upgrader.wait_for_result().unwrap_err();
+        expect_shared_lock_lost(&err.0, 10, b"k-replaced");
+        assert!(queues.pending_upgrader(b"k-replaced").is_none());
+        assert_eq!(queues.entry_count(), 0);
     }
 
     #[test]
@@ -1806,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn test_undetermined_delete_retries_instead_of_returning_not_found() {
+    fn test_undetermined_delete_retries_instead_of_returning_shared_lock_lost() {
         let lock_mgr = MockLockManager::new();
         let queues = LockWaitQueues::new(lock_mgr.clone());
         let upgrader = queues.mock_upgrade_wait(b"k-uncertain-delete", 10, 5);

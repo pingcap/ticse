@@ -313,6 +313,8 @@ fn wait_for_lock_wait_entry(
 fn assert_pessimistic_retry(errors: &[kvrpcpb::KeyError]) {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].has_conflict(), "{:?}", errors);
+    assert!(!errors[0].has_shared_lock_lost(), "{:?}", errors);
+    assert!(errors[0].get_abort().is_empty(), "{:?}", errors);
     assert_eq!(
         errors[0].get_conflict().get_reason(),
         WriteConflictReason::PessimisticRetry
