@@ -6428,7 +6428,7 @@ def KvEngine() -> RowPanel:
         [
             graph_panel_histogram_quantiles(
                 title="Prepare Materialize Stage Sum per ChangeSet",
-                description="Cumulative serial materialization duration by fixed stage. direct_write is opaque DirectWriter work; sync is zero when skipped",
+                description="Cumulative serial materialization duration by fixed stage. direct_write remains the whole DirectWriter parent for historical comparison; sync is zero when skipped",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_prepare_change_set_materialize_stage_cumulative_duration_seconds",
                 label_selectors=['change_set_kind="snapshot"'],
@@ -6460,6 +6460,20 @@ def KvEngine() -> RowPanel:
                 metric="kv_engine_dfs_latency_with_retry_seconds",
                 label_selectors=['type="head"'],
                 by_labels=["file_type"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Prepare DirectWriter Substage Sum per ChangeSet",
+                description="Cumulative DirectWriter child-stage demand. All child stages are contained by the parent materialize stage direct_write; compare them with the parent but do not add parent and children together. limiter_wait covers the full limiter request call",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["stage", "result"],
+                hide_p9999=True,
                 hide_count=True,
             ),
         ]

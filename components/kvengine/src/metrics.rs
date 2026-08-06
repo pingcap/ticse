@@ -636,6 +636,14 @@ lazy_static! {
             with_zero_bucket(exponential_buckets(0.001, 2.0, 24).unwrap()) // 0, 1ms ~ 2.3h
         )
         .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds",
+            "Histogram of cumulative DirectWriter substage duration per completed ChangeSet; all substages are contained by the parent direct_write materialization stage",
+            &["change_set_kind", "result", "stage"],
+            with_zero_bucket(exponential_buckets(0.00001, 2.0, 24).unwrap()) // 0, 10us ~ 84s
+        )
+        .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_materialize_bytes_total",
         "Bytes successfully written to local files while preparing engine files",

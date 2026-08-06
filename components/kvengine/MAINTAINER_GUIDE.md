@@ -1374,19 +1374,41 @@ Why:
 - The materialization stage histogram accumulates fixed `temp_create`, `write`,
   `sync`, `rename`, `direct_write`, `reopen`, and `add_file` stages once per
   completed ChangeSet. `sync` is zero when the conditional sync is skipped.
-  `direct_write` covers the opaque `DirectWriter::write_to_file` call because
-  its internal create/write/sync work cannot be split without changing that
-  abstraction. Parsing/validation between reopen and `add_file` is included in
-  the materialization total but is not assigned to a guessed stage.
+  The parent `direct_write` stage keeps its original whole-call boundary for
+  historical comparison. Its child histogram splits this time into fixed
+  `alloc`, `open`, `limiter_wait`, `copy_align`, `pwrite`, `set_len`, and
+  `sync_all` stages. `alloc` includes aligned-buffer allocation and writer
+  construction. `limiter_wait` is the complete synchronous
+  `IoRateLimiter::request` call, including its non-blocking overhead; it does
+  not claim that every recorded duration slept. `copy_align` includes copying
+  one batch into the aligned buffer and padding it to 4 KiB. `pwrite` covers
+  synchronous `write_all_at`. The child stages are contained by the parent and
+  must not be added to the parent. Their sum can be slightly smaller because
+  the parent also includes loop/control-flow and instrumentation gaps.
+  Parsing/validation between reopen and `add_file` is included in the
+  materialization total but is not assigned to a guessed stage.
 - The aggregation allocates one shared fixed-size stats object per ChangeSet.
   Each remote read adds three relaxed atomic additions; each size lookup adds
   two; and each serial materialization adds three plus one for each stage that
-  executes. Precise monotonic timestamps are used for the new sub-millisecond
-  stages. Prometheus histograms are observed only at ChangeSet completion, so
-  stage timing does not perform per-file label lookup. Labels are limited to
+  executes. Each direct file write adds seven relaxed atomic additions after
+  the write returns or fails. Within each 256 KiB direct-write batch, four
+  precise monotonic clock reads feed only local `Duration` accumulators; no
+  Prometheus observation or label lookup occurs in the loop. Direct-write
+  construction/open/set-length/sync add two clock reads each. Prometheus
+  histograms are observed only at ChangeSet completion. Labels are limited to
   ChangeSet kind, result, read kind, and fixed stage. Prepare mode remains on
   the existing end-to-end metrics instead of multiplying these histograms. The
-  aggregation adds no logs, tracing spans, storage IO, or network requests.
+  aggregation adds no logs, tracing spans, storage IO, network requests, or
+  locks. `load_unloaded_tables` continues through the uninstrumented
+  DirectWriter methods and does not pay these clock-read or aggregation costs.
+- DirectWriter substage errors record the duration of the failing operation and
+  all completed earlier stages before normal error propagation. Direct writes
+  are synchronous and therefore have no independent async cancellation path.
+  Failed ChangeSet histograms contain the partial direct-write work observed
+  before prepare returned. The instrumentation intentionally preserves the
+  existing behavior of ignoring the amount returned by
+  `IoRateLimiter::request`; changing that behavior is outside observability
+  scope.
 - These prepare-scoped metrics cover `load_remote_table` and
   `load_remote_table_meta`. They do not claim attribution for txn-file loads,
   limiter waits, or the backend selected inside `RemoteCachedDfs`; use their

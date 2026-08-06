@@ -20,7 +20,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
-use file_system::IoType;
+use file_system::{DirectWriteStage, DirectWriteStats, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
@@ -40,8 +40,10 @@ use crate::{
     limiter::{DfsLoadLimiter, DfsLoadLimiterPermit},
     meta::FileMeta,
     metrics::{
-        ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC, ENGINE_PREPARE_CHANGE_SET_DURATION,
-        ENGINE_PREPARE_CHANGE_SET_INFLIGHT, ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES,
+        ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC,
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION,
+        ENGINE_PREPARE_CHANGE_SET_DURATION, ENGINE_PREPARE_CHANGE_SET_INFLIGHT,
+        ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES,
         ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_CUMULATIVE_DURATION,
         ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_REQUESTS,
         ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION,
@@ -156,6 +158,15 @@ impl Drop for PrepareChangeSetMetrics {
                 .with_label_values(&[self.change_set_kind, self.result, stage.metric_label()])
                 .observe(self.stats.materialize_stage_duration(stage) as f64 / 1_000_000.0);
         }
+        for stage in DirectWriteStage::ALL {
+            ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION
+                .with_label_values(&[
+                    self.change_set_kind,
+                    self.result,
+                    direct_write_stage_metric_label(stage),
+                ])
+                .observe(self.stats.direct_write_stage_duration(stage) as f64 / 1_000_000_000.0);
+        }
     }
 }
 
@@ -254,6 +265,18 @@ impl MaterializeStage {
     }
 }
 
+fn direct_write_stage_metric_label(stage: DirectWriteStage) -> &'static str {
+    match stage {
+        DirectWriteStage::Alloc => "alloc",
+        DirectWriteStage::Open => "open",
+        DirectWriteStage::LimiterWait => "limiter_wait",
+        DirectWriteStage::CopyAlign => "copy_align",
+        DirectWriteStage::Pwrite => "pwrite",
+        DirectWriteStage::SetLen => "set_len",
+        DirectWriteStage::SyncAll => "sync_all",
+    }
+}
+
 fn duration_micros(started_at: Instant) -> u64 {
     started_at
         .saturating_elapsed()
@@ -272,6 +295,7 @@ struct PrepareChangeSetStats {
     materialize_bytes: AtomicU64,
     materialize_duration_micros: AtomicU64,
     materialize_stage_duration_micros: [AtomicU64; MaterializeStage::COUNT],
+    direct_write_stage_duration_nanos: [AtomicU64; DirectWriteStage::COUNT],
 }
 
 impl PrepareChangeSetStats {
@@ -311,6 +335,14 @@ impl PrepareChangeSetStats {
     fn materialize_stage_duration(&self, stage: MaterializeStage) -> u64 {
         self.materialize_stage_duration_micros[stage as usize].load(Relaxed)
     }
+
+    fn record_direct_write_stage(&self, stage: DirectWriteStage, duration_nanos: u64) {
+        self.direct_write_stage_duration_nanos[stage as usize].fetch_add(duration_nanos, Relaxed);
+    }
+
+    fn direct_write_stage_duration(&self, stage: DirectWriteStage) -> u64 {
+        self.direct_write_stage_duration_nanos[stage as usize].load(Relaxed)
+    }
 }
 
 #[derive(Clone)]
@@ -344,6 +376,18 @@ impl PrepareFileContext {
     fn record_materialize_stage(&self, stage: MaterializeStage, started_at: Option<Instant>) {
         if let (Some(stats), Some(started_at)) = (&self.change_set_stats, started_at) {
             stats.record_materialize_stage(stage, duration_micros(started_at));
+        }
+    }
+
+    fn record_direct_write_stats(&self, direct_write_stats: &DirectWriteStats) {
+        if let Some(stats) = &self.change_set_stats {
+            for stage in DirectWriteStage::ALL {
+                let duration = direct_write_stats.duration(stage);
+                stats.record_direct_write_stage(
+                    stage,
+                    duration.as_nanos().min(u64::MAX as u128) as u64,
+                );
+            }
         }
     }
 }
@@ -390,6 +434,34 @@ impl Drop for PrepareMaterializeMetrics<'_> {
     fn drop(&mut self) {
         if let (Some(stats), Some(started_at)) = (&self.context.change_set_stats, self.started_at) {
             stats.record_materialize(self.bytes, duration_micros(started_at));
+        }
+    }
+}
+
+struct PrepareDirectWriteMetrics<'a> {
+    context: Option<&'a PrepareFileContext>,
+    stats: Option<DirectWriteStats>,
+}
+
+impl<'a> PrepareDirectWriteMetrics<'a> {
+    fn new(context: Option<&'a PrepareFileContext>) -> Self {
+        Self {
+            stats: context
+                .and_then(|context| context.change_set_stats.as_ref())
+                .map(|_| DirectWriteStats::default()),
+            context,
+        }
+    }
+
+    fn stats_mut(&mut self) -> Option<&mut DirectWriteStats> {
+        self.stats.as_mut()
+    }
+}
+
+impl Drop for PrepareDirectWriteMetrics<'_> {
+    fn drop(&mut self) {
+        if let (Some(context), Some(stats)) = (self.context, &self.stats) {
+            context.record_direct_write_stats(stats);
         }
     }
 }
@@ -1433,13 +1505,24 @@ impl EngineCore {
         let start_time = Instant::now_coarse();
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
+            let mut substage_metrics = PrepareDirectWriteMetrics::new(file_context);
             let stage_started_at =
                 file_context.and_then(PrepareFileContext::start_materialize_stage);
-            let mut writer =
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
-            let result = writer
-                .write_to_file(data.chunk(), &tmp_file_name)
-                .table_ctx(id, "write_local_file.direct_write_tmp");
+            let mut writer = if let Some(stats) = substage_metrics.stats_mut() {
+                file_system::DirectWriter::new_with_stats(
+                    self.rate_limiter.clone(),
+                    IoType::Compaction,
+                    stats,
+                )
+            } else {
+                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction)
+            };
+            let result = if let Some(stats) = substage_metrics.stats_mut() {
+                writer.write_to_file_with_stats(data.chunk(), &tmp_file_name, stats)
+            } else {
+                writer.write_to_file(data.chunk(), &tmp_file_name)
+            }
+            .table_ctx(id, "write_local_file.direct_write_tmp");
             if let Some(file_context) = file_context {
                 file_context
                     .record_materialize_stage(MaterializeStage::DirectWrite, stage_started_at);
@@ -2283,12 +2366,16 @@ mod tests {
         let materialize_write_duration =
             ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_STAGE_CUMULATIVE_DURATION
                 .with_label_values(&["snapshot", "success", "write"]);
+        let direct_write_pwrite_duration =
+            ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION
+                .with_label_values(&["snapshot", "success", "pwrite"]);
         let success_before = success.get();
         let error_before = error.get();
         let requests_before = remote_read_requests.get_sample_count();
         let size_requests_before = remote_size_requests.get_sample_count();
         let materialize_requests_before = materialize_requests.get_sample_count();
         let materialize_write_before = materialize_write_duration.get_sample_count();
+        let direct_write_pwrite_before = direct_write_pwrite_duration.get_sample_count();
 
         {
             let mut metrics = PrepareChangeSetMetrics::new(
@@ -2304,6 +2391,9 @@ mod tests {
             metrics
                 .stats
                 .record_materialize_stage(MaterializeStage::Write, 900_000);
+            metrics
+                .stats
+                .record_direct_write_stage(DirectWriteStage::Pwrite, 800_000_000);
             metrics.succeed();
         }
         {
@@ -2320,6 +2410,38 @@ mod tests {
         assert!(remote_size_requests.get_sample_count() > size_requests_before);
         assert!(materialize_requests.get_sample_count() > materialize_requests_before);
         assert!(materialize_write_duration.get_sample_count() > materialize_write_before);
+        assert!(direct_write_pwrite_duration.get_sample_count() > direct_write_pwrite_before);
+    }
+
+    #[test]
+    fn test_prepare_direct_write_metrics_records_open_error() {
+        let change_set_stats = Arc::new(PrepareChangeSetStats::default());
+        let context = PrepareFileContext::for_change_set(
+            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
+            change_set_stats.clone(),
+        );
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let missing_path = temp_dir.path().join("missing").join("direct-write");
+
+        {
+            let mut metrics = PrepareDirectWriteMetrics::new(Some(&context));
+            let stats = metrics.stats_mut().unwrap();
+            let mut writer = file_system::DirectWriter::new_with_stats(
+                Arc::new(file_system::IoRateLimiter::new_for_test()),
+                IoType::Compaction,
+                stats,
+            );
+            writer
+                .write_to_file_with_stats(&[42], &missing_path, metrics.stats_mut().unwrap())
+                .unwrap_err();
+        }
+
+        assert!(change_set_stats.direct_write_stage_duration(DirectWriteStage::Alloc) > 0);
+        assert!(change_set_stats.direct_write_stage_duration(DirectWriteStage::Open) > 0);
+        assert_eq!(
+            change_set_stats.direct_write_stage_duration(DirectWriteStage::LimiterWait),
+            0
+        );
     }
 
     #[test]
