@@ -1117,6 +1117,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_reject_commit_ts_column() {
+        let mut commit_ts_column = ColumnInfo::default();
+        commit_ts_column
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        commit_ts_column.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
+
+        let mut descriptor = IndexScan::default();
+        descriptor.mut_columns().push(commit_ts_column.clone());
+        let err = BatchIndexScanExecutor::check_supported(&descriptor).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("IndexScan cannot output _tidb_commit_ts")
+        );
+
+        let result = BatchIndexScanExecutor::<_, ApiV1>::new(
+            FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+            Arc::new(EvalConfig::default()),
+            vec![commit_ts_column],
+            vec![],
+            0,
+            false,
+            false,
+            false,
+            0,
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("IndexScan unexpectedly accepted _tidb_commit_ts"),
+        };
+        assert!(
+            err.to_string()
+                .contains("IndexScan cannot output _tidb_commit_ts")
+        );
+    }
+
+    #[test]
     fn test_basic() {
         const TABLE_ID: i64 = 3;
         const INDEX_ID: i64 = 42;

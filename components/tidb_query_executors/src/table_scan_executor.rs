@@ -506,7 +506,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, sync::Arc};
+    use std::{collections::BTreeMap, iter, sync::Arc};
 
     use api_version::ApiV1;
     use futures::executor::block_on;
@@ -809,6 +809,61 @@ mod tests {
             // we should get expect_rows in this case.
             helper.expect_table_values(col_idxs, start_row, expect_rows, result.physical_columns);
             start_row += expect_rows;
+        }
+    }
+
+    #[test]
+    fn test_commit_ts_column_for_interval_and_point_ranges() {
+        let helper = TableScanTestHelper::new();
+        let commit_ts_by_key = helper
+            .data
+            .iter()
+            .map(|(handle, ..)| {
+                (
+                    table::encode_row_key(helper.table_id, *handle),
+                    100 + *handle as u64,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let expected_commit_ts = helper
+            .data
+            .iter()
+            .map(|(handle, ..)| Some(100 + *handle))
+            .collect::<Vec<_>>();
+
+        let mut commit_ts_column = ColumnInfo::default();
+        commit_ts_column
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        commit_ts_column.set_column_id(EXTRA_COMMIT_TS_COL_ID);
+
+        for (commit_ts_index, ranges) in [
+            (0, vec![helper.whole_table_range()]),
+            (helper.columns_info.len(), helper.point_ranges()),
+        ] {
+            let mut columns_info = helper.columns_info.clone();
+            columns_info.insert(commit_ts_index, commit_ts_column.clone());
+            let store = helper.store().with_commit_ts(commit_ts_by_key.clone());
+            let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+                store,
+                Arc::new(EvalConfig::default()),
+                new_table_scan(columns_info),
+                ranges,
+                None,
+                true,
+                0,
+            )
+            .unwrap();
+
+            let result = block_on(executor.next_batch(10));
+            assert!(result.is_drained.as_ref().unwrap().stop());
+            assert_eq!(result.physical_columns.rows_len(), helper.data.len());
+            assert_eq!(
+                result.physical_columns[commit_ts_index]
+                    .decoded()
+                    .to_int_vec(),
+                expected_commit_ts
+            );
         }
     }
 

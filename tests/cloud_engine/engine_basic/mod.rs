@@ -7,7 +7,6 @@ mod test_engine_snapshot;
 mod test_remote_coprocessor;
 mod test_stats;
 mod test_store;
-mod test_tidb_query_executors;
 
 use std::{sync::Arc, thread, time::Duration};
 
