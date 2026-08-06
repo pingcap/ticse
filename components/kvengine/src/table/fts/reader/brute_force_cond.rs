@@ -12,12 +12,8 @@ use tipb::ColumnInfo;
 use crate::table::{
     Error, Result,
     columnar::{Block, ColumnarFilterReader},
-    fts::util::{StringifyFn, build_stringify_fn, empty_stringify_fn},
     schema_file::{Schema, SchemaBuf},
 };
-
-const TEXT_COLUMN_IDX: usize = 0;
-const SCORE_COLUMN_IDX: usize = 1;
 
 /// We will only perform a TopK when the requested TopK is less than this limit.
 /// If TopK is larger than this limit, we will not do any TopK, considering that
@@ -28,19 +24,18 @@ const SCORE_COLUMN_IDX: usize = 1;
 const TOPK_BUFFER_LIMIT: u32 = 50_000;
 
 /// A conditional brute force reader that only performs brute force FTS on rows
-/// whose score column is NULL using the text column. Rows that remain NULL
-/// because the query did not match are filtered out.
+/// whose score column is NULL using the query's source columns. Rows that
+/// remain NULL because the query did not match are filtered out.
 ///
 /// This reader has the same output schema as the inner reader's schema. It
-/// requires inner reader to have schema = (NullableText, NullableScore). Other
-/// schema is not valid. This reader will always fill in the score column as not
-/// NULL for matching rows. A zero score is a valid match result for filter-mode
-/// queries.
+/// requires the inner reader schema to contain one nullable text column per
+/// query source column followed by a nullable score column. Other schemas are
+/// not valid. This reader fills in the score column for matching fallback rows.
+/// A zero score is a valid match result for filter-mode queries.
 pub struct FtsBruteForceCondReader<R> {
     inner: R,
     top_k: Option<u32>,
-    query: Query,
-    string_fn: StringifyFn,
+    document_builder: super::BruteDocumentBuilder,
     brute_searcher: BruteScoredSearcher,
     /// Fallback matches retained for block-local TopK selection and
     /// score-column updates.
@@ -65,20 +60,47 @@ pub struct FtsBruteForceCondReader<R> {
 }
 
 impl FtsBruteForceCondReader<()> {
-    /// Generates a "inner" schema for reading physical data required by this
-    /// reader: (NullableText, NullableScore).
+    /// Generates an inner schema for reading the physical source columns and a
+    /// trailing nullable score required by this reader.
+    ///
+    /// Unlike [`super::FtsBruteForceReader::build_inner_schema`], this schema
+    /// does not retain the TableScan projection. The conditional path merges
+    /// indexed and unindexed rows before filtering, so reading every projected
+    /// column at this stage would increase the amount of data read for rows
+    /// that may later be filtered out. It therefore reads only the FTS source
+    /// columns needed to evaluate fallback rows, plus the score column used to
+    /// distinguish indexed rows. [`super::FtsJoinReader`] fills the TableScan
+    /// projection by handle after filtering.
     ///
     /// IMPORTANT: query_schema and query must be first validated before calling
     /// this function.
-    pub fn build_inner_schema(query_schema: &Schema, query: &Query) -> Schema {
-        let opt_text_col = {
-            let mut text_col = query.info().get_columns()[0].clone();
-            let mut text_flag = FieldTypeFlag::from_bits_truncate(text_col.get_flag() as u32);
+    pub fn build_inner_schema(
+        query_schema: &Schema,
+        source_schema: &Schema,
+        query: &Query,
+    ) -> Result<Schema> {
+        let mut columns = Vec::new();
+        for column_id in super::document_column_ids(query)? {
+            let mut source_column = source_schema
+                .find_column_by_id(column_id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "cannot find FTS source column {} for conditional fallback",
+                        column_id
+                    ))
+                })?;
+            let mut text_flag = FieldTypeFlag::from_bits_truncate(source_column.get_flag() as u32);
             text_flag.remove(FieldTypeFlag::NOT_NULL);
-            text_col.set_flag(text_flag.bits() as i32);
-            text_col
-        };
-        let opt_score_col = {
+            source_column.set_flag(text_flag.bits() as i32);
+            columns.push(source_column);
+        }
+        // The conditional path always needs an internal score column, including
+        // for FtsQueryTypeNoScore. A non-NULL score marks a row already evaluated
+        // by the index, while a NULL score marks a row that still requires
+        // brute-force fallback. FtsJoinReader omits this internal column from the
+        // final output of a no-score request.
+        let score_col = {
             if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
                 let col = query_schema.columns.last().unwrap();
                 debug_assert_eq!(col.get_column_id(), super::VIRTUAL_SCORE_COLUMN_ID);
@@ -89,46 +111,38 @@ impl FtsBruteForceCondReader<()> {
             col.set_tp(FieldTypeTp::Float as i32);
             col
         };
-        Schema::new(SchemaBuf::new(
+        columns.push(score_col);
+        Ok(Schema::new(SchemaBuf::new(
             query_schema.table_id,
             query_schema.handle_column.clone(),
             query_schema.version_column.clone(),
-            vec![opt_text_col, opt_score_col],
+            columns,
             query_schema.pk_col_ids.clone(),
             query_schema.max_col_id,
             query_schema.vector_indexes.clone(), // As a query schema it should be null
             query_schema.fulltext_indexes.clone(), // As a query schema it should be null
             query_schema.sc_spec.clone(),
             query_schema.partitions.clone(),
-        ))
+        )))
     }
 }
 
 impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
     pub fn new(inner: R, query: &Query) -> Result<Self> {
-        {
-            let schema = inner.get_schema();
-            if schema.columns.len() != 2 {
-                return Err(Error::Other(format!(
-                    "FtsBruteForceCondReader only supports 2 columns, got {}",
-                    schema.columns.len()
-                )));
-            }
-            super::check_fts_text_col(&schema.columns[TEXT_COLUMN_IDX], query, true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-            super::check_score_col(&schema.columns[SCORE_COLUMN_IDX], true)
-                .map_err(|e| Error::Other(e.to_string()))?;
-        }
-        let string_fn = build_stringify_fn(&inner.get_schema().columns[TEXT_COLUMN_IDX])
-            .unwrap_or_else(|_| empty_stringify_fn());
+        super::validate_fts_source_score_schema(
+            inner.get_schema(),
+            query,
+            "FtsBruteForceCondReader",
+        )?;
+        let document_builder = super::BruteDocumentBuilder::new(inner.get_schema(), query)
+            .map_err(|error| Error::Other(error.to_string()))?;
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
         let top_k = super::effective_top_k(query).map(|k| k as u32);
         Ok(Self {
             inner,
             top_k,
-            query: query.clone(),
-            string_fn,
+            document_builder,
             brute_searcher,
             score_results: Vec::new(),
             keep_rows: Vec::new(),
@@ -140,19 +154,24 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         })
     }
 
+    #[inline]
+    fn score_column_idx(&self) -> usize {
+        self.inner.get_schema().columns.len() - 1
+    }
+
     /// Given a block with possibly NULL scores, fill in the scores using
-    /// brute force search on text column, and filter out rows that do not
-    /// match.
+    /// brute-force search on the query source columns, and filter out rows that
+    /// do not match.
     fn transform_block(&mut self, block: &mut Block) -> Result<usize> {
         let rows = block.length();
         if rows == 0 {
             return Ok(0);
         }
 
+        let score_column_idx = self.score_column_idx();
         let mut has_unindexed = false;
         {
-            let score_col = &block.columns[SCORE_COLUMN_IDX];
-            let text_col = &block.columns[TEXT_COLUMN_IDX];
+            let score_col = &block.columns[score_column_idx];
 
             self.score_results.clear();
             for row in 0..rows {
@@ -160,21 +179,15 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     continue;
                 }
                 has_unindexed = true;
-                let Some(fts_data) = text_col.get_value(row) else {
-                    continue;
-                };
-                let Ok(fts_text) = (self.string_fn)(fts_data) else {
-                    continue;
-                };
-                if fts_text.is_empty() {
-                    continue;
-                }
-
-                if let DocumentEvaluation::Match(score) = super::evaluate_legacy_brute_text(
-                    &self.query,
-                    &mut self.brute_searcher,
-                    fts_text.as_ref(),
-                )? {
+                let document = self
+                    .document_builder
+                    .build(block, row)
+                    .map_err(|error| Error::Other(error.to_string()))?;
+                let evaluation = self
+                    .brute_searcher
+                    .evaluate_document(&document)
+                    .map_err(|error| Error::Other(error.to_string()))?;
+                if let DocumentEvaluation::Match(score) = evaluation {
                     self.score_results.push(clara_fts::ScoredResult {
                         doc_id: row as u32,
                         score,
@@ -187,7 +200,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         }
 
         {
-            let score_col = &mut block.columns[SCORE_COLUMN_IDX];
+            let score_col = &mut block.columns[score_column_idx];
 
             if let Some(top_k) = self.top_k {
                 if self.score_results.len() > top_k as usize {
@@ -239,7 +252,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         if topk_limit == 0 {
             return;
         }
-        let score_col = &block.columns[SCORE_COLUMN_IDX];
+        let score_col = block.columns.last().unwrap();
         for row in 0..block.length() {
             if score_col.is_null(row) {
                 continue;
@@ -373,8 +386,7 @@ struct HeapRow {
     handle: Vec<u8>,
     version: u64,
     is_deleted: bool,
-    text: Vec<u8>,
-    text_is_null: bool,
+    source_columns: Vec<Option<Vec<u8>>>,
     score: f64,
 }
 
@@ -389,14 +401,22 @@ impl HeapRow {
         self.version = block.versions.get_version(row_idx);
         self.is_deleted = block.versions.is_null(row_idx);
 
-        let text_col = &block.columns[TEXT_COLUMN_IDX];
-        if let Some(text) = text_col.get_value(row_idx) {
-            self.text.clear();
-            self.text.extend_from_slice(text);
-            self.text_is_null = false;
-        } else {
-            self.text.clear();
-            self.text_is_null = true;
+        let source_column_count = block.columns.len() - 1;
+        self.source_columns
+            .resize_with(source_column_count, || None);
+        for (value, column) in self
+            .source_columns
+            .iter_mut()
+            .zip(&block.columns[..source_column_count])
+        {
+            match column.get_value(row_idx) {
+                Some(bytes) => {
+                    let buffer = value.get_or_insert_with(Vec::new);
+                    buffer.clear();
+                    buffer.extend_from_slice(bytes);
+                }
+                None => *value = None,
+            }
         }
     }
 
@@ -404,14 +424,20 @@ impl HeapRow {
         block.handles.push_value(&self.handle);
         block.versions.push_version(self.version, self.is_deleted);
 
-        let text_col = &mut block.columns[TEXT_COLUMN_IDX];
-        if self.text_is_null {
-            text_col.push_null();
-        } else {
-            text_col.push_value(&self.text);
+        for (column, value) in block
+            .columns
+            .iter_mut()
+            .take(self.source_columns.len())
+            .zip(&self.source_columns)
+        {
+            if let Some(value) = value {
+                column.push_value(value);
+            } else {
+                column.push_null();
+            }
         }
 
-        let score_col = &mut block.columns[SCORE_COLUMN_IDX];
+        let score_col = block.columns.last_mut().unwrap();
         score_col.push_value(&self.score.to_le_bytes());
     }
 }
@@ -443,12 +469,13 @@ impl Ord for HeapRow {
 mod tests {
     use bytes::Buf;
     use clara_fts::{
-        index_for_test,
+        FTS_MATCH_EXPR_METADATA_VERSION, IndexLayout, Query, index_for_test,
         test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query},
     };
+    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::{FtsBruteForceCondReader, SCORE_COLUMN_IDX};
+    use super::FtsBruteForceCondReader;
     use crate::table::{
         Error,
         columnar::{Block, ColumnarFilterReader, MockColumnarFilterReader},
@@ -460,6 +487,7 @@ mod tests {
         schema_file::Schema,
     };
 
+    const SCORE_COLUMN_IDX: usize = 1;
     const TABLE_ID: i64 = 100;
     const TEXT_COL_ID: i64 = 7;
 
@@ -468,6 +496,113 @@ mod tests {
             .column(TEXT_COL_ID, FieldTypeTp::String)
             .fts_score_column(true)
             .schema()
+    }
+
+    #[test]
+    fn build_inner_schema_rejects_source_column_missing_from_source_schema() {
+        let query_schema = build_schema();
+        let source_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
+        let query = make_scored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: TEXT_COL_ID,
+            index_id: 1,
+            ..Default::default()
+        });
+        assert!(
+            query
+                .info()
+                .get_columns()
+                .iter()
+                .any(|column| column.get_column_id() == TEXT_COL_ID),
+            "test query must carry request-level column metadata",
+        );
+
+        let error = match FtsBruteForceCondReader::build_inner_schema(
+            &query_schema,
+            &source_schema,
+            &query,
+        ) {
+            Ok(_) => panic!("missing source column unexpectedly used query metadata"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&format!(
+            "cannot find FTS source column {} for conditional fallback",
+            TEXT_COL_ID
+        )));
+    }
+
+    fn prefix_query() -> Query {
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(TEXT_COL_ID);
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+        option.set_enable_bm25(true);
+        index_field.set_index_field_option(option);
+
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::FtsMatchPrefix);
+        expr.set_val(
+            serde_json::to_vec(&serde_json::json!({
+                "version": FTS_MATCH_EXPR_METADATA_VERSION,
+                "score_mode": "inherit",
+                "query": "rus",
+                "fields": [{
+                    "col_id": TEXT_COL_ID,
+                    "index_field": "STANDARD_V1",
+                }],
+            }))
+            .unwrap(),
+        );
+        info.mut_match_expr().push(expr);
+        Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&[index_field], &IndexLayout::from_field_names(["0"]))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn prefix_matches_rows_requiring_fallback() {
+        let schema = build_schema();
+        let indexed_block = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum.null();
+                datum(0.9);
+            });
+        });
+        let query = prefix_query();
+        let mut indexed_reader = FtsBruteForceCondReader::new(
+            MockColumnarFilterReader::new(schema.clone(), indexed_block),
+            &query,
+        )
+        .unwrap();
+        assert_eq!(indexed_reader.read_all().await.length(), 1);
+
+        let fallback_block = new_block::<IntPk>(&schema, |row| {
+            row(2, 10, false, |datum| {
+                datum("rust");
+                datum.null();
+            });
+            row(3, 10, false, |datum| {
+                datum("database");
+                datum.null();
+            });
+        });
+        let mut fallback_reader = FtsBruteForceCondReader::new(
+            MockColumnarFilterReader::new(schema, fallback_block),
+            &query,
+        )
+        .unwrap();
+        let output = fallback_reader.read_all().await;
+        let expected = new_block::<IntPk>(fallback_reader.get_schema(), |row| {
+            row(2, 10, false, |datum| {
+                datum("rust");
+                datum(1.0);
+            });
+        });
+        assert!(output.eq(&expected));
     }
 
     #[tokio::test]

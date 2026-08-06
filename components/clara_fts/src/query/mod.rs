@@ -27,7 +27,7 @@ pub use expr::{
 #[derive(Clone)]
 pub struct Query(Arc<QueryCore>);
 
-/// Maps one logical TiDB column to one physical Tantivy text field.
+/// Maps one logical TiDB column to one physical Tantivy field.
 ///
 /// A column can occur more than once when the same source value is indexed
 /// with multiple analyzers.
@@ -35,6 +35,7 @@ pub struct Query(Arc<QueryCore>);
 pub struct QueryDocumentField {
     column_id: i64,
     field: Field,
+    field_type: crate::PhysicalFieldType,
 }
 
 impl QueryDocumentField {
@@ -46,6 +47,11 @@ impl QueryDocumentField {
     #[inline]
     pub fn field(&self) -> Field {
         self.field
+    }
+
+    #[inline]
+    pub fn field_type(&self) -> crate::PhysicalFieldType {
+        self.field_type
     }
 }
 
@@ -196,7 +202,11 @@ impl Query {
             physical_context: Some(QueryPhysicalContext {
                 schema,
                 tokenizers,
-                document_fields: vec![QueryDocumentField { column_id, field }],
+                document_fields: vec![QueryDocumentField {
+                    column_id,
+                    field,
+                    field_type: selected_field.field_type(),
+                }],
             }),
             bm25_terms,
             bm25_fields,

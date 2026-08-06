@@ -90,7 +90,7 @@ pub(crate) fn exact_term_from_value(field: Field, value: OwnedValue) -> Result<T
 /// Resolves the Tantivy field type used by an `EXACT_VALUE_V1` field.
 /// This function is shared with both value adapters so schema and encoding
 /// cannot drift.
-pub(crate) fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalFieldType> {
+pub fn exact_physical_field_type(column: &ColumnInfo) -> Result<PhysicalFieldType> {
     let accessor = column.as_accessor();
     let tp = accessor.tp();
     Ok(match tp {
