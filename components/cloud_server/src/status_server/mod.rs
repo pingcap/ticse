@@ -109,8 +109,8 @@ use txn_types::TsSet;
 use crate::{
     server::Result,
     status_server::metrics::{
-        DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REJECTED_TOTAL,
-        DFS_FILE_READ_REQUESTED_BYTES, DFS_FILE_READ_RESPONSE_BODY_DURATION,
+        DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
+        DFS_FILE_READ_RESPONSE_BODY_DURATION, DFS_FILE_READ_UNSUCCESSFUL_TOTAL,
         SNAPSHOT_BUILD_DURATION, SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION,
         SNAPSHOT_PAYLOAD_BYTES, STATUS_REQUEST_DURATION,
     },
@@ -2308,6 +2308,149 @@ impl StatusServer {
             .unwrap()
     }
 
+    fn read_dfs_file(
+        engine: &kvengine::Engine,
+        id: u64,
+        file_type: FileType,
+        start_off: u64,
+        end_off: Option<u64>,
+        check_exists_only: bool,
+        request_guard: DfsFileReadRequestGuard,
+    ) -> DfsFileReadTaskResult {
+        let requested_bytes = if check_exists_only {
+            0
+        } else if file_type == FileType::TxnChunk {
+            match engine.get_txn_chunk_manager().local_chunk_size(id) {
+                Ok(file_size) => file_size,
+                Err(err) => return DfsFileReadTaskResult::SizeError(err),
+            }
+        } else {
+            let file_size = match engine.local_file_size(id, file_type) {
+                Ok(file_size) => file_size,
+                Err(err) => return DfsFileReadTaskResult::SizeError(err),
+            };
+            let read_end_off = end_off.unwrap_or(file_size);
+            if read_end_off > file_size {
+                return DfsFileReadTaskResult::InvalidRange(DfsFileReadRangeError::EndAfterFile);
+            }
+            match Self::calculate_dfs_file_read_bytes(start_off, read_end_off) {
+                Ok(requested_bytes) => requested_bytes,
+                Err(err) => return DfsFileReadTaskResult::InvalidRange(err),
+            }
+        };
+
+        if !check_exists_only {
+            DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
+        }
+        let memory_guard = match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
+            Ok(guard) => guard,
+            Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
+        };
+        let admission =
+            DfsFileReadAdmissionGuard::new(request_guard, memory_guard, requested_bytes);
+
+        let read_res = match file_type {
+            FileType::TxnChunk => {
+                debug_assert_eq!(start_off, 0);
+                engine
+                    .get_txn_chunk_manager()
+                    .read_local_chunk(id, check_exists_only)
+            }
+            _ => engine.read_local_file(id, file_type, start_off, end_off, check_exists_only),
+        };
+        let data = match read_res {
+            Ok(data) => data,
+            Err(err) => return DfsFileReadTaskResult::ReadError(err),
+        };
+        let actual_bytes = data.len() as u64;
+        // Local files are immutable once published; keep this check to defend the
+        // charge.
+        if actual_bytes != requested_bytes {
+            return DfsFileReadTaskResult::SizeChanged {
+                expected: requested_bytes,
+                actual: actual_bytes,
+            };
+        }
+        DfsFileReadTaskResult::Success { data, admission }
+    }
+
+    fn make_dfs_file_read_task_response(
+        id: u64,
+        check_exists_only: bool,
+        start: Instant,
+        task_result: DfsFileReadTaskResult,
+    ) -> Response<Body> {
+        let (data, admission) = match task_result {
+            DfsFileReadTaskResult::Success { data, admission } => (data, admission),
+            DfsFileReadTaskResult::Rejected(rejection) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&[rejection.metric_label()])
+                    .inc();
+                debug!(
+                    "DFS file read admission rejected";
+                    "reason" => rejection.metric_label(),
+                );
+                return make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DFS file read admission limit exceeded",
+                );
+            }
+            DfsFileReadTaskResult::InvalidRange(range_err) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["invalid_range"])
+                    .inc();
+                return make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid DFS file read range {:?}", range_err),
+                );
+            }
+            DfsFileReadTaskResult::SizeError(size_err) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["size_lookup_error"])
+                    .inc();
+                error!("Failed to get DFS file size: {:?}", size_err);
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to get DFS file size {:?}", size_err),
+                );
+            }
+            DfsFileReadTaskResult::ReadError(read_err) => {
+                if check_exists_only && is_not_found_error(&read_err) {
+                    return make_response(StatusCode::NOT_FOUND, "");
+                }
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["read_error"])
+                    .inc();
+                error!("Failed to read file: {:?}", read_err);
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to read file {:?}", read_err),
+                );
+            }
+            DfsFileReadTaskResult::SizeChanged { expected, actual } => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["size_changed"])
+                    .inc();
+                error!(
+                    "DFS file size changed while reading";
+                    "expected_bytes" => expected,
+                    "actual_bytes" => actual,
+                );
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DFS file size changed while reading",
+                );
+            }
+        };
+        info!(
+            "read local dfs file";
+            "file_id" => id,
+            "size" => data.len(),
+            "takes" => ?start.saturating_elapsed(),
+        );
+        Self::make_dfs_file_read_response(data, admission)
+    }
+
     async fn handle_dfs_file_read(
         req: Request<Body>,
         ctx: StatusContext,
@@ -2322,20 +2465,22 @@ impl StatusServer {
             // Handle meta query: return file metadata as JSON
             return Self::handle_meta(id, file_type, ctx).await;
         }
-        let handle_res = tokio::runtime::Handle::try_current();
-        if let Err(handle_err) = handle_res {
-            error!("Failed to get tokio runtime handle: {:?}", handle_err);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to get tokio runtime handle",
-            ));
-        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(handle_err) => {
+                error!("Failed to get tokio runtime handle: {:?}", handle_err);
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to get tokio runtime handle",
+                ));
+            }
+        };
         let request_limit = ctx.server_config.value().dfs_file_read_concurrency;
         let request_guard =
             match DfsFileReadRequestGuard::try_acquire(&ctx.dfs_file_read_in_flight, request_limit)
             {
                 Err(in_flight) => {
-                    DFS_FILE_READ_REJECTED_TOTAL
+                    DFS_FILE_READ_UNSUCCESSFUL_TOTAL
                         .with_label_values(&["request_limit"])
                         .inc();
                     debug!(
@@ -2351,151 +2496,39 @@ impl StatusServer {
                 Ok(guard) => guard,
             };
         let start = Instant::now_coarse();
-        let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
-        let spawn_res = Self::spawn_blocking_with_dfs_read_guard(
+        let task_result = Self::spawn_blocking_with_dfs_read_guard(
             &handle,
             request_guard,
             move |request_guard| {
-                let requested_bytes = if check_exists_only {
-                    0
-                } else if file_type == FileType::TxnChunk {
-                    match engine.get_txn_chunk_manager().local_chunk_size(id) {
-                        Ok(file_size) => file_size,
-                        Err(err) => return DfsFileReadTaskResult::SizeError(err),
-                    }
-                } else {
-                    let file_size = match engine.local_file_size(id, file_type) {
-                        Ok(file_size) => file_size,
-                        Err(err) => return DfsFileReadTaskResult::SizeError(err),
-                    };
-                    let read_end_off = end_off.unwrap_or(file_size);
-                    if read_end_off > file_size {
-                        return DfsFileReadTaskResult::InvalidRange(
-                            DfsFileReadRangeError::EndAfterFile,
-                        );
-                    }
-                    match Self::calculate_dfs_file_read_bytes(start_off, read_end_off) {
-                        Ok(requested_bytes) => requested_bytes,
-                        Err(err) => return DfsFileReadTaskResult::InvalidRange(err),
-                    }
-                };
-
-                if !check_exists_only {
-                    DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
-                }
-                let memory_guard =
-                    match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
-                        Ok(guard) => guard,
-                        Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
-                    };
-                let admission =
-                    DfsFileReadAdmissionGuard::new(request_guard, memory_guard, requested_bytes);
-
-                let read_res = match file_type {
-                    FileType::TxnChunk => {
-                        debug_assert_eq!(start_off, 0);
-                        engine
-                            .get_txn_chunk_manager()
-                            .read_local_chunk(id, check_exists_only)
-                    }
-                    _ => {
-                        engine.read_local_file(id, file_type, start_off, end_off, check_exists_only)
-                    }
-                };
-                let data = match read_res {
-                    Ok(data) => data,
-                    Err(err) => return DfsFileReadTaskResult::ReadError(err),
-                };
-                let actual_bytes = data.len() as u64;
-                // Local files are immutable once published; keep this check to defend the
-                // charge.
-                if actual_bytes != requested_bytes {
-                    return DfsFileReadTaskResult::SizeChanged {
-                        expected: requested_bytes,
-                        actual: actual_bytes,
-                    };
-                }
-                DfsFileReadTaskResult::Success { data, admission }
+                Self::read_dfs_file(
+                    &engine,
+                    id,
+                    file_type,
+                    start_off,
+                    end_off,
+                    check_exists_only,
+                    request_guard,
+                )
             },
         )
         .await;
-        if let Err(handle_err) = spawn_res {
-            error!("Failed to execute blocking task: {:?}", handle_err);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to execute blocking task",
-            ));
-        }
-        let (data, admission) = match spawn_res.unwrap() {
-            DfsFileReadTaskResult::Success { data, admission } => (data, admission),
-            DfsFileReadTaskResult::Rejected(rejection) => {
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&[rejection.metric_label()])
-                    .inc();
-                debug!(
-                    "DFS file read admission rejected";
-                    "reason" => rejection.metric_label(),
-                );
-                return Ok(make_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "DFS file read admission limit exceeded",
-                ));
-            }
-            DfsFileReadTaskResult::InvalidRange(range_err) => {
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["invalid_range"])
-                    .inc();
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid DFS file read range {:?}", range_err),
-                ));
-            }
-            DfsFileReadTaskResult::SizeError(size_err) => {
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["size_lookup_error"])
-                    .inc();
-                error!("Failed to get DFS file size: {:?}", size_err);
+        let task_result = match task_result {
+            Ok(task_result) => task_result,
+            Err(handle_err) => {
+                error!("Failed to execute blocking task: {:?}", handle_err);
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to get DFS file size {:?}", size_err),
-                ));
-            }
-            DfsFileReadTaskResult::ReadError(read_err) => {
-                if check_exists_only && is_not_found_error(&read_err) {
-                    return Ok(make_response(StatusCode::NOT_FOUND, ""));
-                }
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["read_error"])
-                    .inc();
-                error!("Failed to read file: {:?}", read_err);
-                return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to read file {:?}", read_err),
-                ));
-            }
-            DfsFileReadTaskResult::SizeChanged { expected, actual } => {
-                DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["size_changed"])
-                    .inc();
-                error!(
-                    "DFS file size changed while reading";
-                    "expected_bytes" => expected,
-                    "actual_bytes" => actual,
-                );
-                return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DFS file size changed while reading",
+                    "failed to execute blocking task",
                 ));
             }
         };
-        info!(
-            "read local dfs file";
-            "file_id" => id,
-            "size" => data.len(),
-            "takes" => ?start.saturating_elapsed(),
-        );
-        Ok(Self::make_dfs_file_read_response(data, admission))
+        Ok(Self::make_dfs_file_read_task_response(
+            id,
+            check_exists_only,
+            start,
+            task_result,
+        ))
     }
 
     async fn handle_dfs_file_create(

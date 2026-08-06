@@ -27,9 +27,9 @@ lazy_static! {
         exponential_buckets(1024.0, 2.0, 24).unwrap() // 1KiB ~ 8GiB
     )
     .unwrap();
-    pub static ref DFS_FILE_READ_REJECTED_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "tikv_status_server_dfs_file_read_rejected_total",
-        "Total number of rejected DFS file read requests",
+    pub static ref DFS_FILE_READ_UNSUCCESSFUL_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_status_server_dfs_file_read_unsuccessful_total",
+        "Total number of unsuccessful DFS file read requests",
         &["reason"],
     )
     .unwrap();
