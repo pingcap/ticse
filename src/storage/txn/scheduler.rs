@@ -2634,6 +2634,7 @@ mod tests {
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
+    use tikv_kv::BTreeEngine;
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use txn_types::{Key, PessimisticLock, TimeStamp};
 
@@ -2662,9 +2663,7 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {}
     }
 
-    // TODO(cosven): use this in the following test cases to reduce duplicate code.
-    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
-        let engine = TestEngineBuilder::new().build().unwrap();
+    fn new_test_scheduler_with_engine<E: Engine>(engine: E) -> Scheduler<E, MockLockManager> {
         let config = Config {
             scheduler_concurrency: 1024,
             scheduler_worker_pool_size: 1,
@@ -2672,28 +2671,31 @@ mod tests {
             enable_async_apply_prewrite: false,
             ..Default::default()
         };
-        (
-            Scheduler::new(
-                engine.clone(),
-                MockLockManager::new(),
-                ConcurrencyManager::new(1.into()),
-                &config,
-                DynamicConfigs {
-                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
-                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
-                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
-                },
-                Arc::new(FlowController::NoLimit),
-                DummyReporter,
-                ResourceTagFactory::new_for_test(),
-                latest_feature_gate(),
-                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
-                None,
-            ),
-            engine,
+        Scheduler::new(
+            engine.clone(),
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            latest_feature_gate(),
+            SchedulerPool::Merged(new_read_pool_handle(engine)),
+            None,
         )
+    }
+
+    // TODO(cosven): use this in the following test cases to reduce duplicate code.
+    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        (new_test_scheduler_with_engine(engine.clone()), engine)
     }
 
     fn new_test_scheduler_with_pending_write_threshold(
@@ -2751,7 +2753,7 @@ mod tests {
 
     #[test]
     fn test_on_wait_for_lock_forwards_upgrade_classification() {
-        let (scheduler, _engine) = new_test_scheduler();
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
         let key = Key::from_raw(b"upgrade-wait-classification");
         let wait_key = key.clone();
         let start_ts = TimeStamp::new(10);
@@ -2827,7 +2829,7 @@ mod tests {
 
     #[test]
     fn test_pipelined_determined_finish_preserves_deleted_upgrader_and_releases_latch() {
-        let (scheduler, _engine) = new_test_scheduler();
+        let scheduler = new_test_scheduler_with_engine(BTreeEngine::default());
         let key = Key::from_raw(b"pipelined-deleted-determined");
 
         // Install a pending shared-lock upgrader directly in the real waiting
@@ -2894,7 +2896,7 @@ mod tests {
             .inner
             .take_task_cb(cid)
             .expect("Proposed should consume the request callback");
-        Scheduler::<RocksEngine, MockLockManager>::early_response(
+        Scheduler::<BTreeEngine, MockLockManager>::early_response(
             cid,
             cb,
             ProcessResult::Res,
