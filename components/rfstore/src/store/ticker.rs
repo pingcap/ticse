@@ -232,12 +232,18 @@ impl Ticker {
         if sched.interval == interval {
             return;
         }
+        let existing_run_at = sched.run_at;
         sched.interval = interval;
         if interval == 0 {
             sched.run_at = 0;
             return;
         }
-        sched.run_at = self.tick + staggered_delay(region_id, interval);
+        let staggered_run_at = self.tick + staggered_delay(region_id, interval);
+        sched.run_at = if existing_run_at > self.tick {
+            std::cmp::min(existing_run_at, staggered_run_at)
+        } else {
+            staggered_run_at
+        };
     }
 
     #[inline]
@@ -420,6 +426,7 @@ mod tests {
         let region_id = 42;
         let mut ticker = Ticker::new(&cfg);
         ticker.schedule_staggered(PEER_TICK_MAINTENANCE, region_id);
+        let previous_run_at = ticker.schedules[PEER_TICK_MAINTENANCE.idx].run_at;
 
         cfg.maintenance_tick_interval = ReadableDuration::secs(30);
         ticker.update_peer_ticker(&cfg, region_id);
@@ -428,7 +435,30 @@ mod tests {
         assert_eq!(schedule.interval, 30);
         assert_eq!(
             schedule.run_at,
-            ticker.tick + staggered_delay(region_id, schedule.interval)
+            std::cmp::min(
+                previous_run_at,
+                ticker.tick + staggered_delay(region_id, schedule.interval)
+            )
+        );
+    }
+
+    #[test]
+    fn test_staggered_peer_tick_update_does_not_postpone_existing_deadline() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(1);
+        cfg.pd_heartbeat_tick_interval = ReadableDuration::secs(60);
+        let region_id = 42;
+        let mut ticker = Ticker::new(&cfg);
+        ticker.schedule_staggered(PEER_TICK_PD_HEARTBEAT, region_id);
+        let existing_run_at = ticker.tick + 1;
+        ticker.schedules[PEER_TICK_PD_HEARTBEAT.idx].run_at = existing_run_at;
+
+        cfg.pd_heartbeat_tick_interval = ReadableDuration::secs(120);
+        ticker.update_peer_ticker(&cfg, region_id);
+
+        assert_eq!(
+            ticker.schedules[PEER_TICK_PD_HEARTBEAT.idx].run_at,
+            existing_run_at
         );
     }
 }

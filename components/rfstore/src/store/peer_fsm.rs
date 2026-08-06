@@ -3060,7 +3060,7 @@ impl<'a> PeerMsgHandler<'a> {
                     .set_state(peer_id, region_id, keyspace_id, &key, &[]);
             }
         }
-        info!(
+        debug!(
             "gc obsolete rfengine state versions";
             "tag" => peer.tag(),
             "peer_id" => peer_id,

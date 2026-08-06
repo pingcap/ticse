@@ -238,7 +238,8 @@ Tick segmentation.
 - Base tick delivery is spread over multiple loops. The initial PD heartbeat,
   maintenance, and long-check schedules are additionally placed at a stable
   region-id-hashed offset across their own intervals; interval changes
-  recompute the offset, while subsequent runs retain the regular cadence.
+  recompute the offset without postponing an existing earlier deadline, while
+  subsequent runs retain the regular cadence.
 - Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as

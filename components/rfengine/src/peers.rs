@@ -238,14 +238,15 @@ impl RaftPeers {
     }
 
     /// Collects at most `limit` distinct raft/region state versions older than
-    /// `current_version` for a peer.
+    /// `current_version` for a peer. Returns no candidates when the current
+    /// version cannot be represented by the state key's `u32` encoding.
     pub fn collect_obsolete_state_versions(
         &self,
         peer_id: u64,
         current_version: u64,
         limit: usize,
     ) -> Vec<u64> {
-        if limit == 0 {
+        if limit == 0 || current_version > u64::from(u32::MAX) {
             return Vec::new();
         }
         let peers = self.peers.pin();
@@ -666,6 +667,13 @@ mod tests {
                 .collect_obsolete_state_versions(peer_id, 5001, 0)
                 .is_empty()
         );
+        for current_version in [u64::from(u32::MAX) + 1, u64::from(u32::MAX) + 2] {
+            assert!(
+                peers
+                    .collect_obsolete_state_versions(peer_id, current_version, 4096)
+                    .is_empty()
+            );
+        }
 
         let orphan_peer_id = 11;
         let mut wb = WriteBatch::new();
