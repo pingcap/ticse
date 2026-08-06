@@ -966,6 +966,107 @@ fn test_external_exclusive_waits_for_shared_holders_then_retries_to_acquire_lock
 }
 
 #[test]
+fn test_confirmed_holder_removal_returns_shared_lock_lost() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = false;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let shared_key = i_to_key(70);
+    let shared_key_end = i_to_key(71);
+    let primary_u = i_to_key(72);
+    let primary_h = i_to_key(73);
+    let start_u = client.get_ts();
+    let for_update_u = client.get_ts();
+    let start_h = client.get_ts();
+    let for_update_h = client.get_ts();
+
+    acquire_shared_secondary(&mut client, &primary_u, &shared_key, start_u, for_update_u);
+    acquire_shared_secondary(&mut client, &primary_h, &shared_key, start_h, for_update_h);
+
+    let (_, first_errors) = client
+        .kv_pessimistic_lock(
+            primary_u.clone().into(),
+            vec![shared_key.clone().into()],
+            start_u,
+            3000,
+            for_update_u,
+            None,
+        )
+        .unwrap();
+    assert_eq!(first_errors.len(), 1, "{:?}", first_errors);
+    assert!(first_errors[0].has_conflict(), "{:?}", first_errors);
+    assert_eq!(
+        first_errors[0].get_conflict().get_reason(),
+        WriteConflictReason::PessimisticRetry
+    );
+
+    let mut upgrade_client = client.clone();
+    let upgrade_key = shared_key.clone();
+    let upgrade_primary = primary_u.clone();
+    let (upgrade_tx, upgrade_rx) = mpsc::sync_channel(1);
+    let upgrade_task = thread::spawn(move || {
+        let result = upgrade_client.kv_pessimistic_lock(
+            upgrade_primary.into(),
+            vec![upgrade_key.into()],
+            start_u,
+            3000,
+            for_update_u,
+            Some(30_000),
+        );
+        upgrade_tx.send(result).unwrap();
+    });
+
+    let store_id = client.get_stores()[0];
+    wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, keyspace_id, &shared_key);
+
+    let rollback_errors = client
+        .kv_pessimistic_rollback(vec![shared_key.clone()], start_u, for_update_u)
+        .unwrap();
+    assert!(rollback_errors.is_empty(), "{:?}", rollback_errors);
+
+    let (_, upgrade_errors) = upgrade_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("confirmed holder removal should finish pending upgrader")
+        .unwrap();
+    assert_eq!(upgrade_errors.len(), 1, "{:?}", upgrade_errors);
+    assert!(
+        upgrade_errors[0].has_shared_lock_lost(),
+        "{:?}",
+        upgrade_errors
+    );
+    assert!(
+        upgrade_errors[0].get_abort().is_empty(),
+        "{:?}",
+        upgrade_errors
+    );
+    let lost = upgrade_errors[0].get_shared_lock_lost();
+    assert_eq!(lost.get_key(), shared_key);
+    assert_eq!(lost.get_start_ts(), start_u.into_inner());
+    upgrade_task.join().unwrap();
+
+    let max_ts = client.get_ts();
+    let locks = client
+        .kv_scan_lock(&shared_key, &shared_key_end, max_ts, 10)
+        .unwrap();
+    assert_eq!(locks.len(), 1, "{:?}", locks);
+    assert_eq!(locks[0].get_lock_type(), Op::SharedLock);
+    let holders = locks[0]
+        .get_shared_lock_infos()
+        .iter()
+        .map(|holder| holder.get_lock_version())
+        .collect::<Vec<_>>();
+    assert_eq!(holders, vec![start_h.into_inner()]);
+    assert!(get_lock_wait_info_entries(&client, store_id, ApiVersion::V2, keyspace_id).is_empty());
+
+    cluster.stop();
+}
+
+#[test]
 fn test_pes_rollback_after_lock_and_prewrite() {
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
