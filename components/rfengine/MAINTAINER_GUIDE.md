@@ -86,8 +86,7 @@ Invariant:
 - Raft state and region state keys encode the region version.
 - `collect_obsolete_state_versions` returns a bounded, deduplicated set of
   versions older than the caller-provided current version, including versions
-  represented by only one of the two state-key types. It returns no candidates
-  when the current version exceeds the keys' `u32` encoding range.
+  represented by only one of the two state-key types.
 - RfEngine only identifies candidates. The rfstore caller owns dependency and
   lifecycle safety checks and persists paired empty-value tombstones through
   the normal write path.
