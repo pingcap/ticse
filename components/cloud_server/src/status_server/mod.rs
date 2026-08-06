@@ -2285,6 +2285,7 @@ impl StatusServer {
                 if start_off >= data.len() {
                     return None;
                 }
+                fail_point!("before_dfs_file_read_response_chunk");
                 let end_off = start_off
                     .saturating_add(Self::DFS_FILE_READ_CHUNK_SIZE)
                     .min(data.len());
@@ -2380,7 +2381,9 @@ impl StatusServer {
                     }
                 };
 
-                DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
+                if !check_exists_only {
+                    DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
+                }
                 let memory_guard =
                     match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
                         Ok(guard) => guard,
@@ -2405,6 +2408,8 @@ impl StatusServer {
                     Err(err) => return DfsFileReadTaskResult::ReadError(err),
                 };
                 let actual_bytes = data.len() as u64;
+                // Local files are immutable once published; keep this check to defend the
+                // charge.
                 if actual_bytes != requested_bytes {
                     return DfsFileReadTaskResult::SizeChanged {
                         expected: requested_bytes,
@@ -2448,7 +2453,7 @@ impl StatusServer {
             }
             DfsFileReadTaskResult::SizeError(size_err) => {
                 DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["size_error"])
+                    .with_label_values(&["size_lookup_error"])
                     .inc();
                 error!("Failed to get DFS file size: {:?}", size_err);
                 return Ok(make_response(
@@ -2460,6 +2465,9 @@ impl StatusServer {
                 if check_exists_only && is_not_found_error(&read_err) {
                     return Ok(make_response(StatusCode::NOT_FOUND, ""));
                 }
+                DFS_FILE_READ_REJECTED_TOTAL
+                    .with_label_values(&["read_error"])
+                    .inc();
                 error!("Failed to read file: {:?}", read_err);
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2468,7 +2476,7 @@ impl StatusServer {
             }
             DfsFileReadTaskResult::SizeChanged { expected, actual } => {
                 DFS_FILE_READ_REJECTED_TOTAL
-                    .with_label_values(&["size_error"])
+                    .with_label_values(&["size_changed"])
                     .inc();
                 error!(
                     "DFS file size changed while reading";

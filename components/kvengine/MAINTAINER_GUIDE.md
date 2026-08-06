@@ -1247,6 +1247,7 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+
 Why:
 
 - Distribution across dirs reduces single-disk contention;

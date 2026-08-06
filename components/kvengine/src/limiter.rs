@@ -502,7 +502,7 @@ impl DfsLoadMemoryRejection {
     pub fn metric_label(self) -> &'static str {
         match self {
             Self::Oversized => "oversized",
-            Self::QuotaExhausted => "byte_limit",
+            Self::QuotaExhausted => "quota_exhausted",
             Self::MemoryPressure => "memory_pressure",
             Self::HigherPriorityLoadWaiting => "higher_priority_load_waiting",
         }

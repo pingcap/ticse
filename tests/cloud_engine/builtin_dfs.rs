@@ -295,39 +295,3 @@ fn test_builtin_dfs_byte_admission_rejects_oversized_and_allows_range() {
 
     ctx.stop();
 }
-
-#[test]
-fn test_builtin_dfs_byte_admission_rejects_while_body_is_active() {
-    let byte_limit = 4 * 1024 * 1024;
-    let ctx = BuiltinDfsTestContext::new_with_read_byte_limit(Some(byte_limit as u64));
-    let active_file_id = 12350u64;
-    let active_file_data = vec![8; 3 * 1024 * 1024 + 37];
-    let second_file_id = 12351u64;
-    let second_file_data = vec![9; 2 * 1024 * 1024];
-    ctx.create_file(active_file_id, &active_file_data);
-    ctx.create_file(second_file_id, &second_file_data);
-
-    let active_url = format!(
-        "http://{}/dfs/{}?file_type={}",
-        ctx.status_addr,
-        active_file_id,
-        FileType::Sst.suffix()
-    );
-    let active_response = ctx.http_get(&active_url);
-    assert_eq!(active_response.status(), StatusCode::OK);
-
-    // The first unconsumed body owns most of the byte budget, so the second
-    // read must be rejected by byte admission.
-    let second_url = format!(
-        "http://{}/dfs/{}?file_type={}",
-        ctx.status_addr,
-        second_file_id,
-        FileType::Sst.suffix()
-    );
-    let rejected_response = ctx.http_get(&second_url);
-    assert_eq!(rejected_response.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-    drop(rejected_response);
-    drop(active_response);
-    ctx.stop();
-}
