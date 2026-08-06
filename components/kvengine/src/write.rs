@@ -185,7 +185,7 @@ impl Engine {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);
         }
 
-        let new_tbl = memtable::CfTable::new();
+        let new_tbl = mem_table.new_empty_like();
         let mut new_mem_tbls = Vec::with_capacity(data.mem_tbls.len() + 1);
         new_mem_tbls.push(new_tbl);
         new_mem_tbls.extend_from_slice(data.mem_tbls.as_slice());
