@@ -36,9 +36,10 @@ use crate::table::{
 ///   excluded
 /// - a trailing nullable internal score column (`VIRTUAL_SCORE_COLUMN_ID`)
 ///
-/// Indexed hits fill source columns with ignored zero/empty placeholders and
-/// the score column with a non-NULL index score. Unindexed fallback rows use
-/// real source values and a NULL score.
+/// Indexed hits fill source columns with ignored placeholders (`push_null`:
+/// zero/empty data, plus a null bit only when the column is nullable) and the
+/// score column with a non-NULL index score. Unindexed fallback rows use real
+/// source values and a NULL score.
 pub struct FtsIndexColumnarReader {
     /// Merge/MVCC input schema (`read_row_schema`), not the final TableScan
     /// projection. See the struct-level doc for column layout.
@@ -228,17 +229,17 @@ impl FtsIndexColumnarReader {
 
             // Indexed hits must use the same block layout as unindexed fallback
             // rows so `ColumnarMergeReader` and `ColumnarMvccReader` can merge
-            // them. Source columns therefore get zero/empty placeholders rather
-            // than NULL: placeholders satisfy NOT NULL physical columns and are
-            // never evaluated because the non-NULL score marks an indexed row.
-            // `FtsBruteForceCondReader` consumes these columns; final projection
-            // is loaded by `FtsJoinReader`.
+            // them. Source columns get placeholders only: `push_null` writes a
+            // zero/empty value and, when the column is nullable, a null bit.
+            // Placeholders are never evaluated because the non-NULL score marks
+            // an indexed row. `FtsBruteForceCondReader` consumes these columns;
+            // final projection is loaded by `FtsJoinReader`.
             if self.output_schema.is_common_handle() {
                 for hit in hits.iter() {
                     self.block.handles.push_value(&hit.pk);
                     self.block.versions.push_version(hit.version, false);
                     for column in &mut self.block.columns[..score_column_idx] {
-                        column.push_zero();
+                        column.push_null();
                     }
                     let score_bytes = (hit.score as f64).to_le_bytes();
                     self.block.columns[score_column_idx].push_value(&score_bytes);
@@ -250,7 +251,7 @@ impl FtsIndexColumnarReader {
                     self.block.handles.push_value(&pk_int.to_le_bytes());
                     self.block.versions.push_version(hit.version, false);
                     for column in &mut self.block.columns[..score_column_idx] {
-                        column.push_zero();
+                        column.push_null();
                     }
                     let score_bytes = (hit.score as f64).to_le_bytes();
                     self.block.columns[score_column_idx].push_value(&score_bytes);
