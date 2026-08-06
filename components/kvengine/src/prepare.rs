@@ -41,6 +41,10 @@ use crate::{
     meta::FileMeta,
     metrics::{
         ENGINE_DFS_LOAD_MEMORY_BYPASS, ENGINE_LEVEL_WRITE_VEC,
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_ALIGNED_BYTES,
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_CALLS,
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_LOGICAL_BYTES,
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_MAX_DURATION,
         ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION,
         ENGINE_PREPARE_CHANGE_SET_DURATION, ENGINE_PREPARE_CHANGE_SET_INFLIGHT,
         ENGINE_PREPARE_CHANGE_SET_MATERIALIZE_BYTES,
@@ -167,6 +171,23 @@ impl Drop for PrepareChangeSetMetrics {
                 ])
                 .observe(self.stats.direct_write_stage_duration(stage) as f64 / 1_000_000_000.0);
         }
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_CALLS
+            .with_label_values(&labels)
+            .observe(self.stats.direct_write_pwrite_calls.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_LOGICAL_BYTES
+            .with_label_values(&labels)
+            .observe(self.stats.direct_write_pwrite_logical_bytes.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_ALIGNED_BYTES
+            .with_label_values(&labels)
+            .observe(self.stats.direct_write_pwrite_aligned_bytes.load(Relaxed) as f64);
+        ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_MAX_DURATION
+            .with_label_values(&labels)
+            .observe(
+                self.stats
+                    .direct_write_pwrite_max_duration_nanos
+                    .load(Relaxed) as f64
+                    / 1_000_000_000.0,
+            );
     }
 }
 
@@ -296,6 +317,10 @@ struct PrepareChangeSetStats {
     materialize_duration_micros: AtomicU64,
     materialize_stage_duration_micros: [AtomicU64; MaterializeStage::COUNT],
     direct_write_stage_duration_nanos: [AtomicU64; DirectWriteStage::COUNT],
+    direct_write_pwrite_calls: AtomicU64,
+    direct_write_pwrite_logical_bytes: AtomicU64,
+    direct_write_pwrite_aligned_bytes: AtomicU64,
+    direct_write_pwrite_max_duration_nanos: AtomicU64,
 }
 
 impl PrepareChangeSetStats {
@@ -343,6 +368,19 @@ impl PrepareChangeSetStats {
     fn direct_write_stage_duration(&self, stage: DirectWriteStage) -> u64 {
         self.direct_write_stage_duration_nanos[stage as usize].load(Relaxed)
     }
+
+    fn record_direct_write_pwrite_stats(&self, stats: &DirectWriteStats) {
+        self.direct_write_pwrite_calls
+            .fetch_add(stats.pwrite_calls(), Relaxed);
+        self.direct_write_pwrite_logical_bytes
+            .fetch_add(stats.logical_bytes(), Relaxed);
+        self.direct_write_pwrite_aligned_bytes
+            .fetch_add(stats.aligned_bytes(), Relaxed);
+        self.direct_write_pwrite_max_duration_nanos.fetch_max(
+            stats.max_pwrite_duration().as_nanos().min(u64::MAX as u128) as u64,
+            Relaxed,
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -388,6 +426,7 @@ impl PrepareFileContext {
                     duration.as_nanos().min(u64::MAX as u128) as u64,
                 );
             }
+            stats.record_direct_write_pwrite_stats(direct_write_stats);
         }
     }
 }
@@ -1509,13 +1548,18 @@ impl EngineCore {
             let stage_started_at =
                 file_context.and_then(PrepareFileContext::start_materialize_stage);
             let mut writer = if let Some(stats) = substage_metrics.stats_mut() {
-                file_system::DirectWriter::new_with_stats(
+                file_system::DirectWriter::new_with_batch_size_and_stats(
                     self.rate_limiter.clone(),
                     IoType::Compaction,
+                    self.opts.direct_write_batch_size,
                     stats,
                 )
             } else {
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction)
+                file_system::DirectWriter::new_with_batch_size(
+                    self.rate_limiter.clone(),
+                    IoType::Compaction,
+                    self.opts.direct_write_batch_size,
+                )
             };
             let result = if let Some(stats) = substage_metrics.stats_mut() {
                 writer.write_to_file_with_stats(data.chunk(), &tmp_file_name, stats)
@@ -2369,6 +2413,17 @@ mod tests {
         let direct_write_pwrite_duration =
             ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_STAGE_CUMULATIVE_DURATION
                 .with_label_values(&["snapshot", "success", "pwrite"]);
+        let direct_write_pwrite_calls = ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_CALLS
+            .with_label_values(&["snapshot", "success"]);
+        let direct_write_pwrite_logical_bytes =
+            ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_LOGICAL_BYTES
+                .with_label_values(&["snapshot", "success"]);
+        let direct_write_pwrite_aligned_bytes =
+            ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_ALIGNED_BYTES
+                .with_label_values(&["snapshot", "success"]);
+        let direct_write_pwrite_max_duration =
+            ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_MAX_DURATION
+                .with_label_values(&["snapshot", "success"]);
         let success_before = success.get();
         let error_before = error.get();
         let requests_before = remote_read_requests.get_sample_count();
@@ -2376,6 +2431,13 @@ mod tests {
         let materialize_requests_before = materialize_requests.get_sample_count();
         let materialize_write_before = materialize_write_duration.get_sample_count();
         let direct_write_pwrite_before = direct_write_pwrite_duration.get_sample_count();
+        let direct_write_pwrite_calls_before = direct_write_pwrite_calls.get_sample_count();
+        let direct_write_pwrite_logical_bytes_before =
+            direct_write_pwrite_logical_bytes.get_sample_count();
+        let direct_write_pwrite_aligned_bytes_before =
+            direct_write_pwrite_aligned_bytes.get_sample_count();
+        let direct_write_pwrite_max_duration_before =
+            direct_write_pwrite_max_duration.get_sample_count();
 
         {
             let mut metrics = PrepareChangeSetMetrics::new(
@@ -2394,6 +2456,22 @@ mod tests {
             metrics
                 .stats
                 .record_direct_write_stage(DirectWriteStage::Pwrite, 800_000_000);
+            metrics
+                .stats
+                .direct_write_pwrite_calls
+                .fetch_add(4, Relaxed);
+            metrics
+                .stats
+                .direct_write_pwrite_logical_bytes
+                .fetch_add(1024 * 1024, Relaxed);
+            metrics
+                .stats
+                .direct_write_pwrite_aligned_bytes
+                .fetch_add(1024 * 1024, Relaxed);
+            metrics
+                .stats
+                .direct_write_pwrite_max_duration_nanos
+                .fetch_max(300_000_000, Relaxed);
             metrics.succeed();
         }
         {
@@ -2411,6 +2489,19 @@ mod tests {
         assert!(materialize_requests.get_sample_count() > materialize_requests_before);
         assert!(materialize_write_duration.get_sample_count() > materialize_write_before);
         assert!(direct_write_pwrite_duration.get_sample_count() > direct_write_pwrite_before);
+        assert!(direct_write_pwrite_calls.get_sample_count() > direct_write_pwrite_calls_before);
+        assert!(
+            direct_write_pwrite_logical_bytes.get_sample_count()
+                > direct_write_pwrite_logical_bytes_before
+        );
+        assert!(
+            direct_write_pwrite_aligned_bytes.get_sample_count()
+                > direct_write_pwrite_aligned_bytes_before
+        );
+        assert!(
+            direct_write_pwrite_max_duration.get_sample_count()
+                > direct_write_pwrite_max_duration_before
+        );
     }
 
     #[test]
@@ -2441,6 +2532,61 @@ mod tests {
         assert_eq!(
             change_set_stats.direct_write_stage_duration(DirectWriteStage::LimiterWait),
             0
+        );
+        assert_eq!(change_set_stats.direct_write_pwrite_calls.load(Relaxed), 0);
+        assert_eq!(
+            change_set_stats
+                .direct_write_pwrite_logical_bytes
+                .load(Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn test_prepare_direct_write_metrics_aggregates_pwrite_stats() {
+        const BATCH_SIZE: usize = 1024 * 1024;
+
+        let change_set_stats = Arc::new(PrepareChangeSetStats::default());
+        let context = PrepareFileContext::for_change_set(
+            PrepareFileOperation::ChangeSet(ChangeSetPrepareKind::Snapshot),
+            change_set_stats.clone(),
+        );
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("direct-write");
+        let data = vec![42; BATCH_SIZE + 1];
+
+        {
+            let mut metrics = PrepareDirectWriteMetrics::new(Some(&context));
+            let stats = metrics.stats_mut().unwrap();
+            let mut writer = file_system::DirectWriter::new_with_batch_size_and_stats(
+                Arc::new(file_system::IoRateLimiter::new_for_test()),
+                IoType::Compaction,
+                BATCH_SIZE,
+                stats,
+            );
+            writer
+                .write_to_file_with_stats(&data, &path, metrics.stats_mut().unwrap())
+                .unwrap();
+        }
+
+        assert_eq!(change_set_stats.direct_write_pwrite_calls.load(Relaxed), 2);
+        assert_eq!(
+            change_set_stats
+                .direct_write_pwrite_logical_bytes
+                .load(Relaxed),
+            data.len() as u64
+        );
+        assert_eq!(
+            change_set_stats
+                .direct_write_pwrite_aligned_bytes
+                .load(Relaxed),
+            (BATCH_SIZE + file_system::DIRECT_WRITE_ALIGNMENT) as u64
+        );
+        assert!(
+            change_set_stats
+                .direct_write_pwrite_max_duration_nanos
+                .load(Relaxed)
+                > 0
         );
     }
 

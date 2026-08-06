@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#![recursion_limit = "256"]
 #![feature(core_intrinsics)]
 #![feature(assert_matches)]
 #![feature(async_fn_track_caller)]

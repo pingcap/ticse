@@ -644,6 +644,38 @@ lazy_static! {
             with_zero_bucket(exponential_buckets(0.00001, 2.0, 24).unwrap()) // 0, 10us ~ 84s
         )
         .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_CALLS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_direct_write_pwrite_calls",
+            "Histogram of DirectWriter write_all_at batch calls attempted per completed ChangeSet; one call can issue multiple kernel pwrites",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1.0, 2.0, 17).unwrap()) // 0, 1 ~ 65K
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_LOGICAL_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes",
+            "Histogram of unpadded bytes scheduled across DirectWriter pwrite batches per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1024.0, 4.0, 16).unwrap()) // 0, 1KiB ~ 1TiB
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_ALIGNED_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_direct_write_pwrite_aligned_bytes",
+            "Histogram of 4-KiB-aligned bytes scheduled across DirectWriter pwrite batches per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(1024.0, 4.0, 16).unwrap()) // 0, 1KiB ~ 1TiB
+        )
+        .unwrap();
+    pub static ref ENGINE_PREPARE_CHANGE_SET_DIRECT_WRITE_PWRITE_MAX_DURATION: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_prepare_change_set_direct_write_pwrite_max_duration_seconds",
+            "Histogram of the maximum DirectWriter write_all_at batch duration per completed ChangeSet",
+            &["change_set_kind", "result"],
+            with_zero_bucket(exponential_buckets(0.00001, 2.0, 24).unwrap()) // 0, 10us ~ 84s
+        )
+        .unwrap();
     pub static ref ENGINE_PREPARE_MATERIALIZE_BYTES: IntCounterVec = register_int_counter_vec!(
         "kv_engine_prepare_materialize_bytes_total",
         "Bytes successfully written to local files while preparing engine files",

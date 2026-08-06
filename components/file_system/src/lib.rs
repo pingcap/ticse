@@ -34,7 +34,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub use direct::{DirectWriteStage, DirectWriteStats, DirectWriter, open_direct_file};
+pub use direct::{
+    DEFAULT_DIRECT_WRITE_BATCH_SIZE, DIRECT_WRITE_ALIGNMENT, DirectWriteStage, DirectWriteStats,
+    DirectWriter, open_direct_file,
+};
 pub use file::{File, OpenOptions};
 pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
 pub use metrics_manager::{BytesFetcher, MetricsManager};

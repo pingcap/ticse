@@ -6480,6 +6480,143 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel_histogram_quantiles(
+                title="Prepare Pwrite Calls per ChangeSet",
+                description="DirectWriter write_all_at batch calls attempted per completed snapshot ChangeSet; this is not a kernel pwrite syscall count. In the controlled 256KiB-to-1MiB A/B, calls should fall by about 4x at fixed bytes/workload",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                metric="kv_engine_prepare_change_set_direct_write_pwrite_calls",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Pwrite Logical Bytes per ChangeSet",
+                description="Unpadded bytes scheduled across DirectWriter pwrite batches per completed snapshot ChangeSet; failed ChangeSets contain partial attempted work",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Pwrite Aligned Bytes per ChangeSet",
+                description="4-KiB-aligned bytes scheduled across DirectWriter pwrite batches per completed snapshot ChangeSet. Compare with logical bytes to quantify direct-IO padding",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="kv_engine_prepare_change_set_direct_write_pwrite_aligned_bytes",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Prepare Max Pwrite Call Duration per ChangeSet",
+                description="Maximum observed DirectWriter write_all_at batch duration within each completed snapshot ChangeSet; failed ChangeSets contain calls completed before failure",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_prepare_change_set_direct_write_pwrite_max_duration_seconds",
+                label_selectors=['change_set_kind="snapshot"'],
+                by_labels=["result"],
+                hide_p9999=True,
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Prepare Pwrite Average Duration per Call",
+                description="Per-instance pwrite service demand divided by DirectWriter write_all_at batch calls for successful snapshot ChangeSets",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                    'stage="pwrite"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_pwrite_calls_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Prepare Pwrite Logical Bytes per Call",
+                description="Per-instance unpadded pwrite bytes divided by DirectWriter write_all_at batch calls for successful snapshot ChangeSets",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_pwrite_calls_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Prepare Pwrite Effective Rate",
+                description="Per-instance logical pwrite bytes divided by cumulative pwrite service demand for successful snapshot ChangeSets; this is active-writer effective rate, not wall-clock node throughput",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_sum",
+                                label_selectors=[
+                                    'change_set_kind="snapshot"',
+                                    'result="success"',
+                                    'stage="pwrite"',
+                                ],
+                                by_labels=["instance"],
+                            ),
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title="Prepare Snapshot Data Throughput",
                 description="DFS bytes read and local bytes materialized specifically by snapshot ChangeSet preparation",

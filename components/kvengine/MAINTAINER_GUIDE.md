@@ -1387,20 +1387,37 @@ Why:
   the parent also includes loop/control-flow and instrumentation gaps.
   Parsing/validation between reopen and `add_file` is included in the
   materialization total but is not assigned to a guessed stage.
+- Direct-write pwrite fan-out is observed once per completed ChangeSet with
+  `kv_engine_prepare_change_set_direct_write_pwrite_calls`,
+  `kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes`,
+  `kv_engine_prepare_change_set_direct_write_pwrite_aligned_bytes`, and
+  `kv_engine_prepare_change_set_direct_write_pwrite_max_duration_seconds`.
+  All four histograms have only the fixed `change_set_kind` and `result`
+  labels. Calls count DirectWriter `write_all_at` batch invocations, not kernel
+  `pwrite(2)` syscalls: Rust's `write_all_at` can retry a partial write. Logical
+  bytes exclude direct-IO padding, aligned bytes include it, and the max is the
+  slowest completed `write_all_at` call observed within the ChangeSet. The
+  existing `stage="pwrite"` cumulative duration remains the service-demand
+  numerator for average duration per call and effective throughput. For error
+  results these aggregates include completed batches plus the attempted batch
+  whose `write_all_at` returned the error.
 - The aggregation allocates one shared fixed-size stats object per ChangeSet.
   Each remote read adds three relaxed atomic additions; each size lookup adds
   two; and each serial materialization adds three plus one for each stage that
-  executes. Each direct file write adds seven relaxed atomic additions after
-  the write returns or fails. Within each 256 KiB direct-write batch, four
-  precise monotonic clock reads feed only local `Duration` accumulators; no
-  Prometheus observation or label lookup occurs in the loop. Direct-write
-  construction/open/set-length/sync add two clock reads each. Prometheus
-  histograms are observed only at ChangeSet completion. Labels are limited to
-  ChangeSet kind, result, read kind, and fixed stage. Prepare mode remains on
-  the existing end-to-end metrics instead of multiplying these histograms. The
-  aggregation adds no logs, tracing spans, storage IO, network requests, or
-  locks. `load_unloaded_tables` continues through the uninstrumented
-  DirectWriter methods and does not pay these clock-read or aggregation costs.
+  executes. Each direct file write adds eleven relaxed atomic operations after
+  the write returns or fails: seven duration sums, three pwrite sums, and one
+  maximum update. Within each configured direct-write batch, four precise
+  monotonic clock reads feed only local `Duration` accumulators, and the new
+  fan-out statistics add four fixed-field integer/duration updates. No
+  Prometheus observation, label lookup, allocation, lock, or log occurs in the
+  loop. Direct-write construction/open/set-length/sync add two clock reads each.
+  Prometheus histograms are observed only at ChangeSet completion, including
+  four observations for the pwrite aggregates. Labels are limited to ChangeSet
+  kind, result, read kind, and fixed stage. Prepare mode remains on the existing
+  end-to-end metrics instead of multiplying these histograms. The aggregation
+  adds no tracing spans, storage IO, or network requests. `load_unloaded_tables`
+  continues through the uninstrumented DirectWriter methods and does not pay
+  these clock-read or aggregation costs.
 - DirectWriter substage errors record the duration of the failing operation and
   all completed earlier stages before normal error propagation. Direct writes
   are synchronous and therefore have no independent async cancellation path.
@@ -1426,6 +1443,54 @@ Why:
   request-to-response-header latency. The latter includes client and network
   time, is shared by all DFS callers, and must not be interpreted as AWS S3
   server-side FirstByteLatency or as prepare-only attribution.
+
+#### Direct-write batch-size experiment
+
+- `kvengine.direct-write-batch-size` is a startup-only `ReadableSize` setting
+  for direct-IO local materialization. It defaults to `256KiB`, must be a
+  positive 4-KiB multiple, and is capped at `16MiB`. The target A/B uses
+  `1MiB`. A writer allocates one aligned buffer of this size per file write, so
+  the 1-MiB arm uses 768 KiB more transient memory per concurrent writer than
+  baseline. Runtime hot reload is intentionally unavailable: changing an
+  active writer's buffer and limiter request size would require synchronization
+  that is unnecessary for this controlled experiment.
+- Keep workload, the 500-MiB storage IO limiter, PD/DFS settings, volume spec,
+  and the 6-to-30 base/target topology fixed. Do not use
+  `tikv_rate_limiter_max_bytes_per_sec{type="high"}` as the storage baseline:
+  that process-global gauge can be overwritten by the RFEngine compact limiter.
+- Moving from 256 KiB to 1 MiB should reduce `write_all_at` calls per ChangeSet
+  by approximately four at fixed logical bytes. If pwrite service demand and
+  time-to-Serving also fall materially while the storage limiter remains idle
+  and EBS/EC2 exceeded signals remain false, the result supports serial
+  small-batch/QD-near-one latency accumulation. If calls fall but pwrite demand
+  does not, the result rejects or weakens that mechanism and the next experiment
+  should inspect block-layer latency and bounded queue depth. This knob does not
+  introduce parallel pwrite; a bounded-QD arm requires separate correctness and
+  file-write semantics testing.
+- Useful aggregate queries for successful snapshot ChangeSets are:
+
+  ```promql
+  # Mean write_all_at calls per ChangeSet.
+  sum(rate(kv_engine_prepare_change_set_direct_write_pwrite_calls_sum{change_set_kind="snapshot",result="success"}[5m]))
+  /
+  sum(rate(kv_engine_prepare_change_set_direct_write_pwrite_calls_count{change_set_kind="snapshot",result="success"}[5m]))
+
+  # Mean pwrite service demand per ChangeSet.
+  sum(rate(kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_sum{change_set_kind="snapshot",result="success",stage="pwrite"}[5m]))
+  /
+  sum(rate(kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_count{change_set_kind="snapshot",result="success",stage="pwrite"}[5m]))
+
+  # Average duration per DirectWriter write_all_at call.
+  sum(rate(kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_sum{change_set_kind="snapshot",result="success",stage="pwrite"}[5m]))
+  /
+  sum(rate(kv_engine_prepare_change_set_direct_write_pwrite_calls_sum{change_set_kind="snapshot",result="success"}[5m]))
+
+  # Per-instance active-writer effective logical-byte rate.
+  sum by (instance) (rate(kv_engine_prepare_change_set_direct_write_pwrite_logical_bytes_sum{change_set_kind="snapshot",result="success"}[5m]))
+  /
+  sum by (instance) (rate(kv_engine_prepare_change_set_direct_write_stage_cumulative_duration_seconds_sum{change_set_kind="snapshot",result="success",stage="pwrite"}[5m]))
+  ```
+
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

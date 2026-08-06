@@ -12,8 +12,8 @@ use std::{
 
 use crate::{IoOp, IoRateLimiter, IoType};
 
-const WRITE_BATCH_SIZE: usize = 256 * 1024;
-const ALIGN_SIZE: usize = 4096;
+pub const DEFAULT_DIRECT_WRITE_BATCH_SIZE: usize = 256 * 1024;
+pub const DIRECT_WRITE_ALIGNMENT: usize = 4096;
 const ALIGN_MASK: u64 = 0xffff_f000;
 
 /// Fixed stages within one direct file write.
@@ -49,6 +49,10 @@ impl DirectWriteStage {
 #[derive(Debug, Default)]
 pub struct DirectWriteStats {
     durations: [Duration; DirectWriteStage::COUNT],
+    pwrite_calls: u64,
+    logical_bytes: u64,
+    aligned_bytes: u64,
+    max_pwrite_duration: Duration,
     #[cfg(test)]
     recorded: [bool; DirectWriteStage::COUNT],
 }
@@ -67,20 +71,68 @@ impl DirectWriteStats {
     pub fn duration(&self, stage: DirectWriteStage) -> Duration {
         self.durations[stage as usize]
     }
+
+    fn record_pwrite_batch(
+        &mut self,
+        logical_bytes: usize,
+        aligned_bytes: usize,
+        duration: Duration,
+    ) {
+        self.pwrite_calls += 1;
+        self.logical_bytes += logical_bytes as u64;
+        self.aligned_bytes += aligned_bytes as u64;
+        self.max_pwrite_duration = self.max_pwrite_duration.max(duration);
+    }
+
+    /// Returns the number of `write_all_at` batch calls attempted by this
+    /// writer. One call can issue more than one kernel pwrite internally.
+    pub fn pwrite_calls(&self) -> u64 {
+        self.pwrite_calls
+    }
+
+    /// Returns the unpadded bytes scheduled across pwrite batches.
+    pub fn logical_bytes(&self) -> u64 {
+        self.logical_bytes
+    }
+
+    /// Returns the 4-KiB-aligned bytes scheduled across pwrite batches.
+    pub fn aligned_bytes(&self) -> u64 {
+        self.aligned_bytes
+    }
+
+    /// Returns the maximum observed `write_all_at` batch duration.
+    pub fn max_pwrite_duration(&self) -> Duration {
+        self.max_pwrite_duration
+    }
 }
 
 pub struct DirectWriter {
     aligned_buf: Vec<u8>,
     rate_limiter: Arc<IoRateLimiter>,
     io_type: IoType,
+    batch_size: usize,
 }
 
 impl DirectWriter {
     pub fn new(rate_limiter: Arc<IoRateLimiter>, io_type: IoType) -> Self {
+        Self::new_with_batch_size(rate_limiter, io_type, DEFAULT_DIRECT_WRITE_BATCH_SIZE)
+    }
+
+    /// Creates a writer with a fixed direct-write batch size.
+    ///
+    /// The batch size must be positive and aligned for direct IO.
+    pub fn new_with_batch_size(
+        rate_limiter: Arc<IoRateLimiter>,
+        io_type: IoType,
+        batch_size: usize,
+    ) -> Self {
+        assert!(batch_size > 0);
+        assert_eq!(batch_size % DIRECT_WRITE_ALIGNMENT, 0);
         Self {
-            aligned_buf: alloc_aligned(WRITE_BATCH_SIZE),
+            aligned_buf: alloc_aligned(batch_size),
             rate_limiter,
             io_type,
+            batch_size,
         }
     }
 
@@ -90,8 +142,24 @@ impl DirectWriter {
         io_type: IoType,
         stats: &mut DirectWriteStats,
     ) -> Self {
+        Self::new_with_batch_size_and_stats(
+            rate_limiter,
+            io_type,
+            DEFAULT_DIRECT_WRITE_BATCH_SIZE,
+            stats,
+        )
+    }
+
+    /// Creates a writer with a fixed batch size and records aligned-buffer
+    /// allocation and construction.
+    pub fn new_with_batch_size_and_stats(
+        rate_limiter: Arc<IoRateLimiter>,
+        io_type: IoType,
+        batch_size: usize,
+        stats: &mut DirectWriteStats,
+    ) -> Self {
         let started_at = Instant::now();
-        let writer = Self::new(rate_limiter, io_type);
+        let writer = Self::new_with_batch_size(rate_limiter, io_type, batch_size);
         stats.record(DirectWriteStage::Alloc, started_at.elapsed());
         writer
     }
@@ -126,13 +194,13 @@ impl DirectWriter {
         let origin_buf_len = buf.len();
         let mut cursor = 0usize;
         while cursor < buf.len() {
-            let mut end = cursor + WRITE_BATCH_SIZE;
+            let mut end = cursor + self.batch_size;
             if end > buf.len() {
                 end = buf.len();
             }
             let limiter_started_at = stats.as_ref().map(|_| Instant::now());
             self.rate_limiter
-                .request(self.io_type, IoOp::Write, WRITE_BATCH_SIZE);
+                .request(self.io_type, IoOp::Write, self.batch_size);
             let copy_started_at = stats.as_ref().map(|_| Instant::now());
             self.aligned_buf.truncate(0);
             self.aligned_buf.extend_from_slice(&buf[cursor..end]);
@@ -162,10 +230,9 @@ impl DirectWriter {
                     DirectWriteStage::CopyAlign,
                     pwrite_started_at.duration_since(copy_started_at),
                 );
-                stats.record(
-                    DirectWriteStage::Pwrite,
-                    write_finished_at.duration_since(pwrite_started_at),
-                );
+                let pwrite_duration = write_finished_at.duration_since(pwrite_started_at);
+                stats.record(DirectWriteStage::Pwrite, pwrite_duration);
+                stats.record_pwrite_batch(end - cursor, aligned_batch_len, pwrite_duration);
             }
             write_result?;
             cursor = end;
@@ -214,14 +281,14 @@ fn o_direct_flag() -> i32 {
 }
 
 pub fn aligned_len(origin_len: usize) -> usize {
-    ((origin_len + ALIGN_SIZE - 1) as u64 & ALIGN_MASK) as usize
+    ((origin_len + DIRECT_WRITE_ALIGNMENT - 1) as u64 & ALIGN_MASK) as usize
 }
 
 #[repr(C, align(4096))]
-struct AlignTo4K([u8; ALIGN_SIZE]);
+struct AlignTo4K([u8; DIRECT_WRITE_ALIGNMENT]);
 
 fn alloc_aligned(n_bytes: usize) -> Vec<u8> {
-    let n_units = n_bytes.div_ceil(ALIGN_SIZE);
+    let n_units = n_bytes.div_ceil(DIRECT_WRITE_ALIGNMENT);
 
     let mut aligned: Vec<AlignTo4K> = Vec::with_capacity(n_units);
 
@@ -238,6 +305,7 @@ mod tests {
     use std::{fs, sync::Arc};
 
     use tempfile::TempDir;
+    use test::{Bencher, black_box};
 
     use super::*;
 
@@ -245,7 +313,7 @@ mod tests {
     fn test_write_to_file_with_stats_records_all_stages() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("direct-write");
-        let data = vec![42; WRITE_BATCH_SIZE + 1];
+        let data = vec![42; DEFAULT_DIRECT_WRITE_BATCH_SIZE + 1];
         let mut stats = DirectWriteStats::default();
         let mut writer = DirectWriter::new_with_stats(
             Arc::new(IoRateLimiter::new_for_test()),
@@ -261,6 +329,13 @@ mod tests {
         for stage in DirectWriteStage::ALL {
             assert!(stats.recorded[stage as usize]);
         }
+        assert_eq!(stats.pwrite_calls(), 2);
+        assert_eq!(stats.logical_bytes(), data.len() as u64);
+        assert_eq!(
+            stats.aligned_bytes(),
+            (DEFAULT_DIRECT_WRITE_BATCH_SIZE + DIRECT_WRITE_ALIGNMENT) as u64
+        );
+        assert!(stats.max_pwrite_duration() > Duration::ZERO);
     }
 
     #[test]
@@ -289,5 +364,50 @@ mod tests {
         ] {
             assert!(!stats.recorded[stage as usize]);
         }
+        assert_eq!(stats.pwrite_calls(), 0);
+        assert_eq!(stats.logical_bytes(), 0);
+        assert_eq!(stats.aligned_bytes(), 0);
+        assert_eq!(stats.max_pwrite_duration(), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_write_to_file_uses_configured_batch_size() {
+        const BATCH_SIZE: usize = 1024 * 1024;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("direct-write");
+        let data = vec![42; BATCH_SIZE * 2 + 1];
+        let mut stats = DirectWriteStats::default();
+        let mut writer = DirectWriter::new_with_batch_size_and_stats(
+            Arc::new(IoRateLimiter::new_for_test()),
+            IoType::Compaction,
+            BATCH_SIZE,
+            &mut stats,
+        );
+
+        writer
+            .write_to_file_with_stats(&data, &path, &mut stats)
+            .unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), data);
+        assert_eq!(stats.pwrite_calls(), 3);
+        assert_eq!(stats.logical_bytes(), data.len() as u64);
+        assert_eq!(
+            stats.aligned_bytes(),
+            (BATCH_SIZE * 2 + DIRECT_WRITE_ALIGNMENT) as u64
+        );
+    }
+
+    #[bench]
+    fn bench_record_pwrite_batch(b: &mut Bencher) {
+        let mut stats = DirectWriteStats::default();
+        b.iter(|| {
+            stats.record_pwrite_batch(
+                black_box(DEFAULT_DIRECT_WRITE_BATCH_SIZE),
+                black_box(DEFAULT_DIRECT_WRITE_BATCH_SIZE),
+                black_box(Duration::from_millis(3)),
+            );
+            black_box(&stats);
+        });
     }
 }
