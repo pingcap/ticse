@@ -791,7 +791,7 @@ mod tests {
         let holder_ts = TimeStamp::new(20);
         let edge_key = b"reused-timeout-edge";
 
-        let (upgrade_waiter, upgrade_lock_info, upgrade_future) =
+        let (upgrade_waiter, upgrade_lock_info, mut upgrade_future) =
             new_test_waiter_with_key(waiter_ts, holder_ts, edge_key);
         lock_mgr.wait_for(
             lock_mgr.allocate_token(),
@@ -826,6 +826,7 @@ mod tests {
         );
         wait_for_detector(&lock_mgr);
         wait_for_waiter_manager(&lock_mgr);
+        assert!(matches!(upgrade_future.try_recv(), Ok(None)));
 
         expect_key_is_locked(block_on(upgrade_future).unwrap(), upgrade_lock_info);
         wait_for_waiter_manager(&lock_mgr);
