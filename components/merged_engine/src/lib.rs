@@ -1494,20 +1494,7 @@ impl MergedEngine {
         if !kv_engine_path.exists() {
             fs::create_dir_all(&kv_engine_path)?;
         }
-        let mut kv_opts = kvengine::Options::default();
-        kv_opts.local_dirs = vec![kv_engine_path];
-        kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
-        kv_opts.max_block_cache_size = ctx.config.block_cache_size.as_memory_size() as i64;
-        kv_opts.for_restore = true;
-        if ctx.config.force_ia {
-            kv_opts.ia = IaConfig {
-                mem_cap: AbsoluteOrPercentSize::Percent(10.0),
-                disk_cap: AbsoluteOrPercentSize::Percent(60.0),
-                dynamic_capacity: false,
-                force_ia: true,
-                ..Default::default()
-            };
-        }
+        let kv_opts = Self::replay_kv_engine_options(&ctx.config, kv_engine_path);
         let kv_conf = kvengine::KvEngineConfig::default();
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
@@ -1530,6 +1517,30 @@ impl MergedEngine {
         )?;
         kv_engine.set_engine_id(ctx.config.merged_store_id);
         Ok(kv_engine)
+    }
+
+    fn replay_kv_engine_options(
+        config: &MergedEngineConfig,
+        kv_engine_path: PathBuf,
+    ) -> kvengine::Options {
+        let mut kv_opts = kvengine::Options::default();
+        kv_opts.local_dirs = vec![kv_engine_path];
+        kv_opts.max_mem_table_size = config.mem_table_size.0;
+        // Replay must accept every entry that an online Crossbeam-enabled
+        // cluster accepted. merged_engine has no serving-path rollout cost.
+        kv_opts.enable_crossbeam_memtable = true;
+        kv_opts.max_block_cache_size = config.block_cache_size.as_memory_size() as i64;
+        kv_opts.for_restore = true;
+        if config.force_ia {
+            kv_opts.ia = IaConfig {
+                mem_cap: AbsoluteOrPercentSize::Percent(10.0),
+                disk_cap: AbsoluteOrPercentSize::Percent(60.0),
+                dynamic_capacity: false,
+                force_ia: true,
+                ..Default::default()
+            };
+        }
+        kv_opts
     }
 
     pub fn get_kv(&self) -> kvengine::Engine {
@@ -2379,6 +2390,21 @@ impl MergedEngine {
         }
         ctx.pre_ctx
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
+    }
+}
+
+#[cfg(test)]
+mod large_memtable_tests {
+    use super::*;
+
+    #[test]
+    fn test_replay_engine_enables_crossbeam_memtable() {
+        let options = MergedEngine::replay_kv_engine_options(
+            &MergedEngineConfig::default(),
+            PathBuf::from("db"),
+        );
+
+        assert!(options.enable_crossbeam_memtable);
     }
 }
 

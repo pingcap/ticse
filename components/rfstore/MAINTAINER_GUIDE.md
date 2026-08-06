@@ -1094,6 +1094,17 @@ Worker pools and batching.
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
+- `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
+  Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
+  account for normal and custom proposals, including idle-peer inboxes, and do
+  not receive another message after the current batch exceeds its target.
+  `RaftCommand` caches its protobuf size when constructed because the same
+  message can be accounted by idle and main worker batching before proposal.
+- Startup and online validation require `max(raft_entry_max_size,
+  raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
+  three target-sized allowances cover idle-worker wake-up aggregation, main
+  Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
+  below rfengine's `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
 Metadata persistence.

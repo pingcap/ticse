@@ -685,7 +685,7 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
@@ -736,7 +736,7 @@ impl RaftBatchSystem {
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_store_usage_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_memory_usage as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);

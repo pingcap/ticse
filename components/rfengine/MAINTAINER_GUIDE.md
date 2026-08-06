@@ -901,7 +901,9 @@ Operational guidance:
 
 - `cli_mode` skips durable sync on the sync writer to speed CLI tools.
 - `disable_compaction` disables background compaction (tests and debugging).
-- `max_batch_size` rejects unexpectedly large batches and tags the region.
+- `max_batch_size` rejects unexpectedly large batches and tags the region. Its
+  production value comes from the exported `WAL_BATCH_SIZE_LIMIT`, which lets
+  rfstore derive its lower data threshold without duplicating the WAL limit.
 
 These should not be enabled in production servers unless you understand the
 durability and retention implications.
