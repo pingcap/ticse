@@ -157,6 +157,58 @@ fn tick_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
 }
 
 #[test]
+fn test_obsolete_state_gc_waits_for_initial_flush() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let peer_id = fsm.peer.peer_id();
+    let region_id = fsm.peer.region().get_id();
+    let old_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let old_version = old_meta.ver;
+    let old_state_keys = [
+        rfengine::raft_state_key(old_version),
+        rfengine::region_state_key(old_version),
+    ];
+    for key in &old_state_keys {
+        assert!(
+            raft_ctx
+                .global
+                .engines
+                .raft
+                .get_state(peer_id, key)
+                .is_some()
+        );
+    }
+
+    // Model a merge target whose old version is still needed by restart
+    // recovery, but is not represented in rfengine's dependent map.
+    {
+        let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+        shard_meta.ver += 1;
+        shard_meta.parent = Some(Box::new(old_meta));
+    }
+    assert!(!fsm.peer.get_store().initial_flushed());
+    assert!(!raft_ctx.global.engines.raft.has_dependents(region_id));
+
+    raft_ctx.cfg.peer_long_check_interval = raft_ctx.cfg.raft_base_tick_interval;
+    fsm.ticker.update_peer_ticker(&raft_ctx.cfg, region_id);
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert!(raft_ctx.raft_wb.get_state(peer_id, key).is_none());
+    }
+
+    // Once initial flush removes the parent, the next long-check can delete the
+    // old version.
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert_eq!(raft_ctx.raft_wb.get_state(peer_id, key), Some(&[][..]));
+    }
+    mark_shutdown();
+}
+
+#[test]
 fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let (scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
     let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
