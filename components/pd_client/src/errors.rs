@@ -14,6 +14,10 @@ pub enum Error {
     ClusterNotBootstrapped(u64),
     #[error("feature is not supported in other cluster components")]
     Incompatible,
+    #[error("keyspace not found: {0}")]
+    KeyspaceNotFound(u32),
+    #[error("keyspace not found: requested {requested}, got {returned}")]
+    KeyspaceIdMismatch { requested: u32, returned: u32 },
     #[error("{0}")]
     Grpc(#[from] grpcio::Error),
     #[error("{0}")]
@@ -58,6 +62,8 @@ impl Error {
             | Error::TsoServerNotFound
             | Error::DataCompacted(_) => true,
             Error::Other(_)
+            | Error::KeyspaceNotFound(_)
+            | Error::KeyspaceIdMismatch { .. }
             | Error::RegionNotFound(_)
             | Error::StoreTombstone(_)
             | Error::GlobalConfigNotFound(_)
@@ -70,6 +76,13 @@ impl Error {
             }
         }
     }
+
+    pub fn is_keyspace_not_found(&self) -> bool {
+        matches!(
+            self,
+            Error::KeyspaceNotFound(_) | Error::KeyspaceIdMismatch { .. }
+        )
+    }
 }
 
 impl ErrorCodeExt for Error {
@@ -78,6 +91,9 @@ impl ErrorCodeExt for Error {
             Error::ClusterBootstrapped(_) => error_code::pd::CLUSTER_BOOTSTRAPPED,
             Error::ClusterNotBootstrapped(_) => error_code::pd::CLUSTER_NOT_BOOTSTRAPPED,
             Error::Incompatible => error_code::pd::INCOMPATIBLE,
+            Error::KeyspaceNotFound(_) | Error::KeyspaceIdMismatch { .. } => {
+                error_code::pd::UNKNOWN
+            }
             Error::Grpc(_) => error_code::pd::GRPC,
             Error::StreamDisconnect(_) => error_code::pd::STREAM_DISCONNECT,
             Error::RegionNotFound(_) => error_code::pd::REGION_NOT_FOUND,
