@@ -56,8 +56,6 @@ pub trait Storage: Send {
     #[maybe_async]
     fn scan_next(&mut self) -> Result<Option<OwnedKvPair>>;
 
-    // TODO: Use const generics.
-    // TODO: Use reference is better.
     #[maybe_async]
     fn get_entry(
         &mut self,
@@ -66,6 +64,8 @@ pub trait Storage: Send {
         range: PointRange,
     ) -> Result<Option<OwnedKvPairEntry>>;
 
+    // TODO: Use const generics.
+    // TODO: Use reference is better.
     #[maybe_async]
     fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>>;
 
@@ -118,13 +118,14 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
         (**self).get(is_key_only, range).await
     }
 
-    fn get_entry(
+    #[maybe_async]
+    async fn get_entry(
         &mut self,
         is_key_only: bool,
         load_commit_ts: bool,
         range: PointRange,
     ) -> Result<Option<OwnedKvPairEntry>> {
-        (**self).get_entry(is_key_only, load_commit_ts, range)
+        (**self).get_entry(is_key_only, load_commit_ts, range).await
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
