@@ -307,7 +307,7 @@ pub(crate) enum IoWorkerTask {
 #[derive(Debug)]
 pub struct RaftCommand {
     pub send_time: Instant,
-    pub request: RaftCmdRequest,
+    pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
     request_size: usize,
 }
