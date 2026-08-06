@@ -1547,7 +1547,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1557,6 +1557,11 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_default_uses_yatp() {
+        assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
 
     #[test]
     fn test_validate() {
@@ -2280,12 +2285,21 @@ pub struct CdcConfig {
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
-    // The number of scan tasks that is allowed to run concurrently.
+    /// Number of normal slots shared by low- and high-priority incremental
+    /// scans.
     pub incremental_scan_concurrency: usize,
-    // The number of scan tasks that is allowed to be created. In other words,
-    // there will be at most `incremental_scan_concurrency_limit - incremental_scan_concurrency`
-    // number of scan tasks that is waitting to run.
+    /// Base admission limit for queued and running incremental scans.
+    ///
+    /// High-priority scans may use the additional admission capacity provided
+    /// by `emergency_high_slots`.
     pub incremental_scan_concurrency_limit: usize,
+    /// Additional slots reserved for high-priority scans after normal slots are
+    /// full.
+    ///
+    /// The scheduler gives high-priority scans strict priority for normal
+    /// slots. Its maximum running concurrency is
+    /// `incremental_scan_concurrency` plus `emergency_high_slots`.
+    pub emergency_high_slots: usize,
     /// Limit scan speed based on disk I/O traffic.
     pub incremental_scan_speed_limit: ReadableSize,
     /// Limit scan speed based on memory accesing traffic.
@@ -2326,6 +2340,7 @@ impl Default for CdcConfig {
             incremental_scan_concurrency: 6,
             // At most 10000 tasks can exist simultaneously.
             incremental_scan_concurrency_limit: 10000,
+            emergency_high_slots: 1,
             // TiCDC requires a SSD, the typical write speed of SSD
             // is more than 500MB/s, so 128MB/s is enough.
             incremental_scan_speed_limit: ReadableSize::mb(128),
@@ -3058,6 +3073,13 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.enable_crossbeam_memtable
+            && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
+        {
+            return Err("raftstore.raft-entry-max-size above 16MiB requires \
+                 kvengine.enable-crossbeam-memtable = true"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3278,6 +3300,13 @@ impl TikvConfig {
                 self.coprocessor.region_split_size = self.raft_store.region_split_size;
             }
             self.raft_store.region_split_size = default_raft_store.region_split_size;
+        }
+        if self.raft_store.ia_kv_size_discount != default_raft_store.ia_kv_size_discount {
+            warn!(
+                "deprecated configuration, {} is no longer used and ignored.",
+                "raftstore.ia-kv-size-discount",
+            );
+            self.raft_store.ia_kv_size_discount = default_raft_store.ia_kv_size_discount;
         }
         if self.server.end_point_concurrency.is_some() {
             warn!(
@@ -4972,6 +5001,34 @@ mod tests {
     }
 
     #[test]
+    fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [raftstore]
+                    ia-kv-size-discount = 0.5
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.5);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("ia-kv-size-discount"));
+
+        cfg.compatible_adjust();
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.0);
+    }
+
+    #[test]
     fn test_unrecognized_config_keys() {
         let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
         let temp_config_writer = temp_config_file.as_file_mut();
@@ -5833,6 +5890,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            enable-crossbeam-memtable = true
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -5840,6 +5898,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.kvengine.enable_crossbeam_memtable);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
@@ -5849,5 +5908,37 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].keyspace, 2);
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
+    }
+
+    #[test]
+    fn test_large_raft_entry_requires_crossbeam_memtable() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.enable-crossbeam-memtable = true")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        assert!(
+            controller
+                .update_config("raftstore.raft-entry-max-size", "17MiB")
+                .is_err()
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = true;
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("raftstore.raft-entry-max-size", "128MiB")
+            .unwrap();
+        assert_eq!(
+            controller.get_current().raft_store.raft_entry_max_size,
+            ReadableSize::mb(128)
+        );
     }
 }

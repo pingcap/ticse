@@ -692,13 +692,10 @@ async fn run_task(
             });
             slice.cpu_target = slice.cpu_target.min(remaining_task_cpu);
 
-            let action = run_slice(
-                &poll_started_at,
-                slice,
-                &cancelled,
-                admit_interval,
-                fair_cpu_checkpoint,
-            );
+            let action = run_slice(&poll_started_at, slice, &cancelled, admit_interval, || {
+                let mut now = tikv_util::time::LazyInstant::default();
+                fair_cpu_checkpoint(&mut now)
+            });
             (action, poll_started_at.elapsed(), task_cpu_target)
         };
         if action == SliceRunAction::Cancelled {

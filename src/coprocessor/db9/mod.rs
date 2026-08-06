@@ -59,7 +59,7 @@ use crate::{
         Error, ReqContext, RequestHandler, Result, dag::TikvStorage,
         metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED,
     },
-    storage::{Snapshot, Statistics, Store, txn::CloudStore},
+    storage::{Snapshot, Statistics, Store, config::ReadRescheduleOptions, txn::CloudStore},
 };
 
 /// Exact DB9 Cop wire/runtime surface accepted by this handler.
@@ -1678,6 +1678,7 @@ where
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
+    read_reschedule_options: ReadRescheduleOptions,
     row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
     exec_stats: Db9ExecStats,
@@ -1695,6 +1696,7 @@ where
         req_ctx: &ReqContext,
         max_resp_size: u64,
         extra_storage_accessor: Option<A>,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Result<Self> {
         Ok(Self {
             scan_prefix: expected_scan_prefix(&req)?,
@@ -1704,6 +1706,7 @@ where
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
             req_ctx: req_ctx.clone(),
+            read_reschedule_options,
             row_fetch_store: None,
             scanner: None,
             exec_stats: Db9ExecStats::default(),
@@ -1772,12 +1775,16 @@ where
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
-            );
+            )
+            .with_read_reschedule_options(self.read_reschedule_options);
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
                 storage: TikvStorage::new(store, false),
                 ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
+                reschedule_check_keys: self
+                    .read_reschedule_options
+                    .range_scan_reschedule_check_keys,
             }));
         }
         Ok(self.scanner.as_mut().unwrap())
@@ -1793,12 +1800,15 @@ where
             let snap = self.row_fetch_snap.take().ok_or_else(|| {
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
-            self.row_fetch_store = Some(CloudStore::new(
-                snap,
-                self.req_ctx.txn_start_ts.into_inner(),
-                self.req_ctx.bypass_locks.clone(),
-                !self.req_ctx.context.get_not_fill_cache(),
-            ));
+            self.row_fetch_store = Some(
+                CloudStore::new(
+                    snap,
+                    self.req_ctx.txn_start_ts.into_inner(),
+                    self.req_ctx.bypass_locks.clone(),
+                    !self.req_ctx.context.get_not_fill_cache(),
+                )
+                .with_read_reschedule_options(self.read_reschedule_options),
+            );
         }
         Ok(self.row_fetch_store.as_mut().unwrap())
     }

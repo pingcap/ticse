@@ -24,8 +24,9 @@ use raft_proto::eraftpb::MessageType;
 use raftstore::store::{
     local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
     metrics::{
-        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
-        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        LOAD_BASE_SPLIT_EVENT, STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM,
+        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
+        STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
     },
     util,
 };
@@ -557,14 +558,17 @@ impl RaftWorker {
             Ok((region_id, msg)) => {
                 let mut batch_size = msg.size();
                 self.append_msg(inboxes, region_id, msg);
-                while let Ok((region_id, msg)) = self.receiver.try_recv() {
+                // Check the current batch before receiving another message. A single
+                // entry can exceed the worker target, and pairing two such entries can
+                // exceed rfengine's WAL batch limit.
+                while self.batch_msg_count <= self.max_batch_msg_limit
+                    && batch_size <= self.ctx.cfg.raft_worker_max_batch_size.0 as usize
+                {
+                    let Ok((region_id, msg)) = self.receiver.try_recv() else {
+                        break;
+                    };
                     batch_size += msg.size();
                     self.append_msg(inboxes, region_id, msg);
-                    if self.batch_msg_count > self.max_batch_msg_limit
-                        || batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize
-                    {
-                        break;
-                    }
                 }
                 // record batch size and batch count metrics
                 STORE_RECV_MSGS_COUNT_HISTOGRAM.observe(self.batch_msg_count as f64);
@@ -656,6 +660,13 @@ impl RaftWorker {
             PeerMsg::Tick => {}
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                source: SplitSource::Load,
+                ..
+            }) => {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                warn!("load split target peer is missing"; "region_id" => region_id);
+            }
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
             PeerMsg::GenerateEngineChangeSet(_, cb) => {
@@ -1255,15 +1266,21 @@ impl RaftIdleWorker {
         let mut messages = vec![];
         match res {
             Ok((region_id, msg)) => {
+                let mut batch_size = msg.size();
                 messages.push((region_id, msg));
+
+                let msg_len = self.rx.len();
+                for _ in 0..msg_len {
+                    if batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize {
+                        break;
+                    }
+                    let (region_id, msg) = self.rx.recv()?;
+                    batch_size += msg.size();
+                    messages.push((region_id, msg));
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
-        }
-        let msg_len = self.rx.len();
-        for _ in 0..msg_len {
-            let (region_id, msg) = self.rx.recv()?;
-            messages.push((region_id, msg));
         }
         for (region_id, message) in messages {
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {

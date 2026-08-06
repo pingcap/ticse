@@ -105,6 +105,7 @@ use crate::{
     server::Config,
     storage::{
         self, Engine, Snapshot,
+        config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
@@ -505,6 +506,8 @@ pub struct Endpoint<E: Engine> {
     pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
+
+    read_reschedule_config: ReadRescheduleConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -544,16 +547,16 @@ impl<E: Engine> Endpoint<E> {
         let is_low_priority_dag =
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
-            read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {
-            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
         };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
@@ -563,13 +566,13 @@ impl<E: Engine> Endpoint<E> {
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
@@ -686,9 +689,8 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let retry_at = read_limiter
-                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
-                        .unwrap_or(request_deadline)
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
                         .min(request_deadline);
                     let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
@@ -739,6 +741,7 @@ impl<E: Engine> Endpoint<E> {
             read_limiter: None,
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
+            read_reschedule_config: ReadRescheduleConfig::default(),
         }
     }
 
@@ -749,6 +752,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -775,6 +784,32 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
+    /// Shares storage's online read-reschedule settings with local
+    /// coprocessor requests.
+    pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
+        self.read_reschedule_config = config;
+    }
+
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -825,6 +860,9 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        // Keep one request on a stable cadence if an online update arrives
+        // while it is running.
+        let read_reschedule_options = self.read_reschedule_config.snapshot();
         let cop_req = if self
             .remote_ctx
             .as_ref()
@@ -965,7 +1003,8 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
-                        );
+                        )
+                        .with_read_reschedule_options(read_reschedule_options);
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -974,6 +1013,7 @@ impl<E: Engine> Endpoint<E> {
                                 local_req_ctx.clone(),
                                 local_region_info_accessor,
                                 local_concurrency_manager,
+                                read_reschedule_options,
                             ),
                             local_req_ctx.deadline,
                             local_batch_row_limit,
@@ -981,6 +1021,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
+                            read_reschedule_options.range_scan_reschedule_check_keys,
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -1072,6 +1113,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.clone(),
                         None,
                         concurrency_manager.clone(),
+                        read_reschedule_options,
                     );
                     db9::Db9DagHandler::new(
                         db9,
@@ -1079,6 +1121,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         max_resp_size,
                         extra_storage_accessor,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1127,6 +1170,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1175,6 +1219,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         remote_req,
+                        read_reschedule_options,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -2314,6 +2359,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
+                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2366,6 +2412,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 &req_ctx,
                 max_resp_size,
                 tidb_query_common::storage::StubAccessor::none(),
+                ReadRescheduleOptions::default(),
             )?)
         }
         REQ_TYPE_ANALYZE => {
@@ -2405,6 +2452,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2443,6 +2491,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     &req_ctx,
                     None,
                     RemoteRequest::default(),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap(),
             )
@@ -2748,18 +2797,19 @@ pub struct ExtraSnapStoreAccessor<E> {
     concurrency_manager: ConcurrencyManager,
     store_id: u64,
     req_ctx: ReqContext,
+    read_reschedule_options: ReadRescheduleOptions,
     _phantom: PhantomData<fn() -> E>,
 }
 
 impl<E: Engine> ExtraSnapStoreAccessor<E> {
-    /// new creates an Optional EngineSnapshotStoreAccessor.
-    /// Please note that not all scenes are supported.
-    /// If the current request is not supported, a `None` value will be
-    /// returned to force the request to access the source region only.
+    /// Creates an accessor using a request-stable read-reschedule
+    /// configuration snapshot. Unsupported requests return `None` and access
+    /// only the source region.
     pub fn new(
         req_ctx: ReqContext,
         region_info_accessor: Option<RegionInfoAccessor>,
         concurrency_manager: ConcurrencyManager,
+        read_reschedule_options: ReadRescheduleOptions,
     ) -> Option<Self> {
         match region_info_accessor {
             Some(region_info_accessor) => {
@@ -2784,6 +2834,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
                         concurrency_manager,
                         store_id,
                         req_ctx,
+                        read_reschedule_options,
                         _phantom: PhantomData,
                     });
                 }
@@ -2862,7 +2913,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
-        ))
+        )
+        .with_read_reschedule_options(self.read_reschedule_options))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -5397,8 +5449,7 @@ mod tests {
         resource_control_config.enabled = true;
         let mut controller = ResourceController::new(resource_control_config.clone());
         controller.set_read_limiter(ReadLimiter::new(resource_control_config));
-        copr.set_resource_controller(controller);
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        let kvengine_config = Arc::new(VersionTrack::new(KvEngineConfig {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
@@ -5410,11 +5461,10 @@ mod tests {
             remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
-        })));
-        copr.remote_ctx
-            .as_ref()
-            .unwrap()
-            .set_total_cpu_ratio_for_test(0.20);
+        }));
+        let total_cpu_monitor = controller.total_cpu_monitor();
+        copr.configure_remote_coprocessor(kvengine_config, controller);
+        total_cpu_monitor.set_ratio(0.20);
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
@@ -7375,7 +7425,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_some()
         );
@@ -7387,7 +7438,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7397,7 +7449,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7409,7 +7462,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7421,7 +7475,8 @@ mod tests {
             StoreAccessor::new(
                 ctx.into(),
                 Some(ri_accessor.clone()),
-                ConcurrencyManager::new(1.into())
+                ConcurrencyManager::new(1.into()),
+                ReadRescheduleOptions::default(),
             )
             .is_none()
         );
@@ -7466,6 +7521,7 @@ mod tests {
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -7548,6 +7604,7 @@ mod tests {
                     self.get_req_ctx(),
                     Some(ri_accessor),
                     ConcurrencyManager::new(1.into()),
+                    ReadRescheduleOptions::default(),
                 )
                 .unwrap()
             }
@@ -7735,6 +7792,7 @@ mod tests {
             def_req.into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
+            ReadRescheduleOptions::default(),
         )
         .unwrap();
         let storage_accessor =
@@ -7796,9 +7854,13 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor =
-            ExtraSnapStoreAccessor::<RocksEngine>::new(req.into(), Some(ri_accessor), cm.clone())
-                .unwrap();
+        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+            req.into(),
+            Some(ri_accessor),
+            cm.clone(),
+            ReadRescheduleOptions::default(),
+        )
+        .unwrap();
 
         let key = Key::from_raw(b"key");
         let guard = block_on(cm.lock_key(&key));

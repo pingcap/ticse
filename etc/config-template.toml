@@ -105,6 +105,10 @@
 ## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
 
+## Whether to use Tokio instead of YATP for the unified read pool.
+## YATP is the default; set this to true to switch back to Tokio.
+# use-tokio = false
+
 ## Whether to enable keyspace-level metrics for the YATP read pool.
 # enable-yatp-keyspace-metrics = false
 
@@ -259,8 +263,17 @@
 ## The path to RocksDB directory.
 # data-dir = "./"
 
-## Maximum BatchGet keys processed between fair CPU checkpoints. Set to 0 to disable checkpoints.
-# batch-get-fairness-checkpoint-keys = 128
+## Number of range-scan keys between reschedule checks. Set to 0 to disable checkpoints owned by
+## the range-scan caller.
+# range-scan-reschedule-check-keys = 32
+
+## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
+## the BatchGet loop.
+# batch-get-fairness-checkpoint-keys = 32
+
+## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
+## checkpoints owned by CloudStore.
+# cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
@@ -272,6 +285,10 @@
 ## higher value. More specifically, you can run `top -H -p tikv-pid` to check whether the threads
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
+
+## Whether to run transactional point-get value reads on the storage read pool. Enabling this
+## prevents potentially blocking disk or object-store reads from occupying gRPC threads.
+# enable-get-in-read-pool = false
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
@@ -409,6 +426,11 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+[kvengine]
+## Use the Crossbeam-backed MemTable implementation. This startup-only switch
+## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
+# enable-crossbeam-memtable = false
+
 [raftstore]
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
@@ -447,8 +469,10 @@
 ## The interval of triggering Region split check.
 # split-region-check-tick-interval = "10s"
 
-## When the number of Raft entries exceeds the max size, TiKV rejects to propose the entry.
-# raft-entry-max-size = "8MB"
+## TiKV rejects a Raft entry when its size exceeds this limit.
+## Values above 16MiB, up to 128MiB, require
+## `kvengine.enable-crossbeam-memtable = true`.
+# raft-entry-max-size = "16MB"
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"

@@ -5754,16 +5754,36 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Block Cache Miss",
-                description="The miss count of block cache",
+                title="Block Cache QPS",
+                description="The lookup and miss QPS of block cache",
                 yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_cache_miss",
-                            by_labels=[],  # override default by instance.
+                            "kv_engine_cache_lookup",
                         ),
-                        additional_groupby=True,
+                        legend_format="lookup-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_cache_miss",
+                        ),
+                        legend_format="miss-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Block Cache Miss Rate",
+                description="The ratio of block cache misses to lookups",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate("kv_engine_cache_miss"),
+                            "/",
+                            expr_sum_rate("kv_engine_cache_lookup"),
+                        ),
+                        legend_format="miss rate-{{instance}}",
                     ),
                 ],
             ),

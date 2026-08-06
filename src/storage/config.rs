@@ -2,7 +2,16 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Storage configuration.
 
-use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
+use std::{
+    borrow::ToOwned,
+    cmp::max,
+    convert::TryFrom,
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
@@ -23,7 +32,9 @@ use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
-const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 128;
+pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
+pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
+pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
@@ -58,6 +69,105 @@ const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "both";
 #[cfg(not(any(test, feature = "testexport")))]
 const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
+
+/// A request-local snapshot of the online read reschedule intervals.
+///
+/// Callers should take one snapshot when a request starts so an online update
+/// does not change checkpoint intervals partway through that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRescheduleOptions {
+    /// Number of range-scan keys between caller-owned reschedule checks.
+    pub range_scan_reschedule_check_keys: usize,
+    /// Number of BatchGet keys between fair-CPU checkpoints.
+    pub batch_get_fairness_checkpoint_keys: usize,
+    /// Number of bottom-level CloudStore entries between cooperative
+    /// checkpoints.
+    pub cloud_store_fair_cpu_checkpoint_entries: usize,
+}
+
+impl Default for ReadRescheduleOptions {
+    fn default() -> Self {
+        Self {
+            range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
+            cloud_store_fair_cpu_checkpoint_entries:
+                DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        }
+    }
+}
+
+/// Shared runtime state for the online read reschedule intervals.
+///
+/// The atomics are shared by Storage, the coprocessor endpoint, and the online
+/// config manager. Hot read loops use [`Self::snapshot`] instead of loading
+/// these atomics on every iteration.
+#[derive(Clone, Debug)]
+pub struct ReadRescheduleConfig {
+    range_scan_reschedule_check_keys: Arc<AtomicUsize>,
+    batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
+    cloud_store_fair_cpu_checkpoint_entries: Arc<AtomicUsize>,
+}
+
+impl ReadRescheduleConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self::from_options(ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: config.range_scan_reschedule_check_keys,
+            batch_get_fairness_checkpoint_keys: config.batch_get_fairness_checkpoint_keys,
+            cloud_store_fair_cpu_checkpoint_entries: config.cloud_store_fair_cpu_checkpoint_entries,
+        })
+    }
+
+    fn from_options(options: ReadRescheduleOptions) -> Self {
+        Self {
+            range_scan_reschedule_check_keys: Arc::new(AtomicUsize::new(
+                options.range_scan_reschedule_check_keys,
+            )),
+            batch_get_fairness_checkpoint_keys: Arc::new(AtomicUsize::new(
+                options.batch_get_fairness_checkpoint_keys,
+            )),
+            cloud_store_fair_cpu_checkpoint_entries: Arc::new(AtomicUsize::new(
+                options.cloud_store_fair_cpu_checkpoint_entries,
+            )),
+        }
+    }
+
+    /// Returns a stable copy of all intervals for one read request.
+    pub fn snapshot(&self) -> ReadRescheduleOptions {
+        ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: self
+                .range_scan_reschedule_check_keys
+                .load(Ordering::Relaxed),
+            batch_get_fairness_checkpoint_keys: self
+                .batch_get_fairness_checkpoint_keys
+                .load(Ordering::Relaxed),
+            cloud_store_fair_cpu_checkpoint_entries: self
+                .cloud_store_fair_cpu_checkpoint_entries
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn set_range_scan_reschedule_check_keys(&self, value: usize) {
+        self.range_scan_reschedule_check_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_batch_get_fairness_checkpoint_keys(&self, value: usize) {
+        self.batch_get_fairness_checkpoint_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_cloud_store_fair_cpu_checkpoint_entries(&self, value: usize) {
+        self.cloud_store_fair_cpu_checkpoint_entries
+            .store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for ReadRescheduleConfig {
+    fn default() -> Self {
+        Self::from_options(ReadRescheduleOptions::default())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraCfScanMode {
@@ -145,9 +255,15 @@ pub struct Config {
     pub gc_ratio_threshold: f64,
     #[online_config(skip)]
     pub max_key_size: usize,
-    /// Maximum BatchGet keys processed between fair CPU checkpoints. Zero
-    /// disables checkpoints.
+    /// Number of range-scan keys between reschedule checks. Zero disables
+    /// checkpoints owned by the range-scan caller.
+    pub range_scan_reschedule_check_keys: usize,
+    /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
+    /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
+    /// Number of bottom-level CloudStore entries between cooperative
+    /// checkpoints. Zero disables checkpoints owned by CloudStore.
+    pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -161,6 +277,12 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Runs transactional point-get value reads on the storage read pool.
+    ///
+    /// Snapshot acquisition remains on the request executor. Enabling this
+    /// option isolates the potentially blocking value read from gRPC threads.
+    #[online_config(skip)]
+    pub enable_get_in_read_pool: bool,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -211,7 +333,10 @@ impl Default for Config {
             data_dir: DEFAULT_DATA_DIR.to_owned(),
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
+            range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
+            cloud_store_fair_cpu_checkpoint_entries:
+                DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
@@ -219,6 +344,7 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
