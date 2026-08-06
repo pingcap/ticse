@@ -712,10 +712,11 @@ It runs inside the worker process and handles:
 - Enforcing concurrency and task conflict rules.
 
 Cluster backup ownership is an exception to the general multi-worker deployment
-model: all periodic, instant, and slow backup requests for a cluster are routed
-to one designated cloud worker and its single `BackupWorker`. Other cloud-worker
-instances do not accept cluster backup requests. Backup naming, V1X backup task
-state, and the slow-backup GC barrier intentionally rely on this invariant.
+model: cluster backup requests are routed to one designated cloud worker. Its
+`BackupWorker` owns periodic and instant backups. Slow backups run separately on
+the Tokio blocking pool and are accepted only when periodic backup is disabled.
+An API-layer mutex prevents overlap with explicit instant backups, and lock
+conflicts fail immediately instead of waiting.
 
 ### API surface (conceptual)
 
@@ -730,8 +731,10 @@ state, and the slow-backup GC barrier intentionally rely on this invariant.
   change runtime lightweight-backup state on those stores. The response is
   `200` when every store reaches the requested enable value and `503` for a
   partial result. Per-store errors are retained, and no rollback is attempted.
-- `PUT /api/v1/x/task/slow_backup/<id>`: enqueue a slow backup through
-  native_br's `BackupWorker`. The current implementation reports
+- `PUT /api/v1/x/task/slow_backup/<id>`: start a slow backup on the Tokio
+  blocking pool. Before creating the task, the endpoint returns `409 Conflict`
+  if another explicit backup holds the execution lock, and rejects requests
+  while periodic backup is enabled. The current implementation reports
   `durability_mode = OnDemand`, indicating that stores establish remote
   durability for the captured WAL boundaries on demand. See the native_br
   guide for the cluster-level request lifecycle and the rfengine guide for the
@@ -1323,12 +1326,10 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
-  - The random-test harness starts one dedicated `tikv_api_worker` for
-    periodic, instant, and slow backup plus restore APIs. Its ordinary
-    `tikv_workers` keep periodic backup disabled and continue serving the
-    non-BR worker workloads. Explicit backup and restore requests must use the
-    dedicated worker's fixed endpoint so one `BackupWorker` owns backup naming
-    and task state.
+  - The random-test harness starts one dedicated `tikv_api_worker` for explicit
+    instant and slow backup plus restore APIs. Periodic backup is disabled so
+    the worker can accept slow backups. Its ordinary `tikv_workers` also keep
+    periodic backup disabled and continue serving non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 

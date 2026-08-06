@@ -66,7 +66,6 @@ const TIKV_WORKERS_COUNT: usize = 2;
 
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
-const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(4);
 const BACKUP_BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SLOW_BACKUP_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -555,7 +554,10 @@ fn prepare_cluster(
             NativeBrConfig {
                 instant_backup_timeout: ReadableDuration::secs(30),
                 slow_backup_timeout: ReadableDuration::minutes(2),
-                backup_interval: ReadableDuration(PERIODIC_BACKUP_INTERVAL),
+                // Random tests issue explicit instant and slow backups through
+                // the API. Periodic backup must stay disabled because the API
+                // rejects slow backup while periodic backup is enabled.
+                backup_interval: ReadableDuration::ZERO,
                 backup_batch_interval: ReadableDuration(BACKUP_BATCH_INTERVAL),
                 backup_delay: ReadableDuration::secs(1),
                 backup_skip_keyspace_meta: true,

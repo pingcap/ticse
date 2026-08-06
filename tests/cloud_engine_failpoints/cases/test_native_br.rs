@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -407,6 +407,14 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+    let slow_backup_err = block_on(br_cli.slow_backup(u64::MAX)).unwrap_err();
+    assert!(
+        slow_backup_err
+            .to_string()
+            .contains("slow backup is unavailable while periodic backup is enabled"),
+        "unexpected slow backup error: {}",
+        slow_backup_err
+    );
     let backup = if !use_api_v1x {
         let backup = TryWaiter::timeout(10)
             .interval(1)
@@ -886,15 +894,6 @@ fn test_slow_backup() {
     };
     assert_regular_backup_rejected();
 
-    // Keep the initial TSO allocations in one second. The second request must
-    // wait for BackupWorker to allocate a different file name.
-    let fixed_tso_physical = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .saturating_add(Duration::from_secs(5))
-        .as_millis() as u64;
-    pd_client.set_tso(TimeStamp::compose(fixed_tso_physical, 0));
-
     let slow_backup_calls = Arc::new(AtomicUsize::new(0));
     let slow_backup_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let callback_calls = slow_backup_calls.clone();
@@ -951,28 +950,26 @@ fn test_slow_backup() {
     let response = request_regular_backup();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let task = block_on(br_cli.slow_backup(2)).unwrap();
-    info!("second slow backup task created: {:?}", task);
-    TryWaiter::timeout(10).interval(1).must_wait(
-        || {
-            let task = block_on(br_cli.get_task_status(2)).unwrap();
-            matches!(
-                task.state(),
-                TaskState::Running { step, .. } if step == "backup_lightweight"
-            )
-        },
-        || "second slow backup did not run concurrently".to_string(),
+    let instant_backup_err = block_on(br_cli.create_lightweight_backup_async()).unwrap_err();
+    assert!(
+        instant_backup_err
+            .to_string()
+            .contains("another backup is already running"),
+        "unexpected instant backup error: {}",
+        instant_backup_err
     );
-
-    // Both backup threads must reach the execution boundary before either is
-    // released.
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || slow_backup_calls.load(Ordering::SeqCst) >= 2,
-        || "slow backups did not execute concurrently".to_string(),
+    let slow_backup_err = block_on(br_cli.slow_backup(2)).unwrap_err();
+    assert!(
+        slow_backup_err
+            .to_string()
+            .contains("another backup is already running"),
+        "unexpected slow backup error: {}",
+        slow_backup_err
     );
+    assert_eq!(slow_backup_calls.load(Ordering::SeqCst), 1);
 
-    // Disable continuous lightweight backup before allowing both slow backups
-    // to use the on-demand DFS workers.
+    // Disable continuous lightweight backup before allowing the first slow
+    // backup to use the on-demand DFS workers.
     let disabling = block_on(br_cli.set_dfs_worker_enabled(false)).unwrap();
     assert_eq!(disabling.state, ClusterDfsWorkerState::Disabled);
     assert!(!disabling.ready);
@@ -1003,6 +1000,12 @@ fn test_slow_backup() {
             task.state().is_done()
         },
         || "slow backup not done".to_string(),
+    );
+
+    let task = block_on(br_cli.slow_backup(2)).unwrap();
+    info!(
+        "second slow backup task created after releasing the lock: {:?}",
+        task
     );
     TryWaiter::timeout(30).interval(1).must_wait(
         || {

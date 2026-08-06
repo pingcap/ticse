@@ -26,6 +26,8 @@ pub enum Error {
     NativeBackupRestoreError(#[from] native_br::error::Error),
     #[error("restore keyspace task conflict with id {0}")]
     RestoreKeyspaceTaskConflict(u64),
+    #[error("another backup is already running")]
+    BackupTaskConflict,
     #[error("resource {resource} not found")]
     NotFound {
         resource: String,

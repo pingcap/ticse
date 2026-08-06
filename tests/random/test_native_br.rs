@@ -377,6 +377,10 @@ pub(crate) fn spawn_restore_keyspace(
 
             let source_keyspace = backup.keyspace_id;
             let branching = source_keyspace > 0 && rng.gen_bool(0.5);
+            // Keep the BR mode lock ahead of the target keyspace lock. Slow backup
+            // takes the locks in the same order, so branching restore must not keep
+            // the newly created keyspace locked while waiting for BR mode.
+            let _br_mode_guard = runtime.block_on(br_mode_lock.clone().read_owned());
             let (target_keyspace, target_keyspace_lock_guard) = if branching {
                 let (new_keyspace, lock_guard) = runtime.block_on(create_new_keyspace(
                     &pd_client,
@@ -416,7 +420,6 @@ pub(crate) fn spawn_restore_keyspace(
                 if !restore_started && remaining_timeout(start_time, timeout).is_none() {
                     break 'next_restore;
                 }
-                let _br_mode_guard = runtime.block_on(br_mode_lock.clone().read_owned());
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
@@ -495,6 +498,7 @@ pub(crate) fn spawn_restore_keyspace(
                             }
                             if is_retryable_restore_error(err) {
                                 warn!("{} restore failed transiently, retry", tag; "err" => err);
+                                sleep(Duration::from_millis(500));
                                 continue 'inner_retry;
                             }
                             panic!("{} restore failed: {}", tag, err);
@@ -563,7 +567,13 @@ fn is_retryable_restore_error(err: &str) -> bool {
         "HttpRequestError",
         "BackupErrorOnStores",
         "MetaNotFound",
+        "BackupTaskConflict",
     ]
     .iter()
     .any(|kind| err.contains(kind))
+}
+
+#[test]
+fn test_backup_task_conflict_is_retryable() {
+    assert!(is_retryable_restore_error("BackupTaskConflict"));
 }

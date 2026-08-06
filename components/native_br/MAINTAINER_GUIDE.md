@@ -142,16 +142,16 @@ beyond their interactions with complex flows.
 
 ### Backup request ownership invariant
 
-The current deployment routes all cluster backup requests to one designated
-cloud worker and its single `BackupWorker` / `BackupRunner`. Other cloud-worker
-instances may serve other subsystems, but they do not accept periodic, instant,
-or slow backup requests for that cluster.
+The current deployment routes cluster backup requests to one designated cloud
+worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
+Slow backups bypass `BackupWorker`, run on the API runtime's blocking pool, and
+are accepted only when periodic backup is disabled. An API-layer execution lock
+prevents overlap with explicit instant backups; conflicting requests fail
+immediately instead of waiting.
 
-This single-owner invariant is why backup-name reservations, V1X backup task
-state, and the slow-backup GC barrier are process-local. Do not evaluate those
-mechanisms as if multiple cloud workers could concurrently own cluster backup
-requests. If backup routing is changed to allow multiple owners, these three
-mechanisms must first be redesigned around cluster-wide coordination.
+This process-local exclusion protects the shared native-BR GC service safe
+point and second-based backup names. If backup routing is changed to allow
+multiple owners, equivalent cluster-wide coordination is required first.
 
 ## Lightweight backup: correctness and operational behavior
 
@@ -177,13 +177,10 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-  - A slow request registers a blocker on the shared `native_br` service before
-    allocating `backup_ts`. `BackupRunner` defers every service-safepoint
-    advance issued by that runner while any slow blocker remains, then advances
-    to the maximum deferred successful backup timestamp when the final blocker
-    finishes.
-    This blocker set covers one `BackupRunner`; independent worker processes
-    and direct `backup_cluster` callers do not participate in it.
+  - A slow request pins the shared `native_br` service before allocating
+    `backup_ts` and advances it after a successful backup. The cloud-worker API
+    permits this path only when periodic backup is disabled and rejects it when
+    another explicit backup holds the execution lock.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -211,8 +208,7 @@ Why tolerate store errors at all?
 Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
 fan-out and metadata assembly. Store-side rfengine owns the durability barrier
 and runtime state; its guide documents those details. Cluster-side native_br
-keeps the shared GC barrier blocked as described above until the backup body
-finishes. The worker and execution thread boundary is described below.
+pins the shared GC service safe point until the backup body finishes.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -256,34 +252,28 @@ Why use several explicit PD paths?
 ### Backup naming and conflict avoidance
 
 Incremental backup files are named by UTC second.
-For requests submitted through `BackupWorker`, its runner is the sole allocator
-for default second-based names:
-- Active reservations and the most recently allocated name are rejected across
-  instant, periodic, and slow requests.
-- Instant requests within the same batch window may share one backup.
-- A slow request with a conflicting name retains its shared-barrier blocker and
-  retries after `MIN_BACKUP_INTERVAL`.
+`BackupWorker` serializes periodic and instant requests and retries a batch when
+its name matches the last successful backup. Slow backups do not enter the
+worker: the API rejects them when periodic backup is enabled and uses one
+process-local mutex to exclude overlap with explicit instant requests. Lock
+conflicts are returned immediately rather than queued.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
 ### Backup worker batching and delay
 
-The worker coordinates instant, periodic, and slow requests:
+The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
 - **backup_delay** defers instant and periodic batch execution to allow WAL
   flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
-- For slow requests, the runner blocks the shared `native_br` barrier, allocates
-  `backup_ts` and the file name, handles conflict retries, and records
-  completion. Regular and completed slow-backup barrier advances are deferred
-  while any slow body remains active.
-- Each slow backup body runs on its own thread, so it does not block the runner
-  and may overlap other slow backup bodies. A completion guard returns the
-  request to a live runner during unwinding as well, so its file-name
-  reservation and GC-barrier blocker are released on panic paths. If the runner
-  has already stopped, the shared PD barrier remains at its conservative value
-  until its TTL expires.
+
+Slow backups are separate V1X tasks. The handler reserves the API backup mutex
+before creating a task; if it is occupied, the request returns `409 Conflict`
+without creating one. An accepted task runs the synchronous backup body on
+Tokio's blocking pool and records its result in the V1X task state. Slow
+backups never enter the `BackupRunner` queue.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks

@@ -284,23 +284,25 @@ pub fn backup_cluster_with_ts(
     )
 }
 
-/// Creates a slow cluster backup at an already allocated timestamp.
+/// Creates a slow cluster backup while protecting its data from GC.
 ///
 /// Stores temporarily start lightweight backup when necessary and restore
 /// their original state after producing the store backup metadata.
 ///
-/// The caller must register a blocker on `BackupWorker`'s shared native-BR GC
-/// barrier before allocating `backup_ts` and retain it until this function
-/// returns.
-pub fn slow_backup_cluster_with_ts(
+/// Callers must prevent slow backups from overlapping other cluster backups.
+/// The cloud-worker API rejects conflicting explicit requests and rejects slow
+/// backups when periodic backup is enabled, protecting the shared native-BR GC
+/// service safe point and second-based backup names.
+pub fn slow_backup_cluster(
     config: BackupConfig,
     name: String,
     pd_client: &dyn PdClient,
-    backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
+    pin_service_safe_point(pd_client)?;
+    let backup_ts = get_backup_ts(pd_client)?;
     fail_point!("native_br::slow_backup_cluster");
-    backup_cluster_with_ts_and_pd_meta_provider_impl(
+    let backup = backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         BackupType::Lightweight,
         name,
@@ -309,7 +311,9 @@ pub fn slow_backup_cluster_with_ts(
         last_backup_meta,
         None,
         true,
-    )
+    )?;
+    update_service_safe_point(pd_client, backup_ts)?;
+    Ok(backup)
 }
 
 pub fn backup_cluster_with_ts_and_pd_meta_provider(

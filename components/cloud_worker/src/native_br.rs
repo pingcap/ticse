@@ -460,6 +460,7 @@ fn handle_restore_status(
 fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     match err {
         Error::CheckError(msg) => Ok(make_response(StatusCode::BAD_REQUEST, msg)),
+        err @ Error::BackupTaskConflict => Ok(make_response(StatusCode::CONFLICT, err.to_string())),
         err => Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             err.to_string(),
@@ -772,6 +773,13 @@ pub(crate) struct BrContext {
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
+    // Prevents API-triggered backup executions from overlapping without queuing.
+    backup_execution_lock: Arc<tokio::sync::Mutex<()>>,
+    // Snapshot of the periodic mode used to construct BackupWorker. Config reloads do not
+    // reconfigure the worker, so reading the current config could diverge from its actual mode.
+    // TODO: Remove this field once BackupWorker supports dynamic periodic interval updates and
+    // derive the mode from config updated atomically with the worker.
+    periodic_backup_enabled: bool,
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
     /// Global/shared rate limiter token bucket for native_br operations.
@@ -789,6 +797,23 @@ pub(crate) struct BrContext {
 }
 
 impl BrContext {
+    async fn instant_backup_with_retry(
+        &self,
+        timeout: Duration,
+    ) -> Result<Arc<backup_worker::InstantBackupResult>> {
+        let _backup_guard = self.try_acquire_backup_execution()?;
+        Ok(self
+            .backup_worker
+            .instant_backup_with_retry(timeout)
+            .await?)
+    }
+
+    fn try_acquire_backup_execution(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.backup_execution_lock)
+            .try_lock_owned()
+            .map_err(|_| Error::BackupTaskConflict)
+    }
+
     fn make_byte_limiter(
         &self,
         max_throughput: ReadableSize,
@@ -985,10 +1010,9 @@ impl BrContext {
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
         progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self.runtime.block_on(
-            self.backup_worker
-                .instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
-        )?;
+        let instant_backup = self
+            .runtime
+            .block_on(self.instant_backup_with_retry(config.native_br.instant_backup_timeout.0))?;
         info!("restore keyspace: instant backup: {:?}", instant_backup;
             "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
 
@@ -1384,6 +1408,7 @@ impl NativeBrManager {
         config: Config,
     ) -> Self {
         let backup_config = config.to_backup_config();
+        let periodic_backup_enabled = !config.native_br.backup_interval.0.is_zero();
         let backup_worker = BackupWorker::new(
             backup_config,
             pd_client.clone(),
@@ -1444,6 +1469,8 @@ impl NativeBrManager {
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
+            backup_execution_lock: Default::default(),
+            periodic_backup_enabled,
             restore_concurrency,
             object_cache,
             global_limiter,
@@ -1764,6 +1791,7 @@ pub mod v1x {
             Error::CheckError(_) => "CheckErr",
             Error::NotFound { .. } => "NotFound",
             Error::RestoreKeyspaceTaskConflict(_) => "RestoreKeyspaceTaskConflict",
+            Error::BackupTaskConflict => "BackupTaskConflict",
             Error::Existed(_) => "Existed",
             Error::InvalidStateTrans { .. } => "InvalidStateTrans",
             Error::ReachConcurrencyLimit { .. } => "ReachConcurrencyLimit",
@@ -1792,6 +1820,9 @@ pub mod v1x {
                 ),
                 Error::RestoreKeyspaceTaskConflict(task_id) => {
                     Self::error_response(ic, StatusCode::CONFLICT, json!({"task_id": task_id}))
+                }
+                err @ Error::BackupTaskConflict => {
+                    Self::error_response(ic, StatusCode::CONFLICT, err.to_string())
                 }
                 Error::Existed(msg) => Self::error_response(
                     ic,
@@ -2211,7 +2242,11 @@ pub mod v1x {
             }
         }
 
-        async fn run(self, br_mgr: Arc<NativeBrManager>) {
+        async fn run(
+            self,
+            br_mgr: Arc<NativeBrManager>,
+            backup_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        ) {
             let m = metrics::NATIVE_BR_V1X_BACKGROUND_TASKS.with_label_values(&[self.task_type()]);
             m.inc();
             defer! { m.dec() }
@@ -2219,7 +2254,11 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
-                TaskRequest::SlowBackup(req) => Self::run_slow_backup(br_mgr, req).await,
+                TaskRequest::SlowBackup(req) => {
+                    let backup_guard = backup_guard
+                        .expect("slow backup task must reserve backup execution before spawning");
+                    Self::run_slow_backup(br_mgr, req, backup_guard).await
+                }
             }
         }
 
@@ -2251,13 +2290,18 @@ pub mod v1x {
             br_cx.finish_task(req.id, exec.await)
         }
 
-        async fn run_slow_backup(br: Arc<NativeBrManager>, req: CreateSlowBackupRequest) {
+        async fn run_slow_backup(
+            br: Arc<NativeBrManager>,
+            req: CreateSlowBackupRequest,
+            backup_guard: tokio::sync::OwnedMutexGuard<()>,
+        ) {
             let br_cx = &br.context;
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
             let cfg = br.config.rl().clone();
             let res = run_slow_backup_inner(br_cx, &cfg, req.id).await;
             br_cx.finish_task(req.id, res);
+            drop(backup_guard);
         }
 
         async fn run_restore_packed(
@@ -2315,7 +2359,6 @@ pub mod v1x {
 
                 ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
                 br_cx
-                    .backup_worker
                     .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
                     .await?;
                 let restored = spawn_blocking(move || {
@@ -2725,6 +2768,17 @@ pub mod v1x {
                 )));
             }
 
+            let backup_guard = if matches!(&request, TaskRequest::SlowBackup(_)) {
+                if self.context.periodic_backup_enabled {
+                    return Err(Error::CheckError(
+                        "slow backup is unavailable while periodic backup is enabled".to_string(),
+                    ));
+                }
+                Some(self.context.try_acquire_backup_execution()?)
+            } else {
+                None
+            };
+
             let state = TaskState::Pending;
             let task = Task {
                 id: task_id,
@@ -2736,7 +2790,9 @@ pub mod v1x {
             tasks.insert(task_id, task);
             drop(tasks);
 
-            self.context.runtime.spawn(request.run(self.clone()));
+            self.context
+                .runtime
+                .spawn(request.run(self.clone(), backup_guard));
             self.context.get_task_for_api(task_id)
         }
     }
@@ -2841,7 +2897,17 @@ pub mod v1x {
             task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
         });
         let backup_config = cfg.to_slow_backup_config();
-        let backup_path = cx.backup_worker.slow_backup(backup_config).await?;
+        let pd_client = cx.pd_client.clone();
+        let (backup_path, _) = spawn_blocking(move || {
+            native_br::backup::slow_backup_cluster(
+                backup_config,
+                String::new(),
+                pd_client.as_ref(),
+                None,
+            )
+        })
+        .await
+        .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
         Ok(SlowBackupResponse {
             path: backup_path,
             durability_mode: DurabilityMode::OnDemand,
@@ -3592,12 +3658,7 @@ pub mod v1x {
     ) -> HttpResult<CreateLightweightBackupResponse> {
         // "Instant backup" in native-br is a lightweight backup.
         let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
-        let bk = cx
-            .br
-            .context
-            .backup_worker
-            .instant_backup_with_retry(timeout)
-            .await?;
+        let bk = cx.br.context.instant_backup_with_retry(timeout).await?;
         flush_all_wal(&cx.br.context.pd_client).await?;
         Ok(CreateLightweightBackupResponse {
             backup_name: bk.backup_file.name().to_owned(),
