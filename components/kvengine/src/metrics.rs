@@ -453,6 +453,11 @@ lazy_static! {
         "kv engine dfs load memory usage in bytes",
     )
     .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
+    )
+    .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
         "kv_engine_dfs_load_memory_wait_duration_seconds",
         "Histogram of wait duration when acquiring DFS load memory",

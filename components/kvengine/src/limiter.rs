@@ -20,8 +20,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     KvEngineConfig, Options, ShardTag,
     metrics::{
-        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
-        ENGINE_LIMITER_THROTTLE_COUNTER,
+        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS,
+        ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER,
     },
 };
 
@@ -479,7 +479,7 @@ impl RegionLimiter {
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
     memory_limiter: MemoryLimiter,
-    waiting_memory_requests: Arc<AtomicUsize>,
+    waiting_required_loads: Arc<AtomicUsize>,
 }
 
 pub(crate) type DfsLoadLimiterPermit = OwnedSemaphorePermit;
@@ -493,8 +493,8 @@ pub enum DfsLoadMemoryRejection {
     QuotaExhausted,
     /// Process memory would reach the existing global throttling level.
     MemoryPressure,
-    /// A blocking, higher-priority DFS load is already waiting for memory.
-    HigherPriorityLoadWaiting,
+    /// A required DFS load is already waiting for memory.
+    RequiredLoadWaiting,
 }
 
 impl DfsLoadMemoryRejection {
@@ -504,27 +504,29 @@ impl DfsLoadMemoryRejection {
             Self::Oversized => "oversized",
             Self::QuotaExhausted => "quota_exhausted",
             Self::MemoryPressure => "memory_pressure",
-            Self::HigherPriorityLoadWaiting => "higher_priority_load_waiting",
+            Self::RequiredLoadWaiting => "required_load_waiting",
         }
     }
 }
 
-struct DfsLoadMemoryWaiter {
-    waiting_memory_requests: Arc<AtomicUsize>,
+struct RequiredDfsLoadWaiter {
+    waiting_required_loads: Arc<AtomicUsize>,
 }
 
-impl DfsLoadMemoryWaiter {
-    fn new(waiting_memory_requests: Arc<AtomicUsize>) -> Self {
-        waiting_memory_requests.fetch_add(1, Ordering::AcqRel);
+impl RequiredDfsLoadWaiter {
+    fn new(waiting_required_loads: Arc<AtomicUsize>) -> Self {
+        ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.inc();
+        waiting_required_loads.fetch_add(1, Ordering::AcqRel);
         Self {
-            waiting_memory_requests,
+            waiting_required_loads,
         }
     }
 }
 
-impl Drop for DfsLoadMemoryWaiter {
+impl Drop for RequiredDfsLoadWaiter {
     fn drop(&mut self) {
-        self.waiting_memory_requests.fetch_sub(1, Ordering::AcqRel);
+        self.waiting_required_loads.fetch_sub(1, Ordering::AcqRel);
+        ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.dec();
     }
 }
 
@@ -540,7 +542,7 @@ impl DfsLoadLimiter {
         Self {
             semaphore,
             memory_limiter,
-            waiting_memory_requests: Arc::new(AtomicUsize::new(0)),
+            waiting_required_loads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -557,8 +559,8 @@ impl DfsLoadLimiter {
     /// Tries to borrow unused DFS load memory for best-effort work.
     ///
     /// Unlike [`Self::acquire_memory_blocking`], this never waits and never
-    /// bypasses accounting for an oversized file. Blocking DFS loads have
-    /// priority because they are required for normal engine progress. One
+    /// bypasses accounting for an oversized file. Required DFS loads have
+    /// priority because they are necessary for normal engine progress. One
     /// concurrent cache request may race a load becoming a waiter, but the
     /// shared byte quota remains enforced and later cache requests yield.
     pub(crate) fn try_acquire_memory_opportunistic(
@@ -574,8 +576,8 @@ impl DfsLoadLimiter {
                 .acquire(0)
                 .expect("acquiring 0 bytes should always succeed"));
         }
-        if self.waiting_memory_requests.load(Ordering::Acquire) > 0 {
-            return Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting);
+        if self.waiting_required_loads.load(Ordering::Acquire) > 0 {
+            return Err(DfsLoadMemoryRejection::RequiredLoadWaiting);
         }
 
         let guard = self
@@ -622,7 +624,7 @@ impl DfsLoadLimiter {
         if let Ok(guard) = self.memory_limiter.acquire(file_size) {
             return guard;
         }
-        let _waiter = DfsLoadMemoryWaiter::new(self.waiting_memory_requests.clone());
+        let _waiter = RequiredDfsLoadWaiter::new(self.waiting_required_loads.clone());
         loop {
             match self.memory_limiter.acquire(file_size) {
                 Ok(guard) => {
@@ -924,6 +926,8 @@ mod tests {
     async fn test_acquire_memory_blocking() {
         use crate::Options;
 
+        let _memory_lock = GLOBAL_MEMORY_TEST_LOCK.lock().await;
+
         // Test case 1: file_size within capacity - should acquire memory successfully
         {
             let config = KvEngineConfig {
@@ -1061,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_opportunistic_dfs_memory_admission_yields_to_blocking_loads() {
+    async fn test_opportunistic_dfs_memory_admission_yields_to_waiting_required_load() {
         use tikv_util::sys::{
             get_global_memory_usage, memory_usage_throttling_level,
             register_memory_usage_throttling_level, set_memory_usage_for_test,
@@ -1089,23 +1093,25 @@ mod tests {
         let waiting_task =
             tokio::spawn(async move { waiting_limiter.acquire_memory_blocking(400 * 1024).await });
         tokio::time::timeout(Duration::from_secs(5), async {
-            while limiter.waiting_memory_requests.load(Ordering::Acquire) == 0 {
+            while limiter.waiting_required_loads.load(Ordering::Acquire) == 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        assert_eq!(ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.get(), 1);
 
         // This request would fit, but cache work must not jump ahead of the
-        // blocking engine load already waiting for the shared quota.
+        // required engine load already waiting for the shared quota.
         assert!(matches!(
             limiter.try_acquire_memory_opportunistic(100 * 1024),
-            Err(DfsLoadMemoryRejection::HigherPriorityLoadWaiting)
+            Err(DfsLoadMemoryRejection::RequiredLoadWaiting)
         ));
 
         drop(blocking_guard);
         let waiting_guard = waiting_task.await.unwrap();
         drop(waiting_guard);
+        assert_eq!(ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS.get(), 0);
 
         let cache_guard = limiter
             .try_acquire_memory_opportunistic(1024 * 1024)
