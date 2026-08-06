@@ -3068,7 +3068,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         }
-        debug!(
+        info!(
             "gc obsolete rfengine state versions";
             "tag" => peer.tag(),
             "peer_id" => peer_id,
