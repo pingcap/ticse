@@ -68,6 +68,7 @@ impl SimulatorReadPool {
         let read_pool = ReadPool::Yatp {
             pool,
             keyspace_fair_queue,
+            enable_grpc_kv_get: false,
             fairness_use_wall_time: Arc::new(AtomicBool::new(
                 config.keyspace_fairness.use_wall_time,
             )),

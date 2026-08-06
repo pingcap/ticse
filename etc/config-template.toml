@@ -108,6 +108,11 @@
 ## Whether to enable keyspace-level metrics for the YATP read pool.
 # enable-yatp-keyspace-metrics = false
 
+## Whether synchronous transactional KvGet requests may execute inline in the
+## gRPC request future instead of the unified read pool. This startup-only
+## optimization is disabled by default.
+# enable-grpc-kv-get = false
+
 [readpool.unified.keyspace-fairness]
 ## Whether to enable keyspace fairness scheduling in the unified read pool.
 # enabled = false

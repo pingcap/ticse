@@ -9,6 +9,7 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
+use prometheus::IntGauge;
 use tikv_util::info;
 
 use crate::{
@@ -107,6 +108,18 @@ fn token_balance_to_debt(token_balance: i64) -> u64 {
     }
 }
 
+fn atomic_saturating_add(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::Relaxed);
+    loop {
+        let new_value = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, new_value, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return new_value,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
     if capacity_us == u64::MAX {
         return u64::MAX;
@@ -181,16 +194,12 @@ fn scale_refill_rate_by_reference(
     scaled.min(u64::MAX as u128) as u64
 }
 
-fn update_keyspace_inflight_metrics(keyspace_id: u32, inflight_us: u64, capacity_us: u64) {
-    let keyspace_label = keyspace_label(keyspace_id);
-    let keyspace_label = keyspace_label.as_ref();
-    CPU_THROTTLE_KEYSPACE_INFLIGHT_US
-        .with_label_values(&[keyspace_label])
-        .set(clamp_gauge_value(inflight_us));
-    let debt = inflight_us.saturating_sub(capacity_us);
-    CPU_THROTTLE_KEYSPACE_DEBT_US
-        .with_label_values(&[keyspace_label])
-        .set(clamp_gauge_value(debt));
+#[derive(Debug)]
+pub(crate) struct KeyspaceInflightState {
+    allocated_us: AtomicU64,
+    bucket_available: IntGauge,
+    inflight: IntGauge,
+    debt: IntGauge,
 }
 
 fn update_global_bucket_metrics(bucket: &CpuTokenBucket) {
@@ -198,27 +207,43 @@ fn update_global_bucket_metrics(bucket: &CpuTokenBucket) {
     CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.debt()));
 }
 
-fn inflight_add(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: u64) -> u64 {
-    let entry = inflight
-        .entry(keyspace_id)
-        .or_insert_with(|| AtomicU64::new(0));
-    entry.fetch_add(delta_us, Ordering::AcqRel) + delta_us
-}
-
-fn inflight_sub(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: u64) -> u64 {
-    let entry = match inflight.get(&keyspace_id) {
-        Some(entry) => entry,
-        None => return 0, // Return 0 if keyspace does not exist.
-    };
-    loop {
-        let current = entry.load(Ordering::Acquire);
-        let new_value = current.saturating_sub(delta_us);
-        if entry
-            .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return new_value;
+impl KeyspaceInflightState {
+    fn new(keyspace_id: u32) -> Self {
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        Self {
+            allocated_us: AtomicU64::new(0),
+            bucket_available: CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
+                .with_label_values(&[keyspace_label]),
+            inflight: CPU_THROTTLE_KEYSPACE_INFLIGHT_US.with_label_values(&[keyspace_label]),
+            debt: CPU_THROTTLE_KEYSPACE_DEBT_US.with_label_values(&[keyspace_label]),
         }
+    }
+
+    fn add(&self, delta_us: u64) -> u64 {
+        self.allocated_us.fetch_add(delta_us, Ordering::AcqRel) + delta_us
+    }
+
+    fn sub(&self, delta_us: u64) -> u64 {
+        let mut current = self.allocated_us.load(Ordering::Acquire);
+        loop {
+            let new_value = current.saturating_sub(delta_us);
+            match self.allocated_us.compare_exchange_weak(
+                current,
+                new_value,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return new_value,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn update_inflight_metrics(&self, inflight_us: u64, capacity_us: u64) {
+        self.inflight.set(clamp_gauge_value(inflight_us));
+        self.debt
+            .set(clamp_gauge_value(inflight_us.saturating_sub(capacity_us)));
     }
 }
 
@@ -238,13 +263,25 @@ fn atomic_saturating_sub(value: &AtomicU64, delta_us: u64) -> u64 {
 const ADAPTIVE_ESTIMATE_ALPHA: f64 = 0.2;
 const ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS: u64 = 5000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct AdaptiveEstimateEntry {
-    estimate_us: u64,
-    window_id: u64,
-    sum_us: u64,
-    count: u64,
-    last_log_ms: u64,
+    estimate_us: AtomicU64,
+    window_id: AtomicU64,
+    sum_us: AtomicU64,
+    count: AtomicU64,
+    last_log_ms: AtomicU64,
+}
+
+impl AdaptiveEstimateEntry {
+    fn new(estimate_us: u64, window_id: u64) -> Self {
+        Self {
+            estimate_us: AtomicU64::new(estimate_us.max(1)),
+            window_id: AtomicU64::new(window_id),
+            sum_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -253,7 +290,7 @@ pub(crate) struct AdaptiveEstimator {
     default_estimate_us: u64,
     interval_ms: u64,
     start_instant: Instant,
-    estimates: DashMap<u32, AdaptiveEstimateEntry>,
+    estimates: DashMap<u32, Arc<AdaptiveEstimateEntry>>,
 }
 
 impl AdaptiveEstimator {
@@ -268,13 +305,7 @@ impl AdaptiveEstimator {
         for (keyspace_id, estimate_us) in initial {
             estimates.insert(
                 keyspace_id,
-                AdaptiveEstimateEntry {
-                    estimate_us: estimate_us.max(1),
-                    window_id: 0,
-                    sum_us: 0,
-                    count: 0,
-                    last_log_ms: 0,
-                },
+                Arc::new(AdaptiveEstimateEntry::new(estimate_us, 0)),
             );
         }
         AdaptiveEstimator {
@@ -289,7 +320,7 @@ impl AdaptiveEstimator {
     fn get(&self, keyspace_id: u32) -> u64 {
         self.estimates
             .get(&keyspace_id)
-            .map(|v| v.value().estimate_us)
+            .map(|v| v.value().estimate_us.load(Ordering::Relaxed))
             .unwrap_or(self.default_estimate_us)
     }
 
@@ -303,43 +334,74 @@ impl AdaptiveEstimator {
             return;
         }
         let window_id = self.current_window_id();
-        let mut entry = self
-            .estimates
-            .entry(keyspace_id)
-            .or_insert(AdaptiveEstimateEntry {
-                estimate_us: self.default_estimate_us,
-                window_id,
-                sum_us: 0,
-                count: 0,
-                last_log_ms: 0,
+        let entry = if let Some(entry) = self.estimates.get(&keyspace_id) {
+            Arc::clone(entry.value())
+        } else {
+            let entry = self.estimates.entry(keyspace_id).or_insert_with(|| {
+                Arc::new(AdaptiveEstimateEntry::new(
+                    self.default_estimate_us,
+                    window_id,
+                ))
             });
-        if entry.window_id != window_id {
-            if entry.count > 0 {
-                let avg = entry.sum_us / entry.count;
-                let old_est = entry.estimate_us;
-                let new_est = (entry.estimate_us as f64 * (1.0 - self.alpha)
-                    + avg as f64 * self.alpha) as u64;
-                entry.estimate_us = new_est.max(1);
+            Arc::clone(entry.value())
+        };
+        loop {
+            let observed_window_id = entry.window_id.load(Ordering::Acquire);
+            if observed_window_id >= window_id {
+                break;
+            }
+            if entry
+                .window_id
+                .compare_exchange(
+                    observed_window_id,
+                    window_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+
+            let sum_us = entry.sum_us.swap(0, Ordering::AcqRel);
+            let count = entry.count.swap(0, Ordering::AcqRel);
+            if let Some(avg) = sum_us.checked_div(count) {
+                let old_estimate_us = entry.estimate_us.load(Ordering::Relaxed);
+                let new_estimate_us =
+                    (old_estimate_us as f64 * (1.0 - self.alpha) + avg as f64 * self.alpha) as u64;
+                let new_estimate_us = new_estimate_us.max(1);
+                entry.estimate_us.store(new_estimate_us, Ordering::Relaxed);
                 let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-                if elapsed_ms.saturating_sub(entry.last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
+                let last_log_ms = entry.last_log_ms.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
+                    && entry
+                        .last_log_ms
+                        .compare_exchange(
+                            last_log_ms,
+                            elapsed_ms,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
                 {
-                    entry.last_log_ms = elapsed_ms;
                     info!(
                         "[CPU throttle] Adaptive estimate updated";
                         "keyspace_id" => keyspace_id,
-                        "window_id" => entry.window_id,
+                        "window_id" => observed_window_id,
                         "avg_cpu_us" => avg,
-                        "old_estimate_us" => old_est,
-                        "new_estimate_us" => entry.estimate_us,
+                        "old_estimate_us" => old_estimate_us,
+                        "new_estimate_us" => new_estimate_us,
                     );
                 }
             }
-            entry.window_id = window_id;
-            entry.sum_us = 0;
-            entry.count = 0;
+            break;
         }
-        entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
-        entry.count = entry.count.saturating_add(1);
+
+        // These statistics are advisory. Saturating CAS loops preserve the old
+        // overflow behavior without serializing every request on a DashMap write
+        // lock.
+        atomic_saturating_add(&entry.sum_us, actual_cpu_us);
+        atomic_saturating_add(&entry.count, 1);
     }
 }
 
@@ -917,8 +979,8 @@ pub struct CpuTokenHandle {
     pub(crate) keyspace_bucket: Option<Arc<CpuTokenBucket>>,
     /// Reference to the low-priority DAG global bucket (optional)
     pub(crate) low_priority_bucket: Option<Arc<CpuTokenBucket>>,
-    /// Keyspace inflight allocation tracking (optional)
-    pub(crate) keyspace_inflight_allocated_us: Option<Arc<DashMap<u32, AtomicU64>>>,
+    /// Cached keyspace inflight state and metric handles (optional)
+    pub(crate) keyspace_inflight_state: Option<Arc<KeyspaceInflightState>>,
     /// Tokens allocated from the low-priority DAG global bucket
     pub(crate) low_priority_allocated_us: AtomicU64,
     /// Low-priority DAG inflight allocation tracking (optional)
@@ -1206,10 +1268,11 @@ impl CpuTokenHandle {
                 .set(clamp_gauge_value(bucket.available()));
         }
         if let Some(ref bucket) = self.keyspace_bucket {
-            let keyspace_label = keyspace_label(self.keyspace_id);
-            CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-                .with_label_values(&[keyspace_label.as_ref()])
-                .set(clamp_gauge_value(bucket.available()));
+            if let Some(ref state) = self.keyspace_inflight_state {
+                state
+                    .bucket_available
+                    .set(clamp_gauge_value(bucket.available()));
+            }
         }
     }
 
@@ -1431,20 +1494,20 @@ impl CpuTokenHandle {
     }
 
     fn inflight_add(&self, delta_us: u64) {
-        if let (Some(ref inflight), Some(ref bucket)) =
-            (&self.keyspace_inflight_allocated_us, &self.keyspace_bucket)
+        if let (Some(ref state), Some(ref bucket)) =
+            (&self.keyspace_inflight_state, &self.keyspace_bucket)
         {
-            let new_value = inflight_add(inflight, self.keyspace_id, delta_us);
-            update_keyspace_inflight_metrics(self.keyspace_id, new_value, bucket.capacity());
+            let new_value = state.add(delta_us);
+            state.update_inflight_metrics(new_value, bucket.capacity());
         }
     }
 
     fn inflight_sub(&self, delta_us: u64) {
-        if let (Some(ref inflight), Some(ref bucket)) =
-            (&self.keyspace_inflight_allocated_us, &self.keyspace_bucket)
+        if let (Some(ref state), Some(ref bucket)) =
+            (&self.keyspace_inflight_state, &self.keyspace_bucket)
         {
-            let new_value = inflight_sub(inflight, self.keyspace_id, delta_us);
-            update_keyspace_inflight_metrics(self.keyspace_id, new_value, bucket.capacity());
+            let new_value = state.sub(delta_us);
+            state.update_inflight_metrics(new_value, bucket.capacity());
         }
     }
 
@@ -1554,8 +1617,8 @@ pub struct CpuThrottleManager {
     /// the same lock while clearing quota + removing buckets, so the two paths
     /// cannot interleave.
     tenant_cap_lifecycle: Mutex<()>,
-    /// Per-keyspace inflight allocated tokens (microseconds)
-    keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
+    /// Per-keyspace inflight allocated tokens and cached metric handles
+    keyspace_inflight_states: Arc<DashMap<u32, Arc<KeyspaceInflightState>>>,
     /// Whether the low-priority DAG global bucket is enabled
     low_priority_dag_enabled: AtomicBool,
     /// Low-priority DAG global ratio (f64 bits)
@@ -1726,7 +1789,7 @@ impl CpuThrottleManager {
             keyspace_quotas.insert(*keyspace_id, millicores);
             config_keyspaces.insert(*keyspace_id);
         }
-        let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+        let keyspace_inflight_states = Arc::new(DashMap::new());
         let low_priority_dag_enabled = AtomicBool::new(config.low_priority_dag_global_enabled);
         let low_priority_dag_ratio_bits =
             AtomicU64::new(config.low_priority_dag_global_ratio.to_bits());
@@ -1839,7 +1902,7 @@ impl CpuThrottleManager {
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
             tenant_cap_idle_ttl_ms,
             tenant_cap_lifecycle,
-            keyspace_inflight_allocated_us,
+            keyspace_inflight_states,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
             low_priority_dag_global_cpu_us: global_cpu_us,
@@ -2011,12 +2074,7 @@ impl CpuThrottleManager {
                 if now.saturating_duration_since(*entry.value()) < idle_ttl {
                     return None;
                 }
-                let inflight_us = self
-                    .keyspace_inflight_allocated_us
-                    .get(&keyspace_id)
-                    .map(|v| v.load(Ordering::Acquire))
-                    .unwrap_or(0);
-                if inflight_us == 0 {
+                if self.keyspace_inflight_us(keyspace_id) == 0 {
                     Some(keyspace_id)
                 } else {
                     None
@@ -2036,12 +2094,7 @@ impl CpuThrottleManager {
             if !still_stale {
                 continue;
             }
-            let inflight_us = self
-                .keyspace_inflight_allocated_us
-                .get(&keyspace_id)
-                .map(|v| v.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if inflight_us == 0 {
+            if self.keyspace_inflight_us(keyspace_id) == 0 {
                 self.remove_tenant_cap_keyspace(keyspace_id);
             }
         }
@@ -2140,7 +2193,7 @@ impl CpuThrottleManager {
             global_bucket: self.global_bucket.clone(),
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -2330,7 +2383,7 @@ impl CpuThrottleManager {
                         global_bucket: self.global_bucket.clone(),
                         keyspace_bucket: None,
                         low_priority_bucket: None,
-                        keyspace_inflight_allocated_us: None,
+                        keyspace_inflight_state: None,
                         low_priority_allocated_us: AtomicU64::new(0),
                         low_priority_inflight_allocated_us: None,
                         is_burst: AtomicBool::new(false),
@@ -2418,9 +2471,7 @@ impl CpuThrottleManager {
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: Some(bucket.clone()),
                     low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: Some(
-                        self.keyspace_inflight_allocated_us.clone(),
-                    ),
+                    keyspace_inflight_state: Some(self.keyspace_inflight_state(keyspace_id)),
                     low_priority_allocated_us: AtomicU64::new(0),
                     low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(false),
@@ -2650,7 +2701,7 @@ impl CpuThrottleManager {
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: None,
                     low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: None,
+                    keyspace_inflight_state: None,
                     low_priority_allocated_us: AtomicU64::new(0),
                     low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(true),
@@ -3272,15 +3323,32 @@ impl CpuThrottleManager {
             .map(|b| b.available())
     }
 
+    fn keyspace_inflight_state(&self, keyspace_id: u32) -> Arc<KeyspaceInflightState> {
+        if let Some(state) = self.keyspace_inflight_states.get(&keyspace_id) {
+            return Arc::clone(state.value());
+        }
+        let state = self
+            .keyspace_inflight_states
+            .entry(keyspace_id)
+            .or_insert_with(|| Arc::new(KeyspaceInflightState::new(keyspace_id)));
+        Arc::clone(state.value())
+    }
+
+    /// Reads the inflight allocation of a keyspace without registering state or
+    /// Prometheus label values for keyspaces that have never allocated tokens.
+    fn keyspace_inflight_us(&self, keyspace_id: u32) -> u64 {
+        self.keyspace_inflight_states
+            .get(&keyspace_id)
+            .map(|state| state.allocated_us.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     fn update_keyspace_quota_inner(&self, keyspace_id: u32, quota_us: u64) {
         let refill_interval = Duration::from_millis(self.refill_interval_ms.max(1));
         let capacity_us =
             refill_rate_to_capacity(quota_us, self.refill_interval_ms, self.burst_window_ms);
-        let inflight_us = self
-            .keyspace_inflight_allocated_us
-            .get(&keyspace_id)
-            .map(|v| v.load(Ordering::Acquire))
-            .unwrap_or(0);
+        let inflight_state = self.keyspace_inflight_state(keyspace_id);
+        let inflight_us = inflight_state.allocated_us.load(Ordering::Acquire);
         let bucket = if let Some(entry) = self.keyspace_buckets.get(&keyspace_id) {
             let bucket = entry.value().clone();
             bucket.update_quota_reserving_inflight(capacity_us, quota_us, inflight_us);
@@ -3336,13 +3404,13 @@ impl CpuThrottleManager {
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(capacity_us));
-        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-            .with_label_values(&[keyspace_label])
+        inflight_state
+            .bucket_available
             .set(clamp_gauge_value(bucket.available()));
         CPU_THROTTLE_KEYSPACE_REFILL_RATE
             .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
-        update_keyspace_inflight_metrics(keyspace_id, inflight_us, capacity_us);
+        inflight_state.update_inflight_metrics(inflight_us, capacity_us);
     }
 
     /// Add or update keyspace bucket.
@@ -3440,7 +3508,7 @@ impl CpuThrottleManager {
         self.keyspace_buckets.remove(&keyspace_id);
         self.keyspace_quotas.remove(&keyspace_id);
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
-        self.keyspace_inflight_allocated_us.remove(&keyspace_id);
+        self.keyspace_inflight_states.remove(&keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -3878,7 +3946,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -3922,7 +3990,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -3963,7 +4031,7 @@ mod tests {
             global_bucket: global_bucket.clone(),
             keyspace_bucket: Some(keyspace_bucket.clone()),
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
@@ -4022,7 +4090,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -4264,6 +4332,44 @@ mod tests {
         assert_eq!(manager.low_priority_dag_capacity(), 60_000);
         assert_eq!(manager.low_priority_dag_available(), 60_000);
         assert_eq!(manager.low_priority_dag_bucket.base_refill_rate(), 60_000);
+    }
+
+    #[test]
+    fn test_adaptive_estimator_records_concurrent_observations() {
+        const KEYSPACE_ID: u32 = 42;
+        const THREADS: u64 = 8;
+        const OBSERVATIONS_PER_THREAD: u64 = 10_000;
+        const ACTUAL_CPU_US: u64 = 200;
+
+        // Keep every observation in the same window so this test isolates the
+        // lock-free aggregation path used by concurrent coprocessor requests.
+        let estimator = Arc::new(AdaptiveEstimator::new(
+            1_000,
+            60_000,
+            std::collections::HashMap::new(),
+        ));
+        let mut threads = Vec::new();
+        for _ in 0..THREADS {
+            let estimator = Arc::clone(&estimator);
+            threads.push(thread::spawn(move || {
+                for _ in 0..OBSERVATIONS_PER_THREAD {
+                    estimator.observe(KEYSPACE_ID, ACTUAL_CPU_US);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let entry = estimator.estimates.get(&KEYSPACE_ID).unwrap();
+        assert_eq!(
+            entry.count.load(Ordering::Relaxed),
+            THREADS * OBSERVATIONS_PER_THREAD
+        );
+        assert_eq!(
+            entry.sum_us.load(Ordering::Relaxed),
+            THREADS * OBSERVATIONS_PER_THREAD * ACTUAL_CPU_US
+        );
     }
 
     #[test]
@@ -5157,7 +5263,7 @@ mod tests {
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
@@ -5197,7 +5303,7 @@ mod tests {
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
+            keyspace_inflight_state: None,
             low_priority_allocated_us: AtomicU64::new(0),
             low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
@@ -5250,7 +5356,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(true),
@@ -5324,7 +5430,7 @@ mod tests {
                 Duration::from_millis(100),
                 0,
             ));
-            let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+            let keyspace_inflight_state = Arc::new(KeyspaceInflightState::new(1));
 
             let handle = Arc::new(CpuTokenHandle {
                 keyspace_id: 1,
@@ -5335,7 +5441,7 @@ mod tests {
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: Some(keyspace_inflight_allocated_us.clone()),
+                keyspace_inflight_state: Some(keyspace_inflight_state.clone()),
                 low_priority_allocated_us: AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
@@ -5383,10 +5489,7 @@ mod tests {
             assert_eq!(global_bucket.available(), capacity - expected_total);
             assert_eq!(keyspace_bucket.available(), capacity - expected_total);
 
-            let inflight = keyspace_inflight_allocated_us
-                .get(&1)
-                .map(|value| value.load(Ordering::Acquire))
-                .unwrap_or(0);
+            let inflight = keyspace_inflight_state.allocated_us.load(Ordering::Acquire);
             assert_eq!(inflight, expected_total);
 
             drop(handle);
@@ -5394,10 +5497,7 @@ mod tests {
             assert_eq!(global_bucket.available(), capacity);
             assert_eq!(keyspace_bucket.available(), capacity);
 
-            let inflight_after_drop = keyspace_inflight_allocated_us
-                .get(&1)
-                .map(|value| value.load(Ordering::Acquire))
-                .unwrap_or(0);
+            let inflight_after_drop = keyspace_inflight_state.allocated_us.load(Ordering::Acquire);
             assert_eq!(inflight_after_drop, 0);
         }
     }

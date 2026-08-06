@@ -246,6 +246,7 @@ pub enum ReadPool {
         pool: yatp::ThreadPool<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
+        enable_grpc_kv_get: bool,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
@@ -262,6 +263,7 @@ pub enum ReadPool {
         pool_size: Arc<AtomicUsize>,
         task_monitor: tokio_metrics::TaskMonitor,
         pool_name: String,
+        enable_grpc_kv_get: bool,
     },
 }
 
@@ -1140,6 +1142,7 @@ impl ReadPool {
                 pool,
                 keyspace_fair_queue,
                 fair_global_cpu_admission_controller,
+                enable_grpc_kv_get,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
                 keyspace_metrics,
@@ -1152,6 +1155,7 @@ impl ReadPool {
                 remote: pool.remote().clone(),
                 keyspace_fair_queue: keyspace_fair_queue.clone(),
                 fair_global_cpu_admission_enabled: fair_global_cpu_admission_controller.is_some(),
+                enable_grpc_kv_get: *enable_grpc_kv_get,
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
                 keyspace_metrics: keyspace_metrics.clone(),
@@ -1168,6 +1172,7 @@ impl ReadPool {
                 pool_size,
                 task_monitor,
                 pool_name,
+                enable_grpc_kv_get,
             } => ReadPoolHandle::Tokio {
                 // here, the runtime must not be stop or dropped, so it safe
                 // to unwrap.
@@ -1177,6 +1182,7 @@ impl ReadPool {
                 pool_size: pool_size.clone(),
                 task_monitor: task_monitor.clone(),
                 pool_name: pool_name.clone(),
+                enable_grpc_kv_get: *enable_grpc_kv_get,
             },
         }
     }
@@ -1199,6 +1205,7 @@ pub enum ReadPoolHandle {
         remote: Remote<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_enabled: bool,
+        enable_grpc_kv_get: bool,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
@@ -1215,6 +1222,7 @@ pub enum ReadPoolHandle {
         pool_size: Arc<AtomicUsize>,
         task_monitor: tokio_metrics::TaskMonitor,
         pool_name: String,
+        enable_grpc_kv_get: bool,
     },
 }
 
@@ -1493,6 +1501,20 @@ impl ReadPoolHandle {
         )
     }
 
+    /// Whether synchronous transactional KvGet requests must execute in this
+    /// read pool instead of inline in the request future.
+    pub fn should_spawn_sync_kv_get(&self) -> bool {
+        match self {
+            ReadPoolHandle::Yatp {
+                enable_grpc_kv_get, ..
+            }
+            | ReadPoolHandle::Tokio {
+                enable_grpc_kv_get, ..
+            } => !*enable_grpc_kv_get || self.uses_fair_global_cpu_gate(),
+            ReadPoolHandle::FuturePools { .. } => false,
+        }
+    }
+
     pub fn scale_pool_size(&mut self, max_thread_count: usize) {
         match self {
             ReadPoolHandle::FuturePools { .. } => {
@@ -1730,6 +1752,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         pool,
         keyspace_fair_queue,
         fair_global_cpu_admission_controller,
+        enable_grpc_kv_get: config.enable_grpc_kv_get,
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
         fairness_slice_precharge_us: Arc::new(AtomicU64::new(
             config.keyspace_fairness.slice_precharge_us,
@@ -1837,6 +1860,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
         task_monitor,
         pool_name: unified_read_pool_name,
+        enable_grpc_kv_get: config.enable_grpc_kv_get,
     }
 }
 
@@ -3757,14 +3781,14 @@ mod tests {
         const KEYSPACE_ID: u32 = 11;
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter_with_refill(1_000, 100);
-        let pool = build_yatp_read_pool(
-            &keyspace_fairness_yatp_config(),
-            DummyReporter,
-            engine,
-            Some(read_limiter),
-        );
+        let config = UnifiedReadPoolConfig {
+            enable_grpc_kv_get: true,
+            ..keyspace_fairness_yatp_config()
+        };
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
         let handle = pool.handle();
         assert!(handle.uses_fair_global_cpu_gate());
+        assert!(handle.should_spawn_sync_kv_get());
 
         assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
@@ -4135,6 +4159,7 @@ mod tests {
         let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
         let handle = pool.handle();
         assert!(!handle.uses_fair_global_cpu_gate());
+        assert!(handle.should_spawn_sync_kv_get());
         assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
 
@@ -4150,6 +4175,24 @@ mod tests {
             )
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn test_enable_grpc_kv_get_allows_inline_without_fair_global_cpu_gate() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            enable_grpc_kv_get: true,
+            use_tokio: false,
+            keyspace_fairness: crate::config::FairnessConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let handle = build_yatp_read_pool(&config, DummyReporter, engine, None).handle();
+
+        assert!(!handle.uses_fair_global_cpu_gate());
+        assert!(!handle.should_spawn_sync_kv_get());
     }
 
     #[test]

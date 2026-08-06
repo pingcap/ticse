@@ -1467,6 +1467,10 @@ pub struct UnifiedReadPoolConfig {
     pub use_tokio: bool,
     #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
+    /// Whether synchronous transactional KvGet requests may execute inline in
+    /// the gRPC request future instead of the unified read pool.
+    #[online_config(skip)]
+    pub enable_grpc_kv_get: bool,
     #[online_config(submodule)]
     pub keyspace_fairness: FairnessConfig,
 }
@@ -1543,6 +1547,7 @@ impl Default for UnifiedReadPoolConfig {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         }
     }
@@ -1551,6 +1556,15 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_enable_grpc_kv_get_serde() {
+        let default: UnifiedReadPoolConfig = toml::from_str("").unwrap();
+        assert!(!default.enable_grpc_kv_get);
+
+        let enabled: UnifiedReadPoolConfig = toml::from_str("enable-grpc-kv-get = true").unwrap();
+        assert!(enabled.enable_grpc_kv_get);
+    }
 
     #[test]
     fn test_validate() {
@@ -1562,6 +1576,7 @@ mod unified_read_pool_tests {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
@@ -1964,6 +1979,7 @@ mod readpool_tests {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();

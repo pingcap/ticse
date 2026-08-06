@@ -140,6 +140,7 @@ fn test_serde_custom_tikv_config() {
             auto_adjust_pool_size: false,
             use_tokio: true,
             enable_yatp_keyspace_metrics: false,
+            enable_grpc_kv_get: false,
             keyspace_fairness: FairnessConfig::default(),
         },
         storage: StorageReadPoolConfig {
