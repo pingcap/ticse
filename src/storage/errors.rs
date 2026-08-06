@@ -419,6 +419,14 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             key_error.set_lock_upgrade_conflict(conflict);
         }
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::SharedLockLost { start_ts, key },
+        ))))) => {
+            let mut shared_lock_lost = kvrpcpb::SharedLockLost::default();
+            shared_lock_lost.set_key(key.to_owned());
+            shared_lock_lost.set_start_ts(start_ts.into_inner());
+            key_error.set_shared_lock_lost(shared_lock_lost);
+        }
+        Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::CommitTsExpired {
                 start_ts,
                 commit_ts,
@@ -610,5 +618,26 @@ mod test {
 
         let got = extract_key_error(&case);
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn test_extract_key_error_shared_lock_lost() {
+        let start_ts = 110.into();
+        let key = b"key".to_vec();
+        let case = Error::from(TxnError::from(MvccError::from(
+            MvccErrorInner::SharedLockLost {
+                start_ts,
+                key: key.clone(),
+            },
+        )));
+
+        let mut expect = kvrpcpb::KeyError::default();
+        let mut shared_lock_lost = kvrpcpb::SharedLockLost::default();
+        shared_lock_lost.set_key(key);
+        shared_lock_lost.set_start_ts(start_ts.into_inner());
+        expect.set_shared_lock_lost(shared_lock_lost);
+
+        assert_eq!(case.error_code(), error_code::storage::SHARED_LOCK_LOST);
+        assert_eq!(extract_key_error(&case), expect);
     }
 }
