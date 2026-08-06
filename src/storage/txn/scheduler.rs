@@ -2924,7 +2924,7 @@ mod tests {
             .inner
             .take_task_cb(cid)
             .expect("Proposed should consume the request callback");
-        Scheduler::<RocksEngine, MockLockManager>::early_response(
+        Scheduler::<BTreeEngine, MockLockManager>::early_response(
             cid,
             cb,
             ProcessResult::Res,
