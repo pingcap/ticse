@@ -774,6 +774,7 @@ mod tests {
 
         lock_mgr.remove_lock_wait(upgrade_token);
         block_on(upgrade_future).unwrap_err();
+        wait_for_waiter_manager(&lock_mgr);
         wait_for_detector(&lock_mgr);
 
         assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
@@ -827,6 +828,7 @@ mod tests {
         wait_for_waiter_manager(&lock_mgr);
 
         expect_key_is_locked(block_on(upgrade_future).unwrap(), upgrade_lock_info);
+        wait_for_waiter_manager(&lock_mgr);
         wait_for_detector(&lock_mgr);
 
         assert_wait_edge_forms_cycle(&lock_mgr, waiter_ts, holder_ts, edge_key);
