@@ -13,15 +13,21 @@ fn exact_match_leaf(
     expr.set_tp(tipb::ExprType::ScalarFunc);
     expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
     let query = query.into();
-    expr.set_val(
-        serde_json::to_vec(&serde_json::json!({
+    let metadata = if score_mode == "inherit" {
+        serde_json::json!({
+            "version": FTS_MATCH_EXPR_METADATA_VERSION,
+            "query": query,
+            "fields": fields,
+        })
+    } else {
+        serde_json::json!({
             "version": FTS_MATCH_EXPR_METADATA_VERSION,
             "score_mode": score_mode,
             "query": query,
             "fields": fields,
-        }))
-        .unwrap(),
-    );
+        })
+    };
+    expr.set_val(serde_json::to_vec(&metadata).unwrap());
     expr
 }
 

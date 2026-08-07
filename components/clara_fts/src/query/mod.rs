@@ -536,13 +536,21 @@ mod tests {
         query: &str,
         fields: Vec<serde_json::Value>,
     ) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "version": FTS_MATCH_EXPR_METADATA_VERSION,
-            "score_mode": score_mode,
-            "query": query,
-            "fields": fields,
-        }))
-        .unwrap()
+        let metadata = if score_mode == "inherit" {
+            serde_json::json!({
+                "version": FTS_MATCH_EXPR_METADATA_VERSION,
+                "query": query,
+                "fields": fields,
+            })
+        } else {
+            serde_json::json!({
+                "version": FTS_MATCH_EXPR_METADATA_VERSION,
+                "score_mode": score_mode,
+                "query": query,
+                "fields": fields,
+            })
+        };
+        serde_json::to_vec(&metadata).unwrap()
     }
 
     fn match_leaf(
