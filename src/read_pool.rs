@@ -401,34 +401,25 @@ struct KeyspaceFairnessRecorder {
     keyspace_id: u32,
     recorder: Arc<dyn FairnessRecorder<u32>>,
     use_wall_time: bool,
-    slice_precharge_us: u64,
 }
 
 impl KeyspaceFairnessRecorder {
     #[inline]
-    pub fn precharge(&self) {
-        if self.slice_precharge_us > 0 {
-            self.recorder
-                .increase_vt(self.keyspace_id, self.slice_precharge_us);
-        }
-    }
-
-    #[inline]
-    pub fn observe_poll_profile(&self, profile: &TaskPollProfile) {
+    pub fn observe_poll_profile(&self, profile: &TaskPollProfile, reserved_us: u64) {
         let used_us = if self.use_wall_time {
             profile.wall_time.as_micros()
         } else {
             profile.cpu_time.as_micros()
         } as u64;
 
-        if used_us >= self.slice_precharge_us {
-            let extra_used_us = used_us - self.slice_precharge_us;
+        if used_us >= reserved_us {
+            let extra_used_us = used_us - reserved_us;
             if extra_used_us > 0 {
                 self.recorder.increase_vt(self.keyspace_id, extra_used_us);
             }
         } else {
             self.recorder
-                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us);
+                .decrease_vt(self.keyspace_id, reserved_us - used_us);
         }
     }
 }
@@ -904,13 +895,11 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         &mut self,
         fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
         use_wall_time: bool,
-        slice_precharge_us: u64,
     ) {
         self.fairness_recorder = fairness_recorder.map(|recorder| KeyspaceFairnessRecorder {
             keyspace_id: self.keyspace_id,
             recorder,
             use_wall_time,
-            slice_precharge_us,
         });
     }
 
@@ -1003,8 +992,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             return this.delegate.poll(cx);
         }
 
-        // Charge this poll to the keyspace's virtual time. The resulting charge
-        // affects which keyspace the fair queue dispatches next.
+        // The fair queue already reserved this dispatch's slice when it
+        // selected the keyspace. After the poll, that reservation is corrected
+        // with actual execution time, which affects the next selection.
         let fairness_recorder = this.fairness_recorder.as_ref();
         // Keep the compatibility policy at the read-pool boundary: the new
         // wall-time reschedule behavior is enabled only with keyspace
@@ -1038,7 +1028,10 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 }
             },
             move |req_tracker_observer, finished, profile| {
-                fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
+                let reserved_us = YatpDispatchContext::with_tls(|ctx| {
+                    ctx.map_or(0, YatpDispatchContext::fairness_precharge_us)
+                });
+                fairness_recorder.inspect(|r| r.observe_poll_profile(&profile, reserved_us));
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
                     h.observe_task_cpu_time(profile.cpu_time);
@@ -1217,7 +1210,6 @@ impl ReadPoolHandle {
                 keyspace_fair_queue,
                 fair_global_cpu_admission_enabled,
                 fairness_use_wall_time,
-                fairness_slice_precharge_us,
                 keyspace_metrics,
                 running_tasks,
                 max_tasks,
@@ -1286,7 +1278,6 @@ impl ReadPoolHandle {
                     f.set_fairness_recorder(
                         Some(queue.get_fairness_recorder()),
                         fairness_use_wall_time.load(Ordering::Relaxed),
-                        fairness_slice_precharge_us.load(Ordering::Relaxed),
                     );
                     if *fair_global_cpu_admission_enabled {
                         task_meta.fair_cpu_admission = fair_cpu_admission;
@@ -1632,11 +1623,16 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     } else {
         None
     };
+    let fairness_slice_precharge_us =
+        Arc::new(AtomicU64::new(config.keyspace_fairness.slice_precharge_us));
     let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
         let controller = fair_global_cpu_admission_controller
             .as_ref()
             .map(|controller| controller.clone() as Arc<dyn FairQueueAdmissionController>);
-        let (pool, queue) = builder.build_keyspace_fair_pool(controller);
+        let (pool, queue) = builder.build_keyspace_fair_pool_with_precharge(
+            controller,
+            fairness_slice_precharge_us.clone(),
+        );
         (pool, Some(queue))
     } else {
         (builder.build_multi_level_pool(), None)
@@ -1649,9 +1645,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         keyspace_fair_queue,
         fair_global_cpu_admission_controller,
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
-        fairness_slice_precharge_us: Arc::new(AtomicU64::new(
-            config.keyspace_fairness.slice_precharge_us,
-        )),
+        fairness_slice_precharge_us,
         keyspace_metrics,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
@@ -3343,7 +3337,6 @@ mod tests {
         fair_future.set_fairness_recorder(
             Some(fairness_recorder as Arc<dyn FairnessRecorder<u32>>),
             false,
-            0,
         );
         block_on(fair_future);
 
@@ -3367,9 +3360,8 @@ mod tests {
     }
 
     #[test]
-    fn test_read_pool_task_fairness_recorder_observes_precharge_and_cpu_time() {
+    fn test_read_pool_task_fairness_recorder_observes_cpu_time() {
         const KEYSPACE_ID: u32 = 42;
-        const SLICE_PRECHARGE_US: u64 = 7;
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
         let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
@@ -3387,7 +3379,6 @@ mod tests {
         f.set_fairness_recorder(
             Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             false,
-            SLICE_PRECHARGE_US,
         );
         f.set_poll_cpu_recorder(Some(
             poll_cpu_recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
@@ -3397,12 +3388,7 @@ mod tests {
 
         let charges = fairness_recorder.charges();
         assert!(
-            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US as i64)),
-            "{:?}",
-            charges
-        );
-        assert!(
-            charges.len() >= 2 && fairness_recorder.total_vt() > SLICE_PRECHARGE_US as i64,
+            !charges.is_empty() && fairness_recorder.total_vt() > 0,
             "{:?}",
             charges
         );
@@ -3423,21 +3409,20 @@ mod tests {
         const SLICE_PRECHARGE_US: u64 = 1_000_000;
 
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
-        let mut f = ObserveReadPoolTaskFuture::new(async {}, KEYSPACE_ID);
-        f.set_fairness_recorder(
-            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
-            false,
+        let recorder = KeyspaceFairnessRecorder {
+            keyspace_id: KEYSPACE_ID,
+            recorder: fairness_recorder.clone(),
+            use_wall_time: false,
+        };
+        recorder.observe_poll_profile(
+            &TaskPollProfile {
+                cpu_time: Duration::from_micros(1),
+                wall_time: Duration::from_micros(1),
+            },
             SLICE_PRECHARGE_US,
         );
 
-        block_on(f);
-
         let charges = fairness_recorder.charges();
-        assert!(
-            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US as i64)),
-            "{:?}",
-            charges
-        );
         assert!(
             charges
                 .iter()
@@ -3445,7 +3430,7 @@ mod tests {
             "{:?}",
             charges
         );
-        assert!(fairness_recorder.total_vt() < SLICE_PRECHARGE_US as i64);
+        assert_eq!(fairness_recorder.total_vt(), 1 - SLICE_PRECHARGE_US as i64);
     }
 
     #[test]
@@ -3463,7 +3448,6 @@ mod tests {
         f.set_fairness_recorder(
             Some(wall_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             true,
-            0,
         );
         block_on(f);
 
@@ -3477,7 +3461,6 @@ mod tests {
         f.set_fairness_recorder(
             Some(cpu_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             false,
-            0,
         );
         block_on(f);
 

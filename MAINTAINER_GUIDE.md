@@ -462,8 +462,11 @@ Keyspace fairness and admission:
   `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
   selected keyspace.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
-  Virtual time is measured in microseconds and is charged by the read-pool
-  execution path, not by queue pop itself.
+  Virtual time is measured in microseconds. The fair queue reserves a slice
+  budget atomically when it selects a task, and the read-pool execution path
+  corrects that reservation with actual CPU or wall time. Keep selection and
+  reservation together so concurrent workers cannot dispatch the same
+  keyspace before it is charged.
 - The shared fairness utilities in `tikv_util::fairness` provide bounded
   scheduler consistency, not strict linearizability. `len()` is a progress hint:
   after a `push` returns, or after the producer notifies using that return as the
@@ -474,6 +477,9 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- Normal fair selections share the registry read lock. A selection that also
+  reserves virtual time serializes through a dedicated lock so a second worker
+  cannot select the same stale minimum before the first publishes its charge.
 - Per-keyspace read-pool metrics are disabled by default. When
   `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
   YATP queue is in use, the fair queue reports a histogram of each keyspace
