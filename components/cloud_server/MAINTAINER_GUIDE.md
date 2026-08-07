@@ -1048,7 +1048,8 @@ Cluster and region operations.
 - Major compaction and flush control.
 
 Storage engine operations.
-- `/rfengine/backup` handles regular and slow backup.
+- `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
+  DFS worker must already be enabled and healthy.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`; `POST /rfengine/dfs_worker` accepts `{"enabled": bool}`.
@@ -1241,11 +1242,9 @@ If status endpoints fail.
 For backup.
 - Confirm cluster id match in backup config.
 - Ensure concurrency manager backup ts is advanced.
-- If lightweight backup is disabled, use `accept-slowness = true` only when the
-  caller accepts temporary enablement and the additional wait.
-- A successful backup accepting slowness means the captured WAL durability
-  barrier completed; it does not mean asynchronous DFS disable cleanup has
-  completed.
+- Slow backup orchestration lives in cloud_worker. It enables the normal DFS
+  worker through the runtime endpoint, polls health, captures the ordinary
+  backup boundary, flushes WAL, and disables the worker again.
 
 For restore.
 - Validate ChangeSet input and shard range coverage.

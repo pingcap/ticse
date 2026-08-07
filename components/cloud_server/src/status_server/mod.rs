@@ -2481,13 +2481,10 @@ impl StatusServer {
         let backup_config = backup_config.unwrap();
 
         // Check if lightweight backup enabled.
-        if backup_config.lightweight
-            && !backup_config.accept_slowness
-            && !ctx.rfengine.is_lightweight_backup_enabled()
-        {
+        if backup_config.lightweight && !ctx.rfengine.is_lightweight_backup_enabled() {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
-                "lightweight backup not enabled; set accept-slowness to true to allow slow backup",
+                "lightweight backup not enabled",
             ));
         }
 

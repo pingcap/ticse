@@ -824,6 +824,8 @@ fn test_slow_backup() {
     native_br::common::step_to_stdout();
 
     const KEYSPACE_ID: u32 = 1;
+    const RESTORE_KEYSPACE_ID: u32 = 2;
+    const RESTORE_TASK_ID: u64 = 3;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
     const SLOW_BACKUP_FP: &str = "native_br::slow_backup_cluster";
@@ -853,10 +855,26 @@ fn test_slow_backup() {
     );
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let mut client = cluster.new_client();
+    let source_keyspace_name = format!("ks{KEYSPACE_ID}");
+    let restore_keyspace_name = format!("ks{RESTORE_KEYSPACE_ID}");
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        source_keyspace_name.clone(),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        RESTORE_KEYSPACE_ID,
+        restore_keyspace_name.clone(),
+        &Default::default(),
+        false,
+    ));
     client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(RESTORE_KEYSPACE_ID);
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
     client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
+    let backup_ref_store = client.dump_ref_store();
 
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
@@ -890,7 +908,11 @@ fn test_slow_backup() {
             .block_on(hyper::body::to_bytes(response.into_body()))
             .unwrap();
         let message = std::str::from_utf8(&body).unwrap();
-        assert!(message.contains("accept-slowness"), "{}", message);
+        assert!(
+            message.contains("lightweight backup not enabled"),
+            "{}",
+            message
+        );
     };
     assert_regular_backup_rejected();
 
@@ -932,23 +954,12 @@ fn test_slow_backup() {
         || "first slow backup did not start execution".to_string(),
     );
 
-    // Enable continuous lightweight backup through the cluster API while the
-    // slow backup remains in flight, then verify regular backup is admitted.
-    let enabling = block_on(br_cli.set_dfs_worker_enabled(true)).unwrap();
-    assert_eq!(enabling.state, ClusterDfsWorkerState::Enabled);
-    assert_eq!(enabling.stores.len(), nodes.len());
-    assert!(
-        enabling
-            .stores
-            .iter()
-            .all(|store| store.available && store.enabled == Some(true))
-    );
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| status.ready),
-        || "enabled DFS workers did not become ready".to_string(),
-    );
-    let response = request_regular_backup();
-    assert_eq!(response.status(), StatusCode::OK);
+    // The client-side slow path enables the normal workers and polls until
+    // they are healthy before entering native BR.
+    let running_status = block_on(br_cli.get_dfs_worker_status()).unwrap();
+    assert_eq!(running_status.state, ClusterDfsWorkerState::Enabled);
+    assert!(running_status.ready);
+    assert_eq!(running_status.stores.len(), nodes.len());
 
     let instant_backup_err = block_on(br_cli.create_lightweight_backup_async()).unwrap_err();
     assert!(
@@ -968,22 +979,12 @@ fn test_slow_backup() {
     );
     assert_eq!(slow_backup_calls.load(Ordering::SeqCst), 1);
 
-    // Disable continuous lightweight backup before allowing the first slow
-    // backup to use the on-demand DFS workers.
-    let disabling = block_on(br_cli.set_dfs_worker_enabled(false)).unwrap();
-    assert_eq!(disabling.state, ClusterDfsWorkerState::Disabled);
-    assert!(!disabling.ready);
-    assert!(disabling.stores.iter().all(|store| {
-        store.available && store.enabled == Some(false) && store.running == Some(false)
-    }));
-
     let native_br_safe_points = pd_client
         .get_gc_service_safe_points()
         .into_iter()
         .filter(|safe_point| safe_point.service == "native_br")
         .collect::<Vec<_>>();
     assert_eq!(native_br_safe_points.len(), 1);
-    let pinned_safe_point = native_br_safe_points[0].safe_point;
 
     let (released, condvar) = &*slow_backup_gate;
     *released.lock().unwrap() = true;
@@ -1001,6 +1002,20 @@ fn test_slow_backup() {
         },
         || "slow backup not done".to_string(),
     );
+
+    assert!(
+        pd_client
+            .get_gc_service_safe_points()
+            .iter()
+            .all(|safe_point| safe_point.service != "native_br")
+    );
+
+    // Keep writes local while DFS workers are disabled. Restoring the first
+    // backup below must recover the values from before these overwrites.
+    client.put_kv(0..DATA_LEN / 2, &i_to_key, |_| {
+        b"written after first slow backup".to_vec()
+    });
+    client.verify_data_with_ref_store();
 
     let task = block_on(br_cli.slow_backup(2)).unwrap();
     info!(
@@ -1041,8 +1056,7 @@ fn test_slow_backup() {
         .into_iter()
         .filter(|safe_point| safe_point.service == "native_br")
         .collect::<Vec<_>>();
-    assert_eq!(native_br_safe_points.len(), 1);
-    assert!(native_br_safe_points[0].safe_point > pinned_safe_point);
+    assert!(native_br_safe_points.is_empty());
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();
@@ -1071,6 +1085,54 @@ fn test_slow_backup() {
     );
 
     assert_regular_backup_rejected();
+
+    // Restore through the service API. Restore takes a protective instant
+    // backup first, so temporarily enable the ordinary DFS workers again.
+    block_on(br_cli.set_dfs_worker_enabled(true)).unwrap();
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| status.ready),
+        || "DFS workers did not become ready for restore".to_string(),
+    );
+
+    let backup_file = backup::IncrementalBackupFile::try_from_full_path(&resp.path)
+        .unwrap_or_else(|| panic!("invalid slow backup path: {}", resp.path));
+    let backup_item: BackupItem = backup_file.into();
+    let progress = block_on(br_cli.restore_keyspace_to_backup(
+        RESTORE_TASK_ID,
+        restore_keyspace_name.clone(),
+        Some(source_keyspace_name),
+        &backup_item,
+    ))
+    .unwrap();
+    info!("create restore from slow backup: {:?}", progress);
+
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let progress = block_on(
+                br_cli.get_restore_progress(RESTORE_TASK_ID, restore_keyspace_name.clone()),
+            )
+            .unwrap();
+            assert_ne!(
+                progress.status,
+                RestoreState::Error,
+                "restore from slow backup failed: {:?}",
+                progress
+            );
+            progress.status == RestoreState::Succeed
+        },
+        || "restore from slow backup did not finish".to_string(),
+    );
+
+    let mut restored_ref_store = backup_ref_store;
+    restored_ref_store.rewrite_keyspace_prefix(RESTORE_KEYSPACE_ID);
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&restored_ref_store, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+
+    let disabled = block_on(br_cli.set_dfs_worker_enabled(false)).unwrap();
+    assert_eq!(disabled.state, ClusterDfsWorkerState::Disabled);
 
     cluster.stop();
     oss.shutdown();

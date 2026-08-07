@@ -370,9 +370,6 @@ impl CompactWorker {
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
-                CompactTask::ClearRlogCache => {
-                    self.rlog_cache.write().unwrap().clear();
-                }
                 CompactTask::Close => return,
             }
         }
@@ -1054,7 +1051,6 @@ pub(crate) enum CompactTask {
         wb: Arc<Vec<PeerBatch>>,
     },
     PrepareSnapshot,
-    ClearRlogCache,
     Close,
 }
 
@@ -1068,8 +1064,6 @@ pub struct BackupConfig {
     pub wal_epoch: u32,
     pub start_offset: u64,
     pub lightweight: bool,
-    /// Allows temporarily enabling lightweight backup when it is disabled.
-    pub accept_slowness: bool,
     pub backup_ts: Option<u64>,
     pub backup_ts_wait_secs: Option<u64>,
     pub backup_ts_ttl_secs: Option<u64>,
@@ -1332,34 +1326,6 @@ mod tests {
 
         assert_eq!(cache.get_rlog_data(peer_id, &file1), Some(&b"a"[..]));
         assert_eq!(cache.get_rlog_data(peer_id, &file2), Some(&b"b"[..]));
-    }
-
-    #[test]
-    fn test_rlog_cache_dormant_when_not_configured() {
-        let configured = Arc::new(AtomicBool::new(true));
-        let mut cache = RlogCache::new_with_configured(1024, 64, configured.clone());
-        let peer_id = 7;
-
-        let mut file = RaftLogFile::default();
-        file.first_index = 1;
-        file.last_index = 10;
-
-        assert!(cache.add_rlog(peer_id, &file, b"old"));
-        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"old"[..]));
-
-        configured.store(false, Ordering::SeqCst);
-        assert_eq!(cache.cache_size(), 0);
-        assert_eq!(cache.get_rlog_data(peer_id, &file), None);
-
-        configured.store(true, Ordering::SeqCst);
-        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"old"[..]));
-
-        configured.store(false, Ordering::SeqCst);
-        assert!(!cache.add_rlog(peer_id, &file, b"new"));
-
-        configured.store(true, Ordering::SeqCst);
-        assert!(cache.add_rlog(peer_id, &file, b"new"));
-        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"new"[..]));
     }
 
     #[test]

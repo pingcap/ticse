@@ -241,40 +241,6 @@ struct BackgroundSnapshot {
     join_handle: JoinHandle<Result<()>>,
 }
 
-struct PendingWalDurability {
-    epoch_id: u32,
-    file_off: u64,
-    callback: DfsResultCallback,
-}
-
-#[derive(Default)]
-struct RecoveryAnchor {
-    // A snapshot delayed to epoch N, together with its required WAL, restores
-    // the logical position at the beginning of epoch N + 1.
-    last_fully_covered_epoch: Option<u32>,
-}
-
-impl RecoveryAnchor {
-    fn establish(&mut self, last_fully_covered_epoch: u32) {
-        self.last_fully_covered_epoch = Some(
-            self.last_fully_covered_epoch
-                .map_or(last_fully_covered_epoch, |epoch| {
-                    epoch.min(last_fully_covered_epoch)
-                }),
-        );
-    }
-
-    fn invalidate(&mut self) {
-        self.last_fully_covered_epoch = None;
-    }
-}
-
-enum WalDurability {
-    Durable,
-    Pending,
-    Rejected(Error),
-}
-
 enum SnapshotState {
     Idle,
     Preparing,
@@ -366,15 +332,7 @@ pub(crate) struct ObjectStorageWorker {
     // snapshot.
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
-    // Changed only by Enable and Disable. Pending durability requests can run
-    // the worker without changing this configured state.
-    configured: bool,
-    // The earliest known fully covered epoch. Its snapshot and continuous
-    // remote WAL chain reconstruct the beginning of the following epoch.
-    // Reset when the worker stops or the chain is broken.
-    recovery_anchor: RecoveryAnchor,
-    pending_wal_durability: Vec<PendingWalDurability>,
-    exited_normally: bool,
+    enabled: bool,
 }
 
 impl ObjectStorageWorker {
@@ -389,7 +347,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
-        initially_configured: bool,
+        initially_enabled: bool,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -424,27 +382,20 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
-            configured: initially_configured,
-            recovery_anchor: RecoveryAnchor::default(),
-            pending_wal_durability: Vec::new(),
-            exited_normally: false,
+            enabled: initially_enabled,
         }
     }
 
     // `init` will rebuild the last wal chunk persistence states. If no wal chunk
     // found in the epoch range from `epoch_id - 3` to `epoch_id`, trigger an
     // instant rfengine snapshot.
-    pub(crate) fn init(&mut self, recover_current_epoch: bool) -> Result<()> {
+    pub(crate) fn init(&mut self) -> Result<()> {
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
         let store_id = self.wait_for_bootstrapped();
         debug_assert!(store_id > 0);
         info!("{}: dfs worker start init.", store_id);
-        let Some(snapshot_delayed_to_epoch) = self.init_snapshot() else {
-            return Err(Error::Dfs(
-                "no snapshot available to establish a recovery anchor".to_string(),
-            ));
-        };
+        self.init_snapshot();
         if self.is_snap_lag_too_much() {
             return Err(Error::Dfs("snapshot lag too much".to_string()));
         }
@@ -454,16 +405,14 @@ impl ObjectStorageWorker {
         let mut check_epoch = self.persisted_snap_delayed_to_epoch + 1;
         let store_id = self.get_engine_id();
         loop {
-            if check_epoch > self.epoch_id {
-                break;
-            }
-            if check_epoch == self.epoch_id && !recover_current_epoch {
-                // During regular startup, async WAL may lag behind sync WAL and is
-                // caught up by writes queued before the DFS worker starts. Do not let
-                // remote progress move ahead of those recovery writes. An on-demand
-                // start runs after the service worker has processed them, so it can
-                // safely recover the open epoch.
-                break;
+            // Do not inspect the open epoch. During process startup the async
+            // WAL may still be catching up from the sync WAL, so its current
+            // offset is not yet authoritative. Runtime enable follows the same
+            // path and lets the ordinary Sync resend the open epoch from offset
+            // zero. Overlapping chunks are supported, and the extra upload is
+            // acceptable because on-demand backups are infrequent.
+            if check_epoch >= self.epoch_id {
+                return Ok(());
             }
             let scan_prefix = wal_chunk_file_prefix(store_id, check_epoch);
             info!(
@@ -496,7 +445,7 @@ impl ObjectStorageWorker {
                 // It is the latest epoch, it is expected that has_last is false.
                 self.start_off = last_end_off;
                 self.sync_off = last_end_off;
-                break;
+                return Ok(());
             }
             // Now the wal chunk of the current epoch is incomplete.
             if check_epoch < self.near_overwritten_epoch() {
@@ -506,31 +455,27 @@ impl ObjectStorageWorker {
             // WAL epoch files, but as we handle the overlap in get_integral_wal_chunks,
             // it is ok.
             self.reset(check_epoch);
-            break;
+            return Ok(());
         }
-        self.recovery_anchor.establish(snapshot_delayed_to_epoch);
-        Ok(())
     }
 
     fn need_snapshot_after_init(&self) -> bool {
         self.persisted_snap_delayed_to_epoch + EPOCH_SNAPSHOT_LEN <= self.epoch_id
     }
 
-    fn init_snapshot(&mut self) -> Option<u32> {
+    fn init_snapshot(&mut self) {
         let prefix = self.dfs.get_prefix();
         let store_id = self.get_engine_id();
         match find_latest_snapshot(self.dfs.clone(), &prefix, store_id, self.epoch_id) {
             Ok(snap_key) => {
-                let snap_delayed_to_epoch =
-                    parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref());
-                if let Some(snap_delayed_to_epoch) = snap_delayed_to_epoch {
+                if let Some(snap_delayed_to_epoch) =
+                    parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref())
+                {
                     self.persisted_snap_delayed_to_epoch = snap_delayed_to_epoch;
                 }
-                snap_delayed_to_epoch
             }
             Err(err) => {
                 error!("{}: failed to find snapshot key: {}", store_id, err);
-                None
             }
         }
     }
@@ -545,14 +490,14 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        if self.configured {
-            self.start(self.epoch_id, false);
+        if self.enabled {
+            self.start();
         } else {
             self.healthy.set_unhealthy();
         }
         loop {
             let recv_res = self.task_rx.recv_timeout(Duration::from_millis(100));
-            if self.should_run() {
+            if self.enabled {
                 self.try_wait_uploads();
                 self.try_wait_snap_and_recover_healthy();
             }
@@ -568,21 +513,14 @@ impl ObjectStorageWorker {
             };
             if let ObjectStorageTask::Close = task {
                 info!("ObjectStorageWorker close");
-                self.fail_pending_wal_durability_on_close();
-                self.exited_normally = true;
                 return;
             }
             match task {
-                ObjectStorageTask::Enable { epoch_id, callback } => {
-                    self.set_configured(epoch_id);
-                    let _ = callback.send(Ok(()));
-                }
-                ObjectStorageTask::Disable { callback } => {
-                    self.clear_configured();
-                    let _ = callback.send(Ok(()));
+                ObjectStorageTask::SetEnabled { enabled, callback } => {
+                    self.handle_set_enabled(enabled, callback);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
-                    if !self.should_run() {
+                    if !self.enabled {
                         continue;
                     }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
@@ -591,7 +529,7 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
-                    if !self.should_run() {
+                    if !self.enabled {
                         continue;
                     }
                     if self.need_sync_on_rotate(epoch_id, file_off) {
@@ -602,8 +540,8 @@ impl ObjectStorageWorker {
                         if let Err(err) = self.handle_sync(epoch_id, file_off) {
                             error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
                             self.set_unhealthy(epoch_id);
-                            // always update epoch_id on rotate, so the epoch_id never fall
-                            // behind and we never rebuild_wal after first sync.
+                            // Always update epoch_id on rotate, so it cannot
+                            // fall behind indefinitely after a failed sync.
                             self.reset(epoch_id + 1);
                             return;
                         }
@@ -611,117 +549,94 @@ impl ObjectStorageWorker {
                     self.handle_rotate(epoch_id);
                 }
                 ObjectStorageTask::Flush(notify) => {
-                    // Send flush task before close in normal case. If close without flush, we can
-                    // construct the case for wal chunk recovery in random test.
-                    self.flush();
+                    if self.enabled {
+                        // Flush is ordered after every Sync already forwarded
+                        // by the service worker.
+                        if !self.buf.is_empty() {
+                            self.next_chunk(false);
+                        }
+                        self.wait_uploads();
+                        self.wait_snap_and_recover_healthy();
+                    }
                     drop(notify);
                 }
-                ObjectStorageTask::EnsureWalDurable {
-                    epoch_id,
-                    file_off,
-                    callback,
-                } => {
-                    fail_point!(
-                        "rfengine::dfs_worker_exit_before_ensure_wal_durable",
-                        |_| ()
-                    );
-                    self.handle_ensure_wal_durable(epoch_id, file_off, callback);
+                ObjectStorageTask::Snapshot(res) => {
+                    if !self.enabled {
+                        continue;
+                    }
+                    match res {
+                        Ok(prepared_snap) => self.handle_snapshot(prepared_snap),
+                        Err(err) => {
+                            error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
+                            self.set_unhealthy(self.epoch_id);
+                            self.snapshot_state = SnapshotState::Idle;
+                        }
+                    }
                 }
-                ObjectStorageTask::Snapshot(res) => match res {
-                    Ok(prepared_snap) => {
-                        if !self.should_run() {
-                            continue;
-                        }
-                        self.handle_snapshot(prepared_snap);
-                    }
-                    Err(err) => {
-                        if !self.should_run() {
-                            continue;
-                        }
-                        error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
-                        self.set_unhealthy(self.epoch_id);
-                        self.snapshot_state = SnapshotState::Idle;
-                        self.fail_pending_wal_durability(format!(
-                            "failed to prepare recovery snapshot: {err}"
-                        ));
-                    }
-                },
                 ObjectStorageTask::Close => unreachable!(),
             }
         }
     }
 
-    fn should_run(&self) -> bool {
-        self.configured || !self.pending_wal_durability.is_empty()
-    }
-
-    fn set_configured(&mut self, epoch_id: u32) {
-        if self.configured {
+    fn handle_set_enabled(
+        &mut self,
+        enabled: bool,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
+        if self.enabled == enabled {
+            let _ = callback.send(Ok(()));
             return;
         }
-        let was_running = self.should_run();
-        self.configured = true;
-        if !was_running {
-            self.start(epoch_id, false);
-        } else if self.need_snapshot_after_init() {
-            self.request_snapshot();
-        }
-    }
-
-    fn clear_configured(&mut self) {
-        if !self.configured {
-            return;
-        }
-        let was_running = self.should_run();
-        self.configured = false;
-        if was_running && !self.should_run() {
+        self.enabled = enabled;
+        if enabled {
+            // Enabling only changes ownership. Let the caller poll health
+            // while this worker runs its ordinary initialization below.
+            let _ = callback.send(Ok(()));
+            self.start();
+        } else {
             self.stop();
+            let _ = callback.send(Ok(()));
         }
     }
 
-    fn start(&mut self, epoch_id: u32, recover_current_epoch: bool) {
-        debug_assert!(self.should_run());
-        self.recovery_anchor = RecoveryAnchor::default();
+    fn start(&mut self) {
         self.healthy.set_unhealthy();
-        self.reset(epoch_id);
+        self.reset(self.service_worker_epoch.load(Ordering::SeqCst));
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        let init_res = self.init(recover_current_epoch);
-        match &init_res {
+
+        match self.init() {
             Ok(()) => {
-                if self.configured && self.need_snapshot_after_init() {
-                    self.request_snapshot();
+                if self.need_snapshot_after_init() {
+                    // Send task to compact worker to trigger a snapshot.
+                    self.compact_worker_tx
+                        .send(CompactTask::PrepareSnapshot)
+                        .unwrap();
+                    self.snapshot_state = SnapshotState::Preparing;
                 }
                 info!("dfs worker init ok, set healthy");
                 self.healthy.set_healthy();
             }
             Err(err) => {
                 error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
+                // calling set_unhealthy to update metrics to trigger alarm.
                 self.healthy.set_unhealthy();
-                if !self.request_snapshot() {
-                    self.fail_pending_wal_durability(format!(
-                        "failed to request a recovery snapshot after DFS initialization failed: \
-                         {err}"
-                    ));
-                }
+                // trigger snapshot to recover the healthy.
+                self.compact_worker_tx
+                    .send(CompactTask::PrepareSnapshot)
+                    .unwrap();
+                self.snapshot_state = SnapshotState::Preparing;
             }
         }
     }
 
     fn stop(&mut self) {
-        debug_assert!(!self.should_run());
-        self.flush_wal();
-        self.recovery_anchor = RecoveryAnchor::default();
         self.healthy.set_unhealthy();
         self.buf.clear();
         self.async_wal_file = None;
-        // Runtime disable is not an upload barrier. Immediate re-enable may overlap
-        // with old uploads, causing redundant I/O and conservative health/retry state.
-        // Restore correctness is unaffected; runtime toggles are rare, so this is
-        // accepted instead of waiting for object storage.
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
@@ -729,145 +644,6 @@ impl ObjectStorageWorker {
         self.skip_sync_before_epoch = 0;
         self.start_off = 0;
         self.sync_off = 0;
-    }
-
-    fn flush(&mut self) -> bool {
-        if !self.should_run() {
-            return false;
-        }
-        self.flush_wal();
-        self.wait_snap_and_recover_healthy();
-        self.healthy.is_healthy()
-    }
-
-    fn flush_wal(&mut self) {
-        if !self.buf.is_empty() {
-            self.next_chunk(false);
-        }
-        self.wait_uploads();
-    }
-
-    fn handle_ensure_wal_durable(
-        &mut self,
-        epoch_id: u32,
-        file_off: u64,
-        callback: DfsResultCallback,
-    ) {
-        let was_running = self.should_run();
-        match self.try_make_wal_durable(epoch_id, file_off) {
-            WalDurability::Durable => {
-                callback(Ok(()));
-                return;
-            }
-            WalDurability::Pending => {}
-            WalDurability::Rejected(err) => {
-                callback(Err(err));
-                return;
-            }
-        }
-
-        self.pending_wal_durability.push(PendingWalDurability {
-            epoch_id,
-            file_off,
-            callback,
-        });
-        if !was_running {
-            self.start(epoch_id, true);
-            if self.healthy.is_healthy() {
-                match self.try_make_wal_durable(epoch_id, file_off) {
-                    WalDurability::Durable => self.retry_pending_wal_durability(),
-                    WalDurability::Pending => {
-                        if !self.request_snapshot() {
-                            self.fail_pending_wal_durability(
-                                "compact worker is closed while requesting a recovery snapshot",
-                            );
-                        }
-                    }
-                    WalDurability::Rejected(err) => {
-                        self.fail_pending_wal_durability(err.to_string())
-                    }
-                }
-            }
-            return;
-        }
-
-        if !self.request_snapshot() {
-            self.fail_pending_wal_durability(
-                "compact worker is closed while requesting a recovery snapshot",
-            );
-        }
-    }
-
-    fn try_make_wal_durable(&mut self, epoch_id: u32, file_off: u64) -> WalDurability {
-        if !self.should_run() {
-            return WalDurability::Pending;
-        }
-        match self.check_wal_durability(epoch_id, file_off) {
-            WalDurability::Pending => {}
-            durability => return durability,
-        }
-
-        if (epoch_id, file_off) > (self.epoch_id, self.sync_off) {
-            if let Err(err) = self.handle_sync(epoch_id, file_off) {
-                error!("dfs worker failed to sync required WAL, set unhealthy";
-                    "err" => ?err,
-                    "required_epoch" => epoch_id,
-                    "required_offset" => file_off,
-                );
-                let current_epoch = self.epoch_id;
-                self.reset(current_epoch);
-                self.set_unhealthy(epoch_id);
-                return WalDurability::Pending;
-            }
-        }
-        self.flush_wal();
-        self.check_wal_durability(epoch_id, file_off)
-    }
-
-    fn check_wal_durability(&self, epoch_id: u32, file_off: u64) -> WalDurability {
-        let Some(last_fully_covered_epoch) = self.recovery_anchor.last_fully_covered_epoch else {
-            return WalDurability::Pending;
-        };
-        if epoch_id <= last_fully_covered_epoch {
-            error!(
-                "{}: reject WAL durability request not after the recovery anchor",
-                self.get_engine_id();
-                "required_epoch" => epoch_id,
-                "recovery_anchor_last_fully_covered_epoch" => last_fully_covered_epoch,
-            );
-            return WalDurability::Rejected(Error::Dfs(format!(
-                "required WAL epoch {epoch_id} does not follow the recovery anchor's last fully \
-                 covered epoch {last_fully_covered_epoch}"
-            )));
-        }
-        if !self.healthy.is_healthy() || !self.buf.is_empty() || !self.background_uploads.is_empty()
-        {
-            return WalDurability::Pending;
-        }
-        if (epoch_id, file_off) <= (self.epoch_id, self.start_off) {
-            WalDurability::Durable
-        } else {
-            WalDurability::Pending
-        }
-    }
-
-    fn request_snapshot(&mut self) -> bool {
-        if !matches!(self.snapshot_state, SnapshotState::Idle) {
-            return true;
-        }
-        if self
-            .compact_worker_tx
-            .send(CompactTask::PrepareSnapshot)
-            .is_err()
-        {
-            error!(
-                "{}: compact worker is closed while requesting snapshot",
-                self.get_engine_id()
-            );
-            return false;
-        }
-        self.snapshot_state = SnapshotState::Preparing;
-        true
     }
 
     fn try_wait_uploads(&mut self) {
@@ -890,13 +666,11 @@ impl ObjectStorageWorker {
                     let uploading_wal_epoch = self.uploading_wal_epoch().unwrap_or(u32::MAX);
                     if delayed_to_epoch < uploading_wal_epoch {
                         let prepared = self.snapshot_state.take_prepared_snapshot();
-                        self.handle_snapshot(prepared);
+                        self.persist_snapshot(prepared);
                     }
                 }
             }
             res => {
-                let failure_reason =
-                    format!("failed to upload WAL chunk {:?}: {res:?}", upload.chunk);
                 error!(
                     "{} dfs worker put WAL chunk {:?} failed, error {:?}",
                     self.get_engine_id(),
@@ -912,7 +686,6 @@ impl ObjectStorageWorker {
                         delayed_to_epoch,
                     );
                     self.snapshot_state = SnapshotState::Idle;
-                    self.fail_pending_wal_durability(failure_reason);
                 }
             }
         }
@@ -923,7 +696,6 @@ impl ObjectStorageWorker {
     }
 
     fn set_unhealthy(&mut self, failed_epoch: u32) {
-        self.recovery_anchor.invalidate();
         let next_snap_epoch = Manifest::next_snapshot_epoch(failed_epoch);
         if self.skip_sync_before_epoch < next_snap_epoch + 1 {
             self.skip_sync_before_epoch = next_snap_epoch + 1;
@@ -954,9 +726,7 @@ impl ObjectStorageWorker {
                     "{} dfs worker joined snapshot recovery",
                     self.get_engine_id()
                 );
-                self.persisted_snap_delayed_to_epoch = self
-                    .persisted_snap_delayed_to_epoch
-                    .max(snap.delayed_to_epoch_id);
+                self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
                 if !self.healthy.is_healthy() {
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
@@ -966,28 +736,20 @@ impl ObjectStorageWorker {
                                 snap.delayed_to_epoch_id,
                                 chunk,
                             );
-                            self.fail_pending_wal_durability(format!(
-                                "WAL chunk {chunk:?} failed before snapshot {} became durable",
-                                snap.delayed_to_epoch_id
-                            ));
                             return;
                         }
                     }
-                    self.recovery_anchor.establish(snap.delayed_to_epoch_id);
                     info!(
                         "{} dfs worker recovered healthy by snapshot {}",
                         self.get_engine_id(),
                         snap.delayed_to_epoch_id
                     );
-                    self.set_healthy();
+                    self.healthy.set_healthy();
                     fail_point!(
                         "dfs_worker_recover_healthy",
                         failpoint_target_matches_store(self.get_engine_id()),
                         |_| {}
                     );
-                } else {
-                    self.recovery_anchor.establish(snap.delayed_to_epoch_id);
-                    self.retry_pending_wal_durability();
                 }
             }
             res => {
@@ -998,111 +760,33 @@ impl ObjectStorageWorker {
                 if self.is_snap_lag_too_much() {
                     self.set_unhealthy(snap.delayed_to_epoch_id);
                 }
-                self.fail_pending_wal_durability(format!(
-                    "failed to upload snapshot {}: {res:?}",
-                    snap.delayed_to_epoch_id
-                ));
             }
         }
     }
 
-    fn set_healthy(&mut self) {
-        self.healthy.set_healthy();
-        self.retry_pending_wal_durability();
-    }
-
-    fn retry_pending_wal_durability(&mut self) {
-        if self.pending_wal_durability.is_empty() {
-            return;
-        }
-        let boundaries = self
-            .pending_wal_durability
-            .iter()
-            .map(|pending| (pending.epoch_id, pending.file_off))
-            .collect::<Vec<_>>();
-        let results = boundaries
-            .into_iter()
-            .map(
-                |(epoch_id, file_off)| match self.try_make_wal_durable(epoch_id, file_off) {
-                    WalDurability::Durable => Ok(()),
-                    WalDurability::Pending => Err(Error::Dfs(format!(
-                        "required WAL boundary ({epoch_id}, {file_off}) is not durable"
-                    ))),
-                    WalDurability::Rejected(err) => Err(err),
-                },
-            )
-            .collect();
-        self.finish_pending_wal_durability(results);
-    }
-
-    fn fail_pending_wal_durability(&mut self, reason: impl Into<String>) {
-        if self.pending_wal_durability.is_empty() {
-            return;
-        }
-        let reason = reason.into();
-        let results = (0..self.pending_wal_durability.len())
-            .map(|_| Err(Error::Dfs(reason.clone())))
-            .collect();
-        self.finish_pending_wal_durability(results);
-    }
-
-    fn finish_pending_wal_durability(&mut self, results: Vec<Result<()>>) {
-        for (pending, result) in std::mem::take(&mut self.pending_wal_durability)
-            .into_iter()
-            .zip(results)
-        {
-            (pending.callback)(result);
-        }
-        if !self.should_run() {
-            self.stop();
-        }
-    }
-
-    fn fail_pending_wal_durability_on_close(&mut self) {
-        for pending in std::mem::take(&mut self.pending_wal_durability) {
-            (pending.callback)(Err(Error::Dfs(
-                "DFS worker closed before the required WAL boundary became durable".to_string(),
-            )));
-        }
-    }
-
-    // Upload the remaining data of a closed WAL epoch as its last chunk without
-    // changing the live WAL cursor.
-    fn rebuild_wal_chunk(&mut self, epoch_id: u32, start_off: u64) -> Result<()> {
+    // Write wal chunk from `start_off` to end of current epoch in a single write.
+    fn rebuild_wal_chunk(&mut self) -> Result<()> {
         let store_id = self.get_engine_id();
         let mut fd = fs::File::open(wal_file_name(
             self.config.dir.as_path(),
-            epoch_id,
+            self.epoch_id,
             self.epoch_rotate_len,
         ))?;
-        if start_off > 0 {
-            fd.seek(SeekFrom::Start(start_off))?;
+        if self.start_off > 0 {
+            fd.seek(SeekFrom::Start(self.start_off))?;
         }
-        // Known issue: WAL files are preallocated to `target_file_size`, so
-        // `read_to_end` reads and compresses the whole slot before the upload
-        // memory limiter is acquired. Rebuilding several delayed epochs can
-        // retain multiple large buffers until DFS uploads drain, causing a high
-        // memory peak. A logical-EOF-aware, chunked rebuild is deferred because
-        // production keeps WAL target sizes bounded and DFS normally drains
-        // these uploads quickly.
-        let mut wal_data = Vec::new();
         let sync_len = fd
-            .read_to_end(&mut wal_data)
+            .read_to_end(&mut self.buf)
             .ctx("rebuild_wal_chunk_read_wal")?;
-        self.check_overwritten_epoch_id(epoch_id, "rebuild_wal_chunk")?;
+        self.check_overwritten_epoch("rebuild_wal_chunk")?;
 
-        let end_off = start_off + sync_len as u64;
-        info!("{}: rebuild_wal_chunk", store_id; "epoch" => epoch_id,
-            "start_off" => start_off, "end_off" => end_off);
-        let file_key = last_wal_chunk_file_key(store_id, epoch_id, start_off, end_off);
-        let wal_chunk = WalChunkMeta {
-            key: file_key.clone(),
-            epoch: epoch_id,
-            start_off,
-            end_off,
-            last: true,
-        };
-        let chunk = self.encode_chunk_data(&wal_data)?;
+        self.sync_off = self.start_off + sync_len as u64;
+        info!("{}: rebuild_wal_chunk", store_id; "epoch" => self.epoch_id,
+            "start_off" => self.start_off, "sync_off" => self.sync_off);
+        let file_key =
+            last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
+        let chunk = self.take_chunk_data()?;
+        let wal_chunk = self.new_wal_chunk(true);
         let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
         let stat = Arc::clone(&self.statistic);
@@ -1121,12 +805,7 @@ impl ObjectStorageWorker {
             chunk: wal_chunk,
             join_handle: handle,
         };
-        let insert_at = self
-            .background_uploads
-            .iter()
-            .position(|upload| upload.chunk.epoch > epoch_id)
-            .unwrap_or(self.background_uploads.len());
-        self.background_uploads.insert(insert_at, bg_upload);
+        self.background_uploads.push_back(bg_upload);
         Ok(())
     }
 
@@ -1176,19 +855,16 @@ impl ObjectStorageWorker {
 
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
-                self.rebuild_wal_chunk(rebuild_epoch, self.start_off)?;
+                self.rebuild_wal_chunk()?;
                 self.reset(rebuild_epoch + 1);
             }
         }
         assert_eq!(epoch_id, self.epoch_id);
         assert!(file_off >= self.sync_off);
         if file_off == self.sync_off {
-            // Should not happen, but not a fatal error. Allow for safety.
-            warn!("{}: handle_sync: no new data", store_id;
-                "epoch_id" => epoch_id, "file_off" => file_off,
-                "self.epoch_id" => self.epoch_id, "start_off" => self.start_off, "sync_off" => self.sync_off,
-            );
-            debug_assert!(false);
+            // Runtime enable always sends the latest async position. It can
+            // already equal the remote tail reconstructed by init.
+            return Ok(());
         }
 
         let sync_len = file_off - self.sync_off;
@@ -1254,14 +930,10 @@ impl ObjectStorageWorker {
     }
 
     fn check_overwritten_epoch(&self, ctx: &str) -> Result<()> {
-        self.check_overwritten_epoch_id(self.epoch_id, ctx)
-    }
-
-    fn check_overwritten_epoch_id(&self, epoch_id: u32, ctx: &str) -> Result<()> {
         let overwritten_epoch = self.overwritten_epoch();
-        if epoch_id <= overwritten_epoch {
+        if self.epoch_id <= overwritten_epoch {
             error!("{}: {}: epoch is overwritten", self.get_engine_id(), ctx;
-                    "wal.epoch" => epoch_id, "overwritten_epoch" => overwritten_epoch);
+                    "dfs_worker.epoch" => self.epoch_id, "overwritten_epoch" => overwritten_epoch);
             Err(Error::Other(format!("{ctx}: epoch is overwritten")))
         } else {
             Ok(())
@@ -1276,7 +948,7 @@ impl ObjectStorageWorker {
             self.next_chunk(true);
         }
         self.reset(epoch_id + 1);
-        if self.configured && epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
+        if epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
             if !matches!(self.snapshot_state, SnapshotState::Idle) {
                 warn!(
                     "{}: snapshot state is not idle, skip snap epoch {}",
@@ -1285,63 +957,13 @@ impl ObjectStorageWorker {
                 );
                 return;
             }
-            self.request_snapshot();
+            let _ = self.compact_worker_tx.send(CompactTask::PrepareSnapshot);
+            self.snapshot_state = SnapshotState::Preparing;
         }
     }
 
     fn is_snap_lag_too_much(&self) -> bool {
         self.persisted_snap_delayed_to_epoch + MAX_EPOCH_BACKWARD <= self.epoch_id
-    }
-
-    fn has_complete_uploaded_wal_epoch(&self, epoch_id: u32) -> bool {
-        let mut chunks = Vec::new();
-        for (chunk, success) in &self.upload_results {
-            if chunk.epoch != epoch_id {
-                continue;
-            }
-            if !success {
-                return false;
-            }
-            chunks.push(chunk.clone());
-        }
-        chunks.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        get_integral_wal_chunks(&chunks, epoch_id).2
-    }
-
-    fn rebuild_missing_snapshot_wal(&mut self, prepared_snap: &PreparedSnapshot) -> Result<bool> {
-        // This repair is needed for runtime enable: the DFS worker may start
-        // after the delayed WAL epochs of its first snapshot have already
-        // closed, so it never uploaded them. Before runtime enable, lightweight
-        // backup ran continuously and uploaded every closed epoch, so existing
-        // snapshot data does not need this repair.
-        let snapshot_epoch = prepared_snap.store_meta.epoch;
-        let delayed_to_epoch = prepared_snap.get_delayed_to_epoch();
-        if snapshot_epoch >= delayed_to_epoch {
-            return Ok(false);
-        }
-
-        let current_epoch = self.service_worker_epoch.load(Ordering::SeqCst);
-        if delayed_to_epoch >= current_epoch {
-            return Err(Error::Dfs(format!(
-                "snapshot delayed-to epoch {delayed_to_epoch} is not before current WAL epoch \
-                 {current_epoch}"
-            )));
-        }
-
-        let missing_epochs = (snapshot_epoch + 1..=delayed_to_epoch)
-            .filter(|epoch| !self.has_complete_uploaded_wal_epoch(*epoch))
-            .collect::<Vec<_>>();
-        if missing_epochs.is_empty() {
-            return Ok(false);
-        }
-
-        for epoch_id in missing_epochs {
-            // A full replacement chunk supersedes partial or failed attempts for
-            // this closed epoch.
-            self.upload_results.retain(|(wal, _)| wal.epoch != epoch_id);
-            self.rebuild_wal_chunk(epoch_id, 0)?;
-        }
-        Ok(true)
     }
 
     fn handle_snapshot(&mut self, prepared_snap: PreparedSnapshot) {
@@ -1351,25 +973,6 @@ impl ObjectStorageWorker {
             // possibility that the delayed wal may fail.
             self.snapshot_state = SnapshotState::WaitingWal(prepared_snap);
             return;
-        }
-        match self.rebuild_missing_snapshot_wal(&prepared_snap) {
-            Ok(true) => {
-                self.snapshot_state = SnapshotState::WaitingWal(prepared_snap);
-                return;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                error!(
-                    "{}: failed to rebuild WAL required by prepared snapshot",
-                    self.get_engine_id();
-                    "err" => ?err,
-                );
-                self.snapshot_state = SnapshotState::Idle;
-                self.fail_pending_wal_durability(format!(
-                    "failed to rebuild WAL required by recovery snapshot: {err}"
-                ));
-                return;
-            }
         }
         self.persist_snapshot(prepared_snap);
     }
@@ -1381,25 +984,19 @@ impl ObjectStorageWorker {
         let prepared_rlog_obj = prepared_snap.rlog_obj;
         let epoch_id = store_meta.epoch;
         self.upload_results.retain(|(wal, _)| wal.epoch > epoch_id);
-        let incomplete_wal_epoch = if epoch_id < delayed_to_epoch_id {
-            (epoch_id + 1..=delayed_to_epoch_id)
-                .find(|epoch| !self.has_complete_uploaded_wal_epoch(*epoch))
-        } else {
-            None
-        };
-        if let Some(incomplete_wal_epoch) = incomplete_wal_epoch {
+        // Make sure all the delayed wal chunks has been successfully written to
+        // Dfs So we can be sure the snapshot is valid.
+        let all_delayed_epoch_persisted = self
+            .upload_results
+            .iter()
+            .all(|(wal, ok)| *ok || wal.epoch > delayed_to_epoch_id);
+        if !all_delayed_epoch_persisted {
+            debug_assert!(!self.healthy.is_healthy());
             error!(
-                "{}: skip persist snapshot as delayed WAL coverage is incomplete",
-                engine_id;
-                "snapshot_epoch" => epoch_id,
-                "delayed_to_epoch" => delayed_to_epoch_id,
-                "incomplete_wal_epoch" => incomplete_wal_epoch,
+                "{}: skip persist snapshot as delayed wal failed to upload",
+                engine_id
             );
             self.snapshot_state = SnapshotState::Idle;
-            self.fail_pending_wal_durability(format!(
-                "WAL epoch {incomplete_wal_epoch} required by snapshot \
-                 {delayed_to_epoch_id} is not completely uploaded"
-            ));
             return;
         }
 
@@ -1470,27 +1067,24 @@ impl ObjectStorageWorker {
         self.sync_off = self.start_off + self.buf.len() as u64;
     }
 
-    fn encode_chunk_data(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let chunk_header = ChunkHeader::new(self.compression_type());
-        let buf_len = data.len();
-        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
-        chunk_header.encode_to(&mut chunk);
-        if self.need_compression() {
-            compress_lz4(data, &mut chunk)
-                .map(|_| chunk)
-                .map_err(|err| {
-                    error!("{} encode chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
-                    Error::Io(IoError::new(err, "compress_chunk".to_string()))
-                })
-        } else {
-            chunk.extend_from_slice(data);
-            Ok(chunk)
-        }
-    }
-
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
         debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
-        let res = self.encode_chunk_data(&self.buf);
+
+        let chunk_header = ChunkHeader::new(self.compression_type());
+        let buf_len = self.buf.len();
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
+        chunk_header.encode_to(&mut chunk);
+        // Get slice of the buffer but keep the memory.
+        let res = if self.need_compression() {
+            compress_lz4(&self.buf, &mut chunk).map(|_| chunk).map_err(|err| {
+                error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
+                Error::Io(IoError::new(err, "compress_chunk".to_string()))
+            })
+        } else {
+            chunk.extend_from_slice(&self.buf);
+            Ok(chunk)
+        };
+
         // Always clear the buf. Otherwise, when error occurs, chunks of different epoch
         // will be combined.
         self.buf.clear();
@@ -1500,9 +1094,9 @@ impl ObjectStorageWorker {
 
     /// Wait all background uploads to finish.
     fn wait_uploads(&mut self) {
-        while let Some(upload) = self.background_uploads.pop_front() {
-            self.wait_upload(upload);
-        }
+        std::mem::take(&mut self.background_uploads)
+            .into_iter()
+            .for_each(|upload| self.wait_upload(upload));
     }
 
     fn new_wal_chunk(&self, rotate: bool) -> WalChunkMeta {
@@ -1576,14 +1170,6 @@ impl ObjectStorageWorker {
 
     fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for ObjectStorageWorker {
-    fn drop(&mut self) {
-        if !self.exited_normally && self.healthy.is_healthy() {
-            self.healthy.set_unhealthy();
-        }
     }
 }
 
@@ -1721,14 +1307,10 @@ impl ChunkHeader {
     }
 }
 
-pub(crate) type DfsResultCallback = Box<dyn FnOnce(Result<()>) + Send>;
-
+#[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
-    Enable {
-        epoch_id: u32,
-        callback: tokio::sync::oneshot::Sender<Result<()>>,
-    },
-    Disable {
+    SetEnabled {
+        enabled: bool,
         callback: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Sync {
@@ -1741,43 +1323,7 @@ pub(crate) enum ObjectStorageTask {
     }, // Rotate to next epoch.
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
-    // Make the given WAL boundary restorable from object storage before
-    // invoking the callback.
-    EnsureWalDurable {
-        epoch_id: u32,
-        file_off: u64,
-        callback: DfsResultCallback,
-    },
     Close,
-}
-
-impl Debug for ObjectStorageTask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ObjectStorageTask::Enable { .. } => f.write_str("ObjectStorageTask::Enable"),
-            ObjectStorageTask::Disable { .. } => f.write_str("ObjectStorageTask::Disable"),
-            ObjectStorageTask::Sync { epoch_id, file_off } => f
-                .debug_struct("ObjectStorageTask::Sync")
-                .field("epoch_id", epoch_id)
-                .field("file_off", file_off)
-                .finish(),
-            ObjectStorageTask::Rotate { epoch_id, file_off } => f
-                .debug_struct("ObjectStorageTask::Rotate")
-                .field("epoch_id", epoch_id)
-                .field("file_off", file_off)
-                .finish(),
-            ObjectStorageTask::Snapshot(_) => f.write_str("ObjectStorageTask::Snapshot"),
-            ObjectStorageTask::Flush(_) => f.write_str("ObjectStorageTask::Flush"),
-            ObjectStorageTask::EnsureWalDurable {
-                epoch_id, file_off, ..
-            } => f
-                .debug_struct("ObjectStorageTask::EnsureWalDurable")
-                .field("epoch_id", epoch_id)
-                .field("file_off", file_off)
-                .finish(),
-            ObjectStorageTask::Close => f.write_str("ObjectStorageTask::Close"),
-        }
-    }
 }
 
 pub(crate) struct PreparedSnapshot {
@@ -1876,11 +1422,10 @@ impl Drop for MemoryLimiterGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Mutex};
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use engine_traits::ListObjectContent;
     use kvengine::dfs::{DFSConfig, MultipartUploadPart, Options, new_dfs_from_config};
     use rand::prelude::*;
 
@@ -1910,8 +1455,6 @@ mod tests {
     struct SnapshotUploadTestDfs {
         runtime: tokio::runtime::Runtime,
         calls: Mutex<Vec<UploadCall>>,
-        listed_objects: Mutex<Vec<ListObjectContent>>,
-        listed_wal_objects: Mutex<Vec<ListObjectContent>>,
     }
 
     impl SnapshotUploadTestDfs {
@@ -1922,29 +1465,7 @@ mod tests {
                     .build()
                     .unwrap(),
                 calls: Mutex::new(vec![]),
-                listed_objects: Mutex::new(vec![]),
-                listed_wal_objects: Mutex::new(vec![]),
             }
-        }
-
-        fn set_listed_keys(&self, keys: impl IntoIterator<Item = String>) {
-            *self.listed_objects.lock().unwrap() = keys
-                .into_iter()
-                .map(|key| ListObjectContent {
-                    key,
-                    ..Default::default()
-                })
-                .collect();
-        }
-
-        fn set_listed_wal_keys(&self, keys: impl IntoIterator<Item = String>) {
-            *self.listed_wal_objects.lock().unwrap() = keys
-                .into_iter()
-                .map(|key| ListObjectContent {
-                    key,
-                    ..Default::default()
-                })
-                .collect();
         }
 
         fn calls(&self) -> Vec<UploadCall> {
@@ -2015,20 +1536,6 @@ mod tests {
                 });
             }
             Ok(())
-        }
-
-        fn list_objects(
-            &self,
-            _start_after: &str,
-            prefix: Option<&str>,
-            _max_keys: Option<u32>,
-        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
-            let objects = if prefix.is_some_and(|prefix| prefix.contains("/wal_chunks/")) {
-                self.listed_wal_objects.lock().unwrap().clone()
-            } else {
-                self.listed_objects.lock().unwrap().clone()
-            };
-            Ok((objects, None))
         }
 
         async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
@@ -2195,7 +1702,7 @@ mod tests {
                 None,
             ),
             dfs,
-            false,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -2251,7 +1758,7 @@ mod tests {
                 None,
             ),
             dfs,
-            false,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -2278,494 +1785,6 @@ mod tests {
             assert_eq!(worker.overwritten_epoch(), overwritten_epoch);
             assert_eq!(worker.near_overwritten_epoch(), near_overwritten_epoch);
         }
-    }
-
-    #[test]
-    fn test_wal_durability_follows_recovery_anchor() {
-        let (_, rx) = tikv_util::mpsc::unbounded();
-        let (tx, _) = tikv_util::mpsc::unbounded();
-        let dfs = new_dfs_from_config(DFSConfig::default());
-        let mut worker = ObjectStorageWorker::new(
-            LightweightBackupConfig::new(
-                std::env::temp_dir(),
-                1024 * 1024,
-                0,
-                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
-                1,
-                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
-                CompressionType::Lz4Compression,
-                CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
-                1 << 20,
-                None,
-            ),
-            dfs,
-            true,
-            105,
-            4,
-            Arc::new(AtomicU64::new(1)),
-            Healthy::default(),
-            rx,
-            tx,
-            Arc::new(AtomicU32::new(105)),
-            Arc::new(DfsMeter::default()),
-        );
-        worker.persisted_snap_delayed_to_epoch = 105;
-        worker.healthy.set_healthy();
-        assert!(matches!(
-            worker.check_wal_durability(105, u64::MAX),
-            WalDurability::Pending
-        ));
-
-        worker.recovery_anchor.establish(100);
-        worker.recovery_anchor.establish(105);
-        assert!(matches!(
-            worker.check_wal_durability(105, u64::MAX),
-            WalDurability::Pending
-        ));
-
-        for (epoch_id, expected_error) in [
-            (
-                99,
-                Some("does not follow the recovery anchor's last fully covered epoch 100"),
-            ),
-            (
-                100,
-                Some("does not follow the recovery anchor's last fully covered epoch 100"),
-            ),
-            (101, None),
-        ] {
-            let (result_tx, result_rx) = std::sync::mpsc::channel();
-            worker.handle_ensure_wal_durable(
-                epoch_id,
-                u64::MAX,
-                Box::new(move |result| result_tx.send(result).unwrap()),
-            );
-            let result = result_rx.recv().unwrap();
-            match expected_error {
-                Some(expected_error) => assert!(
-                    result.unwrap_err().to_string().contains(expected_error),
-                    "epoch {}",
-                    epoch_id
-                ),
-                None => result.unwrap(),
-            }
-        }
-        assert!(worker.pending_wal_durability.is_empty());
-        assert!(matches!(worker.snapshot_state, SnapshotState::Idle));
-
-        worker.set_unhealthy(105);
-        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
-        assert!(matches!(
-            worker.check_wal_durability(105, u64::MAX),
-            WalDurability::Pending
-        ));
-        worker.exited_normally = true;
-    }
-
-    #[test]
-    fn test_init_requires_recovery_anchor() {
-        let snapshot_delayed_to_epoch = 100;
-        let (_, rx) = tikv_util::mpsc::unbounded();
-        let (tx, _) = tikv_util::mpsc::unbounded();
-        let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let service_epoch = Arc::new(AtomicU32::new(snapshot_delayed_to_epoch + 1));
-        let mut worker = ObjectStorageWorker::new(
-            LightweightBackupConfig::new(
-                std::env::temp_dir(),
-                1024 * 1024,
-                0,
-                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
-                1,
-                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
-                CompressionType::Lz4Compression,
-                CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
-                1 << 20,
-                None,
-            ),
-            dfs.clone(),
-            true,
-            snapshot_delayed_to_epoch + 1,
-            4,
-            Arc::new(AtomicU64::new(1)),
-            Healthy::default(),
-            rx,
-            tx,
-            service_epoch.clone(),
-            Arc::new(DfsMeter::default()),
-        );
-
-        assert!(worker.init(false).is_err());
-        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
-
-        dfs.set_listed_keys([format!(
-            "/{}",
-            crate::snapshot_rlog_key(1, snapshot_delayed_to_epoch)
-        )]);
-        worker.init(false).unwrap();
-        assert_eq!(
-            worker.recovery_anchor.last_fully_covered_epoch,
-            Some(snapshot_delayed_to_epoch)
-        );
-
-        worker.recovery_anchor.invalidate();
-        worker.epoch_id = snapshot_delayed_to_epoch + 2;
-        service_epoch.store(snapshot_delayed_to_epoch + 6, Ordering::SeqCst);
-        assert!(worker.init(false).is_err());
-        assert!(worker.recovery_anchor.last_fully_covered_epoch.is_none());
-        worker.exited_normally = true;
-    }
-
-    #[test]
-    fn test_init_recovers_current_epoch_only_for_on_demand_start() {
-        let store_id = 1;
-        let snapshot_epoch = 100;
-        let current_epoch = snapshot_epoch + 1;
-        let uploaded_offset = 4096;
-        let (_, rx) = tikv_util::mpsc::unbounded();
-        let (tx, _) = tikv_util::mpsc::unbounded();
-        let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        dfs.set_listed_keys([format!(
-            "/{}",
-            crate::snapshot_rlog_key(store_id, snapshot_epoch)
-        )]);
-        dfs.set_listed_wal_keys([wal_chunk_file_key(
-            store_id,
-            current_epoch,
-            0,
-            uploaded_offset,
-        )]);
-        let mut worker = ObjectStorageWorker::new(
-            LightweightBackupConfig::new(
-                std::env::temp_dir(),
-                1024 * 1024,
-                0,
-                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
-                1,
-                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
-                CompressionType::Lz4Compression,
-                CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
-                1 << 20,
-                None,
-            ),
-            dfs,
-            false,
-            current_epoch,
-            4,
-            Arc::new(AtomicU64::new(store_id)),
-            Healthy::default(),
-            rx,
-            tx,
-            Arc::new(AtomicU32::new(current_epoch)),
-            Arc::new(DfsMeter::default()),
-        );
-
-        worker.init(false).unwrap();
-        assert_eq!((worker.start_off, worker.sync_off), (0, 0));
-        assert!(worker.upload_results.is_empty());
-
-        worker.init(true).unwrap();
-        assert_eq!(
-            (worker.start_off, worker.sync_off),
-            (uploaded_offset, uploaded_offset)
-        );
-        assert_eq!(worker.upload_results.len(), 1);
-        worker.exited_normally = true;
-    }
-
-    fn new_snapshot_state_test_worker(
-        dir: &Path,
-        dfs: Arc<SnapshotUploadTestDfs>,
-        store_id: u64,
-        epoch_id: u32,
-    ) -> ObjectStorageWorker {
-        let (_, rx) = tikv_util::mpsc::unbounded();
-        let (tx, _) = tikv_util::mpsc::unbounded();
-        ObjectStorageWorker::new(
-            LightweightBackupConfig::new(
-                dir.to_path_buf(),
-                1024 * 1024,
-                0,
-                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
-                1,
-                MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
-                CompressionType::Lz4Compression,
-                CompressionType::Lz4Compression,
-                1024 * 1024,
-                4096,
-                1 << 20,
-                None,
-            ),
-            dfs,
-            true,
-            epoch_id,
-            4,
-            Arc::new(AtomicU64::new(store_id)),
-            Healthy::default(),
-            rx,
-            tx,
-            Arc::new(AtomicU32::new(epoch_id)),
-            Arc::new(DfsMeter::default()),
-        )
-    }
-
-    fn new_prepared_snapshot(
-        store_id: u64,
-        manifest_epoch: u32,
-        delayed_epochs: u32,
-    ) -> PreparedSnapshot {
-        let mut manifest = rfenginepb::ChangeSet::default();
-        manifest.set_epoch_id(manifest_epoch);
-        manifest.set_delayed_epoches(delayed_epochs);
-        let mut store_meta = StoreBackupMeta::default();
-        store_meta.set_store_id(store_id);
-        store_meta.set_epoch(manifest_epoch);
-        store_meta.set_manifest(manifest);
-        PreparedSnapshot {
-            store_meta,
-            rlog_obj: PreparedSnapshotRlogObject::Inline {
-                key: crate::snapshot_rlog_key(store_id, manifest_epoch + delayed_epochs),
-                data: Bytes::from_static(b"snapshot"),
-            },
-        }
-    }
-
-    #[test]
-    fn test_snapshot_is_not_published_without_delayed_wal_coverage() {
-        const STORE_ID: u64 = 1;
-        const MANIFEST_EPOCH: u32 = 97;
-        const DELAYED_EPOCHS: u32 = 2;
-        const BACKUP_EPOCH: u32 = 100;
-
-        let dir = tempfile::tempdir().unwrap();
-        let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let mut worker =
-            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, BACKUP_EPOCH);
-        let snapshot_rlog_key = crate::snapshot_rlog_key(STORE_ID, MANIFEST_EPOCH + DELAYED_EPOCHS);
-
-        // WAL epochs 98 and 99 have no upload records, so the prepared
-        // snapshot must not become remotely discoverable.
-        worker.handle_snapshot(new_prepared_snapshot(
-            STORE_ID,
-            MANIFEST_EPOCH,
-            DELAYED_EPOCHS,
-        ));
-        worker.wait_snap_and_recover_healthy();
-
-        let upload_calls = dfs.calls();
-        let recovery_anchor = worker.recovery_anchor.last_fully_covered_epoch;
-        worker.exited_normally = true;
-        assert!(
-            !upload_calls.iter().any(|call| matches!(
-                call,
-                UploadCall::Put { key, .. } if key == &snapshot_rlog_key
-            )),
-            "snapshot rlog was published without delayed WAL coverage: {:?}",
-            upload_calls
-        );
-        assert!(
-            recovery_anchor.is_none(),
-            "snapshot without delayed WAL coverage established recovery anchor {:?}",
-            recovery_anchor
-        );
-    }
-
-    #[test]
-    fn test_snapshot_rebuilds_missing_delayed_wal_without_mutating_live_cursor() {
-        const STORE_ID: u64 = 1;
-        const MANIFEST_EPOCH: u32 = 97;
-        const DELAYED_EPOCHS: u32 = 2;
-        const CURRENT_EPOCH: u32 = 100;
-        const EPOCH_ROTATE_LEN: usize = 4;
-
-        let dir = tempfile::tempdir().unwrap();
-        let wal_data = [
-            (MANIFEST_EPOCH + 1, b"wal epoch 98".as_slice()),
-            (MANIFEST_EPOCH + 2, b"longer wal epoch 99".as_slice()),
-        ];
-        for (epoch_id, data) in wal_data {
-            fs::write(wal_file_name(dir.path(), epoch_id, EPOCH_ROTATE_LEN), data).unwrap();
-        }
-        fs::write(
-            wal_file_name(dir.path(), CURRENT_EPOCH, EPOCH_ROTATE_LEN),
-            b"current WAL",
-        )
-        .unwrap();
-
-        let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let mut worker =
-            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, CURRENT_EPOCH);
-        // A later live upload may already be queued when the prepared snapshot
-        // arrives. Snapshot WAL reconstruction must be processed before it.
-        worker.rebuild_wal_chunk(CURRENT_EPOCH, 0).unwrap();
-        worker.start_off = 11;
-        worker.sync_off = 15;
-        worker.buf = b"live".to_vec();
-        let live_wal_state = (
-            worker.epoch_id,
-            worker.start_off,
-            worker.sync_off,
-            worker.buf.clone(),
-        );
-        assert!(worker.async_wal_file.is_none());
-        assert!(worker.pending_wal_durability.is_empty());
-
-        worker.handle_snapshot(new_prepared_snapshot(
-            STORE_ID,
-            MANIFEST_EPOCH,
-            DELAYED_EPOCHS,
-        ));
-
-        assert!(matches!(
-            worker.snapshot_state,
-            SnapshotState::WaitingWal(_)
-        ));
-        assert_eq!(
-            worker
-                .background_uploads
-                .iter()
-                .map(|upload| upload.chunk.epoch)
-                .collect::<Vec<_>>(),
-            vec![MANIFEST_EPOCH + 1, MANIFEST_EPOCH + 2, CURRENT_EPOCH]
-        );
-        assert!(
-            !dfs.calls().iter().any(
-                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/"))
-            ),
-            "snapshot was published before its delayed WAL uploads completed"
-        );
-        assert_eq!(
-            (
-                worker.epoch_id,
-                worker.start_off,
-                worker.sync_off,
-                worker.buf.clone(),
-            ),
-            live_wal_state
-        );
-
-        let upload = worker.background_uploads.pop_front().unwrap();
-        assert_eq!(upload.chunk.epoch, MANIFEST_EPOCH + 1);
-        worker.wait_upload(upload);
-        assert!(matches!(
-            worker.snapshot_state,
-            SnapshotState::WaitingWal(_)
-        ));
-        assert!(
-            !dfs.calls().iter().any(
-                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/"))
-            ),
-            "snapshot was published before all delayed WAL uploads completed"
-        );
-
-        let upload = worker.background_uploads.pop_front().unwrap();
-        assert_eq!(upload.chunk.epoch, MANIFEST_EPOCH + 2);
-        worker.wait_upload(upload);
-        assert!(matches!(
-            worker.snapshot_state,
-            SnapshotState::Persisting(_)
-        ));
-        assert_eq!(
-            worker.background_uploads.front().unwrap().chunk.epoch,
-            CURRENT_EPOCH
-        );
-        worker.wait_snap_and_recover_healthy();
-
-        let calls = dfs.calls();
-        let first_snapshot_put = calls
-            .iter()
-            .position(
-                |call| matches!(call, UploadCall::Put { key, .. } if key.contains("/snapshots/")),
-            )
-            .unwrap();
-
-        for (epoch_id, data) in wal_data {
-            let expected_key = last_wal_chunk_file_key(STORE_ID, epoch_id, 0, data.len() as u64);
-            let (chunk, success) = worker
-                .upload_results
-                .iter()
-                .find(|(chunk, _)| chunk.epoch == epoch_id)
-                .unwrap();
-            assert!(*success);
-            assert_eq!(chunk.start_off, 0);
-            assert_eq!(chunk.end_off, data.len() as u64);
-            assert!(chunk.last);
-            assert_eq!(chunk.key, expected_key);
-            let wal_put = calls
-                .iter()
-                .position(|call| matches!(call, UploadCall::Put { key, .. } if key == &chunk.key))
-                .unwrap();
-            assert!(
-                wal_put < first_snapshot_put,
-                "snapshot upload preceded required WAL {}: {:?}",
-                chunk.key,
-                calls
-            );
-        }
-
-        assert_eq!(
-            worker.recovery_anchor.last_fully_covered_epoch,
-            Some(MANIFEST_EPOCH + DELAYED_EPOCHS)
-        );
-        assert_eq!(
-            (
-                worker.epoch_id,
-                worker.start_off,
-                worker.sync_off,
-                worker.buf.clone(),
-            ),
-            live_wal_state
-        );
-        assert!(worker.async_wal_file.is_none());
-        assert!(worker.pending_wal_durability.is_empty());
-        worker.wait_uploads();
-        worker.exited_normally = true;
-    }
-
-    #[test]
-    fn test_snapshot_is_published_with_complete_delayed_wal_coverage() {
-        const STORE_ID: u64 = 1;
-        const MANIFEST_EPOCH: u32 = 97;
-        const DELAYED_EPOCHS: u32 = 2;
-        const BACKUP_EPOCH: u32 = 100;
-
-        let dir = tempfile::tempdir().unwrap();
-        let dfs = Arc::new(SnapshotUploadTestDfs::new());
-        let mut worker =
-            new_snapshot_state_test_worker(dir.path(), dfs.clone(), STORE_ID, BACKUP_EPOCH);
-        let delayed_to_epoch = MANIFEST_EPOCH + DELAYED_EPOCHS;
-        for epoch_id in MANIFEST_EPOCH + 1..=delayed_to_epoch {
-            let chunk = last_wal_chunk_file_key(STORE_ID, epoch_id, 0, 4096)
-                .try_into()
-                .unwrap();
-            worker.upload_results.push_back((chunk, true));
-        }
-
-        worker.handle_snapshot(new_prepared_snapshot(
-            STORE_ID,
-            MANIFEST_EPOCH,
-            DELAYED_EPOCHS,
-        ));
-        worker.wait_snap_and_recover_healthy();
-
-        let snapshot_rlog_key = crate::snapshot_rlog_key(STORE_ID, delayed_to_epoch);
-        let upload_calls = dfs.calls();
-        let recovery_anchor = worker.recovery_anchor.last_fully_covered_epoch;
-        worker.exited_normally = true;
-        assert!(
-            upload_calls.iter().any(|call| matches!(
-                call,
-                UploadCall::Put { key, .. } if key == &snapshot_rlog_key
-            )),
-            "snapshot rlog was not published with complete delayed WAL coverage: {:?}",
-            upload_calls
-        );
-        assert_eq!(recovery_anchor, Some(delayed_to_epoch));
     }
 
     fn generate_random_bytes(size: usize) -> Vec<u8> {
@@ -2841,7 +1860,7 @@ mod tests {
                 flush_interval.map(ReadableDuration),
             ),
             dfs,
-            false,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),

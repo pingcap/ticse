@@ -1,12 +1,6 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::path::{Path, PathBuf};
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -208,8 +202,7 @@ impl std::convert::TryFrom<String> for WalChunkMeta {
 /// overlapping separated chunks.
 ///
 /// The algorithm is simple and greedy, and may not be optimal. It just picks
-/// the largest one from chunks with same start offset. For an equal range, it
-/// prefers the chunk marked as the last one.
+/// the largest one from chunks with same start offset.
 ///
 /// It's based on how abnormal chunks are generated, which would be lost, or
 /// re-written with larger size.
@@ -251,16 +244,14 @@ pub fn get_integral_wal_chunks(
             has_last_chunk = chunk.last;
         } else if chunk.start_off == last_start_off {
             debug_assert!(
-                chunk.end_off >= last_end_off,
+                chunk.end_off > last_end_off,
                 "disorder chunks: {:?}",
                 chunks
             );
-            if chunk.end_off > last_end_off || chunk.last && !has_last_chunk {
-                integral_chunks.pop();
-                integral_chunks.push(chunk.clone());
-                last_end_off = chunk.end_off;
-                has_last_chunk = chunk.last;
-            }
+            integral_chunks.pop();
+            integral_chunks.push(chunk.clone());
+            last_end_off = chunk.end_off;
+            has_last_chunk = chunk.last;
         } else if chunk.start_off > last_end_off {
             // Some chunks in the middle missed.
             break;
@@ -409,7 +400,6 @@ impl RlogHeader {
 pub(crate) struct RlogCache {
     size_threshold: usize,
     inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
-    configured: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -433,27 +423,13 @@ struct RlogCacheValue {
 }
 
 impl RlogCache {
-    #[cfg(test)]
     pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
-        Self::build(capacity, size_threshold, Arc::new(AtomicBool::new(true)))
-    }
-
-    pub(crate) fn new_with_configured(
-        capacity: usize,
-        size_threshold: usize,
-        configured: Arc<AtomicBool>,
-    ) -> Self {
-        Self::build(capacity, size_threshold, configured)
-    }
-
-    fn build(capacity: usize, size_threshold: usize, configured: Arc<AtomicBool>) -> Self {
         // Consider `size_threshold / 2` as average rlog size.
         let inner =
             QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
         Self {
             size_threshold,
             inner: Some(inner),
-            configured,
         }
     }
 
@@ -461,32 +437,15 @@ impl RlogCache {
         Self {
             size_threshold: 0,
             inner: None,
-            configured: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    fn is_configured(&self) -> bool {
-        self.configured.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.clear();
         }
     }
 
     pub(crate) fn cache_size(&self) -> u64 {
-        if !self.is_configured() {
-            return 0;
-        }
         self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
     }
 
     pub(crate) fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
     {
-        if !self.is_configured() {
-            return false;
-        }
         if let Some(inner) = self.inner.as_mut() {
             let k = RlogCacheKey {
                 peer_id,
@@ -517,9 +476,6 @@ impl RlogCache {
     }
 
     pub fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
-        if !self.is_configured() {
-            return None;
-        }
         let inner = self.inner.as_ref()?;
         let k = RlogCacheKey {
             peer_id,
@@ -731,7 +687,6 @@ mod tests {
             (vec![(1, 100, true)], vec![], 0, false),
             (vec![(0, 100, false)], vec![0], 100, false),
             (vec![(0, 100, true)], vec![0], 100, true),
-            (vec![(0, 100, false), (0, 100, true)], vec![1], 100, true),
             (
                 vec![(0, 100, false), (100, 200, true)],
                 vec![0, 1],

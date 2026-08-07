@@ -572,11 +572,11 @@ Tasks handled:
 - `Rotate` (trigger compaction and DFS rotation)
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
-- `GetDfsWorkerStatus` (serialized runtime enable/running/health query)
-- `SetLightweightBackup` (runtime enable/disable)
-- `Backup` (lightweight backup metadata, with optional slow handling)
+- `GetDfsWorkerStatus` (runtime enable and health state)
+- `Backup` (lightweight backup metadata)
 - `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
+- `SetLightweightBackup` (runtime enable or disable)
 - `Close` (shutdown workers)
 
 ### Worker split
@@ -584,8 +584,8 @@ Tasks handled:
 - `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
 - `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
   `CompactWorker`.
-- When `ServiceWorker` receives DFS configuration, it also spawns the DFS
-  worker thread.
+- When DFS is configured, it also spawns the DFS worker thread. The thread is
+  dormant while lightweight backup is disabled.
 - `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
   but it still aggregates their results synchronously before touching MANIFEST.
 
@@ -604,37 +604,40 @@ Tasks handled:
 
 ## Lightweight backup and DFS worker
 
-Lightweight backup starts enabled when:
+Lightweight backup can be enabled either by static configuration or at runtime.
+The DFS worker is available when:
 
-- `lightweight_backup = true`, and
-- async WAL is enabled through `wal_sync_dir`, and
-- `disable_compaction = false`, and
-- a DFS handle is configured, and
-- the DFS worker panic-mark file is absent.
+- DFS is configured with S3 access, and
+- The panic mark file is absent.
 
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
-Runtime state:
+Runtime enable carries no WAL generation or epoch. The DFS worker reads the
+current epoch from the service worker's shared progress, runs the same
+unhealthy-to-healthy initialization as static startup, and the service worker
+then sends the ordinary `Sync(epoch, offset)` message for the latest async WAL.
+Initialization reuses an existing snapshot and continuous WAL chain. It asks
+the compact worker for a snapshot only under the normal recovery conditions:
+initialization failure or excessive snapshot lag.
 
-- `lightweight_backup` config is the DFS worker's `Configured` state. A worker
-  that is not configured remains alive for slow-backup requests.
-- Runtime control may change `Configured` without changing the static config;
-  restart restores the static value. Repeated requests for the current value
-  are idempotent.
-- The worker runs while it is configured or has a pending `EnsureWalDurable`
-  request. Finishing the last request stops an unconfigured worker.
-- Disabling preserves pending durability requests. Enabling while one is
-  pending keeps the worker configured after that request completes.
-- Regular requests with `accept_slowness = false` do not change configured
-  state and succeed only while lightweight backup is configured and healthy.
-- Requests with `accept_slowness = true` may enter the slow-backup flow while
-  the worker is disabled or unhealthy. The session and cleanup semantics are
-  described under "Lightweight backup (metadata only)".
-- When lightweight backup is not configured, the shared flag also makes the
-  rlog cache dormant: reads miss and writes are skipped. A temporary DFS run
-  does not enable or populate the cache. Runtime disable also clears cached
-  entries before a later re-enable.
+Initialization deliberately does not inspect the open epoch, because async WAL
+may still be catching up during process startup. Runtime enable keeps the same
+path, so its first `Sync` may resend the open epoch from offset zero. WAL chunk
+assembly already supports overlapping chunks, and this extra upload is
+acceptable because on-demand backups are expected to be infrequent.
+
+Runtime disable stops forwarding `Sync`, `Rotate`, and snapshot work and marks
+the worker unhealthy. It is not a durability barrier. A caller that needs a
+fixed backup boundary must first obtain `StoreBackupMeta`, then issue the
+ordered `Upload`/Flush request. Flush runs after prior Sync messages, uploads
+the buffered WAL tail, waits for in-flight uploads, and succeeds at the HTTP
+layer only while the worker remains healthy.
+
+When lightweight backup is disabled at process startup, the compact worker
+does not allocate the optional rlog cache. A temporary enable can still build
+recovery snapshots from durable local rlog files; this keeps the disabled mode
+free of the cache's memory overhead.
 
 ### WAL chunk format
 
@@ -667,25 +670,6 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 
 ### DFS worker state machine
 
-Runtime enable state:
-
-- `Configured` is changed only by `Enable` and `Disable`.
-- Pending `EnsureWalDurable` requests keep an unconfigured worker running.
-- The worker accepts WAL, rotate, flush, and snapshot work when either
-  `Configured` or pending durability work is present. Health is tracked
-  separately and becomes true after initialization or snapshot recovery.
-- `RecoveryAnchor` records the earliest known fully covered epoch. A snapshot
-  delayed to epoch N plus its required WAL represents the logical position at
-  the beginning of epoch N + 1. Initialization establishes the anchor only
-  after finding a snapshot and validating the subsequent WAL. A WAL continuity
-  failure invalidates it, and a successful recovery snapshot establishes a new
-  anchor.
-- Without a recovery anchor, `EnsureWalDurable` remains pending and requests a
-  recovery snapshot. A request at or before the anchor's fully covered epoch is
-  rejected.
-
-Snapshot state:
-
 The DFS worker is modeled as a small state machine:
 
 - `Idle`: no snapshot being processed.
@@ -703,12 +687,6 @@ On startup the worker:
 2) Finds the latest snapshot in object storage.
 3) Rebuilds chunk state for recent epochs by listing WAL chunks.
 4) If chunks are too far behind and overwriting is imminent, it fails.
-
-Regular startup does not rebuild the open epoch because async WAL may still lag
-the authoritative sync WAL and be catching up through queued recovery writes.
-An unconfigured worker started on demand by `EnsureWalDurable` runs after that
-catch-up and also rebuilds the open epoch so repeated slow backups can resume
-from the previously uploaded prefix.
 
 If initialization fails:
 
@@ -734,10 +712,6 @@ When a sync writer rotates:
 - It resets state to start the next epoch.
 - If the epoch is a snapshot boundary, it requests a new snapshot.
 
-Temporarily enabled slow-backup sessions skip the periodic snapshot request.
-Their explicit WAL durability barrier requests a snapshot only when recovery
-needs a new remote baseline.
-
 `skip_sync_before_epoch`:
 
 - When uploads fail, the worker marks itself unhealthy.
@@ -758,15 +732,7 @@ The snapshot is prepared by the compaction worker:
 
 The DFS worker then:
 
-- For a prepared snapshot with delayed compaction, checks the required closed
-  WAL epochs in `(manifest.epoch, delayed_to_epoch]`. If an epoch lacks complete
-  uploaded coverage, it rebuilds that epoch from offset zero in the local async
-  WAL and uploads a `.last` chunk without changing the live DFS WAL cursor.
-  This snapshot-completeness step does not depend on an `EnsureWalDurable`
-  waiter.
-- Waits for those uploads, then verifies every required epoch has a successful,
-  contiguous chunk chain from offset zero through a `.last` chunk. If local WAL
-  is unavailable or an upload fails, the snapshot is not published.
+- Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
 - Uploads snapshot meta first.
 - Uploads the inline rlog object or completes the multipart rlog object last.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
@@ -796,34 +762,8 @@ The backup endpoint returns a minimal `StoreBackupMeta` with:
 Other fields (e.g., keyspace sizing) are filled by higher-level components
 outside rfengine.
 
-If the DFS worker is unhealthy, a regular backup request fails with a specific
-error. This surfaces the fact that WAL chunks or snapshots may be incomplete.
-
-`accept_slowness = true` may be submitted while the DFS worker is disabled or
-unhealthy. A store-side session freezes the current async-WAL epoch and offset.
-`EnsureWalDurable` advances to that boundary, flushes the open WAL chunk, waits
-for its upload, and verifies that a valid restore baseline covers the boundary.
-If remote WAL history cannot be rebuilt, the same barrier requests a recovery
-snapshot; maintenance snapshots do not gate the request.
-
-Requests accumulated while one session is active are grouped into the next
-session and share its boundary. Durability results return through callbacks
-tagged with the session ID. A failure carries its DFS-side reason through the
-service worker to the backup response. Dropping a callback reports a specific
-failure, and stale session results are ignored.
-
-The worker reports a WAL boundary durable only when it has a recovery anchor
-and the WAL remains continuous from that snapshot through the requested
-boundary. Initialization may recover the anchor from existing remote objects.
-A WAL gap clears it; a later recovery snapshot establishes a new anchor.
-Requests at or before the anchor's fully covered epoch are rejected.
-The snapshot epoch alone never satisfies a requested `(epoch, offset)` boundary:
-the WAL prefix through that exact boundary must also be uploaded.
-
-An `EnsureWalDurable` request starts an unconfigured DFS worker without changing
-the externally visible lightweight backup configuration. After the last
-durability callback, the unconfigured worker stops automatically. Backup
-callbacks wait for the durability result, but do not wait for worker cleanup.
+If the DFS worker is unhealthy, the backup request fails with a specific error.
+This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
 ### Lightweight restore (snapshot + WAL replay)
 
@@ -902,11 +842,7 @@ Rationale:
 ### DFS worker unhealthy
 
 - Upload failures or missing chunks mark the worker unhealthy.
-- Unexpected worker exit marks a still-healthy worker unhealthy during drop.
-  Normal shutdown and an already-unhealthy worker do not report another
-  unhealthy transition.
-- Unhealthy state blocks regular lightweight backups. A slow backup may request
-  a recovery snapshot through its durability barrier.
+- Unhealthy state blocks lightweight backups.
 - A successful snapshot (with all WAL uploads) restores health.
 
 ### Snapshot lag
@@ -1049,13 +985,12 @@ durability and retention implications.
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 
 - Only used when lightweight backup is enabled.
-- If DFS is configured but runtime lightweight backup is disabled, the cache
-  object may exist but does not serve reads or accept writes. A zero threshold
-  keeps the cache absent and remains valid if backup is enabled at runtime.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
 - `rlog_cache_size_threshold` must be non-zero when lightweight backup starts
-  enabled, otherwise engine open rejects the configuration.
+  enabled by static configuration, otherwise engine open rejects the
+  configuration. A process that starts disabled may keep the cache absent and
+  still enable the DFS worker temporarily at runtime.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 
@@ -1129,15 +1064,13 @@ Actions:
 Symptoms:
 
 - `raft_engine_dfs_worker_healthy` drops to 0.
-- Regular backup requests return `DfsWorkerUnhealthy` errors.
+- Backup endpoints return `DfsWorkerUnhealthy` errors.
 
 Actions:
 
 - Check S3 availability and error logs.
 - Verify WAL chunk uploads are not failing due to memory limit.
-- In continuously enabled mode, wait for the next snapshot boundary to recover
-  health. A slow backup can request a recovery snapshot through its durability
-  barrier.
+- Wait for the next snapshot boundary to recover health.
 
 ### WAL corruption on startup
 

@@ -2054,7 +2054,7 @@ pub mod v1x {
         /// Runtime lightweight-backup configuration, or `None` when
         /// unavailable.
         pub enabled: Option<bool>,
-        /// Whether configured or on-demand DFS work is active.
+        /// Whether the enabled DFS worker is active.
         pub running: Option<bool>,
         /// Whether the store has a continuous remote recovery chain.
         pub healthy: Option<bool>,
@@ -2100,8 +2100,8 @@ pub mod v1x {
         /// The request waits for its captured boundary to become remotely
         /// durable.
         ///
-        /// Stores may temporarily enable their durability workers to satisfy
-        /// the request.
+        /// The client temporarily enables and polls the normal DFS workers,
+        /// then flushes each captured store boundary before publishing meta.
         OnDemand,
     }
 
@@ -2893,25 +2893,65 @@ pub mod v1x {
         cfg: &crate::Config,
         task_id: u64,
     ) -> Result<SlowBackupResponse> {
-        cx.with_task(task_id, |task| {
-            task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
-        });
         let backup_config = cfg.to_slow_backup_config();
-        let pd_client = cx.pd_client.clone();
-        let (backup_path, _) = spawn_blocking(move || {
-            native_br::backup::slow_backup_cluster(
-                backup_config,
-                String::new(),
-                pd_client.as_ref(),
-                None,
-            )
-        })
-        .await
-        .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
-        Ok(SlowBackupResponse {
-            path: backup_path,
-            durability_mode: DurabilityMode::OnDemand,
-        })
+        let timeout = backup_config.timeout.0;
+        let initial = collect_cluster_dfs_worker_status(&cx.pd_client, None).await?;
+        let disable_after = match initial.state {
+            ClusterDfsWorkerState::Disabled => true,
+            ClusterDfsWorkerState::Enabled => false,
+            state => {
+                return Err(Error::CheckError(format!(
+                    "cannot start slow backup while DFS worker state is {state:?}"
+                )));
+            }
+        };
+
+        let backup_result = async {
+            if disable_after {
+                cx.with_task(task_id, |task| {
+                    task.with_mut_state(|state| state.running("enable_dfs_worker".to_string()))
+                });
+                set_cluster_dfs_worker_enabled(&cx.pd_client, true).await?;
+            }
+
+            cx.with_task(task_id, |task| {
+                task.with_mut_state(|state| state.running("wait_dfs_worker".to_string()))
+            });
+            wait_cluster_dfs_workers_ready(&cx.pd_client, timeout).await?;
+
+            cx.with_task(task_id, |task| {
+                task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
+            });
+            let pd_client = cx.pd_client.clone();
+            let (backup_path, _) = spawn_blocking(move || {
+                native_br::backup::slow_backup_cluster(
+                    backup_config,
+                    String::new(),
+                    pd_client.as_ref(),
+                    None,
+                )
+            })
+            .await
+            .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
+            Ok(SlowBackupResponse {
+                path: backup_path,
+                durability_mode: DurabilityMode::OnDemand,
+            })
+        }
+        .await;
+
+        if disable_after {
+            cx.with_task(task_id, |task| {
+                task.with_mut_state(|state| state.running("disable_dfs_worker".to_string()))
+            });
+            if let Err(cleanup_err) = set_cluster_dfs_worker_enabled(&cx.pd_client, false).await {
+                if backup_result.is_ok() {
+                    return Err(cleanup_err);
+                }
+                warn!("failed to disable DFS workers after slow backup"; "err" => ?cleanup_err);
+            }
+        }
+        backup_result
     }
 
     fn estimate_packed_backup_size(packed: &PackedBackup) -> u64 {
@@ -3584,6 +3624,40 @@ pub mod v1x {
             statuses.push(status);
         }
         Ok(aggregate_dfs_worker_statuses(statuses))
+    }
+
+    async fn set_cluster_dfs_worker_enabled(
+        pdc: &Arc<dyn PdClient>,
+        enabled: bool,
+    ) -> Result<ClusterDfsWorkerStatus> {
+        let status = collect_cluster_dfs_worker_status(pdc, Some(enabled)).await?;
+        if !status.reached_enabled(enabled) {
+            return Err(Error::Other(box_err!(
+                "not all DFS workers reached enabled={enabled}: {status:?}"
+            )));
+        }
+        Ok(status)
+    }
+
+    async fn wait_cluster_dfs_workers_ready(
+        pdc: &Arc<dyn PdClient>,
+        timeout: Duration,
+    ) -> Result<()> {
+        const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status = collect_cluster_dfs_worker_status(pdc, None).await?;
+            if status.ready {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Other(box_err!(
+                    "timed out waiting for DFS workers to become ready: {status:?}"
+                )));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     async fn handle_get_cluster_dfs_worker(

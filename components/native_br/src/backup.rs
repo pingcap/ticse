@@ -203,6 +203,21 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     })
 }
 
+fn remove_service_safe_point(pd_client: &dyn PdClient) -> Result<()> {
+    block_on(pd_client.update_service_safe_point(
+        BACKUP_GC_SERVICE_NAME.to_string(),
+        TimeStamp::zero(),
+        Duration::ZERO,
+    ))
+    .map_err(|err| {
+        let err = Error::PdError(err);
+        error!("fail to remove gc service safepoint";
+            "service_id" => BACKUP_GC_SERVICE_NAME,
+            "err" => ?err);
+        err
+    })
+}
+
 /// Installs a service safepoint at the current GC safepoint.
 ///
 /// The update is retried at PD's current minimum when GC advances between
@@ -236,6 +251,26 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
             } else {
                 Err(e.into())
             }
+        }
+    }
+}
+
+fn pin_slow_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
+    loop {
+        let backup_ts = get_backup_ts(pd_client)?;
+        match update_service_safe_point(pd_client, backup_ts) {
+            Ok(()) => return Ok(backup_ts),
+            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                requested,
+                current_minimal,
+            })) => {
+                debug_assert_eq!(requested, backup_ts.into());
+                info!("gc advanced past slow backup ts before it was pinned, retry";
+                    "service_id" => BACKUP_GC_SERVICE_NAME,
+                    "backup_ts" => backup_ts,
+                    "current" => current_minimal.into_inner());
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -286,8 +321,9 @@ pub fn backup_cluster_with_ts(
 
 /// Creates a slow cluster backup while protecting its data from GC.
 ///
-/// Stores temporarily start lightweight backup when necessary and restore
-/// their original state after producing the store backup metadata.
+/// The caller is responsible for temporarily enabling DFS workers and waiting
+/// until they are healthy. This path flushes each captured store WAL before
+/// publishing the cluster backup metadata.
 ///
 /// Callers must prevent slow backups from overlapping other cluster backups.
 /// The cloud-worker API rejects conflicting explicit requests and rejects slow
@@ -299,10 +335,36 @@ pub fn slow_backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    pin_service_safe_point(pd_client)?;
-    let backup_ts = get_backup_ts(pd_client)?;
+    let backup_ts = pin_slow_backup_ts(pd_client)?;
+    let backup_result =
+        slow_backup_cluster_body(config, name, pd_client, backup_ts, last_backup_meta);
+
+    // Slow backup does not maintain an incremental GC-retention window. Its
+    // service safepoint exists only while the selected backup_ts is in use.
+    // A TTL remains as crash protection, but every normal return removes it.
+    let remove_result = remove_service_safe_point(pd_client);
+    match (backup_result, remove_result) {
+        (Ok(backup), Ok(())) => Ok(backup),
+        (Err(backup_err), Ok(())) => Err(backup_err),
+        (Ok(_), Err(remove_err)) => Err(remove_err),
+        (Err(backup_err), Err(remove_err)) => {
+            error!("slow backup failed and its gc service safepoint could not be removed";
+                "backup_err" => ?backup_err,
+                "remove_err" => ?remove_err);
+            Err(backup_err)
+        }
+    }
+}
+
+fn slow_backup_cluster_body(
+    config: BackupConfig,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+) -> Result<(String, ClusterBackupMeta)> {
     fail_point!("native_br::slow_backup_cluster");
-    let backup = backup_cluster_with_ts_and_pd_meta_provider_impl(
+    backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         BackupType::Lightweight,
         name,
@@ -311,9 +373,7 @@ pub fn slow_backup_cluster(
         last_backup_meta,
         None,
         true,
-    )?;
-    update_service_safe_point(pd_client, backup_ts)?;
-    Ok(backup)
+    )
 }
 
 pub fn backup_cluster_with_ts_and_pd_meta_provider(
@@ -345,7 +405,7 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    accept_slowness: bool,
+    flush_wal: bool,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -406,7 +466,7 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
             stores.clone(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
-            accept_slowness,
+            flush_wal,
         )) {
             Ok(tolerated_err_stores) => {
                 break tolerated_err_stores;
@@ -476,17 +536,16 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
-    accept_slowness: bool,
+    flush_wal: bool,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config =
-            get_rf_backup_config(cluster_id, store.id, backup_ts, config, accept_slowness);
+        let rf_config = get_rf_backup_config(cluster_id, store.id, backup_ts, config);
         let security_mgr = pd_client.get_security_mgr();
         let task = async move {
-            let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
+            let res = backup_store(rf_config, &store, &security_mgr, timeout, flush_wal).await;
             (store, res)
         };
         tasks.spawn(task);
@@ -538,6 +597,7 @@ async fn backup_store(
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
+    flush_wal: bool,
 ) -> Result<StoreBackupMeta> {
     fail_point!("native_br::backup_store");
 
@@ -554,6 +614,9 @@ async fn backup_store(
         Ok((_, resp)) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
+            if flush_wal {
+                flush_store_wal(store, security_mgr, &client, timeout).await?;
+            }
             Ok(store_backup_meta)
         }
         Err(Error::HttpError(_, err_msg))
@@ -566,6 +629,21 @@ async fn backup_store(
 
     fail_point!("native_br::backup_store::ret");
     res
+}
+
+async fn flush_store_wal(
+    store: &Store,
+    security_mgr: &SecurityManager,
+    client: &security::HttpClient,
+    timeout: Duration,
+) -> Result<()> {
+    let uri = security_mgr
+        .build_uri(format!("{}/rfengine/flush_wal", &store.status_address))
+        .unwrap();
+    let request = Request::post(uri).body(Body::empty()).unwrap();
+    send_request_to_store(request, store, client, timeout)
+        .await
+        .map(|_| ())
 }
 
 fn merge_store_backup_meta(
@@ -588,7 +666,6 @@ fn get_rf_backup_config(
     store_id: u64,
     backup_ts: u64,
     cfg: &BackupConfig,
-    accept_slowness: bool,
 ) -> rfengine::BackupConfig {
     let backup_ts_opt = (!cfg.backup_delay.is_zero()).then_some(backup_ts);
     rfengine::BackupConfig {
@@ -597,7 +674,6 @@ fn get_rf_backup_config(
         wal_epoch: 0,
         start_offset: 0,
         lightweight: true,
-        accept_slowness,
         backup_ts: backup_ts_opt,
         backup_ts_wait_secs: Some(cfg.backup_ts_wait_timeout.0.as_secs()),
         backup_ts_ttl_secs: Some(cfg.backup_ts_ttl.0.as_secs()),

@@ -735,13 +735,12 @@ conflicts fail immediately instead of waiting.
   blocking pool. Before creating the task, the endpoint returns `409 Conflict`
   if another explicit backup holds the execution lock, and rejects requests
   while periodic backup is enabled. The current implementation reports
-  `durability_mode = OnDemand`, indicating that stores establish remote
-  durability for the captured WAL boundaries on demand. See the native_br
-  guide for the cluster-level request lifecycle and the rfengine guide for the
-  store-side durability barrier. Slow backups use the independently configured
-  `native-br.slow-backup-timeout` (10 minutes by default), because temporarily
-  starting a DFS worker or uploading a recovery snapshot can exceed the instant
-  backup timeout.
+  `durability_mode = OnDemand`: cloud_worker enables the ordinary DFS workers,
+  polls until every store is healthy, runs the ordinary backup fan-out, and
+  disables the workers again. native_br flushes each captured store boundary
+  before publishing cluster metadata. Slow backups use the independently
+  configured `native-br.slow-backup-timeout` (10 minutes by default), because
+  normal worker recovery can require uploading a snapshot.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

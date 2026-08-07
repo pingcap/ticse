@@ -29,8 +29,8 @@ object storage via HTTP and gRPC entrypoints.
         | (cluster meta)  |         | (rfengine, kv)   |
         +--------+--------+         +--------+---------+
                  |                           |
-                 | lightweight backup RPC    | /rfengine/backup
-                 | accept-slowness flag       | regular or slow handling
+                 | lightweight backup RPC    | /rfengine/backup + flush
+                 |                            | runtime DFS worker control
                  | (meta, GC safepoint)      |
                  v                           v
             +----+-------------------------------+
@@ -103,9 +103,10 @@ The interfaces and failure modes shape many design choices.
   - Used for restoring PD state in a fresh cluster.
 
 - **Store status HTTP**
-  - `/rfengine/backup`: trigger store-side lightweight backup. Setting
-    `accept-slowness = true` allows temporary enablement when needed, WAL flush,
-    and restoration of the store's original state.
+  - `/rfengine/dfs_worker`: enable, disable, and poll the normal DFS worker.
+  - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
+  - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
+    cluster metadata publication.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
@@ -177,10 +178,12 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-  - A slow request pins the shared `native_br` service before allocating
-    `backup_ts` and advances it after a successful backup. The cloud-worker API
-    permits this path only when periodic backup is disabled and rejects it when
-    another explicit backup holds the execution lock.
+  - A slow request allocates `backup_ts`, pins the shared `native_br` service at
+    that exact timestamp, and removes it when the attempt finishes, whether the
+    backup succeeds or fails. If GC wins the allocation-to-pin race, the request
+    discards that timestamp and retries. Its TTL is only a crash fallback. The
+    cloud-worker API permits this path only when periodic backup is disabled and
+    rejects it when another explicit backup holds the execution lock.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -205,10 +208,14 @@ Why tolerate store errors at all?
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
 
-Slow backup selects `accept-slowness = true` on the same `/rfengine/backup`
-fan-out and metadata assembly. Store-side rfengine owns the durability barrier
-and runtime state; its guide documents those details. Cluster-side native_br
-pins the shared GC service safe point until the backup body finishes.
+Slow backup uses the same ordinary `/rfengine/backup` fan-out and metadata
+assembly after cloud_worker has enabled the DFS workers and polled them healthy.
+For each successful store response, native_br immediately sends the existing
+WAL Flush request before merging that store metadata. The cluster metadata is
+therefore published only after every recorded store boundary is durable.
+Cluster-side native_br pins the shared GC service safe point only while the
+backup body uses its selected `backup_ts`, then removes it on both success and
+failure.
 
 ### backup_pd_keyspace_meta and etcd behavior
 

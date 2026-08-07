@@ -133,7 +133,7 @@ pub struct RfEngineCore {
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
 
-    /// Whether lightweight backup mode is enabled.
+    /// Whether lightweight backup mode is enabled at runtime.
     pub(crate) lightweight: Arc<AtomicBool>,
 
     pub(crate) dfs_worker_healthy: Healthy,
@@ -204,7 +204,7 @@ impl RfEngineCore {
         }
         if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
             return Err(Error::Other(
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is enabled"
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
                     .to_owned(),
             ));
         }
@@ -271,7 +271,7 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            lightweight: Arc::new(AtomicBool::new(false)),
+            lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
@@ -302,16 +302,14 @@ impl RfEngineCore {
 
             let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)> =
                 if let Some(dfs) = dfs {
-                    let enabled = cfg.lightweight_backup;
                     if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                         // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
                         en.dfs_worker_healthy.set_unhealthy();
-                        error!(
-                            "lightweight backup is enabled, but panic_mark_dfs_worker_file exists, skip init dfs worker thread"
-                        );
+                        error!("panic_mark_dfs_worker_file exists, skip init dfs worker thread");
                         None
                     } else {
-                        let cfg = LightweightBackupConfig::new(
+                        let initially_enabled = cfg.lightweight_backup;
+                        let dfs_worker_cfg = LightweightBackupConfig::new(
                             dir.to_owned(),
                             cfg.wal_chunk_target_file_size.0 as usize,
                             cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
@@ -325,7 +323,7 @@ impl RfEngineCore {
                             cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                             cfg.max_wal_chunk_gap_duration,
                         );
-                        Some((cfg, dfs, enabled))
+                        Some((dfs_worker_cfg, dfs, initially_enabled))
                     }
                 } else {
                     None
@@ -342,7 +340,6 @@ impl RfEngineCore {
                 dir.to_owned(),
                 cfg,
                 async_wal_writer,
-                en.task_sender.clone(),
                 service_rx,
                 manifest,
                 compacted_epoch.clone(),
@@ -620,34 +617,24 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
-    /// Returns the serialized runtime state of the DFS worker.
+    /// Returns the current runtime state of the DFS worker.
     pub async fn get_dfs_worker_status(&self) -> Result<DfsWorkerStatus> {
         let (callback, receiver) = tokio::sync::oneshot::channel();
         self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
         receiver
             .await
-            .unwrap_or_else(|_| Err(Error::Other("service worker is closed".to_string())))
+            .map_err(|_| Error::Other("DFS worker dropped the status request".to_string()))?
     }
 
     /// Enables or disables lightweight backup for this process at runtime.
-    ///
-    /// The static configuration is used again after the process restarts.
     pub async fn set_lightweight_backup_enabled(&self, enabled: bool) -> Result<()> {
         let (callback, receiver) = tokio::sync::oneshot::channel();
         self.try_send_task(ServiceTask::SetLightweightBackup { enabled, callback });
-        receiver.await.unwrap_or_else(|_| {
-            Err(Error::Other(
-                "DFS worker dropped the runtime configuration task".to_string(),
-            ))
-        })
+        receiver.await.map_err(|_| {
+            Error::Other("DFS worker dropped the runtime configuration request".to_string())
+        })?
     }
 
-    /// Creates backup metadata for the requested WAL position.
-    ///
-    /// When `BackupConfig::accept_slowness` is true, the DFS worker may run
-    /// temporarily without changing the lightweight backup configuration. The
-    /// captured WAL boundary is made remotely durable before the callback
-    /// succeeds. The callback does not wait for temporary worker cleanup.
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -1365,14 +1352,10 @@ fn now_unix_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, sync::Arc,
-        time::Duration,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
 
     use ::test_util::eventually;
     use eraftpb::{Entry, EntryType};
-    use kvengine::dfs::InMemFs;
     use matches::assert_matches;
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -1499,41 +1482,20 @@ mod tests {
     }
 
     #[test]
-    fn test_open_validates_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
         init_logger();
-        let cases: Vec<(&str, bool, Option<Arc<dyn Dfs>>, Option<&str>)> = vec![
-            (
-                "enabled",
-                true,
-                None,
-                Some(
-                    "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is enabled",
-                ),
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
             ),
-            ("disabled", false, Some(Arc::new(InMemFs::new())), None),
-        ];
-
-        for (name, lightweight_backup, dfs, expected_error) in cases {
-            let tmp_dir = tempfile::tempdir().unwrap();
-            let mut cfg = Config::new(128 * 1024_usize);
-            cfg.lightweight_backup = lightweight_backup;
-            cfg.rlog_cache_size_threshold = ReadableSize(0);
-
-            match (
-                RfEngine::open(tmp_dir.path(), &cfg, None, dfs),
-                expected_error,
-            ) {
-                (Err(Error::Other(msg)), Some(expected)) => assert_eq!(msg, expected, "{name}"),
-                (Ok(engine), None) => engine.stop_worker(true),
-                (Ok(engine), Some(_)) => {
-                    engine.stop_worker(true);
-                    panic!(
-                        "expected open to reject zero rlog_cache_size_threshold: {}",
-                        name
-                    );
-                }
-                (Err(err), _) => panic!("unexpected error for {}: {:?}", name, err),
-            }
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
     }
 
