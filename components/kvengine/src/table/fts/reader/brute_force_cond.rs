@@ -279,6 +279,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         if topk_limit == 0 {
             return;
         }
+        #[cfg(debug_assertions)]
         self.debug_assert_scores_non_null();
         let block = &self.inner_block;
         let score_col = block.columns.last().unwrap();
@@ -306,6 +307,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
     }
 
     fn project_result_block(&self, output: &mut Block) {
+        #[cfg(debug_assertions)]
         self.debug_assert_scores_non_null();
         let source = &self.inner_block;
         output.reset();
