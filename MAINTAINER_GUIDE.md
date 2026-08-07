@@ -825,7 +825,9 @@ High-level sequence:
 Why it is designed this way:
 - Using PD TSO ensures a cluster-wide consistent time boundary.
 - Safe point update after success avoids blocking GC on failed backups.
-- Raw KV backup avoids tight coupling to PD metadata formats.
+- Persisting keyspace metadata as raw KV preserves source fidelity across PD
+  versions. Consumers may parse known records for policy decisions, but the
+  retained bytes remain the source of truth.
 
 ### 13.2 WAL and snapshot artifacts
 
@@ -847,7 +849,26 @@ Why this matters:
 - Backup time windows are tight and WAL upload can lag.
 - Online chunk fetch prevents a restore gap at the newest epoch.
 
-### 13.4 Keyspace restore
+### 13.4 Offline packed-backup invariants
+
+Packed backup is an offline derivation of an existing backup. Eligibility must
+therefore be decided from the control-plane snapshot captured at the same backup
+boundary. Consulting live PD would mix states from different times. Pack
+eligibility and backup-detail visibility share the same rule: only keyspaces
+that were enabled at that boundary are included.
+
+The transformation follows a publish-after-complete model. Source backup
+objects remain immutable, derived engine files are materialized separately, and
+the manifest is published only after durable DFS history or the archive index
+fully covers the backup boundary. Online tail-WAL fallback is intentionally
+outside this path because it would restore a live-cluster dependency.
+
+Raw keyspace metadata retained in a packed manifest is immutable source
+provenance. It remains source-owned through copy and unpack, and must never be
+interpreted or written as destination PD state. Compatibility identity fields
+are views of the same source identity and must remain consistent with it.
+
+### 13.5 Keyspace restore
 
 Keyspace restore is the most complex flow.
 It aligns backup shards to live region ranges and applies snapshots safely.
@@ -864,7 +885,7 @@ Key reasons for the design:
   the caller must retry with another backup rather than risking empty restore
   snapshots.
 
-### 13.5 Error tolerance and missing stores
+### 13.6 Error tolerance and missing stores
 
 native_br allows a limited number of missing stores.
 The backup metadata records tolerated missing stores explicitly.

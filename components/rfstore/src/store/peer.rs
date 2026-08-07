@@ -2517,8 +2517,9 @@ impl PreprocessRef<'_> {
         } else if cs.has_ingest_files()
             && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
         {
-            // It is not necessary to check overlap for legacy ingest.
-            // See `Ingest::convert_sst` & `ShardMeta::get_ingest_level`.
+            // Legacy BR instead uses the conservative all-CF topmost-level
+            // placement in `ShardMeta::get_ingest_level_legacy`; see
+            // `Ingest::convert_sst`.
             if let Some((existed_file_id, ingest_file_id)) =
                 shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
             {
