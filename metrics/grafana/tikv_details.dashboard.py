@@ -828,8 +828,11 @@ Full""",
     layout.row(
         [
             graph_panel(
-                title="Invalid Address",
-                description="The count of invalid addresses per TiKV instance",
+                title="Advertised Address Probe Failures",
+                description=(
+                    "The count of advertised address probe failures per TiKV instance, "
+                    "grouped by loopback, unresolved, and timeout reasons"
+                ),
                 targets=[
                     target(
                         expr=expr_simple(

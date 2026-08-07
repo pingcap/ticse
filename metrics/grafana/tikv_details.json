@@ -3549,7 +3549,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The count of invalid addresses per TiKV instance",
+          "description": "The count of advertised address probe failures per TiKV instance, grouped by loopback, unresolved, and timeout reasons",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -3636,7 +3636,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Invalid Address",
+          "title": "Advertised Address Probe Failures",
           "tooltip": {
             "msResolution": true,
             "shared": true,
