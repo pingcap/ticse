@@ -525,6 +525,9 @@ impl ObjectStorageWorker {
                     }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
                         error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
+                        // Caveat, TODO?: When there is an in-flight snapshot, and sync failed
+                        // before putting upload state, that snapshot may be
+                        // persisted without necessary WALs.
                         self.set_unhealthy(epoch_id);
                     }
                 }
