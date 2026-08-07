@@ -1290,9 +1290,10 @@ Why:
 
 - DFS loading is bounded by a global semaphore.
 - Per-request concurrency also limits file load parallelism.
-- Full-file buffers share one `DfsLoadLimiter` quota. Required engine loads may
-  wait; opportunistic cache responses use only spare capacity and yield to
-  waiting required loads.
+- Required full-file buffers use the configured quota and may wait.
+  Opportunistic `/dfs` cache responses use separate, non-blocking admission:
+  spare process headroom normally and a small allowance during required-load
+  contention, always below the process memory throttling level.
 - Callers hold the byte reservation for the source buffer's lifetime. `/dfs`
   responses transfer it to the HTTP body so completion or drop releases it.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in

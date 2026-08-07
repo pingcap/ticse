@@ -208,7 +208,7 @@ enum DfsFileReadTaskResult {
         data: Bytes,
         admission: DfsFileReadAdmissionGuard,
     },
-    Rejected(kvengine::limiter::DfsLoadMemoryRejection),
+    Rejected(kvengine::limiter::DfsCacheMemoryRejection),
     InvalidRange(DfsFileReadRangeError),
     SizeError(kvengine::Error),
     ReadError(kvengine::Error),
@@ -2342,7 +2342,7 @@ impl StatusServer {
         if !check_exists_only {
             DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
         }
-        let memory_guard = match engine.try_acquire_dfs_load_memory_for_cache(requested_bytes) {
+        let memory_guard = match engine.try_acquire_dfs_cache_memory(requested_bytes) {
             Ok(guard) => guard,
             Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
         };

@@ -1069,14 +1069,14 @@ Design note.
 ### Concurrency control in status server
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
-kvengine's shared `DfsLoadLimiter`.
+kvengine's non-blocking cache-read memory admission.
 
 Why.
 - DFS file reads can be large and block the runtime.
 - Request count bounds per-request overhead; byte admission bounds full source
-  buffers and rejects cache reads near the process memory throttling level.
-- Cache admission does not wait and returns HTTP 503 so clients can fall back
-  without delaying required engine loads.
+  buffers using spare process headroom without consuming required-load quota.
+- Cache admission contracts while required loads wait and returns HTTP 503 on
+  rejection so clients can fall back.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
 - Request and byte guards are acquired before allocating the source buffer and
   stay with the response body until completion, cancellation, or drop.
