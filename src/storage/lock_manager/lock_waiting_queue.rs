@@ -669,6 +669,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                     break;
                 }
                 let (_, lock_wait_entry) = v.queue.pop().unwrap();
+                Self::clear_pending_upgrader_if_matches(v, lock_wait_entry.lock_wait_token);
                 removed_waiters += 1;
                 if lock_wait_entry.parameters.allow_lock_with_conflict {
                     woken_up_resumable_entry = Some(lock_wait_entry);
@@ -1667,6 +1668,42 @@ mod tests {
         );
         assert!(
             first
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_delayed_notify_clears_pending_upgrader() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        queues.mock_lock_wait(b"k-delayed-upgrader", 10, 5, false);
+        let upgrader = queues.mock_upgrade_wait(b"k-delayed-upgrader", 20, 5);
+
+        let (first, _delayed_notify) =
+            queues.must_pop_with_delayed_notify(b"k-delayed-upgrader", 5, 6);
+        first.check_start_ts(10);
+
+        // This waiter is newer than the delayed batch, so it keeps the key state alive.
+        queues.mock_lock_wait(b"k-delayed-upgrader", 30, 5, false);
+
+        let notify_id = queues.get_delayed_notify_id(b"k-delayed-upgrader").unwrap();
+        assert!(
+            queues
+                .delayed_notify_all(&Key::from_raw(b"k-delayed-upgrader"), notify_id)
+                .is_none()
+        );
+        expect_write_conflict(&upgrader.wait_for_result().unwrap_err().0, 5, 6);
+
+        assert!(queues.pending_upgrader(b"k-delayed-upgrader").is_none());
+
+        let fresh_upgrader = queues.mock_upgrade_wait(b"k-delayed-upgrader", 20, 5);
+        assert_eq!(queues.get_queue_length_of_key(b"k-delayed-upgrader"), 2);
+        let pending = queues.pending_upgrader(b"k-delayed-upgrader").unwrap();
+        assert_eq!(pending.start_ts, 20.into());
+        assert_eq!(pending.token, fresh_upgrader.token);
+        assert!(
+            fresh_upgrader
                 .wait_for_result_timeout(Duration::from_millis(100))
                 .is_none()
         );
