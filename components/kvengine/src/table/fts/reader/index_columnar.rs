@@ -25,10 +25,24 @@ use crate::table::{
 /// block, and then responds to `seek`/`read` from that cached block without
 /// performing further I/O.
 ///
-/// It requires one nullable source column for each logical column referenced by
-/// the query, followed by a nullable score column. Indexed hits fill all source
-/// columns with NULL and the score column with a non-NULL score.
+/// # Schema (`output_schema`)
+///
+/// In production this is `read_row_schema` from
+/// [`super::FtsBruteForceCondReader::build_inner_schema`]: the merge/MVCC input
+/// schema shared with unindexed fallback readers. It contains:
+/// - `handle_column` / `version_column`
+/// - one physical column per query source column (from `document_column_ids`),
+///   with original table nullability; TableScan project-only columns are
+///   excluded
+/// - a trailing nullable internal score column (`VIRTUAL_SCORE_COLUMN_ID`)
+///
+/// Indexed hits fill source columns with ignored placeholders (`push_null`:
+/// zero/empty data, plus a null bit only when the column is nullable) and the
+/// score column with a non-NULL index score. Unindexed fallback rows use real
+/// source values and a NULL score.
 pub struct FtsIndexColumnarReader {
+    /// Merge/MVCC input schema (`read_row_schema`), not the final TableScan
+    /// projection. See the struct-level doc for column layout.
     output_schema: Schema,
     query: clara_fts::Query,
     tracked_index_layout: crate::table::fts::TrackedIndexLayout,
@@ -213,6 +227,13 @@ impl FtsIndexColumnarReader {
             // Both common and int handles are encoded in memory-comparable order
             hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
 
+            // Indexed hits must use the same block layout as unindexed fallback
+            // rows so `ColumnarMergeReader` and `ColumnarMvccReader` can merge
+            // them. Source columns get placeholders only: `push_null` writes a
+            // zero/empty value and, when the column is nullable, a null bit.
+            // Placeholders are never evaluated because the non-NULL score marks
+            // an indexed row. `FtsBruteForceCondReader` consumes these columns;
+            // final projection is loaded by `FtsJoinReader`.
             if self.output_schema.is_common_handle() {
                 for hit in hits.iter() {
                     self.block.handles.push_value(&hit.pk);
@@ -354,21 +375,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_non_nullable_source_column() {
-        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
-            .fts_score_column(true)
-            .schema();
-        assert!(
-            construction_error(schema)
-                .contains("FTS source column nullable=false does not match required=true"),
-            "non-nullable FTS source column must be rejected"
-        );
-    }
-
     #[tokio::test]
-    async fn index_columnar_fills_columns() {
+    async fn index_columnar_accepts_not_null_source_and_fills_placeholder() {
         let mut levels = FtsLevels::default();
         levels.track_index(TABLE_ID, INDEX_ID);
         let file = new_packed(1, 5)
@@ -386,7 +394,7 @@ mod tests {
             ..Default::default()
         });
         let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
-            .column(TEXT_COL_ID, FieldTypeTp::String)
+            .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
             .fts_score_column(true)
             .schema();
 
@@ -418,7 +426,7 @@ mod tests {
 
         let expected = new_block::<IntPk>(&schema, |row| {
             row(5, 15, false, |datum| {
-                datum.null();
+                datum("");
                 datum(hits[0].score as f64);
             });
         });
