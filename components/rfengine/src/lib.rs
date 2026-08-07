@@ -16,7 +16,7 @@ extern crate serde_derive;
 
 mod config;
 
-pub use config::Config as RfEngineConfig;
+pub use config::{Config as RfEngineConfig, WAL_BATCH_SIZE_LIMIT};
 
 pub mod bg_service_worker;
 pub mod compact;

@@ -883,10 +883,13 @@ impl schema::KvGetter for BackupSchemaReader {
         let item = snapshot
             .get_async(WRITE_CF, key, start_ts.into_inner())
             .await;
-        if item.version == 0 || item.is_deleted() {
+        let value = item.get_value();
+        // Committed MVCC deletes are stored as empty user values rather than table
+        // tombstones. Hide them to match transactional snapshot semantics.
+        if item.version == 0 || item.is_deleted() || value.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(item.get_value().to_vec()))
+            Ok(Some(value.to_vec()))
         }
     }
 
@@ -927,9 +930,13 @@ impl schema::KvScanner for BackupSchemaReader {
             let scan_start = cmp::max(start, shard.start_key.as_ref());
             iterator.seek_async(scan_start).await;
             while iterator.valid() && iterator.key() < end {
-                pairs.push((iterator.key().to_vec(), iterator.val().to_vec()));
-                if pairs.len() == schema::DEFAULT_SCAN_BATCH_SIZE as usize {
-                    return Ok(pairs);
+                let value = iterator.val().to_vec();
+                // See `get`: an empty value represents a committed MVCC delete.
+                if !value.is_empty() {
+                    pairs.push((iterator.key().to_vec(), value));
+                    if pairs.len() == schema::DEFAULT_SCAN_BATCH_SIZE as usize {
+                        return Ok(pairs);
+                    }
                 }
                 iterator.next_async().await;
             }
@@ -4616,9 +4623,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
-    use kvengine::dfs::test_util::new_test_s3fs;
+    use kvengine::{
+        UserMeta, WriteBatch,
+        dfs::test_util::new_test_s3fs,
+        test_engine::{ApplyTask, new_test_engine_api_v2},
+    };
+    use schema::{
+        KvGetter,
+        schema::{DbInfo, STATE_PUBLIC},
+    };
     use security::{GetSecurityManager, SecurityConfig};
     use tempfile::Builder as TempDirBuilder;
+    use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
     use super::*;
 
@@ -4627,6 +4643,77 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    fn test_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        key.push(b'm');
+        key.extend_from_slice(&encode_bytes(b"DBs"));
+        key.encode_u64(b'h' as u64).unwrap();
+        key.extend_from_slice(&encode_bytes(format!("DB:{db_id}").as_bytes()));
+        key
+    }
+
+    #[test]
+    fn test_backup_schema_reader_skips_deleted_values_across_batch_boundary() {
+        const KEYSPACE_ID: u32 = 1;
+        const READ_TS: u64 = 10;
+        const LIVE_DB_ID: i64 = 9_999;
+
+        let (engine, apply_tx) = new_test_engine_api_v2();
+        let shard = engine.get_shard(1).unwrap();
+        let mut write_batch = WriteBatch::default();
+        write_batch.reset(shard.id);
+        let user_meta = UserMeta::new(READ_TS - 1, READ_TS).to_array();
+        let first_deleted_key = test_db_key(KEYSPACE_ID, 1_000);
+        for db_id in 1_000..1_000 + schema::DEFAULT_SCAN_BATCH_SIZE as i64 {
+            let key = test_db_key(KEYSPACE_ID, db_id);
+            write_batch.put(WRITE_CF, &key, &[], 0, &user_meta, READ_TS);
+        }
+        let live_db = DbInfo {
+            id: LIVE_DB_ID,
+            state: STATE_PUBLIC,
+            ..Default::default()
+        };
+        write_batch.put(
+            WRITE_CF,
+            &test_db_key(KEYSPACE_ID, LIVE_DB_ID),
+            &serde_json::to_vec(&live_db).unwrap(),
+            0,
+            &user_meta,
+            READ_TS,
+        );
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        apply_tx
+            .send(ApplyTask::new_wb(write_batch, result_tx))
+            .unwrap();
+        result_rx.recv().unwrap().unwrap();
+
+        let reader = Arc::new(BackupSchemaReader::new(
+            engine.engine.clone(),
+            [BackupSchemaShard {
+                id: shard.id,
+                version: shard.ver,
+                start_key: shard.range.outer_start.clone(),
+                end_key: shard.range.outer_end.clone(),
+            }]
+            .into_iter(),
+        ));
+        let runtime = Runtime::new().unwrap();
+        let read_ts = TimeStamp::new(READ_TS);
+
+        assert_eq!(
+            runtime
+                .block_on(reader.get(&first_deleted_key, read_ts))
+                .unwrap(),
+            None
+        );
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let dbs = runtime
+            .block_on(schema::load_schema(reader, &keyspace_prefix, read_ts))
+            .unwrap();
+        assert_eq!(dbs.len(), 1);
+        assert_eq!(dbs[0].id, LIVE_DB_ID);
+    }
 
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);

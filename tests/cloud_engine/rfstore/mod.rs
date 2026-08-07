@@ -3,6 +3,7 @@
 mod test_conf_change;
 mod test_in_memory_pessimistic_lock;
 mod test_joint_consensus;
+mod test_large_raft_entry;
 mod test_latency;
 mod test_lease_read;
 mod test_merge;
