@@ -56,7 +56,7 @@ use tantivy::tokenizer::{
 // offsets are not derived from the normalized byte ranges.
 
 const MIN_GRAM_LIMIT: u64 = 2;
-const MAX_GRAM_LIMIT: u64 = 128;
+const MAX_GRAM_LIMIT: u64 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NgramV1Granularity {
@@ -118,7 +118,7 @@ impl NgramV1Spec {
     ///
     /// # Errors
     ///
-    /// Returns an error unless `2 <= min_gram <= max_gram <= 128` and
+    /// Returns an error unless `2 <= min_gram <= max_gram <= 5` and
     /// `granularity` is `WORD` or `CHAR` (case-insensitive).
     pub fn from_option(option: &NgramOption) -> Result<Self> {
         let min_gram = option.get_min_gram();
@@ -503,9 +503,9 @@ mod tests {
 
     #[test]
     fn test_ngram_v1_spec_accepts_supported_range() {
-        let spec = NgramV1Spec::from_option(&option(2, 128, "CHAR", true)).unwrap();
+        let spec = NgramV1Spec::from_option(&option(2, 5, "CHAR", true)).unwrap();
         assert_eq!(spec.gram_range.min, 2);
-        assert_eq!(spec.gram_range.max, 128);
+        assert_eq!(spec.gram_range.max, 5);
         assert_eq!(spec.granularity, NgramV1Granularity::Char);
         assert!(spec.lower_case);
 
@@ -537,7 +537,7 @@ mod tests {
     fn test_ngram_v1_spec_rejects_invalid_range_and_granularity() {
         assert!(NgramV1Spec::from_option(&option(1, 3, "CHAR", false)).is_err());
         assert!(NgramV1Spec::from_option(&option(4, 3, "CHAR", false)).is_err());
-        assert!(NgramV1Spec::from_option(&option(2, 129, "CHAR", false)).is_err());
+        assert!(NgramV1Spec::from_option(&option(2, 6, "CHAR", false)).is_err());
         assert!(NgramV1Spec::from_option(&option(2, 3, "TOKEN", false)).is_err());
     }
 

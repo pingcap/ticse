@@ -85,7 +85,7 @@ const FULLTEXT_MULTILINGUAL_ANALYZER_TYPE: &str = "MULTILINGUAL_V1";
 const FULLTEXT_NGRAM_ANALYZER_TYPE: &str = "NGRAM_V1";
 const FULLTEXT_PATH_HIERARCHY_ANALYZER_TYPE: &str = "PATH_HIERARCHY_V1";
 const FULLTEXT_NGRAM_MIN_GRAM_LIMIT: u64 = 2;
-const FULLTEXT_NGRAM_MAX_GRAM_LIMIT: u64 = 128;
+const FULLTEXT_NGRAM_MAX_GRAM_LIMIT: u64 = 5;
 const FULLTEXT_NGRAM_GRANULARITY_WORD: &str = "WORD";
 const FULLTEXT_NGRAM_GRANULARITY_CHAR: &str = "CHAR";
 
@@ -2605,6 +2605,25 @@ mod tests {
         assert_eq!(metadata.max_gram, 2);
         assert_eq!(metadata.granularity, FULLTEXT_NGRAM_GRANULARITY_WORD);
         assert!(!metadata.lower_case);
+    }
+
+    #[test]
+    fn test_normalize_fulltext_ngram_metadata_enforces_max_gram_limit() {
+        let idx_info = fulltext_index_info();
+        let mut ngram = FullTextNgramOption {
+            min_gram: 2,
+            max_gram: FULLTEXT_NGRAM_MAX_GRAM_LIMIT,
+            granularity: FULLTEXT_NGRAM_GRANULARITY_WORD.to_string(),
+            lower_case: true,
+        };
+
+        normalize_fulltext_ngram_option(&idx_info, FULLTEXT_NGRAM_ANALYZER_TYPE, &ngram).unwrap();
+
+        ngram.max_gram = FULLTEXT_NGRAM_MAX_GRAM_LIMIT + 1;
+        let err = normalize_fulltext_ngram_option(&idx_info, FULLTEXT_NGRAM_ANALYZER_TYPE, &ngram)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("max_gram must be <= 5"));
     }
 
     #[test]
