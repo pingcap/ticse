@@ -38,9 +38,8 @@ pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::
 /// disables the rate limit.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
-/// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
-/// to use up arena blocks and lead to panic.
-/// See `kvengine::table::memtable::arena::block_cap`.
+/// The maximum configured memtable target size. An individual write can exceed
+/// this target and will cause the memtable to be switched afterward.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
 pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
@@ -179,6 +178,11 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
+    /// Use the Crossbeam-backed memtable instead of the original Arena
+    /// implementation. This is a startup-only rollout switch.
+    #[online_config(skip)]
+    pub enable_crossbeam_memtable: bool,
+
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
@@ -313,6 +317,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_crossbeam_memtable: false,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
@@ -487,6 +492,16 @@ mod tests {
     fn test_fts_new_index_field_layout_defaults_to_legacy_body() {
         let cfg = Config::default();
         assert!(cfg.fts_new_index_use_legacy_field_layout);
+    }
+
+    #[test]
+    fn test_crossbeam_memtable_is_disabled_and_startup_only() {
+        let cfg = Config::default();
+        assert!(!cfg.enable_crossbeam_memtable);
+
+        let mut enabled = cfg.clone();
+        enabled.enable_crossbeam_memtable = true;
+        assert!(cfg.diff(&enabled).is_empty());
     }
 
     // Lock the names of online-configurable fields. Renaming or removing
