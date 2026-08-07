@@ -5,10 +5,13 @@ use std::collections::HashSet;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 
-/// Version of the JSON metadata stored in a match-expression node's `Expr.val`.
+/// Version of the JSON metadata stored in an outermost match-expression node's
+/// `Expr.val`.
 ///
-/// Every node must contain valid versioned metadata. A canonical SQL
-/// path-prefix filter leaf can use:
+/// Each outermost root in `FtsQueryInfo.match_expr` must carry a versioned
+/// metadata object. Match leaves must also provide `query` and `fields`.
+/// Non-root nodes may omit `Expr.val` entirely when they only use default
+/// values. A canonical SQL path-prefix filter leaf can use:
 ///
 /// ```json
 /// {
@@ -25,8 +28,8 @@ use serde::Deserialize;
 /// ```
 ///
 /// Match-expression children may remain for TiCI compatibility, but CSE does
-/// not read query text or fields from them. Unknown versions and fields are
-/// rejected rather than silently ignored.
+/// not read query text or fields from them. Unknown fields are rejected rather
+/// than silently ignored.
 pub const FTS_MATCH_EXPR_METADATA_VERSION: u32 = 1;
 
 const MAX_FTS_MATCH_EXPR_DEPTH: usize = 64;
@@ -48,13 +51,16 @@ pub enum FtsScoreMode {
     Filter,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FtsExprMetadataV1 {
+    #[serde(default)]
     version: u32,
     #[serde(default)]
     score_mode: FtsScoreMode,
+    #[serde(default)]
     query: Option<serde_json::Value>,
+    #[serde(default)]
     fields: Option<Vec<FtsMatchFieldRef>>,
 }
 
@@ -155,7 +161,7 @@ pub fn parse_match_exprs(expressions: &[tipb::Expr]) -> Result<FtsMatchExpr> {
     let mut budget = ParseBudget::default();
     let mut roots = Vec::with_capacity(expressions.len());
     for expression in expressions {
-        roots.push(parse_match_expr(expression, &mut budget, 1)?);
+        roots.push(parse_match_expr(expression, &mut budget, 1, true)?);
     }
     Ok(and_or_single(roots))
 }
@@ -200,6 +206,7 @@ fn parse_match_expr(
     expr: &tipb::Expr,
     budget: &mut ParseBudget,
     depth: usize,
+    is_root: bool,
 ) -> Result<FtsMatchExpr> {
     budget.enter_node(expr, depth)?;
     if expr.get_tp() != tipb::ExprType::ScalarFunc {
@@ -207,6 +214,7 @@ fn parse_match_expr(
     }
 
     let metadata = parse_expr_metadata(expr)?;
+    validate_expr_metadata_version(expr, &metadata, is_root)?;
     let score_mode = metadata.score_mode;
     let (score_mode, kind) = match expr.get_sig() {
         tipb::ScalarFuncSig::UnaryNotInt | tipb::ScalarFuncSig::UnaryNotReal => {
@@ -218,6 +226,7 @@ fn parse_match_expr(
                     &expr.get_children()[0],
                     budget,
                     depth + 1,
+                    false,
                 )?)),
             )
         }
@@ -227,8 +236,8 @@ fn parse_match_expr(
             (
                 score_mode,
                 FtsMatchExprKind::And(vec![
-                    parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
-                    parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
+                    parse_match_expr(&expr.get_children()[0], budget, depth + 1, false)?,
+                    parse_match_expr(&expr.get_children()[1], budget, depth + 1, false)?,
                 ]),
             )
         }
@@ -238,8 +247,8 @@ fn parse_match_expr(
             (
                 score_mode,
                 FtsMatchExprKind::Or(vec![
-                    parse_match_expr(&expr.get_children()[0], budget, depth + 1)?,
-                    parse_match_expr(&expr.get_children()[1], budget, depth + 1)?,
+                    parse_match_expr(&expr.get_children()[0], budget, depth + 1, false)?,
+                    parse_match_expr(&expr.get_children()[1], budget, depth + 1, false)?,
                 ]),
             )
         }
@@ -279,12 +288,9 @@ fn parse_match_predicate(
     function_name: &str,
     metadata: FtsExprMetadataV1,
 ) -> Result<FtsMatchPredicate> {
-    let query = metadata
-        .query
-        .ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
-    let fields = metadata
-        .fields
-        .ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
+    let FtsExprMetadataV1 { query, fields, .. } = metadata;
+    let query = query.ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
+    let fields = fields.ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
     if fields.is_empty() {
         bail!("{} metadata fields must not be empty", function_name);
     }
@@ -317,24 +323,36 @@ fn parse_match_predicate(
 fn parse_expr_metadata(expr: &tipb::Expr) -> Result<FtsExprMetadataV1> {
     let value = expr.get_val();
     if value.is_empty() {
-        bail!("missing FTS match_expr metadata on {:?}", expr.get_sig());
+        return Ok(FtsExprMetadataV1::default());
     }
 
-    let metadata = serde_json::from_slice::<FtsExprMetadataV1>(value).map_err(|err| {
+    serde_json::from_slice::<FtsExprMetadataV1>(value).map_err(|err| {
         anyhow!(
             "invalid FTS match_expr metadata on {:?}: {}",
             expr.get_sig(),
             err
         )
-    })?;
-    if metadata.version != FTS_MATCH_EXPR_METADATA_VERSION {
-        bail!(
-            "unsupported FTS match_expr metadata version {} on {:?}",
-            metadata.version,
+    })
+}
+
+fn validate_expr_metadata_version(
+    expr: &tipb::Expr,
+    metadata: &FtsExprMetadataV1,
+    is_root: bool,
+) -> Result<()> {
+    match metadata.version {
+        FTS_MATCH_EXPR_METADATA_VERSION => Ok(()),
+        0 if is_root => bail!(
+            "missing FTS match_expr metadata version on {:?}",
             expr.get_sig()
-        );
+        ),
+        0 => Ok(()),
+        version => bail!(
+            "unsupported FTS match_expr metadata version {} on {:?}",
+            version,
+            expr.get_sig()
+        ),
     }
-    Ok(metadata)
 }
 
 fn require_children(expr: &tipb::Expr, expected: usize, function_name: &str) -> Result<()> {
@@ -363,6 +381,7 @@ mod tests {
 
     const TITLE_COL_ID: i64 = 101;
     const BODY_COL_ID: i64 = 202;
+    const ROOT_METADATA: &str = r#"{"version":1}"#;
 
     fn string_expr(value: impl Into<Vec<u8>>) -> tipb::Expr {
         let mut expr = tipb::Expr::new();
@@ -412,7 +431,6 @@ mod tests {
         let mut expr = tipb::Expr::new();
         expr.set_tp(tipb::ExprType::ScalarFunc);
         expr.set_sig(sig);
-        expr.set_val(br#"{"version":1}"#.to_vec());
         expr.mut_children().push(left);
         expr.mut_children().push(right);
         expr
@@ -422,7 +440,6 @@ mod tests {
         let mut expr = tipb::Expr::new();
         expr.set_tp(tipb::ExprType::ScalarFunc);
         expr.set_sig(tipb::ScalarFuncSig::UnaryNotInt);
-        expr.set_val(br#"{"version":1}"#.to_vec());
         expr.mut_children().push(child);
         expr
     }
@@ -430,6 +447,10 @@ mod tests {
     fn with_metadata(mut expr: tipb::Expr, metadata: &str) -> tipb::Expr {
         expr.set_val(metadata.as_bytes().to_vec());
         expr
+    }
+
+    fn with_root_version(expr: tipb::Expr) -> tipb::Expr {
+        with_metadata(expr, ROOT_METADATA)
     }
 
     fn node(kind: FtsMatchExprKind) -> FtsMatchExpr {
@@ -460,7 +481,7 @@ mod tests {
 
     #[test]
     fn parses_nested_boolean_expression() {
-        let expression = boolean(
+        let expression = with_root_version(boolean(
             tipb::ScalarFuncSig::LogicalAnd,
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
             boolean(
@@ -472,7 +493,7 @@ mod tests {
                     &[TITLE_COL_ID, BODY_COL_ID],
                 )),
             ),
-        );
+        ));
 
         assert_eq!(
             parse_match_exprs(&[expression]).unwrap(),
@@ -516,11 +537,11 @@ mod tests {
             r#"{"version":1,"score_mode":"filter"}"#,
         );
 
-        let parsed = parse_match_exprs(&[boolean(
+        let parsed = parse_match_exprs(&[with_root_version(boolean(
             tipb::ScalarFuncSig::LogicalAnd,
             inherited,
             filtered,
-        )])
+        ))])
         .unwrap();
         assert_eq!(parsed.score_mode, FtsScoreMode::Inherit);
         let FtsMatchExprKind::And(children) = parsed.kind else {
@@ -554,8 +575,12 @@ mod tests {
         );
 
         assert_eq!(
-            parse_match_exprs(&[boolean(tipb::ScalarFuncSig::LogicalAnd, exact, path_prefix,)])
-                .unwrap(),
+            parse_match_exprs(&[with_root_version(boolean(
+                tipb::ScalarFuncSig::LogicalAnd,
+                exact,
+                path_prefix,
+            ))])
+            .unwrap(),
             node(FtsMatchExprKind::And(vec![
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
@@ -649,6 +674,46 @@ mod tests {
     }
 
     #[test]
+    fn allows_sparse_non_root_metadata() {
+        let sparse_leaf = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+            r#"{"query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
+        );
+        let sparse_prefix = with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchPrefix, "data", &[BODY_COL_ID]),
+            r#"{"query":"data","fields":[{"col_id":202,"index_field":"MULTILINGUAL_V1"}]}"#,
+        );
+
+        assert_eq!(
+            parse_match_exprs(&[with_root_version(boolean(
+                tipb::ScalarFuncSig::LogicalAnd,
+                sparse_leaf,
+                boolean(
+                    tipb::ScalarFuncSig::LogicalOr,
+                    sparse_prefix,
+                    unary_not(match_expr(
+                        tipb::ScalarFuncSig::FtsMatchWord,
+                        "draft",
+                        &[TITLE_COL_ID],
+                    ))
+                ),
+            ))])
+            .unwrap(),
+            node(FtsMatchExprKind::And(vec![
+                predicate(FtsMatchType::Word, "rust", vec![TITLE_COL_ID]),
+                node(FtsMatchExprKind::Or(vec![
+                    predicate(FtsMatchType::Prefix, "data", vec![BODY_COL_ID]),
+                    filter_node(FtsMatchExprKind::Not(Box::new(predicate(
+                        FtsMatchType::Word,
+                        "draft",
+                        vec![TITLE_COL_ID],
+                    )))),
+                ])),
+            ]))
+        );
+    }
+
+    #[test]
     fn rejects_invalid_field_metadata() {
         let field_on_logical_node = with_metadata(
             boolean(
@@ -720,6 +785,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("requires fields metadata"));
+
+        let err = parse_match_exprs(&[with_metadata(
+            match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
+            r#"{"query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing FTS match_expr metadata version"));
 
         let err = parse_match_exprs(&[make_expression(r#"{"version":2,"score_mode":"filter"}"#)])
             .unwrap_err()
@@ -824,11 +897,11 @@ mod tests {
 
     #[test]
     fn normalizes_not_to_filter() {
-        let parsed = parse_match_exprs(&[unary_not(match_expr(
+        let parsed = parse_match_exprs(&[with_root_version(unary_not(match_expr(
             tipb::ScalarFuncSig::FtsMatchWord,
             "draft",
             &[BODY_COL_ID],
-        ))])
+        )))])
         .unwrap();
 
         assert_eq!(parsed.score_mode, FtsScoreMode::Filter);
@@ -861,7 +934,7 @@ mod tests {
             parse_match_exprs(&[missing_leaf_metadata])
                 .unwrap_err()
                 .to_string()
-                .contains("missing FTS match_expr metadata")
+                .contains("missing FTS match_expr metadata version")
         );
 
         let mut missing_logical_metadata = boolean(
@@ -874,14 +947,14 @@ mod tests {
             parse_match_exprs(&[missing_logical_metadata])
                 .unwrap_err()
                 .to_string()
-                .contains("missing FTS match_expr metadata")
+                .contains("missing FTS match_expr metadata version")
         );
 
-        let invalid_arity = boolean(
+        let invalid_arity = with_root_version(boolean(
             tipb::ScalarFuncSig::LogicalAnd,
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "search", &[BODY_COL_ID]),
-        );
+        ));
         let mut invalid_arity = invalid_arity;
         invalid_arity.mut_children().pop();
         assert_eq!(
@@ -923,11 +996,11 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_scalar_function() {
-        let expression = boolean(
+        let expression = with_root_version(boolean(
             tipb::ScalarFuncSig::PlusInt,
             string_expr("left".as_bytes()),
             string_expr("right".as_bytes()),
-        );
+        ));
         assert!(
             parse_match_exprs(&[expression])
                 .unwrap_err()
@@ -942,6 +1015,7 @@ mod tests {
         for _ in 0..MAX_FTS_MATCH_EXPR_DEPTH {
             expression = unary_not(expression);
         }
+        let expression = with_root_version(expression);
 
         let err = parse_match_exprs(&[expression]).unwrap_err().to_string();
         assert!(err.contains("depth 65 exceeds limit 64"));
