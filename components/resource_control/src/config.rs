@@ -144,6 +144,13 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip_serializing)]
     pub read_enabled: bool,
+    /// Startup-only maximum CPU ratio for read operations.
+    ///
+    /// This sizes the global CPU token bucket and is therefore excluded from
+    /// online updates. Change it in the static configuration and restart the
+    /// process, or use `emergency_max_read_cpu_ratio` for the supported online
+    /// override.
+    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
     /// Emergency override for the effective read CPU ratio.
     ///
@@ -520,7 +527,37 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use online_config::ConfigValue;
+
     use super::*;
+
+    #[test]
+    fn test_max_read_cpu_ratio_is_not_online_configurable() {
+        let config = Config::default();
+        let mut changed = config.clone();
+        changed.max_read_cpu_ratio = 0.9;
+        changed.emergency_max_read_cpu_ratio = 0.3;
+
+        let diff = config.diff(&changed);
+        assert!(!diff.contains_key("max_read_cpu_ratio"));
+        assert_eq!(
+            diff.get("emergency_max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.3))
+        );
+        assert_eq!(
+            config.typed().get("max_read_cpu_ratio"),
+            Some(&ConfigValue::Skip)
+        );
+
+        let mut online_config = config.clone();
+        let mut change = ConfigChange::new();
+        change.insert(
+            "max_read_cpu_ratio".to_owned(),
+            ConfigValue::F64(changed.max_read_cpu_ratio),
+        );
+        online_config.update(change).unwrap();
+        assert_eq!(online_config.max_read_cpu_ratio, config.max_read_cpu_ratio);
+    }
 
     #[test]
     fn test_emergency_max_read_cpu_ratio_validation_and_requested_ratio() {
