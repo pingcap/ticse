@@ -1051,6 +1051,15 @@ Invariants:
   single-document evaluator, and rows that remain unmatched are filtered.
   Consequently, query kinds unsupported by Tantivy's single-document evaluator
   fail only when an actual fallback row is encountered.
+- The conditional reader's physical input contains only source columns
+  referenced by the resolved query expression, with their original table
+  nullability, plus a nullable internal score. TableScan columns used only for
+  projection must not be read before filtering.
+- Query source columns are consumed and discarded by the conditional reader.
+  Its output contains only handle/version and, for scored queries, a non-NULL
+  score. `FtsJoinReader` materializes every final projected physical column by
+  exact handle/version lookup in row storage. Indexed source placeholders are
+  therefore ignored values and never use NULL as a control signal.
 
 ## 21. TxnFile And Lock Handling
 
