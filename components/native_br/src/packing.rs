@@ -1059,30 +1059,6 @@ impl UnpackRun {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_pack_accepts_only_enabled_keyspaces() {
-        for (state, accepted) in [
-            ("ENABLED", true),
-            ("DISABLED", false),
-            ("ARCHIVED", false),
-            ("TOMBSTONE", false),
-        ] {
-            let keyspace = KeyspaceMeta {
-                id: 42,
-                name: "test-keyspace".to_owned(),
-                state: state.to_owned(),
-                ..Default::default()
-            };
-            let result = ensure_keyspace_enabled(keyspace);
-            assert_eq!(result.is_ok(), accepted, "state: {state}");
-        }
-    }
-}
-
 pub mod offline_pd {
     use std::{
         collections::{BTreeMap, HashMap},
@@ -1337,6 +1313,25 @@ pub mod offline_pd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pack_accepts_only_enabled_keyspaces() {
+        for (state, accepted) in [
+            ("ENABLED", true),
+            ("DISABLED", false),
+            ("ARCHIVED", false),
+            ("TOMBSTONE", false),
+        ] {
+            let keyspace = KeyspaceMeta {
+                id: 42,
+                name: "test-keyspace".to_owned(),
+                state: state.to_owned(),
+                ..Default::default()
+            };
+            let result = ensure_keyspace_enabled(keyspace);
+            assert_eq!(result.is_ok(), accepted, "state: {state}");
+        }
+    }
 
     #[test]
     fn test_build_file_size_map_includes_fts_files() {
