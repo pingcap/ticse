@@ -1718,7 +1718,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        region_stat: RegionStat,
+        mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
         bucket_meta: Option<metapb::BucketMeta>,
@@ -1755,6 +1755,8 @@ impl PdRunner {
             }
         }
 
+        // For tiflash replica created through tiflash-write, there must be at least one
+        // tiflash peer. TODO: remove this after we totally sunset tiflash-write.
         let has_tiflash_replicas = region.get_peers().iter().any(|p| {
             let store_id = p.get_store_id();
             self.store_map
@@ -1777,8 +1779,14 @@ impl PdRunner {
         } else {
             false
         };
-        // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+            // If a region has tiflash replica created through placement-rule, the Region
+            // key range contains only row data, not index data.
+            // Therefore, we can set `approximate_columnar_kv_size` equal to
+            // `approximate_kv_size` to accurately record the region’s uncompressed columnar
+            // KV size.
+            // If a region has columnar file and its key range contains only one table_id
+            // data bound, we also use the kv size as the columnar kv size.
             Some(region_stat.approximate_kv_size)
         // TODO: uncomment after columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
@@ -1788,6 +1796,14 @@ impl PdRunner {
         } else {
             None
         };
+
+        // FIXME: Do we need this logic?
+        // For EssentialV2/Premium, update the region_stat.approximate_columnar_kv_size
+        // to record the region’s uncompressed columnar KV size. It will be
+        // collected by PD for metering.
+        // region_stat.approximate_columnar_kv_size = columnar_kv_size.unwrap_or(0);
+
+        // For Starter/Essential, update the storage_size metrics for metering
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         if !skip_storage_size_metric {
             let ia_kv_size = region_stat.approximate_ia_kv_size;
