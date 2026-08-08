@@ -12,7 +12,7 @@ use std::{
 
 use crate::time::LazyInstant;
 
-const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
+const MAX_TIME_SLICE: Duration = Duration::from_millis(1);
 
 struct RescheduleContext {
     poll_started_at: Instant,
