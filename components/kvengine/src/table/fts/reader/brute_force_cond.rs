@@ -82,7 +82,7 @@ impl FtsBruteForceCondReader<()> {
         query: &Query,
     ) -> Result<Schema> {
         let mut columns = Vec::new();
-        for column_id in super::document_column_ids(query)? {
+        for column_id in super::document_column_ids(query) {
             let source_column = source_schema
                 .find_column_by_id(column_id)
                 .cloned()
@@ -614,9 +614,7 @@ mod tests {
             .unwrap(),
         );
         info.mut_match_expr().push(expr);
-        Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&[index_field], &IndexLayout::from_field_names(["0"]))
+        Query::new_with_index_layout(info, &[index_field], &IndexLayout::from_field_names(["0"]))
             .unwrap()
     }
 

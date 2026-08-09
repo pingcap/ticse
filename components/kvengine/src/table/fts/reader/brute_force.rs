@@ -69,7 +69,7 @@ impl FtsBruteForceReader<()> {
             }
             new_inner.columns.pop();
         }
-        for column_id in super::document_column_ids(query)? {
+        for column_id in super::document_column_ids(query) {
             if new_inner
                 .columns
                 .iter()
@@ -644,10 +644,12 @@ mod tests {
             .push(match_word(first_source_column_id, "STANDARD_V1", "rust"));
         info.mut_match_expr()
             .push(match_word(second_source_column_id, "STANDARD_V1", "search"));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
-            .unwrap();
+        let query = Query::new_with_index_layout(
+            info,
+            &index_fields,
+            &IndexLayout::from_field_names(["0", "1"]),
+        )
+        .unwrap();
 
         let inner_schema =
             FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
@@ -724,10 +726,7 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
         info.mut_match_expr()
             .push(match_exact_i64(source_column_id, 7));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &layout)
-            .unwrap();
+        let query = Query::new_with_index_layout(info, &index_fields, &layout).unwrap();
 
         let inner_schema =
             FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
@@ -800,11 +799,13 @@ mod tests {
         ));
         info.mut_match_expr()
             .push(match_word(source_column_id, "STANDARD_V1", "rust"));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
-            .unwrap();
-        assert_eq!(query.document_fields().unwrap().len(), 2);
+        let query = Query::new_with_index_layout(
+            info,
+            &index_fields,
+            &IndexLayout::from_field_names(["0", "1"]),
+        )
+        .unwrap();
+        assert_eq!(query.document_fields().len(), 2);
 
         let inner_schema =
             FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();

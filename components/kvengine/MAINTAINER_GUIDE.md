@@ -1040,8 +1040,8 @@ Why:
 
 - tracked_indexes: set of (table id, index id).
   - Used in read path to select indexed reads and to resolve the physical layout
-    for match-expression fallback. Legacy queries may brute-force an untracked
-    index, but unresolved match-expression queries require tracked metadata.
+    for indexed and brute-force execution. All FTS queries require a resolved
+    tracked layout; an untracked index is not executable.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
   - New tracked indexes choose their field layout when tracked metadata is first
     built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
@@ -1115,19 +1115,28 @@ Invariants:
   registry, source-column-to-field bindings, and the fields and terms needed by
   BM25. Indexed search and brute-force fallback therefore use the same lowered
   Tantivy query and analyzer configuration.
-- Whole-table fallback resolves an unresolved match-expression query from the
-  tracked index's physical layout even when columnar reads are disabled or the
-  indexed reader cannot be constructed. An unresolved tracked layout is an
-  error; the layout must never be inferred from the number of fields in the
-  current schema. The legacy layout is exactly one text `"body"` field using a
-  standard or multilingual analyzer. Ordinal layout supports one or more
-  physical fields and is required for multi-field definitions.
+- `CloudColumnarReaders` shares only the immutable request-level
+  `FtsQueryInfo`. `SnapAccessCore::new_fts_reader` resolves that request into a
+  fresh, complete `QueryCore` for each concrete table/shard reader. Clones
+  inside that reader's indexed/fallback chain deliberately share the same
+  lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
+  not be shared across table readers or shard snapshots.
+- Whole-table fallback builds the complete query from the tracked index's
+  physical layout even when columnar reads are disabled or the indexed reader
+  cannot be constructed. Legacy and match-expression queries both require a
+  resolved tracked layout; an unresolved layout is an error and must never be
+  inferred from the number of fields in the current schema. The legacy layout
+  is exactly one text `"body"` field using a standard or multilingual analyzer.
+  Ordinal layout supports one or more physical fields and is required for
+  multi-field definitions.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
   Source columns omitted from the TableScan projection recover their
-  `ColumnInfo` only from the complete table schema; request-level
-  `FtsQueryInfo.columns` must not replace physical schema metadata.
+  `ColumnInfo` only from the complete table schema. Match-expression requests
+  identify source fields in their expression metadata and may leave the legacy
+  `FtsQueryInfo.columns` field empty; request-level columns must not replace
+  physical schema metadata.
 - `BruteScoredSearcher` prepares each document once with Tantivy's
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the

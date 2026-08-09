@@ -21,51 +21,6 @@ use crate::table::{
 /// last entry in the output schema with type `Float` and `NOT NULL`.
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
-/// Wraps a `tipb::FtsQueryInfo` into a `clara_fts::Query`, performing basic
-/// validation shared by both query protocols. Legacy `query_text` requests
-/// additionally require exactly one string-like column, while `match_expr`
-/// requests resolve their source columns later from the tracked index layout
-/// and table schema.
-pub fn wrap_fts_pb(info: tipb::FtsQueryInfo) -> anyhow::Result<Query> {
-    match info.get_query_type() {
-        tipb::FtsQueryType::FtsQueryTypeWithScore | tipb::FtsQueryType::FtsQueryTypeNoScore => {
-            // Pass
-        }
-        _ => {
-            bail!(
-                "unsupported fts_query.query_type {:?}",
-                info.get_query_type()
-            );
-        }
-    }
-    if !info.has_index_id() {
-        bail!("missing fts_query.index_id");
-    }
-
-    if info.get_match_expr().is_empty() {
-        if info.get_columns().is_empty() {
-            bail!("unexpected empty fts_query_info.columns");
-        }
-        if info.get_columns().len() != 1 {
-            bail!(
-                "FTS read path only supports exactly 1 query column, got {}",
-                info.get_columns().len()
-            );
-        }
-        let fts_col = &info.get_columns()[0];
-        if !fts_col.has_column_id() {
-            bail!("missing fts_query.column.column_id");
-        }
-        if !fts_col.as_accessor().is_string_like() {
-            bail!(
-                "legacy fts_query.column.tp must be string, but got {}",
-                fts_col.get_tp()
-            );
-        }
-    }
-    Query::new(info)
-}
-
 /// Ensures the provided logical `Schema` matches requirements implied by the
 /// FTS query:
 /// - For `FtsQueryTypeNoScore`, the schema must NOT contain the virtual score
@@ -140,7 +95,7 @@ fn check_fts_source_col(
         );
     }
     let source_field_type = clara_fts::exact_physical_field_type(col)?;
-    for binding in query.document_fields()? {
+    for binding in query.document_fields() {
         if binding.column_id() == expected_column_id && binding.field_type() != source_field_type {
             bail!(
                 "FTS source column {} has physical type {:?}, but query field {:?} requires {:?}",
@@ -159,7 +114,7 @@ pub(crate) fn validate_fts_source_score_schema(
     query: &Query,
     reader_name: &str,
 ) -> Result<()> {
-    let expected_source_columns = document_column_ids(query)?;
+    let expected_source_columns = document_column_ids(query);
     if schema.columns.len() != expected_source_columns.len() + 1 {
         return Err(Error::Other(format!(
             "{} expected {} source columns and one score column, got {} columns",
@@ -198,7 +153,7 @@ pub(crate) struct BruteDocumentBuilder {
 impl BruteDocumentBuilder {
     pub(crate) fn new(schema: &Schema, query: &Query) -> anyhow::Result<Self> {
         let mut columns = Vec::<BruteDocumentColumn>::new();
-        for binding in query.document_fields()? {
+        for binding in query.document_fields() {
             let column_idx = schema
                 .columns
                 .iter()
@@ -274,17 +229,14 @@ impl BruteDocumentBuilder {
     }
 }
 
-pub(crate) fn document_column_ids(query: &Query) -> Result<Vec<i64>> {
+pub(crate) fn document_column_ids(query: &Query) -> Vec<i64> {
     let mut column_ids = Vec::new();
-    for field in query
-        .document_fields()
-        .map_err(|error| Error::Other(error.to_string()))?
-    {
+    for field in query.document_fields() {
         if !column_ids.contains(&field.column_id()) {
             column_ids.push(field.column_id());
         }
     }
-    Ok(column_ids)
+    column_ids
 }
 
 #[cfg(test)]
@@ -297,7 +249,7 @@ mod tests {
     use tantivy::{query::DocumentEvaluation, schema::Field};
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::{BruteDocumentBuilder, wrap_fts_pb};
+    use super::BruteDocumentBuilder;
     use crate::table::fts::{
         IntPk,
         test_util::{SchemaBuilder, make_exact_match_expr_query, new_block},
@@ -378,52 +330,49 @@ mod tests {
     }
 
     #[test]
-    fn wrap_match_expr_accepts_empty_legacy_columns() {
+    fn validate_match_expr_accepts_empty_legacy_columns() {
         let mut info = match_expr_query_info();
         info.mut_columns().clear();
 
-        let query = wrap_fts_pb(info).unwrap();
-        assert!(query.uses_match_expr());
+        Query::validate_info(&info).unwrap();
     }
 
     #[test]
-    fn wrap_match_expr_does_not_apply_legacy_column_validation() {
+    fn validate_match_expr_does_not_apply_legacy_column_validation() {
         let mut info = match_expr_query_info();
         info.mut_columns().push(tipb::ColumnInfo::new());
 
-        let query = wrap_fts_pb(info).unwrap();
-        assert!(query.uses_match_expr());
+        Query::validate_info(&info).unwrap();
     }
 
     #[test]
-    fn wrap_match_expr_still_requires_index_id() {
+    fn validate_match_expr_still_requires_index_id() {
         let mut info = match_expr_query_info();
         info.clear_index_id();
         info.mut_columns().clear();
 
         assert_eq!(
-            wrap_fts_pb(info).err().unwrap().to_string(),
+            Query::validate_info(&info).err().unwrap().to_string(),
             "missing fts_query.index_id"
         );
     }
 
     #[test]
-    fn wrap_legacy_query_keeps_single_string_column_contract() {
-        let query = wrap_fts_pb(legacy_query_info()).unwrap();
-        assert!(!query.uses_match_expr());
+    fn validate_legacy_query_keeps_single_string_column_contract() {
+        Query::validate_info(&legacy_query_info()).unwrap();
 
         let mut empty = legacy_query_info();
         empty.mut_columns().clear();
         assert_eq!(
-            wrap_fts_pb(empty).err().unwrap().to_string(),
-            "unexpected empty fts_query_info.columns"
+            Query::validate_info(&empty).err().unwrap().to_string(),
+            "legacy FTS query requires exactly one column, got 0"
         );
 
         let mut multiple = legacy_query_info();
         multiple.mut_columns().push(tipb::ColumnInfo::new());
         assert_eq!(
-            wrap_fts_pb(multiple).err().unwrap().to_string(),
-            "FTS read path only supports exactly 1 query column, got 2"
+            Query::validate_info(&multiple).err().unwrap().to_string(),
+            "legacy FTS query requires exactly one column, got 2"
         );
 
         let mut missing_column_id = legacy_query_info();
@@ -432,14 +381,17 @@ mod tests {
         string_column.set_tp(FieldTypeTp::VarString as i32);
         missing_column_id.mut_columns().push(string_column);
         assert_eq!(
-            wrap_fts_pb(missing_column_id).err().unwrap().to_string(),
+            Query::validate_info(&missing_column_id)
+                .err()
+                .unwrap()
+                .to_string(),
             "missing fts_query.column.column_id"
         );
 
         let mut non_string = legacy_query_info();
         non_string.mut_columns()[0].set_tp(FieldTypeTp::LongLong as i32);
         assert!(
-            wrap_fts_pb(non_string)
+            Query::validate_info(&non_string)
                 .err()
                 .unwrap()
                 .to_string()
@@ -477,10 +429,7 @@ mod tests {
             .push(match_word(first_column_id, "rust"));
         info.mut_match_expr()
             .push(match_word(second_column_id, "search"));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &layout)
-            .unwrap();
+        let query = Query::new_with_index_layout(info, &index_fields, &layout).unwrap();
 
         let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
         let mut searcher = BruteScoredSearcher::new(&query).unwrap();
@@ -557,10 +506,7 @@ mod tests {
             match_word(malformed_column_id, "rust"),
             match_word(valid_column_id, "search"),
         ));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &layout)
-            .unwrap();
+        let query = Query::new_with_index_layout(info, &index_fields, &layout).unwrap();
 
         let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
         let document = builder.build(&block, 0).unwrap();
@@ -588,10 +534,7 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
         info.mut_match_expr()
             .push(unary_not(match_word(TEXT_COL_ID, "blocked")));
-        let query = Query::new(info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &layout)
-            .unwrap();
+        let query = Query::new_with_index_layout(info, &index_fields, &layout).unwrap();
 
         let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
         let document = builder.build(&block, 0).unwrap();

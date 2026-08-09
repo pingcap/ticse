@@ -69,7 +69,7 @@ pub fn make_exact_match_expr_query(
     }))?);
     info.mut_match_expr().push(expr);
 
-    clara_fts::Query::new(info)?.resolve_with_index_layout(index_fields, index_layout)
+    clara_fts::Query::new_with_index_layout(info, index_fields, index_layout)
 }
 
 pub fn make_standard_filter_match_expr_query(
@@ -107,7 +107,7 @@ pub fn make_standard_filter_match_expr_query(
     }))?);
     info.mut_match_expr().push(expr);
 
-    clara_fts::Query::new(info)?.resolve_with_index_layout(&index_fields, &index_layout)
+    clara_fts::Query::new_with_index_layout(info, &index_fields, &index_layout)
 }
 
 /// Helper utility to build a table [`Schema`] for tests.

@@ -107,21 +107,21 @@ fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
         "/src/pkg/main.go",
         vec![field_ref(202, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
     assert_eq!(doc_ids(&results), vec![0]);
-    assert_eq!(query.document_fields()?.len(), 2);
+    assert_eq!(query.document_fields().len(), 2);
     assert!(
         query
-            .document_fields()?
+            .document_fields()
             .iter()
             .all(|field| field.column_id() == 202)
     );
     assert!(
         query
-            .document_tokenizers()?
+            .document_tokenizers()
             .get("PATH_HIERARCHY_V1_FIELD_1")
             .is_some()
     );
@@ -166,7 +166,7 @@ fn test_scored_exact_text_uses_raw_tokenizer_and_basic_postings() -> Result<()> 
         "hello world",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
     assert_eq!(query.bm25_terms().len(), 1);
 
     let mut stats = Bm25Stats::empty(&query);
@@ -203,7 +203,7 @@ fn test_scored_exact_filter_prepares_filter_only_field_token_totals() -> Result<
         "hello world",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
     assert!(query.bm25_terms().is_empty());
     assert_eq!(query.bm25_fields(), &[Field::from_field_id(0)]);
 
@@ -264,7 +264,7 @@ fn test_final_exact_integer_values_use_native_terms() -> Result<()> {
         exact_match_leaf("filter", 7i64, vec![field_ref(101, "EXACT_VALUE_V1")]),
         exact_match_leaf("filter", 11i64, vec![field_ref(101, "EXACT_VALUE_V1")]),
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
@@ -297,7 +297,7 @@ fn test_exact_u64_query_preserves_full_range() -> Result<()> {
         u64::MAX,
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;
@@ -336,7 +336,7 @@ fn test_scored_exact_integer_uses_native_bm25_term() -> Result<()> {
         7i64,
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
     assert_eq!(query.bm25_terms().len(), 1);
     assert_eq!(query.bm25_fields(), &[Field::from_field_id(0)]);
 
@@ -353,7 +353,7 @@ fn test_scored_exact_integer_uses_native_bm25_term() -> Result<()> {
 }
 
 #[test]
-fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
+fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()> {
     let one_field_layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_type_and_bm25(
             Field::from_field_id(0),
@@ -372,12 +372,11 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
         "not-a-number",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let err = match Query::new(invalid_number)?
-        .resolve_with_index_layout(&one_index_field, &one_field_layout)
-    {
-        Ok(_) => panic!("expected invalid exact numeric query"),
-        Err(err) => err,
-    };
+    let err =
+        match Query::new_with_index_layout(invalid_number, &one_index_field, &one_field_layout) {
+            Ok(_) => panic!("expected invalid exact numeric query"),
+            Err(err) => err,
+        };
     assert!(
         err.to_string()
             .contains("requires a JSON number query payload")
@@ -388,11 +387,10 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
     let mut prefix_leaf = exact_match_leaf("filter", 7i64, vec![field_ref(101, "EXACT_VALUE_V1")]);
     prefix_leaf.set_sig(tipb::ScalarFuncSig::FtsMatchPrefix);
     prefix.mut_match_expr().push(prefix_leaf);
-    let err =
-        match Query::new(prefix)?.resolve_with_index_layout(&one_index_field, &one_field_layout) {
-            Ok(_) => panic!("expected native exact prefix rejection"),
-            Err(err) => err,
-        };
+    let err = match Query::new_with_index_layout(prefix, &one_index_field, &one_field_layout) {
+        Ok(_) => panic!("expected native exact prefix rejection"),
+        Err(err) => err,
+    };
     assert!(
         err.to_string()
             .contains("exact fields only support exact word matching")
@@ -423,12 +421,11 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
             field_ref(202, "EXACT_VALUE_V1"),
         ],
     ));
-    let err = match Query::new(multiple_fields)?
-        .resolve_with_index_layout(&two_index_fields, &two_field_layout)
-    {
-        Ok(_) => panic!("expected multiple native exact field rejection"),
-        Err(err) => err,
-    };
+    let err =
+        match Query::new_with_index_layout(multiple_fields, &two_index_fields, &two_field_layout) {
+            Ok(_) => panic!("expected multiple native exact field rejection"),
+            Err(err) => err,
+        };
     assert!(
         err.to_string()
             .contains("exact field for column 101 requires exactly one field")
@@ -449,9 +446,7 @@ fn test_native_exact_leaf_validation_happens_after_resolution() -> Result<()> {
         "not-base64",
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let err = match Query::new(invalid_base64)?
-        .resolve_with_index_layout(&one_index_field, &bytes_layout)
-    {
+    let err = match Query::new_with_index_layout(invalid_base64, &one_index_field, &bytes_layout) {
         Ok(_) => panic!("expected invalid exact query base64"),
         Err(err) => err,
     };
@@ -479,7 +474,7 @@ fn test_non_exact_analyzer_rejects_native_field() -> Result<()> {
         vec![field_ref(101, "STANDARD_V1")],
     ));
 
-    let err = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+    let err = match Query::new_with_index_layout(info, &index_fields, &layout) {
         Ok(_) => panic!("expected non-exact analyzer on native field to fail"),
         Err(err) => err,
     };
@@ -503,7 +498,7 @@ fn test_text_field_rejects_numeric_query_payload() -> Result<()> {
         vec![field_ref(101, "STANDARD_V1")],
     ));
 
-    let err = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+    let err = match Query::new_with_index_layout(info, &index_fields, &layout) {
         Ok(_) => panic!("expected numeric text query rejection"),
         Err(err) => err,
     };
@@ -539,7 +534,7 @@ fn test_final_exact_bytes_query_uses_base64_payload() -> Result<()> {
         base64::encode(&exact_bytes),
         vec![field_ref(101, "EXACT_VALUE_V1")],
     ));
-    let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &physical_layout)?;
+    let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
 
     let mut results = Vec::new();
     reader.search(&query, &mut results)?;

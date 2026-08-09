@@ -2212,72 +2212,12 @@ impl SnapAccessCore {
         Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
     }
 
-    fn resolve_fallback_match_expr_query(
-        &self,
-        table_id: i64,
-        query: &clara_fts::Query,
-    ) -> Result<clara_fts::Query> {
-        if !query.uses_match_expr() {
-            return Ok(query.clone());
-        }
-
-        let table_schema = self
-            .data
-            .schema_file
-            .as_ref()
-            .and_then(|schema_file| schema_file.get_table(table_id))
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing table schema in schema_file for FTS fallback match_expr query: table_id {}",
-                        table_id
-                    )
-                    .into(),
-                )
-            })?;
-        let index_id = query.info().get_index_id();
-        let index_def = table_schema
-            .fulltext_indexes
-            .iter()
-            .find(|index_def| index_def.get_index_id() == index_id)
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing fulltext index definition for fallback match_expr query: table_id {}, index_id {}",
-                        table_id, index_id
-                    )
-                    .into(),
-                )
-            })?;
-        let tracked_index_layout = self
-            .data
-            .fts_levels
-            .tracked_index_layout(table_id, index_id)
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "unresolved tracked FTS layout for fallback match_expr query: table_id {}, index_id {}",
-                        table_id, index_id
-                    )
-                    .into(),
-                )
-            })?;
-        let tracked_index_fields =
-            crate::table::fts::tracked_index_fields_from_layout_or_index_def(
-                tracked_index_layout,
-                index_def,
-            )
-            .map_err(|e| Error::Other(e.to_string().into()))?;
-        query
-            .resolve_with_index_layout(&tracked_index_fields, &tracked_index_layout.index_layout)
-            .map_err(|e| Error::Other(e.to_string().into()))
-    }
-
     fn new_fts_reader_inner(
         &self,
         runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
+        tracked_index_layout: crate::table::fts::TrackedIndexLayout,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2291,34 +2231,6 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Ok(None);
         }
-        if !self
-            .data
-            .fts_levels
-            .has_tracked_index(table_id, query.info().get_index_id())
-        {
-            return Ok(None);
-        }
-        let Some(tracked_index_layout) = self
-            .data
-            .fts_levels
-            .tracked_index_layout(table_id, query.info().get_index_id())
-            .cloned()
-        else {
-            return Ok(None);
-        };
-        let query = if query.uses_match_expr() {
-            query.resolve_with_index_layout(
-                &tracked_index_layout.index_fields,
-                &tracked_index_layout.index_layout,
-            )
-        } else {
-            clara_fts::Query::new_with_index_layout(
-                query.info().clone(),
-                &tracked_index_layout.index_fields,
-                &tracked_index_layout.index_layout,
-            )
-        }
-        .map_err(|e| Error::Other(e.to_string().into()))?;
         let Some(delta_index_schema) = self.new_fts_delta_index_schema(
             table_id,
             query.info().get_index_id(),
@@ -2327,8 +2239,6 @@ impl SnapAccessCore {
         else {
             return Ok(None);
         };
-        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.to_string().into()))?;
-
         // FTS reader chain overview (handles are int/common depending on schema):
         //
         //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
@@ -2397,11 +2307,17 @@ impl SnapAccessCore {
         Ok(Some(Box::new(join)))
     }
 
+    /// Creates an FTS reader after building a fresh execution query against
+    /// this shard snapshot's physical index layout for `table_id`.
+    ///
+    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
+    /// the resulting [`clara_fts::Query`] and its lazily prepared BM25 state
+    /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
         runtime: &Handle,
         table_id: i64,
-        query: clara_fts::Query,
+        query_info: &tipb::FtsQueryInfo,
         schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2412,10 +2328,35 @@ impl SnapAccessCore {
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
+        let index_id = query_info.get_index_id();
+        let tracked_index_layout = self
+            .data
+            .fts_levels
+            .tracked_index_layout(table_id, index_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let query = clara_fts::Query::new_with_index_layout(
+            query_info.clone(),
+            &tracked_index_layout.index_fields,
+            &tracked_index_layout.index_layout,
+        )
+        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
+        validate_schema(&schema, &query).map_err(|e| {
+            Error::Other(format!("fts query: output schema validation failed: {e}").into())
+        })?;
         if let Some(fts_reader) = self.new_fts_reader_inner(
             runtime,
             table_id,
             query.clone(),
+            tracked_index_layout,
             schema.clone(),
             read_ts,
             start_handle,
@@ -2427,12 +2368,9 @@ impl SnapAccessCore {
                 "{} fallback to brute-force FTS reader for table_id {}",
                 self.tag, table_id
             );
-            let fallback_query = self.resolve_fallback_match_expr_query(table_id, &query)?;
-            Ok(Box::new(self.new_fts_reader_fallback(
-                &fallback_query,
-                schema,
-                read_ts,
-            )?))
+            Ok(Box::new(
+                self.new_fts_reader_fallback(&query, schema, read_ts)?,
+            ))
         }
     }
 
@@ -3208,7 +3146,7 @@ pub struct CloudColumnarReaders {
     columns: Arc<Vec<ColumnInfo>>,
     scan_ctx: TableScanCtx,
     ann_query: Option<Arc<tipb::AnnQueryInfo>>,
-    fts_query: Option<clara_fts::Query>,
+    fts_query_info: Option<Arc<tipb::FtsQueryInfo>>,
     ia_ctx: IaCtx,
     start_ts: u64,
     concurrency: usize,
@@ -3250,11 +3188,13 @@ impl CloudColumnarReaders {
             0
         };
 
+        if let Some(info) = fts_query_info.as_ref() {
+            clara_fts::Query::validate_info(info).map_err(|e| {
+                crate::Error::Other(format!("fts query: validation failed: {e}").into())
+            })?;
+        }
         let ann_query = ann_query_info.map(Arc::new);
-        let fts_query = fts_query_info
-            .map(crate::table::fts::wrap_fts_pb)
-            .transpose()
-            .map_err(|e| crate::Error::Other(format!("wrap_fts_pb failed: {e}").into()))?;
+        let fts_query_info = fts_query_info.map(Arc::new);
 
         Ok(Self {
             runtime,
@@ -3263,7 +3203,7 @@ impl CloudColumnarReaders {
             columns: Arc::new(columns),
             scan_ctx,
             ann_query,
-            fts_query,
+            fts_query_info,
             ia_ctx,
             start_ts,
             concurrency,
@@ -3283,7 +3223,7 @@ impl CloudColumnarReaders {
         scan_ctx: &TableScanCtx,
         columns: &Arc<Vec<ColumnInfo>>,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         err: &crate::Error,
     ) {
@@ -3325,7 +3265,9 @@ impl CloudColumnarReaders {
                 vec_f32_len,
             )
         });
-        let fts_query_info = fts_query.as_ref().map(|q| FtsQueryInfoRedacted(q.info()));
+        let fts_query_info = fts_query_info
+            .as_ref()
+            .map(|info| FtsQueryInfoRedacted(info));
         error!(
             "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
             tag,
@@ -3480,6 +3422,7 @@ impl CloudColumnarReaders {
         let worker_count = std::cmp::min(self.concurrency, table_count);
         let active_workers = Arc::new(AtomicUsize::new(worker_count));
         let ann_query = self.ann_query.clone();
+        let fts_query_info = self.fts_query_info.clone();
         let columns = Arc::clone(&self.columns);
         let start_ts = self.start_ts;
 
@@ -3487,7 +3430,7 @@ impl CloudColumnarReaders {
             let tx_clone = tx.clone();
             let queue_clone = Arc::clone(&queue);
             let ann_query = ann_query.clone();
-            let fts_query = self.fts_query.clone();
+            let fts_query_info = fts_query_info.clone();
             let columns = Arc::clone(&columns);
             let snap_access = self.snap_access.clone();
             let ia_ctx = self.ia_ctx.clone();
@@ -3506,7 +3449,7 @@ impl CloudColumnarReaders {
                     &columns,
                     &scan_ctx,
                     &ann_query,
-                    &fts_query,
+                    &fts_query_info,
                     start_ts,
                     read_limit,
                     &shared_stats,
@@ -3532,7 +3475,7 @@ impl CloudColumnarReaders {
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         read_limit: usize,
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
@@ -3548,7 +3491,7 @@ impl CloudColumnarReaders {
                 columns,
                 scan_ctx,
                 ann_query,
-                fts_query,
+                fts_query_info,
                 start_ts,
                 shared_stats,
             ) {
@@ -3573,7 +3516,7 @@ impl CloudColumnarReaders {
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: &Option<clara_fts::Query>,
+        fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
@@ -3586,7 +3529,7 @@ impl CloudColumnarReaders {
             columns,
             scan_ctx,
             ann_query.clone(),
-            fts_query.clone(),
+            fts_query_info.clone(),
             start_ts,
         ) {
             Ok(reader) => reader,
@@ -3597,7 +3540,7 @@ impl CloudColumnarReaders {
                     scan_ctx,
                     columns,
                     ann_query,
-                    fts_query,
+                    fts_query_info,
                     start_ts,
                     &err,
                 );
@@ -3654,7 +3597,7 @@ impl CloudColumnarReaders {
                 &self.columns,
                 &self.scan_ctx,
                 self.ann_query.clone(),
-                self.fts_query.clone(),
+                self.fts_query_info.clone(),
                 self.start_ts,
             ) {
                 Ok(reader) => reader,
@@ -3665,7 +3608,7 @@ impl CloudColumnarReaders {
                         &self.scan_ctx,
                         &self.columns,
                         &self.ann_query,
-                        &self.fts_query,
+                        &self.fts_query_info,
                         self.start_ts,
                         &err,
                     );
@@ -3697,7 +3640,7 @@ impl CloudColumnarReaders {
                     &self.columns,
                     &self.scan_ctx,
                     self.ann_query.clone(),
-                    self.fts_query.clone(),
+                    self.fts_query_info.clone(),
                     self.start_ts,
                 ) {
                     Ok(reader) => reader,
@@ -3708,7 +3651,7 @@ impl CloudColumnarReaders {
                             &self.scan_ctx,
                             &self.columns,
                             &self.ann_query,
-                            &self.fts_query,
+                            &self.fts_query_info,
                             self.start_ts,
                             &err,
                         );
@@ -3815,17 +3758,15 @@ impl CloudColumnarReader {
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
         ann_query: Option<Arc<tipb::AnnQueryInfo>>,
-        fts_query: Option<clara_fts::Query>,
+        fts_query_info: Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
     ) -> Result<Self> {
-        let reader: Box<dyn ColumnarFilterReader> = if let Some(query) = fts_query {
+        let reader: Box<dyn ColumnarFilterReader> = if let Some(query_info) = fts_query_info {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            validate_schema(&schema, &query)
-                .map_err(|e| crate::Error::Other(format!("validate_schema failed: {e}").into()))?;
 
             // Optional bounds for pruning the FTS index search.
             //
@@ -3866,7 +3807,7 @@ impl CloudColumnarReader {
             snap_access.new_fts_reader(
                 &runtime,
                 table_id,
-                query,
+                query_info.as_ref(),
                 schema,
                 start_ts,
                 fts_start_handle,
