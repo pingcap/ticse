@@ -52,7 +52,7 @@ use tikv::{
 use tikv_util::{
     deadline::Deadline,
     defer, error,
-    http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
+    http::{CONTENT_TYPE_PROTOBUF, HeaderExt, set_cluster_id_header, validate_cluster_id_header},
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
@@ -186,12 +186,16 @@ where
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
-                        "/compact" => handle_compaction(ctx, req).await,
+                        "/compact" => {
+                            validate_and_proceed(ctx, req, "compact", handle_compaction).await
+                        }
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
                                 .await
                         }
-                        "/coprocessor" => handle_coprocessor(ctx, req).await,
+                        "/coprocessor" => {
+                            validate_and_proceed(ctx, req, "coprocessor", handle_coprocessor).await
+                        }
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
@@ -490,6 +494,42 @@ async fn handle_coprocessor(
         handle_remote_coprocessor(ctx, parts, body),
     )
     .await
+}
+
+fn with_cluster_id_header(
+    resp: hyper::Result<hyper::Response<hyper::Body>>,
+    cluster_id: u64,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if let Ok(mut resp) = resp {
+        set_cluster_id_header(resp.headers_mut(), cluster_id);
+        Ok(resp)
+    } else {
+        resp
+    }
+}
+
+async fn validate_and_proceed<F, Fut>(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+    tag: &'static str,
+    handler: F,
+) -> hyper::Result<hyper::Response<Body>>
+where
+    F: FnOnce(Arc<Context>, Request<Body>) -> Fut + Send + 'static,
+    Fut: Future<Output = hyper::Result<hyper::Response<Body>>> + Send + 'static,
+{
+    // Keep old TiKV compatible, but reject and count every invalid identity
+    // before reading the request body or consuming compaction capacity.
+    let cluster_id = ctx.cluster_id;
+    let resp = async {
+        if let Err(err) = validate_cluster_id_header(req.headers(), cluster_id, tag) {
+            warn!("reject request"; "error" => ?err, "tag" => tag);
+            return http_response!(StatusCode::BAD_REQUEST, err.to_string());
+        }
+        handler(ctx, req).await
+    }
+    .await;
+    with_cluster_id_header(resp, cluster_id)
 }
 
 async fn handle_load_data(
@@ -916,4 +956,15 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 // `coprocessor::Error`.
 fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     format!("{}", err).contains("strict file memory quota wait timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_with_cluster_id_header() {
+        let resp = with_cluster_id_header(Ok(Response::new(Body::empty())), 42);
+        validate_cluster_id_header(resp.unwrap().headers(), 42, "test").unwrap();
+    }
 }

@@ -506,6 +506,7 @@ pub struct Endpoint<E: Engine> {
     pub read_limiter: Option<ReadLimiter>,
 
     status_addr: String,
+    cluster_id: u64,
 
     read_reschedule_config: ReadRescheduleConfig,
 }
@@ -740,6 +741,7 @@ impl<E: Engine> Endpoint<E> {
             resource_controller: None,
             read_limiter: None,
             status_addr,
+            cluster_id: cfg.cluster_id,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             read_reschedule_config: ReadRescheduleConfig::default(),
         }
@@ -780,6 +782,7 @@ impl<E: Engine> Endpoint<E> {
                 .as_ref()
                 .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
+            self.cluster_id,
         ));
         self.remote_pool = Some(pool);
     }

@@ -133,6 +133,7 @@ impl EngineCore {
         let comp_client = CompactionClient::new(
             fs_clone_1,
             "".to_string(),
+            opts.cluster_id,
             1,
             table::ChecksumType::Crc32,
             true, // allow_fallback_local

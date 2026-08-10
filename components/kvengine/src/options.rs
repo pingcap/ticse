@@ -41,6 +41,9 @@ use crate::{
 // work for most applications. Consider using that as a starting point before
 // customizing it for your own needs.
 pub struct Options {
+    /// PD cluster ID attached to remote worker requests.
+    pub cluster_id: u64,
+
     pub local_dirs: Vec<PathBuf>,
 
     /// Base_size is th maximum L1 size before trigger a compaction.
@@ -157,6 +160,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            cluster_id: 0,
             local_dirs: vec![PathBuf::from("/tmp")],
             base_size: DEFAULT_BASE_SIZE,
             max_block_cache_size: 0,

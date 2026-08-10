@@ -193,6 +193,7 @@ impl Engine {
             comp_client: CompactionClient::new(
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
+                opts.cluster_id,
                 compression_lvl,
                 checksum_type,
                 allow_fallback_local,

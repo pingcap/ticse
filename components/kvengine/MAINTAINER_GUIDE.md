@@ -803,6 +803,15 @@ Why:
 
 - Compaction can be offloaded to a remote compactor service.
 - Request is JSON-serialized and includes a required protocol version.
+- Every HTTP request carries TiKV's startup PD cluster ID in
+  `x-tikv-cluster-id`. The remote worker validates it and echoes its own cluster
+  ID. During a rolling upgrade, both sides accept a missing header from an old
+  peer; present identities are always validated. The client performs that
+  validation before decoding a `ChangeSet`.
+- Missing legacy headers and failed validation increment
+  `tikv_remote_worker_cluster_id_validation_failures_total` with context and
+  reason labels (`missing`, `invalid`, or `mismatch`). Missing headers remain
+  accepted during rolling upgrades.
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
 
@@ -820,6 +829,8 @@ Fallback behavior:
 Why:
 
 - Remote compaction reduces compute pressure on CSE nodes;
+- Cluster identity validation prevents an accidentally cross-cluster Service
+  endpoint from supplying compaction output;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
 - Fallback must preserve progress without bypassing the existing compaction
   concurrency limit.
