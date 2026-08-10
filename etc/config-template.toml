@@ -133,7 +133,7 @@
 ## Wall time a read-pool task may poll before it cooperatively reschedules.
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
 ## worker sooner, at the cost of rescheduling long tasks more often.
-# max-time-slice-us = 3000
+# max-time-slice-us = 1000
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.

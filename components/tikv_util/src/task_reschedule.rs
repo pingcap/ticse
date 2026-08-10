@@ -17,7 +17,7 @@ use crate::time::LazyInstant;
 /// A shorter slice bounds how long a keyspace that is behind on virtual time
 /// waits for the next free worker, at the cost of rescheduling long tasks more
 /// often.
-pub const DEFAULT_MAX_TIME_SLICE_US: u64 = 3_000;
+pub const DEFAULT_MAX_TIME_SLICE_US: u64 = 1_000;
 
 struct RescheduleContext {
     poll_started_at: Instant,
