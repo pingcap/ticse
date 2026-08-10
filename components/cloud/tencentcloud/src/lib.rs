@@ -1,6 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{fs, sync::Arc, time::Duration};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
@@ -12,6 +16,7 @@ use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use slog_global::{info, warn};
 use thiserror::Error;
 
 pub const DOMAIN_STRING: &str = "myqcloud.com";
@@ -31,7 +36,7 @@ const STS_ACTION_ASSUME_ROLE_WITH_WEB_IDENTITY: &str = "AssumeRoleWithWebIdentit
 
 const CVM_ROLE_METADATA_URL: &str =
     "http://metadata.tencentyun.com/latest/meta-data/cam/security-credentials";
-const CVM_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+const CVM_METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 
 const KMS_HOST: &str = "kms.tencentcloudapi.com";
 const KMS_ENDPOINT: &str = "https://kms.tencentcloudapi.com/";
@@ -40,6 +45,9 @@ const KMS_SERVICE: &str = "kms";
 const KMS_ACTION_DECRYPT: &str = "Decrypt";
 
 const DEFAULT_SESSION_NAME: &str = "TiKV";
+
+const TKE_CREDENTIAL_PROVIDER: &str = "TKE workload identity";
+const CVM_CREDENTIAL_PROVIDER: &str = "CVM instance role";
 
 #[derive(Debug, Deserialize)]
 struct TencentApiError {
@@ -144,36 +152,96 @@ pub struct AssumeRoleWithWebIdentityProvider {
     client: Client<HttpsConnector<HttpConnector>, Body>,
 }
 
-#[derive(Default)]
 struct ChainProvider {
-    providers: Vec<Arc<dyn ProvideAwsCredentials + Send + Sync>>,
+    providers: Vec<NamedProvider>,
+    initialization_errors: Vec<String>,
+    selected_provider: Mutex<Option<&'static str>>,
+}
+
+struct NamedProvider {
+    name: &'static str,
+    provider: Arc<dyn ProvideAwsCredentials + Send + Sync>,
+}
+
+impl Default for ChainProvider {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            initialization_errors: Vec::new(),
+            selected_provider: Mutex::new(None),
+        }
+    }
 }
 
 impl ChainProvider {
-    fn push<P>(&mut self, provider: P)
+    fn push<P>(&mut self, name: &'static str, provider: P)
     where
         P: ProvideAwsCredentials + Send + Sync + 'static,
     {
-        self.providers.push(Arc::new(provider));
+        self.providers.push(NamedProvider {
+            name,
+            provider: Arc::new(provider),
+        });
+    }
+
+    fn push_initialization_error(&mut self, name: &'static str, error: CredentialsError) {
+        self.initialization_errors.push(format!("{name}: {error}"));
+    }
+
+    fn record_selected_provider(&self, provider: &'static str) {
+        let previous_provider = {
+            let mut selected_provider = self
+                .selected_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous_provider = *selected_provider;
+            *selected_provider = Some(provider);
+            previous_provider
+        };
+
+        match previous_provider {
+            None => info!(
+                "selected Tencent Cloud credential provider";
+                "provider" => provider,
+            ),
+            Some(previous_provider) if previous_provider != provider => warn!(
+                "switched Tencent Cloud credential provider";
+                "previous_provider" => previous_provider,
+                "provider" => provider,
+            ),
+            _ => {}
+        }
     }
 }
 
 #[async_trait]
 impl ProvideAwsCredentials for ChainProvider {
     async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        let mut last_error = None;
-        for provider in &self.providers {
-            match provider.credentials().await {
-                Ok(credentials) => return Ok(credentials),
-                Err(error) => last_error = Some(error),
+        let mut errors = self.initialization_errors.clone();
+        for named_provider in &self.providers {
+            match named_provider.provider.credentials().await {
+                Ok(credentials) => {
+                    self.record_selected_provider(named_provider.name);
+                    return Ok(credentials);
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {}", named_provider.name, error));
+                }
             }
         }
-        Err(last_error.unwrap_or_else(|| CredentialsError::new("no credential provider found")))
+        if errors.is_empty() {
+            return Err(CredentialsError::new("no credential provider found"));
+        }
+        Err(CredentialsError::new(format!(
+            "all credential providers failed: {}",
+            errors.join("; ")
+        )))
     }
 }
 
 struct CvmRoleCredentialsProvider {
     metadata_url: String,
+    timeout: Duration,
     client: Client<HttpConnector, Body>,
 }
 
@@ -183,8 +251,13 @@ impl CvmRoleCredentialsProvider {
     }
 
     fn with_metadata_url(metadata_url: String) -> Self {
+        Self::with_metadata_url_and_timeout(metadata_url, CVM_METADATA_TIMEOUT)
+    }
+
+    fn with_metadata_url_and_timeout(metadata_url: String, timeout: Duration) -> Self {
         Self {
             metadata_url,
+            timeout,
             client: Client::new(),
         }
     }
@@ -193,9 +266,10 @@ impl CvmRoleCredentialsProvider {
         let request = Request::get(url).body(Body::empty()).map_err(|e| {
             CredentialsError::new(format!("build CVM metadata request failed: {e}"))
         })?;
-        let response = tokio::time::timeout(CVM_METADATA_TIMEOUT, self.client.request(request))
+        let response = self
+            .client
+            .request(request)
             .await
-            .map_err(|_| CredentialsError::new("CVM metadata request timed out"))?
             .map_err(|e| CredentialsError::new(format!("CVM metadata request failed: {e}")))?;
         let status = response.status();
         if !status.is_success() {
@@ -203,13 +277,11 @@ impl CvmRoleCredentialsProvider {
                 "CVM metadata request returned HTTP {status}"
             )));
         }
-        let body = tokio::time::timeout(
-            CVM_METADATA_TIMEOUT,
-            hyper::body::to_bytes(response.into_body()),
-        )
-        .await
-        .map_err(|_| CredentialsError::new("reading CVM metadata response timed out"))?
-        .map_err(|e| CredentialsError::new(format!("read CVM metadata response failed: {e}")))?;
+        let body = hyper::body::to_bytes(response.into_body())
+            .await
+            .map_err(|e| {
+                CredentialsError::new(format!("read CVM metadata response failed: {e}"))
+            })?;
         Ok(body.to_vec())
     }
 
@@ -225,11 +297,8 @@ impl CvmRoleCredentialsProvider {
         }
         Ok(role_name.to_owned())
     }
-}
 
-#[async_trait]
-impl ProvideAwsCredentials for CvmRoleCredentialsProvider {
-    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+    async fn load_credentials(&self) -> Result<AwsCredentials, CredentialsError> {
         let role_name = self.get_role_name().await?;
         let body = self
             .get(format!("{}/{}", self.metadata_url, role_name))
@@ -263,6 +332,15 @@ impl ProvideAwsCredentials for CvmRoleCredentialsProvider {
             Some(response.token),
             Some(expiration),
         ))
+    }
+}
+
+#[async_trait]
+impl ProvideAwsCredentials for CvmRoleCredentialsProvider {
+    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        tokio::time::timeout(self.timeout, self.load_credentials())
+            .await
+            .map_err(|_| CredentialsError::new("CVM metadata credential lookup timed out"))?
     }
 }
 
@@ -368,10 +446,11 @@ impl ProvideAwsCredentials for AssumeRoleWithWebIdentityProvider {
 
 pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, CredentialsError> {
     let mut provider = ChainProvider::default();
-    if let Ok(web_identity_provider) = AssumeRoleWithWebIdentityProvider::new() {
-        provider.push(web_identity_provider);
+    match AssumeRoleWithWebIdentityProvider::new() {
+        Ok(web_identity_provider) => provider.push(TKE_CREDENTIAL_PROVIDER, web_identity_provider),
+        Err(error) => provider.push_initialization_error(TKE_CREDENTIAL_PROVIDER, error),
     }
-    provider.push(CvmRoleCredentialsProvider::new());
+    provider.push(CVM_CREDENTIAL_PROVIDER, CvmRoleCredentialsProvider::new());
     Ok(ActiveRefreshingProvider::new(Arc::new(provider)))
 }
 
@@ -596,15 +675,56 @@ fn hmac_sha256(key: &[u8], input: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, net::TcpListener};
+    use std::{
+        collections::VecDeque, convert::Infallible, net::TcpListener, sync::Mutex, time::Duration,
+    };
 
+    use async_trait::async_trait;
     use hyper::{
         Body, Response, Server,
         service::{make_service_fn, service_fn},
     };
-    use rusoto_credential::ProvideAwsCredentials;
+    use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 
-    use super::{CvmRoleCredentialsProvider, build_authorization};
+    use super::{
+        CVM_CREDENTIAL_PROVIDER, ChainProvider, CvmRoleCredentialsProvider,
+        TKE_CREDENTIAL_PROVIDER, build_authorization,
+    };
+
+    enum MockCredentialResult {
+        Credentials(&'static str),
+        Error(&'static str),
+    }
+
+    struct MockCredentialProvider {
+        results: Mutex<VecDeque<MockCredentialResult>>,
+    }
+
+    impl MockCredentialProvider {
+        fn new(results: Vec<MockCredentialResult>) -> Self {
+            Self {
+                results: Mutex::new(results.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProvideAwsCredentials for MockCredentialProvider {
+        async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+            let result = self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("mock credential provider called too many times");
+            match result {
+                MockCredentialResult::Credentials(access_key) => {
+                    Ok(AwsCredentials::new(access_key, "secret", None, None))
+                }
+                MockCredentialResult::Error(error) => Err(CredentialsError::new(error)),
+            }
+        }
+    }
 
     #[test]
     fn test_build_authorization() {
@@ -620,6 +740,85 @@ mod tests {
         assert_eq!(
             auth,
             "TC3-HMAC-SHA256 Credential=TENCENTCLOUD_SECRET_ID/2019-02-25/kms/tc3_request, SignedHeaders=content-type;host, Signature=1ae5c203f5993836b3566b9f034554c71444fc248f5b21eea280a0490538398b"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chain_provider_tracks_provider_switches() {
+        let mut provider = ChainProvider::default();
+        provider.push(
+            TKE_CREDENTIAL_PROVIDER,
+            MockCredentialProvider::new(vec![
+                MockCredentialResult::Error("TKE unavailable"),
+                MockCredentialResult::Credentials("tke-key"),
+                MockCredentialResult::Error("TKE unavailable again"),
+            ]),
+        );
+        provider.push(
+            CVM_CREDENTIAL_PROVIDER,
+            MockCredentialProvider::new(vec![
+                MockCredentialResult::Credentials("cvm-key-1"),
+                MockCredentialResult::Credentials("cvm-key-2"),
+            ]),
+        );
+
+        let credentials = provider.credentials().await.unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "cvm-key-1");
+        assert_eq!(
+            *provider.selected_provider.lock().unwrap(),
+            Some(CVM_CREDENTIAL_PROVIDER)
+        );
+
+        let credentials = provider.credentials().await.unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "tke-key");
+        assert_eq!(
+            *provider.selected_provider.lock().unwrap(),
+            Some(TKE_CREDENTIAL_PROVIDER)
+        );
+
+        let credentials = provider.credentials().await.unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "cvm-key-2");
+        assert_eq!(
+            *provider.selected_provider.lock().unwrap(),
+            Some(CVM_CREDENTIAL_PROVIDER)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chain_provider_aggregates_runtime_errors() {
+        let mut provider = ChainProvider::default();
+        provider.push(
+            TKE_CREDENTIAL_PROVIDER,
+            MockCredentialProvider::new(vec![MockCredentialResult::Error("STS failed")]),
+        );
+        provider.push(
+            CVM_CREDENTIAL_PROVIDER,
+            MockCredentialProvider::new(vec![MockCredentialResult::Error("metadata failed")]),
+        );
+
+        let error = provider.credentials().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "all credential providers failed: TKE workload identity: STS failed; CVM instance role: metadata failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chain_provider_includes_initialization_errors() {
+        let mut provider = ChainProvider::default();
+        provider.push_initialization_error(
+            TKE_CREDENTIAL_PROVIDER,
+            CredentialsError::new("TKE_ROLE_ARN is missing"),
+        );
+        provider.push(
+            CVM_CREDENTIAL_PROVIDER,
+            MockCredentialProvider::new(vec![MockCredentialResult::Error("metadata failed")]),
+        );
+
+        let error = provider.credentials().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "all credential providers failed: TKE workload identity: TKE_ROLE_ARN is missing; CVM instance role: metadata failed"
         );
     }
 
@@ -658,6 +857,44 @@ mod tests {
         assert_eq!(credentials.aws_secret_access_key(), "temporary-secret-key");
         assert_eq!(credentials.token().as_deref(), Some("temporary-token"));
         assert_eq!(credentials.expires_at().unwrap().timestamp(), 4_102_444_800);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cvm_role_provider_applies_total_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let service = make_service_fn(|_| async {
+            Ok::<_, Infallible>(service_fn(|request| async move {
+                let body = match request.uri().path() {
+                    "/latest/meta-data/cam/security-credentials/" => {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        "test-role".to_owned()
+                    }
+                    "/latest/meta-data/cam/security-credentials/test-role" => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        unreachable!("the total metadata timeout should expire first")
+                    }
+                    path => panic!("unexpected metadata path: {path}"),
+                };
+                Ok::<_, Infallible>(Response::new(Body::from(body)))
+            }))
+        });
+        let server = Server::from_tcp(listener).unwrap().serve(service);
+        let server_task = tokio::spawn(server);
+
+        let provider = CvmRoleCredentialsProvider::with_metadata_url_and_timeout(
+            format!("http://{address}/latest/meta-data/cam/security-credentials"),
+            Duration::from_millis(100),
+        );
+        let error = provider.credentials().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "CVM metadata credential lookup timed out"
+        );
 
         server_task.abort();
     }

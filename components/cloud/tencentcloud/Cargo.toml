@@ -19,6 +19,8 @@ rusoto_credential = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+slog = { workspace = true }
+slog-global = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
