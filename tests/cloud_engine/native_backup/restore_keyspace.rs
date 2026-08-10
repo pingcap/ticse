@@ -16,12 +16,9 @@ use fail::FailScenario;
 use kvengine::{
     KvEnginePerKeyspaceConfig, WRITE_CF,
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
-    table::{
-        columnar::{new_int_handle_column_info, new_version_column_info},
-        schema_file::{SchemaBuf, build_schema_file},
-    },
+    table::schema_file::{build_schema_file, schema_from_table_info},
 };
-use kvproto::metapb;
+use kvproto::{kvrpcpb, metapb};
 use native_br::{
     archive,
     backup::{self, BackupType},
@@ -42,7 +39,7 @@ use native_br::{
 use pd_client::{PdClient, pd_control::KeyspaceMeta};
 use rand::prelude::*;
 use rstest::{fixture, rstest};
-use schema::schema::StorageClassSpec;
+use schema::{generate_storage_class_schema_data_for_test, schema::StorageClass};
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -118,6 +115,22 @@ fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
     assert!(cfg.enabled);
     assert_eq!(cfg.cmek_id.as_deref(), Some(TEST_CMEK_ID));
     assert_eq!(cfg.vendor.as_deref(), Some(TEST_CMEK_VENDOR));
+}
+
+fn put_raw_kv_pairs(
+    client: &mut ClusterClient,
+    pairs: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) {
+    let mutations = pairs
+        .into_iter()
+        .map(|(key, value)| Mutation {
+            key: Bytes::from(key),
+            value: Bytes::from(value),
+            op: kvrpcpb::Op::Put,
+            ..Default::default()
+        })
+        .collect();
+    client.kv_mutate(mutations).unwrap();
 }
 
 #[test]
@@ -2364,9 +2377,13 @@ fn test_restore_keyspace_with_slow_dfs() {
     oss.shutdown();
 }
 
-#[test]
-fn test_restore_keyspace_with_schema() {
+#[rstest]
+#[case::backup_ts(false)]
+#[case::pitr(true)]
+fn test_restore_keyspace_with_schema(#[case] pitr: bool) {
     const KEYSPACE_ID: u32 = 1;
+    const DB_ID: i64 = 100;
+    const TABLE_ID: i64 = 200;
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
@@ -2389,27 +2406,30 @@ fn test_restore_keyspace_with_schema() {
     client.put_kv(0..1, &i_to_key, i_to_val(BASIC_DATA_LEN));
     client.verify_data_with_ref_store();
 
-    // Set schema file
-    let mut schemas = vec![];
-    for i in 0..=10 {
-        let schema = SchemaBuf::new(
-            i,
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![new_int_handle_column_info()],
-            vec![],
-            0,
-            vec![],
-            vec![],
-            StorageClassSpec::default(),
+    // Persist TiDB meta KV and install the matching schema file at version 100.
+    let mut table_infos = None;
+    for schema_version in [99, 100] {
+        let pairs = generate_storage_class_schema_data_for_test(
+            KEYSPACE_ID,
+            DB_ID,
+            TABLE_ID,
             None,
+            None,
+            schema_version,
+            StorageClass::Ia.into(),
+            &mut table_infos,
         )
-        .into();
-        schemas.push(schema);
+        .unwrap();
+        put_raw_kv_pairs(&mut client, pairs);
     }
-    let schema_version = 100;
-    let schema_file_data = build_schema_file(KEYSPACE_ID, schema_version, schemas.clone(), 0);
-    let broadcast_schema_update = |schema_file_data: Vec<u8>| {
+    let schemas_at_100 = table_infos
+        .as_ref()
+        .unwrap()
+        .values()
+        .map(schema_from_table_info)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let broadcast_schema_update = |client: &ClusterClient, schema_file_data: Vec<u8>| {
         let file_id = client.pd_client().alloc_id().unwrap();
         runtime
             .block_on(s3fs.create(
@@ -2428,7 +2448,10 @@ fn test_restore_keyspace_with_schema() {
             file_id,
         ));
     };
-    broadcast_schema_update(schema_file_data);
+    broadcast_schema_update(
+        &client,
+        build_schema_file(KEYSPACE_ID, 100, schemas_at_100.clone(), 0),
+    );
 
     // Check the schema file already installed.
     must_wait(
@@ -2447,6 +2470,51 @@ fn test_restore_keyspace_with_schema() {
         10,
         || "failed to install schema file".to_string(),
     );
+
+    let truncate_ts = client.get_ts().into_inner();
+    let (source_schema_version, source_schemas) = if pitr {
+        // Commit a later DDL and install its schema file. PiTR must rebuild
+        // version 100 from backup meta KV instead of copying this file.
+        let pairs = generate_storage_class_schema_data_for_test(
+            KEYSPACE_ID,
+            DB_ID,
+            TABLE_ID,
+            None,
+            None,
+            101,
+            StorageClass::Standard.into(),
+            &mut table_infos,
+        )
+        .unwrap();
+        put_raw_kv_pairs(&mut client, pairs);
+        let schemas_at_101 = table_infos
+            .as_ref()
+            .unwrap()
+            .values()
+            .map(schema_from_table_info)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        broadcast_schema_update(
+            &client,
+            build_schema_file(KEYSPACE_ID, 101, schemas_at_101.clone(), 0),
+        );
+        must_wait(
+            || {
+                let data_stats = cluster.get_data_stats();
+                let mut installed = false;
+                data_stats.iter_shard_stats(|_, shard_stats| {
+                    installed = shard_stats.schema_version == 101;
+                    installed
+                });
+                installed
+            },
+            10,
+            || "failed to install schema file version 101".to_string(),
+        );
+        (101, schemas_at_101)
+    } else {
+        (100, schemas_at_100)
+    };
 
     // Perform backup.
     let snapshot_backup_name = generate_backup_name();
@@ -2484,7 +2552,7 @@ fn test_restore_keyspace_with_schema() {
         cluster.get_pd_client(),
         None,
         &runtime,
-        None,
+        pitr.then_some(truncate_ts),
         None,
         reporter,
         object_cache,
@@ -2494,6 +2562,7 @@ fn test_restore_keyspace_with_schema() {
     .unwrap();
 
     let mut restore_version = 0;
+    let mut restored_schema_version = 0;
     // Check if the schema file is update the restore_version after restoration.
     must_wait(
         || {
@@ -2503,6 +2572,7 @@ fn test_restore_keyspace_with_schema() {
                 if shard_stats.schema_restore_version > 0 {
                     has_restore_version = true;
                     restore_version = shard_stats.schema_restore_version;
+                    restored_schema_version = shard_stats.schema_version;
                     return true;
                 }
                 false
@@ -2512,11 +2582,16 @@ fn test_restore_keyspace_with_schema() {
         10,
         || "failed to check schema file restore_version".to_string(),
     );
+    assert_eq!(restored_schema_version, 100);
 
     // Try to update schema with different restore_version.
-    let schema_file_data =
-        build_schema_file(KEYSPACE_ID, schema_version, schemas, restore_version + 1);
-    broadcast_schema_update(schema_file_data);
+    let schema_file_data = build_schema_file(
+        KEYSPACE_ID,
+        source_schema_version,
+        source_schemas,
+        restore_version + 1,
+    );
+    broadcast_schema_update(&client, schema_file_data);
 
     // Check if the schema file is update the restore_version after restoration.
     let restore_version_changed = try_wait(
@@ -2829,7 +2904,6 @@ fn dfs() -> TestDfs {
 fn test_restore_packed_backup(
     #[values(BackupType::Lightweight, BackupType::Full)] backup_type: BackupType,
     #[values(1, 2)] target_keyspace: u32,
-    #[values(true)] offline_pack: bool,
     #[values(true, false)] copy_to_elsewhere: bool,
     runtime: Runtime,
     dfs: TestDfs,
@@ -2837,7 +2911,6 @@ fn test_restore_packed_backup(
     run_test_restore_packed_backup(
         backup_type,
         target_keyspace,
-        offline_pack,
         copy_to_elsewhere,
         false,
         runtime,
@@ -2847,13 +2920,12 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
+    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
     backup_type: BackupType,
     target_keyspace: u32,
-    offline_pack: bool,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
     runtime: Runtime,
@@ -2864,7 +2936,6 @@ fn run_test_restore_packed_backup(
     info!("Running case test_restore_packed_backup";
         "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
-        "offline_pack" => offline_pack,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
     );
@@ -2937,26 +3008,21 @@ fn run_test_restore_packed_backup(
 
     let work_dir = TempDir::new().unwrap();
 
-    let pd_client = if offline_pack {
-        cluster.stop();
-        Arc::new(
-            runtime
-                .block_on(OfflinePd::new(
-                    backup_meta.cluster_id,
-                    backup_meta.keyspace_meta.clone(),
-                ))
-                .unwrap(),
-        ) as Arc<_>
-    } else {
-        cluster.get_pure_pd_client()
-    };
+    cluster.stop();
+    let pd_client = Arc::new(
+        runtime
+            .block_on(OfflinePd::new(
+                backup_meta.cluster_id,
+                backup_meta.keyspace_meta.clone(),
+            ))
+            .unwrap(),
+    ) as Arc<_>;
     let mut keyspace_meta = KeyspaceMeta::default();
     keyspace_meta.id = KEYSPACE_ID;
-    keyspace_meta.name = format!("ks{}", KEYSPACE_ID);
+    keyspace_meta.name = format!("ks{KEYSPACE_ID}");
     let mut ctx = PackContext::create_from_env(
         PackEnv {
             pd_client,
-            offline: offline_pack,
             dfs: s3fs.clone(),
             tmpfs: tmpfs.clone(),
             work_path: work_dir.path().to_owned(),

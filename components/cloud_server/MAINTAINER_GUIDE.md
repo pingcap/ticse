@@ -383,6 +383,8 @@ Key wiring steps.
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
 - The coprocessor endpoint needs the read pool and resource control.
+- Install the coprocessor resource controller before building its remote context, because
+  load-aware remote dispatch captures the controller's total CPU monitor at construction.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.

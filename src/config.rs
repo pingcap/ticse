@@ -1547,7 +1547,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1557,6 +1557,11 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_default_uses_yatp() {
+        assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
 
     #[test]
     fn test_validate() {
@@ -3068,6 +3073,13 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.enable_crossbeam_memtable
+            && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
+        {
+            return Err("raftstore.raft-entry-max-size above 16MiB requires \
+                 kvengine.enable-crossbeam-memtable = true"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3288,6 +3300,13 @@ impl TikvConfig {
                 self.coprocessor.region_split_size = self.raft_store.region_split_size;
             }
             self.raft_store.region_split_size = default_raft_store.region_split_size;
+        }
+        if self.raft_store.ia_kv_size_discount != default_raft_store.ia_kv_size_discount {
+            warn!(
+                "deprecated configuration, {} is no longer used and ignored.",
+                "raftstore.ia-kv-size-discount",
+            );
+            self.raft_store.ia_kv_size_discount = default_raft_store.ia_kv_size_discount;
         }
         if self.server.end_point_concurrency.is_some() {
             warn!(
@@ -4090,7 +4109,7 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{convert::TryInto, sync::Arc};
 
     use api_version::KvFormat;
     use case_macros::*;
@@ -4384,6 +4403,14 @@ mod tests {
             to_change_value("10000", &ConfigValue::U64(0)).unwrap(),
             ConfigValue::from(10000u64)
         );
+        assert_eq!(
+            to_change_value(
+                "42%",
+                &ConfigValue::from(config::AbsoluteOrPercentSize::Percent(70.0))
+            )
+            .unwrap(),
+            ConfigValue::from(config::AbsoluteOrPercentSize::Percent(42.0))
+        );
 
         let old = TikvConfig::default();
         let mut incoming = TikvConfig::default();
@@ -4408,6 +4435,20 @@ mod tests {
         );
         let res = to_config_change(change).unwrap();
         assert_eq!(diff, res);
+
+        let mut change = HashMap::new();
+        change.insert("kvengine.ia.mem-cap".to_owned(), "256MB".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
+        let mut updated = TikvConfig::default();
+        updated.update(to_config_change(change).unwrap()).unwrap();
+        assert_eq!(
+            updated.kvengine.ia.mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(256))
+        );
+        assert_eq!(
+            updated.kvengine.ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(42.0)
+        );
 
         // illegal cases
         let cases = vec![
@@ -4457,6 +4498,7 @@ mod tests {
         );
         change.insert("raftstore.apply_pool_size".to_owned(), "7".to_owned());
         change.insert("raftstore.store-pool-size".to_owned(), "17".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
         let res = to_toml_encode(change).unwrap();
         assert_eq!(
             res.get("raftstore.pd-heartbeat-tick-interval"),
@@ -4476,6 +4518,7 @@ mod tests {
         );
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
+        assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
     }
 
     #[allow(clippy::type_complexity, dead_code)]
@@ -4629,7 +4672,38 @@ mod tests {
 
         cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
-            .unwrap_err();
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let mem_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("mem_cap")
+            .expect("expect mem_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::gb(1))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.disk-cap", "42%")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let disk_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("disk_cap")
+            .expect("expect disk_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
     }
 
     #[test]
@@ -4979,6 +5053,34 @@ mod tests {
         assert_eq!(cfg.server.end_point_max_concurrency, Some(32));
         cfg.compatible_adjust();
         assert_eq!(cfg.server.end_point_max_concurrency, None);
+    }
+
+    #[test]
+    fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [raftstore]
+                    ia-kv-size-discount = 0.5
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.5);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("ia-kv-size-discount"));
+
+        cfg.compatible_adjust();
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.0);
     }
 
     #[test]
@@ -5843,6 +5945,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            enable-crossbeam-memtable = true
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -5850,6 +5953,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.kvengine.enable_crossbeam_memtable);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
@@ -5859,5 +5963,37 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].keyspace, 2);
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
+    }
+
+    #[test]
+    fn test_large_raft_entry_requires_crossbeam_memtable() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.enable-crossbeam-memtable = true")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        assert!(
+            controller
+                .update_config("raftstore.raft-entry-max-size", "17MiB")
+                .is_err()
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = true;
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("raftstore.raft-entry-max-size", "128MiB")
+            .unwrap();
+        assert_eq!(
+            controller.get_current().raft_store.raft_entry_max_size,
+            ReadableSize::mb(128)
+        );
     }
 }
