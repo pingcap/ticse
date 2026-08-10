@@ -246,8 +246,8 @@ pub struct Config {
 
     /// Memory ratio for required DFS file loading (0.0-1.0), used to
     /// calculate its memory limit from system memory. Best-effort cache reads
-    /// use spare process-memory headroom, with burst and contention limits
-    /// derived from this value.
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 

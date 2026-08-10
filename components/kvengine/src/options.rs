@@ -50,8 +50,8 @@ pub struct Options {
     pub max_block_cache_size: i64,
 
     /// Memory limit in bytes for required DFS file loading operations.
-    /// Best-effort cache reads derive their burst and contention limits from
-    /// it.
+    /// Best-effort cache reads derive their burst ceiling and bounded
+    /// unreserved allowance from it.
     pub dfs_load_memory_limit: u64,
 
     /// Number of compaction workers to run concurrently.

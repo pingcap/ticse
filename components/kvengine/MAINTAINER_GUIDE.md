@@ -1359,8 +1359,9 @@ Why:
 - Per-request concurrency also limits file load parallelism.
 - Required full-file buffers use the configured quota and may wait.
   Opportunistic `/dfs` cache responses use separate, non-blocking admission:
-  spare process headroom normally and a small allowance during required-load
-  contention, always below the process memory throttling level.
+  a bounded allowance uses current required reservations, while larger cache
+  reservations preserve the complete future required quota in the process
+  headroom check.
 - Callers hold the byte reservation for the source buffer's lifetime. `/dfs`
   responses transfer it to the HTTP body so completion or drop releases it.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in

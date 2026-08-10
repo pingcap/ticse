@@ -29,11 +29,11 @@ use crate::{
 /// (i.e. `hard_limit * (1.0 + DEFAULT_BURST_RATIO)`).
 const DEFAULT_BURST_RATIO: f64 = 0.1;
 
-// Cache reads may use process-memory headroom while required loads are not
-// waiting. Under required-load contention, retain a small cache allowance so
-// one waiter neither disables cache traffic nor lets new cache bursts prolong
-// the contention. The allowance is 6.25% of the required-load quota.
-const DFS_CACHE_MEMORY_CONTENTION_DIVISOR: u64 = 16;
+// Cache reservations up to T/16 use current required reservations in the
+// process-memory projection instead of reserving the complete future required
+// quota T. This bounded unreserved allowance is a safety tradeoff, not a
+// derived optimal value.
+const DFS_CACHE_MEMORY_UNRESERVED_ALLOWANCE_DIVISOR: u64 = 16;
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -486,6 +486,8 @@ pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
     required_memory_limiter: MemoryLimiter,
     cache_memory_limiter: MemoryLimiter,
+    // Mirrors the RAII metric for deterministic waiter lifecycle tests. Cache
+    // admission must remain independent from this state.
     waiting_required_loads: Arc<AtomicUsize>,
 }
 
@@ -500,8 +502,6 @@ pub enum DfsCacheMemoryRejection {
     QuotaExhausted,
     /// Process memory would reach the existing global throttling level.
     MemoryPressure,
-    /// New cache work would exceed its allowance while a required load waits.
-    RequiredLoadWaiting,
 }
 
 impl DfsCacheMemoryRejection {
@@ -511,7 +511,6 @@ impl DfsCacheMemoryRejection {
             Self::Oversized => "oversized",
             Self::QuotaExhausted => "quota_exhausted",
             Self::MemoryPressure => "memory_pressure",
-            Self::RequiredLoadWaiting => "required_load_waiting",
         }
     }
 }
@@ -571,11 +570,11 @@ impl DfsLoadLimiter {
     /// Tries to reserve memory for a best-effort cache read.
     ///
     /// Unlike [`Self::acquire_memory_blocking`], this never waits and never
-    /// bypasses accounting for an oversized file. Cache reads use a small
-    /// process-memory headroom under a burst ceiling equal to the required-load
-    /// quota. While a required load waits, new cache admission is limited to a
-    /// small contention allowance. This stops new bursts without making one
-    /// waiter disable all cache reads.
+    /// bypasses accounting for an oversized file. Cache reads use
+    /// process-memory headroom under a burst ceiling equal to the
+    /// required-load quota. Small reservations use current required memory;
+    /// larger reservations reserve the complete future required quota in
+    /// the headroom check.
     pub(crate) fn try_acquire_cache_memory(
         &self,
         file_size: u64,
@@ -592,30 +591,22 @@ impl DfsLoadLimiter {
 
         let guard = match self.cache_memory_limiter.acquire(file_size) {
             Ok(guard) => guard,
-            Err(_) if self.waiting_required_loads.load(Ordering::Acquire) > 0 => {
-                return Err(DfsCacheMemoryRejection::RequiredLoadWaiting);
-            }
             Err(_) => return Err(DfsCacheMemoryRejection::QuotaExhausted),
         };
 
         let cache_bytes = self.cache_memory_limiter.used();
-        let contention_allowance =
-            self.required_memory_limiter.capacity() / DFS_CACHE_MEMORY_CONTENTION_DIVISOR;
-        if self.waiting_required_loads.load(Ordering::Acquire) > 0
-            && cache_bytes > contention_allowance
-        {
-            return Err(DfsCacheMemoryRejection::RequiredLoadWaiting);
-        }
+        let unreserved_allowance =
+            self.required_memory_limiter.capacity() / DFS_CACHE_MEMORY_UNRESERVED_ALLOWANCE_DIVISOR;
 
         // Reserve before checking RSS so concurrent cache admissions cannot
         // all pass using the same stale snapshot. RSS is refreshed
         // periodically, so include cache reservations it may not reflect yet.
-        // The small contention allowance uses current required reservations;
+        // The bounded unreserved allowance uses current required reservations;
         // burst cache admission reserves the complete required quota so later
         // required growth cannot consume the same apparent headroom. Existing
         // reservations already reflected in RSS can be counted twice; that is
         // intentionally conservative for optional burst work.
-        let required_bytes = if cache_bytes > contention_allowance {
+        let required_bytes = if cache_bytes > unreserved_allowance {
             self.required_memory_limiter.capacity()
         } else {
             self.required_memory_limiter.used()
@@ -1094,7 +1085,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_memory_admission_uses_headroom_while_required_load_waits() {
+    async fn test_cache_memory_admission_is_independent_from_required_waiting() {
         use tikv_util::sys::{
             get_global_memory_usage, memory_usage_throttling_level,
             register_memory_usage_throttling_level, set_memory_usage_for_test,
@@ -1118,11 +1109,6 @@ mod tests {
         let limiter = DfsLoadLimiter::new(&config, &opts);
 
         let blocking_guard = limiter.acquire_memory_blocking(1024 * 1024).await;
-        // With no required waiter, cache reads may burst beyond the 64 KiB
-        // contention allowance while process headroom remains.
-        let burst_cache_guard = limiter.try_acquire_cache_memory(512 * 1024).unwrap();
-        assert_eq!(limiter.cache_memory_limiter.used(), 512 * 1024);
-
         let waiting_limiter = limiter.clone();
         let waiting_task =
             tokio::spawn(async move { waiting_limiter.acquire_memory_blocking(400 * 1024).await });
@@ -1135,40 +1121,34 @@ mod tests {
         .unwrap();
         assert_eq!(limiter.waiting_required_loads.load(Ordering::Acquire), 1);
 
-        // Once required work waits, stop new bursts until existing burst
-        // reservations drain back into the contention allowance.
+        // Required and cache memory have independent quotas. A required waiter
+        // does not reject cache work that passes the full-T headroom check.
         assert_eq!(limiter.required_memory_limiter.used(), 1024 * 1024);
-        assert!(matches!(
-            limiter.try_acquire_cache_memory(1024),
-            Err(DfsCacheMemoryRejection::RequiredLoadWaiting)
-        ));
-        assert!(matches!(
-            limiter.try_acquire_cache_memory(600 * 1024),
-            Err(DfsCacheMemoryRejection::RequiredLoadWaiting)
-        ));
-        drop(burst_cache_guard);
-
-        // The waiter retains a small cache allowance rather than disabling
-        // cache traffic completely.
-        let contention_cache_guard = limiter.try_acquire_cache_memory(64 * 1024).unwrap();
-        assert!(matches!(
-            limiter.try_acquire_cache_memory(1),
-            Err(DfsCacheMemoryRejection::RequiredLoadWaiting)
-        ));
-        drop(contention_cache_guard);
-
-        drop(blocking_guard);
-        let waiting_guard = waiting_task.await.unwrap();
-        drop(waiting_guard);
-        assert_eq!(limiter.waiting_required_loads.load(Ordering::Acquire), 0);
-        assert_eq!(limiter.cache_memory_limiter.used(), 0);
-
         let full_cache_guard = limiter.try_acquire_cache_memory(1024 * 1024).unwrap();
+        assert_eq!(limiter.cache_memory_limiter.used(), 1024 * 1024);
         assert!(matches!(
             limiter.try_acquire_cache_memory(1),
             Err(DfsCacheMemoryRejection::QuotaExhausted)
         ));
         drop(full_cache_guard);
+        set_memory_usage_for_test(2 * 1024 * 1024);
+        assert!(matches!(
+            limiter.try_acquire_cache_memory(1),
+            Err(DfsCacheMemoryRejection::MemoryPressure)
+        ));
+        set_memory_usage_for_test(0);
+
+        // Canceling a required waiter must release both its internal count and
+        // the externally visible gauge through the same RAII guard.
+        waiting_task.abort();
+        match waiting_task.await {
+            Err(join_err) => assert!(join_err.is_cancelled()),
+            Ok(_) => panic!("required DFS load waiter was not cancelled"),
+        }
+        assert_eq!(limiter.waiting_required_loads.load(Ordering::Acquire), 0);
+        drop(blocking_guard);
+        assert_eq!(limiter.cache_memory_limiter.used(), 0);
+
         assert!(matches!(
             limiter.try_acquire_cache_memory(1024 * 1024 + 1),
             Err(DfsCacheMemoryRejection::Oversized)
@@ -1217,7 +1197,7 @@ mod tests {
         ));
         drop(guard);
 
-        // The contention allowance never overrides the global memory
+        // The unreserved allowance never overrides the global memory
         // throttling level.
         set_memory_usage_for_test(1008 * 1024);
         assert!(matches!(

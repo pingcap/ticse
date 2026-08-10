@@ -1075,8 +1075,8 @@ Why.
 - DFS file reads can be large and block the runtime.
 - Request count bounds per-request overhead; byte admission bounds full source
   buffers using spare process headroom without consuming required-load quota.
-- Cache admission contracts while required loads wait and returns HTTP 503 on
-  rejection so clients can fall back.
+- Larger cache reservations preserve the complete future required-load quota in
+  the process headroom check; rejected reads return HTTP 503 for fallback.
 - DFS reads are executed via spawn_blocking to avoid reactor stalls.
 - Request and byte guards are acquired before allocating the source buffer and
   stay with the response body until completion, cancellation, or drop.
