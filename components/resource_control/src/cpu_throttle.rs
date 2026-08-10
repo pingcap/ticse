@@ -298,8 +298,17 @@ pub(crate) struct KeyspaceInflightState {
 }
 
 fn update_global_bucket_metrics(bucket: &CpuTokenBucket) {
-    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(bucket.available()));
-    CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.debt()));
+    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE
+        .set(clamp_gauge_value(bucket.metric_cpu_us(bucket.available())));
+    CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.metric_cpu_us(bucket.debt())));
+}
+
+fn update_global_bucket_limit_metrics(bucket: &CpuTokenBucket) {
+    CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY
+        .set(clamp_gauge_value(bucket.metric_cpu_us(bucket.capacity())));
+    CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(
+        bucket.metric_cpu_us(bucket.current_refill_rate()),
+    ));
 }
 
 impl KeyspaceInflightState {
@@ -675,6 +684,9 @@ pub struct CpuTokenBucket {
     /// Current refill rate (tokens per refill interval), can be adjusted
     /// dynamically
     current_refill_rate_us: AtomicU64,
+    /// Token charge scale used only to preserve the CPU-microsecond contract
+    /// of global bucket metrics. Non-global buckets leave this at 1.0.
+    metric_charge_scale_q: AtomicU64,
     /// Refill interval
     refill_interval: Duration,
     /// Last refill timestamp, as elapsed milliseconds since `start_instant`.
@@ -714,6 +726,7 @@ impl CpuTokenBucket {
             token_balance: AtomicI64::new(token_amount_to_i64(capacity_us)),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
+            metric_charge_scale_q: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
             refill_interval,
             last_refill_elapsed_ms: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
@@ -733,6 +746,18 @@ impl CpuTokenBucket {
 
     fn capacity_as_i64(&self) -> i64 {
         token_amount_to_i64(self.capacity_us.load(Ordering::Acquire))
+    }
+
+    fn set_metric_charge_scale(&self, scale_q: u64) {
+        self.metric_charge_scale_q
+            .store(scale_q.max(1), Ordering::Release);
+    }
+
+    fn metric_cpu_us(&self, tokens: u64) -> u64 {
+        let scale_q = self.metric_charge_scale_q.load(Ordering::Acquire).max(1);
+        let cpu_us = u128::from(tokens).saturating_mul(u128::from(FAIR_CHARGE_SCALE_ONE))
+            / u128::from(scale_q);
+        cpu_us.min(u128::from(u64::MAX)) as u64
     }
 
     /// Try to allocate tokens from the bucket
@@ -1972,9 +1997,8 @@ impl CpuThrottleManager {
             }
         }
 
-        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY.set(clamp_gauge_value(global_capacity_us));
         update_global_bucket_metrics(&global_bucket);
-        CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(global_bucket.current_refill_rate()));
+        update_global_bucket_limit_metrics(&global_bucket);
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY
             .set(clamp_gauge_value(low_priority_dag_bucket.capacity()));
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
@@ -2398,6 +2422,10 @@ impl CpuThrottleManager {
     pub fn register_fair_global_cpu_gate(&self) {
         self.fair_global_cpu_gate_registered
             .store(true, Ordering::Release);
+        let (scale, _) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
+        self.global_bucket.set_metric_charge_scale(scale);
+        update_global_bucket_metrics(&self.global_bucket);
+        update_global_bucket_limit_metrics(&self.global_bucket);
         // The effective-ratio gauge depends on whether a gate exists, and
         // registration can happen after the ratios were published.
         self.publish_read_cpu_ratio_metrics();
@@ -2472,10 +2500,20 @@ impl CpuThrottleManager {
             .store(base_ratio.to_bits(), Ordering::Release);
         self.requested_max_read_cpu_ratio_bits
             .store(effective_ratio.to_bits(), Ordering::Release);
+        let gate_registered = self.fair_global_cpu_gate_registered.load(Ordering::Acquire);
+        self.global_bucket
+            .set_metric_charge_scale(if gate_registered {
+                scale
+            } else {
+                FAIR_CHARGE_SCALE_ONE
+            });
+        // Republish all global bucket gauges so their `_us` values immediately
+        // reflect the new token-to-CPU exchange rate.
+        update_global_bucket_metrics(&self.global_bucket);
+        update_global_bucket_limit_metrics(&self.global_bucket);
         self.publish_read_cpu_ratio_metrics();
         CPU_THROTTLE_FAIR_CHARGE_SCALE.set(scale as f64 / FAIR_CHARGE_SCALE_ONE as f64);
 
-        let gate_registered = self.fair_global_cpu_gate_registered.load(Ordering::Acquire);
         if previous_scale != scale {
             info!(
                 "[CPU throttle] Fair gate charge scale updated";
@@ -2494,20 +2532,6 @@ impl CpuThrottleManager {
         scale as f64 / FAIR_CHARGE_SCALE_ONE as f64
     }
 
-    /// Record the read CPU ratio config is asking for, whether or not the fair
-    /// gate can enforce it.
-    ///
-    /// The subscriber calls this for any change to the requested ratio,
-    /// including a `max-read-cpu-ratio` edit that deliberately does not move
-    /// the charge scale. Without it the requested gauge would silently keep
-    /// reporting the last value that happened to change the scale, hiding the
-    /// very restart-only gap the gauge exists to expose.
-    pub fn set_requested_max_read_cpu_ratio(&self, requested_ratio: f64) {
-        self.requested_max_read_cpu_ratio_bits
-            .store(requested_ratio.to_bits(), Ordering::Release);
-        self.publish_read_cpu_ratio_metrics();
-    }
-
     /// Publish both ratio gauges from stored state.
     ///
     /// The effective gauge reports what is actually in force: without a
@@ -2524,9 +2548,7 @@ impl CpuThrottleManager {
     /// The read CPU ratio the fair gate actually enforces.
     ///
     /// Derived from the startup ratio and the live charge scale rather than
-    /// from the requested value, so a requested ratio that never reached
-    /// the scale (a restart-only `max-read-cpu-ratio` edit) does not
-    /// misreport as enforced. Without a registered fair gate nothing is
+    /// from the requested gauge. Without a registered fair gate nothing is
     /// enforced through the scale, so this reports the startup ratio.
     pub fn enforced_max_read_cpu_ratio(&self) -> f64 {
         let startup = f64::from_bits(self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire));
@@ -2538,19 +2560,6 @@ impl CpuThrottleManager {
             return startup;
         }
         startup / scale
-    }
-
-    /// The read CPU ratio config asked for, as published to the requested
-    /// gauge.
-    ///
-    /// Reads the stored value rather than the gauge: Prometheus gauges are
-    /// process-global, so asserting on them would be order-dependent across
-    /// tests running in parallel.
-    pub fn requested_max_read_cpu_ratio(&self) -> f64 {
-        f64::from_bits(
-            self.requested_max_read_cpu_ratio_bits
-                .load(Ordering::Acquire),
-        )
     }
 
     #[cfg(test)]
@@ -3199,7 +3208,7 @@ impl CpuThrottleManager {
             let new_rate =
                 (self.global_bucket.base_refill_rate() as f64 * (1.0 - reduction * 0.5)) as u64;
             self.global_bucket.set_refill_rate(new_rate);
-            CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(new_rate));
+            update_global_bucket_limit_metrics(&self.global_bucket);
 
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "decrease"])
@@ -3226,8 +3235,7 @@ impl CpuThrottleManager {
         } else if global_ratio < low_watermark {
             // Low watermark: restore base rate
             self.global_bucket.restore_base_rate();
-            CPU_THROTTLE_GLOBAL_REFILL_RATE
-                .set(clamp_gauge_value(self.global_bucket.base_refill_rate()));
+            update_global_bucket_limit_metrics(&self.global_bucket);
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "increase"])
                 .inc();
@@ -4478,6 +4486,25 @@ mod tests {
         // And the inverse direction doubles the cost.
         let state = fair_charge_state_for(0.6, 0.3);
         assert_eq!(accumulate_fair_charge(1_000, &state), 2_000);
+    }
+
+    #[test]
+    fn test_global_bucket_metric_values_follow_registered_fair_scale() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+
+        // An override is inert without a fair gate, so token values still map
+        // one-to-one to CPU microseconds.
+        manager.update_fair_charge_scale(0.6, 0.3);
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 1_000);
+
+        // Registering the gate makes each CPU microsecond cost two tokens. The
+        // existing `_us` metrics therefore convert 1,000 tokens back to 500us.
+        manager.register_fair_global_cpu_gate();
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 500);
+
+        manager.update_fair_charge_scale(0.6, 0.6);
+        assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 1_000);
     }
 
     /// A packed charge state at the scale implied by the given ratios, with no

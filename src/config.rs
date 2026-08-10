@@ -4478,6 +4478,16 @@ mod tests {
             change.insert(name, value);
             to_config_change(change).unwrap_err();
         }
+
+        let mut change = HashMap::new();
+        change.insert(
+            "resource-control.max-read-cpu-ratio".to_owned(),
+            "0.9".to_owned(),
+        );
+        assert_eq!(
+            to_config_change(change).unwrap_err().to_string(),
+            "config max_read_cpu_ratio can not be changed"
+        );
     }
 
     #[test]

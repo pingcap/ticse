@@ -532,7 +532,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_max_read_cpu_ratio_is_not_online_configurable() {
+    fn test_max_read_cpu_ratio_online_config_metadata() {
         let config = Config::default();
         let mut changed = config.clone();
         changed.max_read_cpu_ratio = 0.9;
@@ -548,15 +548,6 @@ mod tests {
             config.typed().get("max_read_cpu_ratio"),
             Some(&ConfigValue::Skip)
         );
-
-        let mut online_config = config.clone();
-        let mut change = ConfigChange::new();
-        change.insert(
-            "max_read_cpu_ratio".to_owned(),
-            ConfigValue::F64(changed.max_read_cpu_ratio),
-        );
-        online_config.update(change).unwrap();
-        assert_eq!(online_config.max_read_cpu_ratio, config.max_read_cpu_ratio);
     }
 
     #[test]

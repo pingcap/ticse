@@ -1304,8 +1304,8 @@
 
 ## Maximum CPU ratio for read operations.
 ## This is a startup-only setting because it sizes the CPU token bucket and is
-## also the denominator used by the legacy admission path. Online config updates
-## ignore it; change the static configuration and restart the process.
+## also the denominator used by the legacy admission path. Online config rejects
+## changes to it; change the static configuration and restart the process.
 ## To change the enforced ratio online, use emergency-max-read-cpu-ratio below.
 # max-read-cpu-ratio = 0.6
 
