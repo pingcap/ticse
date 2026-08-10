@@ -1,0 +1,14 @@
+ARG BASE_IMAGE=hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603
+FROM ${BASE_IMAGE}
+
+ARG GIT_HASH=Unknown
+ARG GIT_TAG=Unknown
+ARG GIT_BRANCH=Unknown
+
+LABEL org.opencontainers.image.revision="${GIT_HASH}" \
+      org.opencontainers.image.version="${GIT_TAG}" \
+      org.opencontainers.image.ref.name="${GIT_BRANCH}"
+
+COPY tikv-server /tikv-server
+COPY tikv-worker /tikv-worker
+RUN chmod 0755 /tikv-server /tikv-worker

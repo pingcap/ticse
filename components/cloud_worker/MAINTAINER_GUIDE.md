@@ -317,6 +317,14 @@ based on size or policy.
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
+- TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
+  while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
+  larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
+  rolling-upgrade compatibility override for older TiKV requests carrying the
+  `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
+  the nested DAG. A finite page from a newer TiKV also skips worker parsing.
+  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
+  whichever comes first; the byte cap is checked after a complete batch.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -355,7 +363,9 @@ Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
 - If the client accepted protobuf, error responses are serialized
-  in protobuf format to avoid client-side parsing issues.
+  in protobuf format to avoid client-side parsing issues. This covers
+  both prefetch and processing errors; a prefetch deadline error becomes
+  a `server_is_busy` region error so tidb-server retries it.
 
 ### Observability
 
@@ -716,6 +726,11 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+
+`GET /api/v1/x/backups?load_details=true` derives keyspace details from
+backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
+records that cannot be parsed are omitted, and each backup's details reports
+their number as `skipped_keyspace_count`.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -1133,6 +1148,9 @@ The worker exposes multiple signals:
 
 Key metric groups:
 - Remote coprocessor durations and sizes.
+- `tikv_worker_remote_cop_topn_paging_rewrite_total` counts compatibility
+  rewrites performed by the worker. New TiKV servers count dispatch-side
+  rewrites in `tikv_coprocessor_remote_topn_paging_rewrite_total`.
 - Remote compaction durations.
 - Native BR durations and counters.
 - Worker scaler query failures.

@@ -63,6 +63,11 @@ use crate::{
 const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
 
+// Retired entries keep old shards alive and can pin substantial memory.
+// Registry mutations are rare, so prioritize reclamation latency over batching
+// throughput.
+const SHARD_REGISTRY_RECLAIM_BATCH_SIZE: usize = 1;
+
 #[derive(Clone)]
 pub struct Engine {
     pub core: Arc<EngineCore>,
@@ -172,7 +177,9 @@ impl Engine {
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
-            shards: papaya::HashMap::new(),
+            shards: papaya::HashMap::builder()
+                .collector(seize::Collector::new().batch_size(SHARD_REGISTRY_RECLAIM_BATCH_SIZE))
+                .build(),
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
@@ -900,7 +907,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
+                tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
         }
         if !tasks.is_empty() {
@@ -961,7 +968,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )?]));
+        )]));
         Ok(())
     }
 
@@ -1039,7 +1046,7 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level(DataBound::new(
+                    let level = meta.get_ingest_level_legacy(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
                         true,
