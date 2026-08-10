@@ -67,14 +67,6 @@ pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_TIMES: usize = 1000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 
-fn retry_sleep_duration(retry: usize) -> Duration {
-    let retry = u32::try_from(retry).unwrap_or(u32::MAX);
-    let multiplier = 1_u32.checked_shl(retry).unwrap_or(u32::MAX);
-    RETRY_SLEEP_DURATION
-        .saturating_mul(multiplier)
-        .min(MAX_SLEEP_DURATION)
-}
-
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
 pub const REPLICA_NUMS: f64 = 3.0;
@@ -2226,6 +2218,14 @@ pub fn verify_regions_boundary(
     }
 
     Ok(())
+}
+
+fn retry_sleep_duration(retry: usize) -> Duration {
+    let retry = u32::try_from(retry).unwrap_or(u32::MAX);
+    let multiplier = 1_u32.checked_shl(retry).unwrap_or(u32::MAX);
+    RETRY_SLEEP_DURATION
+        .saturating_mul(multiplier)
+        .min(MAX_SLEEP_DURATION)
 }
 
 #[cfg(test)]
