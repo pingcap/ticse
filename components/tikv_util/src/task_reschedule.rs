@@ -12,15 +12,24 @@ use std::{
 
 use crate::time::LazyInstant;
 
-const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
+/// The wall-time slice used when no other slice is configured.
+///
+/// A shorter slice bounds how long a keyspace that is behind on virtual time
+/// waits for the next free worker, at the cost of rescheduling long tasks more
+/// often.
+pub const DEFAULT_MAX_TIME_SLICE_US: u64 = 3_000;
 
 struct RescheduleContext {
     poll_started_at: Instant,
+    max_time_slice: Duration,
 }
 
 impl RescheduleContext {
-    fn new(poll_started_at: Instant) -> Self {
-        Self { poll_started_at }
+    fn new(poll_started_at: Instant, max_time_slice: Duration) -> Self {
+        Self {
+            poll_started_at,
+            max_time_slice,
+        }
     }
 }
 
@@ -46,10 +55,13 @@ pub struct PollRescheduleContextGuard {
 
 impl PollRescheduleContextGuard {
     /// Installs a cooperative-rescheduling context for the current poll.
-    pub fn new(poll_started_at: Instant) -> Self {
+    ///
+    /// `max_time_slice` is fixed for this poll, so a configuration change can
+    /// never shorten or extend a slice that is already being measured.
+    pub fn new(poll_started_at: Instant, max_time_slice: Duration) -> Self {
         let previous = RESCHEDULE_CONTEXT.with(|slot| {
             slot.borrow_mut()
-                .replace(RescheduleContext::new(poll_started_at))
+                .replace(RescheduleContext::new(poll_started_at, max_time_slice))
         });
         Self {
             previous,
@@ -100,7 +112,7 @@ pub async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) -> bool {
 fn is_time_slice_exhausted_with_now(now: impl FnOnce() -> Instant) -> bool {
     RESCHEDULE_CONTEXT.with(|slot| {
         slot.borrow().as_ref().is_some_and(|context| {
-            now().saturating_duration_since(context.poll_started_at) >= MAX_TIME_SLICE
+            now().saturating_duration_since(context.poll_started_at) >= context.max_time_slice
         })
     })
 }
@@ -109,6 +121,8 @@ fn is_time_slice_exhausted_with_now(now: impl FnOnce() -> Instant) -> bool {
 mod tests {
     use super::*;
 
+    const DEFAULT_MAX_TIME_SLICE: Duration = Duration::from_micros(DEFAULT_MAX_TIME_SLICE_US);
+
     #[test]
     fn test_context_scope_restores_after_unwind_and_no_context_is_inert() {
         assert!(!is_reschedule_context_active());
@@ -116,11 +130,11 @@ mod tests {
             "a missing context must not sample time"
         )));
 
-        let outer = PollRescheduleContextGuard::new(Instant::now());
+        let outer = PollRescheduleContextGuard::new(Instant::now(), DEFAULT_MAX_TIME_SLICE);
         assert!(is_reschedule_context_active());
 
         let result = std::panic::catch_unwind(|| {
-            let _inner = PollRescheduleContextGuard::new(Instant::now());
+            let _inner = PollRescheduleContextGuard::new(Instant::now(), DEFAULT_MAX_TIME_SLICE);
             assert!(is_reschedule_context_active());
             panic!("exercise context guard unwind");
         });
@@ -134,19 +148,43 @@ mod tests {
     #[test]
     fn test_poll_start_is_fixed_across_checks() {
         let poll_started_at = Instant::now();
-        let _guard = PollRescheduleContextGuard::new(poll_started_at);
+        let _guard = PollRescheduleContextGuard::new(poll_started_at, DEFAULT_MAX_TIME_SLICE);
 
         assert!(!is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE - Duration::from_nanos(1)
+            poll_started_at + DEFAULT_MAX_TIME_SLICE - Duration::from_nanos(1)
         }));
         assert!(is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE
+            poll_started_at + DEFAULT_MAX_TIME_SLICE
         }));
         // A check never resets the poll start time. The first awaited
         // reschedule returns `Pending`, and the read-pool wrapper installs a
         // fresh context for the next outer poll.
         assert!(is_time_slice_exhausted_with_now(|| {
-            poll_started_at + MAX_TIME_SLICE + Duration::from_millis(1)
+            poll_started_at + DEFAULT_MAX_TIME_SLICE + Duration::from_millis(1)
         }));
+    }
+
+    #[test]
+    fn test_each_context_keeps_its_own_slice() {
+        let poll_started_at = Instant::now();
+        let outer = PollRescheduleContextGuard::new(poll_started_at, Duration::from_micros(1_000));
+        assert!(is_time_slice_exhausted_with_now(
+            || poll_started_at + Duration::from_micros(1_000)
+        ));
+
+        let inner = PollRescheduleContextGuard::new(poll_started_at, Duration::from_micros(5_000));
+        assert!(!is_time_slice_exhausted_with_now(
+            || poll_started_at + Duration::from_micros(1_000)
+        ));
+        assert!(is_time_slice_exhausted_with_now(
+            || poll_started_at + Duration::from_micros(5_000)
+        ));
+
+        // Restoring the outer context restores its own slice.
+        drop(inner);
+        assert!(is_time_slice_exhausted_with_now(
+            || poll_started_at + Duration::from_micros(1_000)
+        ));
+        drop(outer);
     }
 }

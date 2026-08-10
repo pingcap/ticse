@@ -437,7 +437,7 @@ mod tests {
 
     use api_version::ApiV1;
     use futures::executor::block_on;
-    use tikv_util::task_reschedule::PollRescheduleContextGuard;
+    use tikv_util::task_reschedule::{DEFAULT_MAX_TIME_SLICE_US, PollRescheduleContextGuard};
 
     use super::*;
     use crate::storage::{IntervalRange, PointRange, Range, test_fixture::FixtureStorage};
@@ -465,7 +465,10 @@ mod tests {
         });
 
         {
-            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            let _guard = PollRescheduleContextGuard::new(
+                StdInstant::now(),
+                Duration::from_micros(DEFAULT_MAX_TIME_SLICE_US),
+            );
             block_on(scanner.next()).unwrap().unwrap();
             assert_eq!(scanner.keys_since_reschedule_check, 1);
             block_on(scanner.next()).unwrap().unwrap();
