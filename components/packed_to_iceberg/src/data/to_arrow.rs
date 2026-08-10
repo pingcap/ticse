@@ -10,7 +10,7 @@ use tidb_query_executors::interface::{BatchExecIsDrain, BatchExecuteResult, Batc
 use super::{DataFileMemoryBudget, DataFileMemoryReservation};
 use crate::{
     ErrorKind, Result, ResultContext, Schemas,
-    type_codec::arrow::{ArrowColumnBuilder, ArrowColumnCodec},
+    type_codec::{DynColumnCodec, NewCodec},
 };
 
 pub(super) struct ToArrowBatch {
@@ -183,16 +183,15 @@ impl<E: BatchExecutor> ToArrow<E> {
 
 struct ArrowRecordBatchBuilder {
     schemas: Arc<Schemas>,
-    builders: Vec<ArrowColumnBuilder>,
+    builders: Vec<Box<dyn DynColumnCodec>>,
     row_count: usize,
 }
 
 impl ArrowRecordBatchBuilder {
-    fn new(schemas: Arc<Schemas>, codecs: &[Arc<ArrowColumnCodec>], row_capacity: usize) -> Self {
+    fn new(schemas: Arc<Schemas>, codecs: &[NewCodec], row_capacity: usize) -> Self {
         let builders = codecs
             .iter()
-            .cloned()
-            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
+            .map(|new_codec| new_codec(row_capacity))
             .collect();
         Self {
             schemas,
@@ -255,7 +254,7 @@ impl ArrowRecordBatchBuilder {
             .enumerate()
         {
             builder
-                .append_vector_values(logical_rows, column.decoded())
+                .append(logical_rows, column.decoded())
                 .with_context(format_args!(
                     "failed to append Arrow column {} at index {column_idx}",
                     self.schemas.column_name(column_idx)
@@ -269,7 +268,7 @@ impl ArrowRecordBatchBuilder {
         let arrays = self
             .builders
             .iter_mut()
-            .map(ArrowColumnBuilder::finish)
+            .map(|builder| builder.finish())
             .collect::<Vec<ArrayRef>>();
         RecordBatch::try_new(self.schemas.arrow_schema(), arrays).with_context(format_args!(
             "failed to build Arrow record batch for {}.{}",
@@ -281,7 +280,7 @@ impl ArrowRecordBatchBuilder {
     fn estimated_memory_bytes(&self) -> usize {
         self.builders
             .iter()
-            .map(ArrowColumnBuilder::estimated_memory_bytes)
+            .map(|builder| builder.memory_bytes())
             .fold(0usize, usize::saturating_add)
     }
 }

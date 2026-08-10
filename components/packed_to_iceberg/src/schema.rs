@@ -8,7 +8,7 @@ use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag};
 
 use crate::{
     ErrorKind, ResolvedExportTable, Result,
-    type_codec::arrow::{ArrowColumnCodec, canonical_arrow_field},
+    type_codec::{NewCodec, compile_arrow_column},
 };
 
 const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
@@ -17,7 +17,6 @@ const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
 ///
 /// The object is built once from a resolved TiDB table and owns every schema
 /// representation needed by scan, projection, and canonical Arrow batches.
-#[derive(Debug)]
 pub(crate) struct Schemas {
     database_name: String,
     /// Original TiDB table metadata. Keep this intact as the source of table
@@ -37,7 +36,7 @@ pub(crate) struct Schemas {
     primary_prefix_column_ids: Vec<i64>,
     /// Arrow schema for the projected export columns, not the full scan set.
     arrow_schema: ArrowSchemaRef,
-    arrow_codecs: Box<[Arc<ArrowColumnCodec>]>,
+    arrow_codecs: Box<[NewCodec]>,
 }
 
 #[derive(Debug)]
@@ -99,21 +98,13 @@ impl Schemas {
             (Vec::new(), Vec::new())
         };
 
-        let arrow_fields = export_columns
+        let compiled_columns = export_columns
             .iter()
-            .map(|column| canonical_arrow_field(&column.column, &column.tipb_column))
+            .map(|column| compile_arrow_column(&column.column, &column.tipb_column))
             .collect::<Result<Vec<_>>>()?;
+        let (arrow_fields, arrow_codecs): (Vec<_>, Vec<_>) = compiled_columns.into_iter().unzip();
         let arrow_schema = Arc::new(ArrowSchema::new(arrow_fields));
-        let arrow_codecs = arrow_schema
-            .fields()
-            .iter()
-            .zip(export_columns.iter())
-            .map(|(field, column)| {
-                ArrowColumnCodec::from_arrow_field(field, &column.column, &column.tipb_column)
-                    .map(Arc::new)
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_boxed_slice();
+        let arrow_codecs = arrow_codecs.into_boxed_slice();
 
         Ok(Self {
             database_name: table.database_name.clone(),
@@ -144,7 +135,7 @@ impl Schemas {
         self.arrow_schema.clone()
     }
 
-    pub(crate) fn arrow_codecs(&self) -> &[Arc<ArrowColumnCodec>] {
+    pub(crate) fn arrow_codecs(&self) -> &[NewCodec] {
         &self.arrow_codecs
     }
 
