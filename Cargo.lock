@@ -2378,6 +2378,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -10428,7 +10429,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
+ "slog",
+ "slog-global",
  "thiserror 1.0.69",
+ "tokio",
  "workspace-hack",
 ]
 

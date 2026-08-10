@@ -4109,7 +4109,7 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{convert::TryInto, sync::Arc};
 
     use api_version::KvFormat;
     use case_macros::*;
@@ -4403,6 +4403,14 @@ mod tests {
             to_change_value("10000", &ConfigValue::U64(0)).unwrap(),
             ConfigValue::from(10000u64)
         );
+        assert_eq!(
+            to_change_value(
+                "42%",
+                &ConfigValue::from(config::AbsoluteOrPercentSize::Percent(70.0))
+            )
+            .unwrap(),
+            ConfigValue::from(config::AbsoluteOrPercentSize::Percent(42.0))
+        );
 
         let old = TikvConfig::default();
         let mut incoming = TikvConfig::default();
@@ -4427,6 +4435,20 @@ mod tests {
         );
         let res = to_config_change(change).unwrap();
         assert_eq!(diff, res);
+
+        let mut change = HashMap::new();
+        change.insert("kvengine.ia.mem-cap".to_owned(), "256MB".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
+        let mut updated = TikvConfig::default();
+        updated.update(to_config_change(change).unwrap()).unwrap();
+        assert_eq!(
+            updated.kvengine.ia.mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(256))
+        );
+        assert_eq!(
+            updated.kvengine.ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(42.0)
+        );
 
         // illegal cases
         let cases = vec![
@@ -4476,6 +4498,7 @@ mod tests {
         );
         change.insert("raftstore.apply_pool_size".to_owned(), "7".to_owned());
         change.insert("raftstore.store-pool-size".to_owned(), "17".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
         let res = to_toml_encode(change).unwrap();
         assert_eq!(
             res.get("raftstore.pd-heartbeat-tick-interval"),
@@ -4495,6 +4518,7 @@ mod tests {
         );
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
+        assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
     }
 
     #[allow(clippy::type_complexity, dead_code)]
@@ -4648,7 +4672,38 @@ mod tests {
 
         cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
-            .unwrap_err();
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let mem_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("mem_cap")
+            .expect("expect mem_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::gb(1))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.disk-cap", "42%")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let disk_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("disk_cap")
+            .expect("expect disk_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
     }
 
     #[test]
