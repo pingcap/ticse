@@ -17,7 +17,7 @@ use cloud_worker::native_br::{
     test_utils::NativeBrSvcClient,
     v1x::{
         Backup, BackupStatusResponse, ClusterDfsWorkerState, DurabilityMode, PackedBackupView,
-        S3Override, SlowBackupResponse, TaskState,
+        S3Override, SlowBackupResponse, StoreDfsWorkerStatus, TaskState,
     },
 };
 use collections::HashMap;
@@ -828,7 +828,7 @@ fn test_slow_backup() {
     const RESTORE_TASK_ID: u64 = 3;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
-    const SLOW_BACKUP_FP: &str = "native_br::slow_backup_cluster";
+    const SLOW_BACKUP_FP: &str = "native_br::backup_cluster_on_demand";
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -1075,9 +1075,11 @@ fn test_slow_backup() {
             block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| {
                 status.state == ClusterDfsWorkerState::Disabled
                     && status.stores.iter().all(|store| {
-                        store.available
-                            && store.enabled == Some(false)
-                            && store.running == Some(false)
+                        matches!(
+                            store,
+                            StoreDfsWorkerStatus::Status { status, .. }
+                                if !status.enabled && !status.running
+                        )
                     })
             })
         },

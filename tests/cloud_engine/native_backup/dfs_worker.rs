@@ -4,7 +4,9 @@ use std::{sync::Arc, time::Duration};
 
 use cloud_worker::native_br::{
     test_utils::NativeBrSvcClient,
-    v1x::{ClusterDfsWorkerState, ClusterDfsWorkerStatus, SetDfsWorkerRequest},
+    v1x::{
+        ClusterDfsWorkerState, ClusterDfsWorkerStatus, SetDfsWorkerRequest, StoreDfsWorkerStatus,
+    },
 };
 use futures::executor::block_on;
 use http::StatusCode;
@@ -51,7 +53,7 @@ fn test_cluster_dfs_worker_runtime_api() {
             status
                 .stores
                 .windows(2)
-                .all(|stores| stores[0].store_id < stores[1].store_id)
+                .all(|stores| stores[0].store_id() < stores[1].store_id())
         );
     };
 
@@ -59,22 +61,18 @@ fn test_cluster_dfs_worker_runtime_api() {
     assert_store_order(&initial);
     assert_eq!(initial.state, ClusterDfsWorkerState::Disabled);
     assert!(!initial.ready);
-    assert!(
-        initial
-            .stores
-            .iter()
-            .all(|store| store.available && store.enabled == Some(false))
-    );
+    assert!(initial.stores.iter().all(|store| matches!(
+        store,
+        StoreDfsWorkerStatus::Status { status, .. } if !status.enabled
+    )));
 
     let enabling = block_on(client.set_dfs_worker_enabled(true)).unwrap();
     assert_store_order(&enabling);
     assert_eq!(enabling.state, ClusterDfsWorkerState::Enabled);
-    assert!(
-        enabling
-            .stores
-            .iter()
-            .all(|store| store.enabled == Some(true))
-    );
+    assert!(enabling.stores.iter().all(|store| matches!(
+        store,
+        StoreDfsWorkerStatus::Status { status, .. } if status.enabled
+    )));
     TryWaiter::timeout(30).interval(1).must_wait(
         || block_on(client.get_dfs_worker_status()).is_ok_and(|status| status.ready),
         || "DFS workers did not become ready".to_string(),
@@ -88,9 +86,10 @@ fn test_cluster_dfs_worker_runtime_api() {
     assert_store_order(&disabling);
     assert_eq!(disabling.state, ClusterDfsWorkerState::Disabled);
     assert!(!disabling.ready);
-    assert!(disabling.stores.iter().all(|store| {
-        store.available && store.enabled == Some(false) && store.running == Some(false)
-    }));
+    assert!(disabling.stores.iter().all(|store| matches!(
+        store,
+        StoreDfsWorkerStatus::Status { status, .. } if !status.enabled && !status.running
+    )));
 
     let idempotent_disable = block_on(client.set_dfs_worker_enabled(false)).unwrap();
     assert_eq!(idempotent_disable.state, ClusterDfsWorkerState::Disabled);
@@ -104,7 +103,7 @@ fn test_cluster_dfs_worker_runtime_api() {
         partial
             .stores
             .iter()
-            .filter(|store| !store.available && store.error.is_some())
+            .filter(|store| matches!(store, StoreDfsWorkerStatus::Error { .. }))
             .count(),
         1
     );
@@ -127,7 +126,10 @@ fn test_cluster_dfs_worker_runtime_api() {
         partial_enable
             .stores
             .iter()
-            .filter(|store| store.enabled == Some(true))
+            .filter(|store| matches!(
+                store,
+                StoreDfsWorkerStatus::Status { status, .. } if status.enabled
+            ))
             .count(),
         nodes.len() - 1
     );

@@ -255,7 +255,7 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     }
 }
 
-fn pin_slow_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
+fn pin_on_demand_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     loop {
         let backup_ts = get_backup_ts(pd_client)?;
         match update_service_safe_point(pd_client, backup_ts) {
@@ -319,25 +319,22 @@ pub fn backup_cluster_with_ts(
     )
 }
 
-/// Creates a slow cluster backup while protecting its data from GC.
+/// Creates a lightweight backup with durable store boundaries and temporary GC
+/// protection.
 ///
-/// The caller is responsible for temporarily enabling DFS workers and waiting
-/// until they are healthy. This path flushes each captured store WAL before
-/// publishing the cluster backup metadata.
-///
-/// Callers must prevent slow backups from overlapping other cluster backups.
-/// The cloud-worker API rejects conflicting explicit requests and rejects slow
-/// backups when periodic backup is enabled, protecting the shared native-BR GC
-/// service safe point and second-based backup names.
-pub fn slow_backup_cluster(
+/// It pins the selected `backup_ts` as the native-BR service safepoint, flushes
+/// each store's WAL after capturing its backup boundary, and always requests
+/// removal of the pin before returning. The caller must ensure DFS workers are
+/// healthy and prevent this operation from overlapping other cluster backups.
+pub fn backup_cluster_on_demand(
     config: BackupConfig,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let backup_ts = pin_slow_backup_ts(pd_client)?;
+    let backup_ts = pin_on_demand_backup_ts(pd_client)?;
     let backup_result =
-        slow_backup_cluster_body(config, name, pd_client, backup_ts, last_backup_meta);
+        backup_cluster_on_demand_body(config, name, pd_client, backup_ts, last_backup_meta);
 
     // Slow backup does not maintain an incremental GC-retention window. Its
     // service safepoint exists only while the selected backup_ts is in use.
@@ -356,14 +353,14 @@ pub fn slow_backup_cluster(
     }
 }
 
-fn slow_backup_cluster_body(
+fn backup_cluster_on_demand_body(
     config: BackupConfig,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    fail_point!("native_br::slow_backup_cluster");
+    fail_point!("native_br::backup_cluster_on_demand");
     backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         BackupType::Lightweight,
