@@ -5549,6 +5549,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
+source = "git+https://github.com/wfxr/kvproto.git?branch=feat%2Fshared-lock-upgrade-cse-compatible#d04fa040275306661d8123933445bd72f7feaf7f"
 dependencies = [
  "bytes",
  "futures 0.3.28",
