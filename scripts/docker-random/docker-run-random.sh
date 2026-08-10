@@ -46,6 +46,7 @@ show_help() {
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
 	print_help_option "--test-duration 600" "Set the duration of test in seconds"
 	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
+	print_help_option "--disable-cmek" "Disable CMEK in random tests"
 }
 
 PWD=$(pwd)
@@ -179,11 +180,17 @@ while [[ $# -gt 0 ]]; do
 	--disable-columnar-partition-workload)
 		RUN_ARGS+=("--disable-columnar-partition-workload")
 		;;
+	--disable-columnar-vector-workload)
+		RUN_ARGS+=("--disable-columnar-vector-workload")
+		;;
     --disable-columnar-fulltext-workload)
         RUN_ARGS+=("--disable-columnar-fulltext-workload")
         ;;
 	--enable-blob)
 		RUN_ARGS+=("--enable-blob")
+		;;
+	--disable-cmek)
+		RUN_ARGS+=("--disable-cmek")
 		;;
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")

@@ -3,7 +3,7 @@
 use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
@@ -265,21 +265,20 @@ impl TxnFile {
         }
     }
 
-    /// Clones this txn file with a rebuilt transaction context derived from the
-    /// given reference while reusing the already-loaded chunk handles.
+    /// Clones this txn file with rebuilt metadata derived from the given
+    /// reference while reusing the already-loaded chunk handles.
+    ///
+    /// The shard version may advance when a txn-file lock survives region
+    /// topology changes such as merge. The transaction identity and chunk list
+    /// must stay unchanged, but the cloned file should carry the refreshed
+    /// shard version from the new reference so later persistence targets
+    /// the current shard metadata.
     pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
         if txn_file_ref.start_ts != self.start_ts() {
             return Err(Error::Other(format!(
                 "txn file start_ts changed: {} -> {}",
                 self.start_ts(),
                 txn_file_ref.start_ts
-            )));
-        }
-        if txn_file_ref.shard_ver != self.shard_ver() {
-            return Err(Error::Other(format!(
-                "txn file shard_ver changed: {} -> {}",
-                self.shard_ver(),
-                txn_file_ref.shard_ver
             )));
         }
         if !self
@@ -294,8 +293,9 @@ impl TxnFile {
                 txn_file_ref.get_chunk_ids()
             )));
         }
+        let id = TxnFileId::new(self.id.shard_id, txn_file_ref.shard_ver, self.id.start_ts);
         Self::new(
-            self.id,
+            id,
             self.chunks.clone(),
             TxnCtx::from_txn_file_ref(txn_file_ref),
         )
@@ -545,9 +545,9 @@ impl TxnChunk {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
-        let inner = TxnChunkInner::new(file, cache, encryption_key)?;
+        let inner = TxnChunkInner::new(file, cache, encryption_state)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -658,7 +658,7 @@ pub struct TxnChunkInner {
     check_non_exists: u32,
     pessimistic_locks: u32,
     pessimistic_constraints: u32,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
     encryption_ver: u32,
 
     /// Bitmap of block_pos indicate that the block have entries of constraint
@@ -736,7 +736,7 @@ impl TxnChunkInner {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
@@ -767,7 +767,7 @@ impl TxnChunkInner {
                 pessimistic_constraints = val.get_u32_le();
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = val.get_u32_le();
-                if encryption_key.is_none() {
+                if matches!(&encryption_state, EncryptionState::Disabled) {
                     return Err(Error::NeedEncryptionKey {
                         chunk_id: file.id(),
                         encryption_ver,
@@ -789,7 +789,7 @@ impl TxnChunkInner {
             inserts,
             pessimistic_locks,
             pessimistic_constraints,
-            encryption_key,
+            encryption_state,
             encryption_ver,
             check_constraint_blocks,
         };
@@ -865,17 +865,20 @@ impl TxnChunkInner {
         length: usize,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
-        let raw_block = if let Some(encryption_key) = &self.encryption_key {
+        let raw_block = if matches!(&self.encryption_state, EncryptionState::Disabled) {
+            self.file.read(offset, length)?
+        } else {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
-            let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-            let encryption_key = encryption_key
+            let encryption_key = self
+                .encryption_state
                 .switch_if_header_mismatch(self.encryption_ver)
-                .unwrap();
+                .map_err(|_| {
+                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
+                })?;
+            let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
             encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
-        } else {
-            self.file.read(offset, length)?
         };
         Self::validate_and_trim_checksum(self.file.as_ref(), raw_block, self.footer.checksum_type)
     }
@@ -2049,7 +2052,7 @@ mod tests {
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
 
     use bstr::ByteSlice;
-    use cloud_encryption::EncryptionKey;
+    use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
     use kvenginepb::TxnFileRef;
     use proptest::prelude::*;
     use rand::prelude::*;
@@ -2082,6 +2085,10 @@ mod tests {
 
     fn new_key_builder_prefix(prefix: &str) -> KeyBuilder {
         KeyBuilder::new(KEYSPACE_ID, &format!("t_{prefix}"))
+    }
+
+    fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
+        enc_key.to_encryption_state()
     }
 
     #[rstest]
@@ -2345,7 +2352,12 @@ mod tests {
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
-        TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
+        TxnChunk::new(
+            chunk_file,
+            BlockCache::None,
+            encryption_state_from_test_key(enc_key),
+        )
+        .unwrap()
     }
 
     #[rstest]
@@ -2665,11 +2677,6 @@ mod tests {
                 "start_ts changed",
             ),
             (
-                "shard_ver",
-                new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]),
-                "shard_ver changed",
-            ),
-            (
                 "chunk_ids",
                 new_clone_with_ref_test_ref(3, 1, vec![2, 1, 3]),
                 "chunk_ids changed",
@@ -2681,6 +2688,19 @@ mod tests {
             let err = txn_file.clone_with_ref(&txn_file_ref).unwrap_err();
             assert!(err.to_string().contains(expected_err), "{}: {}", case, err);
         }
+    }
+
+    #[test]
+    fn test_txn_file_clone_with_ref_allows_shard_version_change() {
+        let txn_file = new_clone_with_ref_test_txn_file();
+        let txn_file_ref = new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]);
+
+        let cloned = txn_file.clone_with_ref(&txn_file_ref).unwrap();
+
+        assert_eq!(cloned.id().shard_id, txn_file.id().shard_id);
+        assert_eq!(cloned.shard_ver(), 2);
+        assert_eq!(cloned.start_ts(), txn_file.start_ts());
+        assert_eq!(cloned.chunk_ids(), txn_file.chunk_ids());
     }
 
     #[derive(Debug)]

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use clara_fts::index_for_test;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
         data_type::ScalarValue,
         datum,
@@ -94,6 +94,22 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
         col.set_column_id(column_id);
         col.set_tp(tp as i32);
         col.set_flag(FieldTypeFlag::PRIMARY_KEY.bits() as i32);
+        self.pk_col_ids.push(column_id);
+        self.columns.push(col);
+        self
+    }
+
+    pub fn pk_column_with_collation(
+        mut self,
+        column_id: i64,
+        tp: FieldTypeTp,
+        collation: Collation,
+    ) -> Self {
+        let mut col = ColumnInfo::new();
+        col.set_column_id(column_id);
+        col.set_tp(tp as i32);
+        col.set_flag(FieldTypeFlag::PRIMARY_KEY.bits() as i32);
+        col.set_collation(collation as i32);
         self.pk_col_ids.push(column_id);
         self.columns.push(col);
         self
@@ -273,9 +289,14 @@ impl TestWriteBatchBuilder {
         }
         let (_, data) = builder.finish().unwrap();
         let file = Arc::new(InMemFile::new(file_id, data));
-        L0Table::new(file, BlockCache::None, false, None)
-            .unwrap()
-            .unwrap()
+        L0Table::new(
+            file,
+            BlockCache::None,
+            false,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     pub fn finish(self) -> Box<dyn Iterator> {

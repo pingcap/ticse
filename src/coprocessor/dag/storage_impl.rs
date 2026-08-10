@@ -8,7 +8,7 @@ use txn_types::Key;
 
 use crate::{
     coprocessor::Error,
-    storage::{Scanner, Statistics, Store, mvcc::NewerTsCheckState},
+    storage::{Scanner, Statistics, Store, mvcc::NewerTsCheckState, txn::nextgen_scanned_bytes},
 };
 
 /// A `Storage` implementation over TiKV's storage.
@@ -155,11 +155,22 @@ impl<S: Store> Storage for TikvStorage<S> {
         self.cf_stats_backlog = Statistics::default();
     }
 
+    fn scanned_bytes(&self) -> usize {
+        let mut stats = self.cf_stats_backlog.clone();
+        stats.add(&self.store.incremental_get_statistics());
+        if let Some(scanner) = &self.scanner {
+            stats.add(&scanner.statistics());
+        }
+        // CSE follows NextGen RU accounting here: total versions traversed, not
+        // only visible entries returned to the executor.
+        nextgen_scanned_bytes(&stats)
+    }
+
     fn get_read_ts(&self) -> u64 {
         self.store.get_read_ts()
     }
 
-    fn is_sync(&self) -> bool {
-        self.store.is_sync()
+    fn is_snapshot_sync(&self) -> bool {
+        self.store.is_snapshot_sync()
     }
 }

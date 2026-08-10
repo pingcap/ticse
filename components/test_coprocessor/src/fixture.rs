@@ -18,7 +18,7 @@ use tikv::{
         lock_manager::MockLockManager,
     },
 };
-use tikv_util::{quota_limiter::QuotaLimiter, thread_group::GroupProperties};
+use tikv_util::thread_group::GroupProperties;
 
 use super::*;
 
@@ -69,7 +69,7 @@ pub fn init_data_with_engine_and_commit<E: Engine>(
     tbl: &ProductTable,
     vals: &[(i64, Option<&str>, i64)],
     commit: bool,
-) -> (Store<E>, Endpoint<E>, Arc<QuotaLimiter>) {
+) -> (Store<E>, Endpoint<E>) {
     init_data_with_details(ctx, engine, tbl, vals, commit, &Config::default())
 }
 
@@ -80,7 +80,7 @@ pub fn init_data_with_details<E: Engine>(
     vals: &[(i64, Option<&str>, i64)],
     commit: bool,
     cfg: &Config,
-) -> (Store<E>, Endpoint<E>, Arc<QuotaLimiter>) {
+) -> (Store<E>, Endpoint<E>) {
     let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
         .build()
         .unwrap();
@@ -105,25 +105,22 @@ pub fn init_data_with_details<E: Engine>(
         store.get_engine(),
     ));
     let cm = ConcurrencyManager::new(1.into());
-    let limiter = Arc::new(QuotaLimiter::default());
     let copr = Endpoint::new(
         cfg,
         pool.handle(),
         cm,
         None,
         ResourceTagFactory::new_for_test(),
-        limiter.clone(),
-        None,
         Arc::new(SecurityManager::default()),
     );
-    (store, copr, limiter)
+    (store, copr)
 }
 
 pub fn init_data_with_commit(
     tbl: &ProductTable,
     vals: &[(i64, Option<&str>, i64)],
     commit: bool,
-) -> (Store<RocksEngine>, Endpoint<RocksEngine>, Arc<QuotaLimiter>) {
+) -> (Store<RocksEngine>, Endpoint<RocksEngine>) {
     let engine = TestEngineBuilder::new().build().unwrap();
     init_data_with_engine_and_commit(Context::default(), engine, tbl, vals, commit)
 }
@@ -134,14 +131,12 @@ pub fn init_with_data(
     tbl: &ProductTable,
     vals: &[(i64, Option<&str>, i64)],
 ) -> (Store<RocksEngine>, Endpoint<RocksEngine>) {
-    let (store, endpoint, _) = init_data_with_commit(tbl, vals, true);
-    (store, endpoint)
+    init_data_with_commit(tbl, vals, true)
 }
 
-// Same as init_with_data except returned values include Arc<QuotaLimiter>
 pub fn init_with_data_ext(
     tbl: &ProductTable,
     vals: &[(i64, Option<&str>, i64)],
-) -> (Store<RocksEngine>, Endpoint<RocksEngine>, Arc<QuotaLimiter>) {
+) -> (Store<RocksEngine>, Endpoint<RocksEngine>) {
     init_data_with_commit(tbl, vals, true)
 }

@@ -6,10 +6,18 @@ use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use slog_global::warn;
-use tikv_util::config::{ReadableDuration, ReadableSize, VersionTrack};
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize, VersionTrack},
+    time::{monotonic_raw_now, timespec_to_ns},
+};
 
 use crate::{
-    config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
+    config::Config as KvEngineConfig,
+    context::IaCtx,
+    ia::{
+        manager::{SMALL_QUEUE_MIN_SEGMENT_COUNT, small_queue_capacity_floor},
+        transition::TransitionLimiter,
+    },
     options::Options,
 };
 
@@ -21,6 +29,7 @@ pub struct KvEngineConfigManager {
 
 #[derive(Default)]
 struct IaSideEffects {
+    cache_capacity: Option<(AbsoluteOrPercentSize, AbsoluteOrPercentSize)>,
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
     transition_max_throughput: Option<ReadableSize>,
@@ -41,26 +50,44 @@ impl KvEngineConfigManager {
         }
     }
 
-    fn collect_ia_side_effects(change: &ConfigChange) -> CfgResult<Option<IaSideEffects>> {
+    fn collect_ia_side_effects(
+        change: &ConfigChange,
+        new_config: &KvEngineConfig,
+    ) -> CfgResult<Option<IaSideEffects>> {
         let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
             return Ok(None);
         };
         let mut ia_change = ia_change.clone();
+        let mem_cap_changed = ia_change.remove("mem_cap").is_some();
+        let disk_cap_changed = ia_change.remove("disk_cap").is_some();
+        if mem_cap_changed {
+            let mem_cap = new_config.ia.mem_cap.as_memory_size();
+            let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
+            if min_mem_cap <= 0 || mem_cap < min_mem_cap as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "kvengine.ia.mem-cap must be at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
+                    ),
+                )
+                .into());
+            }
+        }
         let remote_read_max_throughput = ia_change
             .remove("remote_read_max_throughput")
-            .map(ReadableSize::from);
+            .map(|_| new_config.ia.remote_read_max_throughput);
         let local_write_max_throughput = ia_change
             .remove("local_write_max_throughput")
-            .map(ReadableSize::from);
+            .map(|_| new_config.ia.local_write_max_throughput);
         let transition_max_throughput = ia_change
             .remove("ia_to_standard_transition_max_throughput")
-            .map(ReadableSize::from);
+            .map(|_| new_config.ia.ia_to_standard_transition_max_throughput);
         let transition_max_regions = ia_change
             .remove("ia_to_standard_transition_max_regions")
-            .map(usize::from);
+            .map(|_| new_config.ia.ia_to_standard_transition_max_regions);
         let transition_wait_timeout = ia_change
             .remove("ia_to_standard_transition_wait_timeout")
-            .map(ReadableDuration::from);
+            .map(|_| new_config.ia.ia_to_standard_transition_wait_timeout);
         if !ia_change.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -86,6 +113,8 @@ impl KvEngineConfigManager {
             .into());
         }
         Ok(Some(IaSideEffects {
+            cache_capacity: (mem_cap_changed || disk_cap_changed)
+                .then_some((new_config.ia.mem_cap, new_config.ia.disk_cap)),
             remote_read_max_throughput,
             local_write_max_throughput,
             transition_max_throughput,
@@ -94,12 +123,12 @@ impl KvEngineConfigManager {
         }))
     }
 
-    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
-        let transition_limiter = self.ia_ctx.transition_limiter();
-        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
-
+    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) -> CfgResult<()> {
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
+                if let Some((mem_cap, disk_cap)) = side_effects.cache_capacity {
+                    ia_mgr.update_cache_capacity(mem_cap, disk_cap)?;
+                }
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
                     ia_mgr.update_remote_read_rate_limit(max_throughput);
                 }
@@ -108,6 +137,13 @@ impl KvEngineConfigManager {
                 }
             }
             IaCtx::Disabled(_) => {
+                if side_effects.cache_capacity.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "IA cache capacity can not be updated because IA is disabled",
+                    )
+                    .into());
+                }
                 if side_effects.remote_read_max_throughput.is_some()
                     || side_effects.local_write_max_throughput.is_some()
                 {
@@ -115,6 +151,10 @@ impl KvEngineConfigManager {
                 }
             }
         }
+
+        let transition_limiter = self.ia_ctx.transition_limiter();
+        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
+        Ok(())
     }
 
     fn apply_transition_side_effects(limiter: &TransitionLimiter, side_effects: &IaSideEffects) {
@@ -140,15 +180,26 @@ impl ConfigManager for KvEngineConfigManager {
             "change" => ?change,
         );
 
-        let ia_side_effects = Self::collect_ia_side_effects(&change)?;
+        let mut new_config = self.config.value().clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+
+        let ia_side_effects = Self::collect_ia_side_effects(&change, &new_config)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
-        self.config.update(|c| {
-            let mut updated = c.clone();
-            updated.update(change)?;
-            updated.validate()?;
-            *c = updated;
-            Ok::<(), Box<dyn std::error::Error>>(())
+        let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
+            || change.contains_key("file_gc_compaction_max_overlap_ratio");
+        let update_file_gc_trigger_interval =
+            change.contains_key("file_gc_compaction_min_interval");
+        let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_fts_field_layout_opt =
+            change.contains_key("fts_new_index_use_legacy_field_layout");
+        if let Some(side_effects) = ia_side_effects {
+            self.apply_ia_side_effects(side_effects)?;
+        }
+        self.config.update(|config| -> CfgResult<()> {
+            *config = new_config;
+            Ok(())
         })?;
         if update_compaction_old_data_opts {
             let cfg = self.config.value();
@@ -157,8 +208,33 @@ impl ConfigManager for KvEngineConfigManager {
             self.opts
                 .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
         }
-        if let Some(side_effects) = ia_side_effects {
-            self.apply_ia_side_effects(side_effects);
+        if update_fts_field_layout_opt {
+            let cfg = self.config.value();
+            self.opts.set_fts_new_index_use_legacy_field_layout(
+                cfg.fts_new_index_use_legacy_field_layout,
+            );
+        }
+        if update_file_gc_ratio_opts {
+            let cfg = self.config.value();
+            self.opts
+                .set_file_gc_compaction_ratio(cfg.file_gc_compaction_ratio);
+            self.opts
+                .set_file_gc_compaction_max_overlap_ratio(cfg.file_gc_compaction_max_overlap_ratio);
+        }
+        if update_file_gc_trigger_interval {
+            let cfg = self.config.value();
+            self.opts.set_file_gc_compaction_min_interval_ns(
+                cfg.file_gc_compaction_min_interval.0.as_nanos() as u64,
+            );
+        }
+        if update_file_gc_allow_l3 {
+            let cfg = self.config.value();
+            self.opts
+                .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
+        }
+        if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
+            self.opts
+                .set_file_gc_compaction_config_changed_at(timespec_to_ns(monotonic_raw_now()));
         }
         Ok(())
     }
@@ -170,6 +246,14 @@ mod tests {
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+    use crate::{
+        dfs::{FileType, InMemFs},
+        ia::{
+            manager::{IaManager, QueueOptions},
+            types::FileSegmentIdent,
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+    };
 
     fn new_manager(
         cfg: KvEngineConfig,
@@ -191,6 +275,115 @@ mod tests {
         change
     }
 
+    fn new_enabled_manager(
+        cfg: KvEngineConfig,
+        small_queue_cap: i64,
+        main_queue_cap: i64,
+    ) -> (
+        Arc<VersionTrack<KvEngineConfig>>,
+        KvEngineConfigManager,
+        IaManager,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: small_queue_cap,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: main_queue_cap,
+                },
+            })
+            .segment_size(cfg.ia.segment_size)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(cfg.ia.dynamic_capacity)
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![]));
+        let track = Arc::new(VersionTrack::new(cfg));
+        let opts = Arc::new(Options::default());
+        let manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
+        (track, manager, ia_mgr)
+    }
+
+    #[test]
+    fn test_collect_ia_side_effects_validates_only_changed_mem_cap() {
+        let mut config = KvEngineConfig::default();
+        config.ia.segment_size = 1;
+        config.ia.mem_cap = 32_u64.into();
+
+        let mut new_config = config.clone();
+        new_config.ia.disk_cap = 900_u64.into();
+        let disk_only_change = config.diff(&new_config);
+        KvEngineConfigManager::collect_ia_side_effects(&disk_only_change, &new_config)
+            .unwrap()
+            .unwrap();
+
+        new_config = config.clone();
+        new_config.ia.mem_cap = 63_u64.into();
+        let below_floor_change = config.diff(&new_config);
+        let err = KvEngineConfigManager::collect_ia_side_effects(&below_floor_change, &new_config)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("64 * kvengine.ia.segment-size"));
+
+        new_config.ia.mem_cap = 64_u64.into();
+        let at_floor_change = config.diff(&new_config);
+        KvEngineConfigManager::collect_ia_side_effects(&at_floor_change, &new_config)
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_dispatch_capacity_partial_updates_with_enabled_ia() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 32_u64.into();
+        cfg.ia.disk_cap = 100_u64.into();
+        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 32, 100);
+
+        let mut disk_only = cfg.clone();
+        disk_only.ia.disk_cap = 200_u64.into();
+        manager.dispatch(cfg.diff(&disk_only)).unwrap();
+        assert_eq!(track.value().ia.mem_cap, 32_u64.into());
+        assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+
+        let snapshot_before = track.value().clone();
+        let mut below_floor = snapshot_before.clone();
+        below_floor.ia.mem_cap = 63_u64.into();
+        let err = manager
+            .dispatch(snapshot_before.diff(&below_floor))
+            .unwrap_err();
+        assert!(err.to_string().contains("64 * kvengine.ia.segment-size"));
+        assert_eq!(*track.value(), snapshot_before);
+
+        let mut at_floor = snapshot_before.clone();
+        at_floor.ia.mem_cap = 64_u64.into();
+        manager.dispatch(snapshot_before.diff(&at_floor)).unwrap();
+        assert_eq!(track.value().ia.mem_cap, 64_u64.into());
+        assert_eq!(track.value().ia.disk_cap, 200_u64.into());
+
+        ia_mgr.notify_total_data_size(10_000);
+        let ia_mgr_for_read = ia_mgr.clone();
+        let err = ia_mgr
+            .runtime_handle()
+            .block_on(async move {
+                ia_mgr_for_read
+                    .get_segment_handle(FileSegmentIdent::new(1, 0, 65), FileType::Sst, None, true)
+                    .await
+            })
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("capacity: 64"));
+    }
+
     #[test]
     fn test_dispatch_applies_online_fields_to_snapshot() {
         let cfg = KvEngineConfig::default();
@@ -206,6 +399,7 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = 8;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.fts_new_index_use_legacy_field_layout = false;
         let change: ConfigChange = cfg.diff(&new_cfg);
         assert!(!change.is_empty(), "diff must include the online fields");
 
@@ -220,6 +414,7 @@ mod tests {
             live.remote_coprocessor_min_process_duration,
             new_cfg.remote_coprocessor_min_process_duration
         );
+        assert!(!live.fts_new_index_use_legacy_field_layout);
     }
 
     #[test]
@@ -255,6 +450,22 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_updates_fts_field_layout_runtime_option() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut mgr) = new_manager(cfg.clone());
+        assert!(opts.fts_new_index_use_legacy_field_layout());
+
+        let mut new_cfg = cfg.clone();
+        new_cfg.fts_new_index_use_legacy_field_layout = false;
+        let change: ConfigChange = cfg.diff(&new_cfg);
+
+        mgr.dispatch(change).unwrap();
+
+        assert!(!track.value().fts_new_index_use_legacy_field_layout);
+        assert!(!opts.fts_new_index_use_legacy_field_layout());
+    }
+
+    #[test]
     fn test_dispatch_rejects_unknown_ia_subkey() {
         let cfg = KvEngineConfig::default();
         let (track, _, mut mgr) = new_manager(cfg.clone());
@@ -279,20 +490,54 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_rejects_non_online_ia_field() {
+    fn test_dispatch_rejects_capacity_change_when_ia_disabled() {
         let cfg = KvEngineConfig::default();
         let (track, _, mut mgr) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
-        ia_change.insert("mem_cap".to_string(), ConfigValue::Size(1024));
+        ia_change.insert(
+            "mem_cap".to_string(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
 
         let err = mgr.dispatch(change_ia(ia_change)).unwrap_err();
         assert!(
-            err.to_string().contains("mem_cap"),
-            "expected reject for non-online ia field, got: {}",
+            err.to_string()
+                .contains("IA cache capacity can not be updated because IA is disabled"),
+            "expected reject for disabled IA cache update, got: {}",
             err
         );
+        assert_eq!(*track.value(), snapshot_before);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_capacity_change_before_applying_other_ia_side_effects() {
+        let cfg = KvEngineConfig::default();
+        let ia_ctx = IaCtx::disabled(&cfg.ia);
+        let limiter = ia_ctx.transition_limiter();
+        let original_max_regions = limiter.max_regions();
+        let track = Arc::new(VersionTrack::new(cfg));
+        let opts = Arc::new(Options::default());
+        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
+        let snapshot_before = track.value().clone();
+
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "mem_cap".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
+        ia_change.insert(
+            "ia_to_standard_transition_max_regions".to_owned(),
+            ConfigValue::Usize(2),
+        );
+
+        let err = manager.dispatch(change_ia(ia_change)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("IA cache capacity can not be updated because IA is disabled")
+        );
+        assert_eq!(limiter.max_regions(), original_max_regions);
         assert_eq!(*track.value(), snapshot_before);
     }
 
@@ -401,5 +646,88 @@ mod tests {
         assert!(err.contains("compaction-old-data-ratio"));
         assert_eq!(*track.value(), snapshot_before);
         assert_eq!(opts.compaction_old_data_ratio(), ratio_before);
+    }
+
+    #[test]
+    fn test_dispatch_updates_file_gc_ratio_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
+        let change = cfg.diff(&new_cfg);
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(track.value().file_gc_compaction_ratio, 0.5);
+        assert_eq!(track.value().file_gc_compaction_max_overlap_ratio, 10.0);
+        assert_eq!(opts.file_gc_compaction_ratio(), 0.5);
+        assert_eq!(opts.file_gc_compaction_max_overlap_ratio(), 10.0);
+    }
+
+    #[test]
+    fn test_dispatch_updates_file_gc_trigger_interval_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_min_interval = ReadableDuration::secs(7);
+        let change = cfg.diff(&new_cfg);
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(
+            track.value().file_gc_compaction_min_interval,
+            ReadableDuration::secs(7)
+        );
+        assert_eq!(
+            opts.file_gc_compaction_min_interval_ns(),
+            ReadableDuration::secs(7).0.as_nanos() as u64
+        );
+    }
+
+    #[test]
+    fn test_dispatch_stamps_changed_at_only_for_hint_knobs() {
+        let cfg = KvEngineConfig::default();
+
+        // A ratio change feeds the candidate hint, so it stamps the marker the
+        // leader tick reads to refresh stale hints on write-idle shards.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        assert_eq!(opts.file_gc_compaction_config_changed_at(), 0);
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_ratio = 0.5;
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
+
+        // allow_l3 also feeds the hint.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_allow_l3 = !cfg.file_gc_compaction_allow_l3;
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
+
+        // The trigger interval does not feed the hint, so it must not stamp.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_min_interval = ReadableDuration::secs(7);
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_eq!(opts.file_gc_compaction_config_changed_at(), 0);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_file_gc_compaction_ratio() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let snapshot_before = track.value().clone();
+        let ratio_before = opts.file_gc_compaction_ratio();
+        let mut change = ConfigChange::new();
+        change.insert(
+            "file_gc_compaction_ratio".to_owned(),
+            ConfigValue::F64(f64::NAN),
+        );
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("file-gc-compaction-ratio"));
+        assert_eq!(*track.value(), snapshot_before);
+        assert_eq!(opts.file_gc_compaction_ratio(), ratio_before);
     }
 }

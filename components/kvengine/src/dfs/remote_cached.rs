@@ -10,7 +10,7 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::dfs::{Dfs, Options};
+use crate::dfs::{Dfs, ListObjectContent, MultipartUploadPart, Options};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
 const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,5 +162,53 @@ impl Dfs for RemoteCachedDfs {
 
     fn get_prefix(&self) -> String {
         self.inner.get_prefix()
+    }
+
+    fn list_objects(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+        self.inner.list_objects(start_after, prefix, max_keys)
+    }
+
+    fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+        self.inner.put_objects(objects)
+    }
+
+    async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        self.inner.begin_upload(key).await
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<MultipartUploadPart, String> {
+        self.inner
+            .upload_part(key, upload_id, part_number, data)
+            .await
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<MultipartUploadPart>,
+    ) -> std::result::Result<(), String> {
+        self.inner
+            .complete_multipart_upload(key, upload_id, parts)
+            .await
+    }
+
+    async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        self.inner.abort_multipart_upload(key, upload_id).await
     }
 }

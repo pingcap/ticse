@@ -122,7 +122,6 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
@@ -190,6 +189,7 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
+async-channel = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
@@ -202,6 +202,11 @@ test_sst_importer = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true }
 zipf = { workspace = true }
+
+[[bench]]
+name = "yatp_fair_pool"
+path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
+test = true
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
@@ -221,6 +226,8 @@ crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4
 crossbeam-skiplist = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 
+# NOTE: LINDERA_CACHE is used in CI. If dictionary is updated, please update the cache in CI as well.
+# See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
 
@@ -255,6 +262,7 @@ members = [
     "components/cloud/azure",
     "components/cloud/gcp",
     "components/cloud/tencentcloud",
+    "components/cloud/volcengine",
     "components/cloud_encryption",
     "components/cloud_server",
     "components/cloud_worker",
@@ -278,7 +286,6 @@ members = [
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
-    "components/overload_protector",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -321,6 +328,7 @@ members = [
     "fuzz/fuzzer-honggfuzz",
     "fuzz/fuzzer-libfuzzer",
     "tests",
+    "tools/yatp-sim",
     "workspace-hack",
 ]
 default-members = ["cmd/tikv-server", "cmd/cse-ctl", "cmd/tikv-worker"]
@@ -373,7 +381,6 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
-overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }
@@ -396,6 +403,7 @@ schema = { path = "components/schema" }
 security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
 tencentcloud = { path = "components/cloud/tencentcloud" }
+volcengine = { path = "components/cloud/volcengine" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
@@ -435,7 +443,7 @@ slog = { version = "2.3", features = [
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "683dad8fa3689deb243f2ff8ab5847c97af53e38" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
@@ -679,6 +687,7 @@ rustls = { version = "0.23", features = [
 rustls-pemfile = { version = "2.2.0", default-features = true }
 safemem = { version = "0.3", default-features = false }
 seahash = { version = "4.1.0", default-features = true }
+seize = { version = "0.5", default-features = true }
 semver = { version = "1.0", default-features = true }
 serde = { version = "1.0.194", features = ["derive"], default-features = true }
 serde_derive = { version = "1.0", default-features = true }

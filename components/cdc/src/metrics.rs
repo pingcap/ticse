@@ -116,6 +116,39 @@ lazy_static! {
         "tikv_cdc_scan_disk_read_bytes_total",
         "Total disk read bytes of CDC incremental scan"
     ).unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_QUEUE_LENGTH: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_scan_scheduler_queue_length",
+        "Queued CDC incremental scan tasks by priority",
+        &["priority"]
+    )
+    .unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_RUNNING: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_scan_scheduler_running",
+        "Running CDC incremental scan tasks by slot kind",
+        &["slot"]
+    )
+    .unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_LOW_QUEUE_LENGTH: IntGauge =
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH.with_label_values(&["low"]);
+    pub static ref CDC_SCAN_SCHEDULER_HIGH_QUEUE_LENGTH: IntGauge =
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH.with_label_values(&["high"]);
+    pub static ref CDC_SCAN_SCHEDULER_NORMAL_RUNNING: IntGauge =
+        CDC_SCAN_SCHEDULER_RUNNING.with_label_values(&["normal"]);
+    pub static ref CDC_SCAN_SCHEDULER_EMERGENCY_HIGH_RUNNING: IntGauge =
+        CDC_SCAN_SCHEDULER_RUNNING.with_label_values(&["emergency_high"]);
+    pub static ref CDC_SCAN_SCHEDULER_CANCELLED_TASKS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_scan_scheduler_cancelled_tasks_total",
+        "Cancelled CDC incremental scan tasks removed by source",
+        &["source"]
+    )
+    .unwrap();
+    pub static ref CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_cdc_scan_scheduler_dispatch_latency_seconds",
+        "Bucketed histogram of CDC incremental scan scheduler dispatch latency",
+        &["priority", "slot"],
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref CDC_MIN_RESOLVED_TS_REGION: IntGauge = register_int_gauge!(
         "tikv_cdc_min_resolved_ts_region",
         "The region which has minimal resolved ts"
@@ -186,8 +219,10 @@ lazy_static! {
         "Count of old value cache accessing"
     )
     .unwrap();
-    pub static ref CDC_OLD_VALUE_CACHE_BYTES: IntGauge =
-        register_int_gauge!("tikv_cdc_old_value_cache_bytes", "Bytes of old value cache").unwrap();
+    pub static ref CDC_OLD_VALUE_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "tikv_cdc_old_value_cache_bytes",
+        "Estimated retained bytes of old value cache"
+    ).unwrap();
     pub static ref CDC_OLD_VALUE_CACHE_MEMORY_QUOTA: IntGauge =
         register_int_gauge!("tikv_cdc_old_value_cache_memory_quota", "Memory quota in bytes of old value cache").unwrap();
     pub static ref CDC_OLD_VALUE_SCAN_DETAILS: IntCounterVec = register_int_counter_vec!(

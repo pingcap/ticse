@@ -164,6 +164,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             s3fs.clone(),
             INITIAL_TABLE_COUNT,
             TABLE_SCHEMA_ENABLE_RATIO,
+            switches.enable_cmek,
             TIMEOUT,
         ))
     }
@@ -211,6 +212,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 switches.enable_oss_chaos,
                 object_cache.clone(),
                 limiter.clone(),
+                switches.enable_cmek,
                 TIMEOUT,
                 rfengine_cache.clone(),
             ));
@@ -447,7 +449,7 @@ fn prepare_cluster(
     );
 
     let dfs = dfs_config.clone();
-    let enable_ia = switches.ia_table_ratio > 0.0;
+    let enable_ia = switches.ia_table_enabled();
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
         if switches.for_serverless {
@@ -570,17 +572,14 @@ fn prepare_cluster(
                 bypass_mode_check: true,
                 ..Default::default()
             },
-            1 => KeyspaceEncryptionConfig {
+            1 if switches.enable_cmek => KeyspaceEncryptionConfig {
                 enabled: true,
                 cmek_id: Some("random".into()),
                 vendor: Some("test".into()),
                 bypass_mode_check: true,
                 ..Default::default()
             },
-            _ => {
-                let encryption_enabled = rng.gen();
-                random_keyspace_encryption_config(&mut rng, encryption_enabled)
-            }
+            _ => random_keyspace_encryption_config(&mut rng, switches.enable_cmek),
         };
         match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
             Ok(_) => {}
@@ -726,6 +725,7 @@ pub(crate) struct Switches {
     pub enable_value_cache: bool,
     pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
+    pub enable_cmek: bool,
     pub restore_lower_memory: bool,
     pub txn_file_pessimistic: bool,
 }
@@ -740,6 +740,7 @@ impl Switches {
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+        let enable_cmek = env_switch("ENABLE_CMEK");
         let lower_memory = rng.gen_bool(0.5);
         let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
@@ -751,9 +752,14 @@ impl Switches {
             enable_value_cache,
             enable_rfengine_cache,
             enable_blob,
+            enable_cmek,
             restore_lower_memory: lower_memory,
             txn_file_pessimistic,
         }
+    }
+
+    pub fn ia_table_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
     }
 }
 

@@ -18,7 +18,7 @@ use kvengine::{
 use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
         PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
@@ -27,8 +27,11 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use raft_proto::eraftpb::{Entry, EntryType};
-use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
+use raft_proto::eraftpb::{Entry, EntryType, MessageType};
+use raftstore::{
+    coprocessor::ObserveHandle,
+    store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
+};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -53,11 +56,17 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
-    let (engines, tmp_dir) = new_test_engines();
     let mut region = initial_region(1, 1, 1);
     append_peer(&mut region, 2, 2);
     append_peer(&mut region, 3, 3);
+    build_test_env_with_region(cfg, region)
+}
 
+fn build_test_env_with_region(
+    cfg: TestConfig,
+    region: metapb::Region,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (engines, tmp_dir) = new_test_engines_with_region(&region);
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
     let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
@@ -189,6 +198,58 @@ fn start_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
 
 fn tick_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
     handle_peer_msgs(fsm, raft_ctx, vec![PeerMsg::Tick]);
+}
+
+#[test]
+fn test_obsolete_state_gc_waits_for_initial_flush() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let peer_id = fsm.peer.peer_id();
+    let region_id = fsm.peer.region().get_id();
+    let old_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let old_version = old_meta.ver;
+    let old_state_keys = [
+        rfengine::raft_state_key(old_version),
+        rfengine::region_state_key(old_version),
+    ];
+    for key in &old_state_keys {
+        assert!(
+            raft_ctx
+                .global
+                .engines
+                .raft
+                .get_state(peer_id, key)
+                .is_some()
+        );
+    }
+
+    // Model a merge target whose old version is still needed by restart
+    // recovery, but is not represented in rfengine's dependent map.
+    {
+        let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+        shard_meta.ver += 1;
+        shard_meta.parent = Some(Box::new(old_meta));
+    }
+    assert!(!fsm.peer.get_store().initial_flushed());
+    assert!(!raft_ctx.global.engines.raft.has_dependents(region_id));
+
+    raft_ctx.cfg.peer_long_check_interval = raft_ctx.cfg.raft_base_tick_interval;
+    fsm.ticker.update_peer_ticker(&raft_ctx.cfg, region_id);
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert!(raft_ctx.raft_wb.get_state(peer_id, key).is_none());
+    }
+
+    // Once initial flush removes the parent, the next long-check can delete the
+    // old version.
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert_eq!(raft_ctx.raft_wb.get_state(peer_id, key), Some(&[][..]));
+    }
+    mark_shutdown();
 }
 
 #[test]
@@ -539,6 +600,70 @@ fn test_propose_raft_command() {
     mark_shutdown();
 }
 
+#[test]
+fn test_encryption_pause_drops_append_without_appending() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state: fsm.peer.get_store().apply_state(),
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: Some(paused_index),
+    };
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+
+    assert_eq!(fsm.peer.get_role(), Leader);
+    assert_eq!(fsm.peer.encryption_paused_index, Some(paused_index));
+
+    let last_index = fsm.peer.get_store().last_index();
+    let last_term = fsm.peer.get_store().last_term();
+    let commit_index = fsm.peer.get_store().commit_index();
+    fsm.peer.raft_group.raft.msgs.clear();
+
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut append = raft_proto::eraftpb::Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.set_from(2);
+    append.set_to(fsm.peer.peer_id());
+    append.set_term(fsm.peer.term());
+    append.set_index(last_index);
+    append.set_log_term(last_term);
+    append.set_commit(commit_index);
+    append.mut_entries().push(entry);
+
+    let mut empty_append = append.clone();
+    empty_append.clear_entries();
+
+    fsm.peer.step(&mut raft_ctx, append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    fsm.peer.step(&mut raft_ctx, empty_append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    assert_eq!(
+        raft_ctx
+            .raft_metrics
+            .message_dropped
+            .encryption_apply_paused
+            .get(),
+        2
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
 // Waits for the PD task to be processed.
 fn wait_for_task_completion(pd_scheduler: &tikv_util::worker::Scheduler<PdTask>) {
     for _ in 0..10 {
@@ -560,6 +685,19 @@ impl tikv_util::worker::Runnable for TestPdRunner {
 
     fn run(&mut self, _task: Self::Task) {
         self.sender.send(()).unwrap()
+    }
+}
+
+// A test PD runner that captures the scheduled task for assertions.
+struct CapturePdTaskRunner {
+    sender: tikv_util::mpsc::Sender<PdTask>,
+}
+
+impl tikv_util::worker::Runnable for CapturePdTaskRunner {
+    type Task = PdTask;
+
+    fn run(&mut self, task: Self::Task) {
+        self.sender.send(task).unwrap()
     }
 }
 
@@ -586,6 +724,196 @@ fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCm
 
 fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
     build_engine_meta_change_request(fsm, kvengine::ENCRYPTION_META_KEY)
+}
+
+#[test]
+fn test_split_source_schedules_expected_reason() {
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let cases = [
+        (SplitSource::Load, SplitReason::Load),
+        (SplitSource::Schema, SplitReason::Admin),
+        (SplitSource::Pd("test"), SplitReason::Admin),
+        (
+            SplitSource::Peer("127.0.0.1:20160".to_owned()),
+            SplitReason::Admin,
+        ),
+    ];
+
+    for (source, expected_reason) in cases {
+        let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: region.get_region_epoch().clone(),
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source,
+        });
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let mut msgs = vec![Box::new(msg)];
+        handler.handle_msgs(&mut msgs);
+
+        wait_for_task_completion(&pd_scheduler);
+        let task = rx
+            .recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected split task scheduled");
+        match task {
+            PdTask::AskBatchSplit {
+                region,
+                peer,
+                reason,
+                ..
+            } => {
+                assert_eq!(region, *fsm.peer.region());
+                assert_eq!(peer, fsm.peer.peer);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!("expected AskBatchSplit task, got {}", other),
+        }
+    }
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_load_split_revalidates_current_peer_state() {
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let mut current_region = initial_region(1, 1, 101);
+    append_peer(&mut current_region, 2, 2);
+    append_peer(&mut current_region, 3, 3);
+    set_region_epoch(&mut current_region, 2, 2);
+    let current_peer = current_region.get_peers()[0].clone();
+    let mut stale_epoch = current_region.get_region_epoch().clone();
+    stale_epoch.set_version(1);
+
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env_with_region(
+        TestConfig {
+            pd_scheduler: Some(pd_scheduler.clone()),
+        },
+        current_region.clone(),
+    );
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    // The routed message contains no sampled peer identity, so the current FSM
+    // peer must be used for the PD task.
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let new_load_split = |epoch| {
+        PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: epoch,
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source: SplitSource::Load,
+        })
+    };
+    let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(current_region.get_region_epoch().clone())],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    match rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap() {
+        PdTask::AskBatchSplit {
+            region,
+            peer,
+            reason,
+            ..
+        } => {
+            assert_eq!(region, current_region);
+            assert_eq!(peer, current_peer);
+            assert_eq!(reason, SplitReason::Load);
+        }
+        other => panic!("expected AskBatchSplit task, got {}", other),
+    }
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+
+    fsm.peer.raft_group.raft.state = Follower;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(current_region.get_region_epoch().clone())],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![new_load_split(stale_epoch)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 2);
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_only_load_split_rejects_out_of_region_keys_early() {
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(b"b"));
+    region.set_end_key(encode_bytes(b"y"));
+    fsm.peer.mut_store().set_region(region.clone());
+
+    let load_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"z")],
+        callback: Callback::None,
+        source: SplitSource::Load,
+    });
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.handle_msgs(&mut vec![Box::new(load_msg)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+
+    let schema_msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k"), encode_bytes(b"z")],
+        callback: Callback::None,
+        source: SplitSource::Schema,
+    });
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.handle_msgs(&mut vec![Box::new(schema_msg)]);
+    wait_for_task_completion(&pd_scheduler);
+    assert!(matches!(
+        rx.recv_timeout(TASK_RECV_TIMEOUT),
+        Ok(PdTask::AskBatchSplit { .. })
+    ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -655,7 +983,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
@@ -676,7 +1004,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
@@ -693,7 +1021,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(
@@ -724,7 +1052,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         // A split key is found,
@@ -761,7 +1089,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -776,7 +1104,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -799,7 +1127,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -1071,6 +1399,7 @@ fn test_serialize_encryption_meta_proposals() {
         apply_state,
         metrics: Default::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
     assert!(fsm.peer.pending_encryption_meta_change.is_none());
@@ -2137,6 +2466,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 
@@ -2252,7 +2582,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
@@ -2284,18 +2614,115 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
+}
+
+#[test]
+fn test_pending_encryption_state_parses_entry_after_restore_meta_replacement() {
+    ::test_util::init_log_for_test();
+
+    let target_keyspace_id = 57u32;
+    let source_keyspace_id = 75u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target_meta = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            target_keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let restored_meta = loop {
+        let meta = rt
+            .block_on(crate::store::worker::build_encryption_meta(
+                source_keyspace_id,
+                11,
+                &cfg,
+                &rt,
+            ))
+            .unwrap();
+        if meta.get_current().get_data_key_id() != target_meta.get_current().get_data_key_id() {
+            break meta;
+        }
+    };
+    let target_meta_bytes = target_meta.write_to_bytes().unwrap();
+    let restored_meta_bytes = restored_meta.write_to_bytes().unwrap();
+
+    let encryption_key = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        &target_meta_bytes,
+        None,
+    )
+    .unwrap();
+
+    let mut req = RaftCmdRequest::default();
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.append_lock(b"issue-5571-key", b"issue-5571-value");
+    req.set_custom_request(custom_builder.build());
+
+    let tag = PeerTag::new(1, RegionIdVer::new(123, 1));
+    let index = 7;
+    let mut plain_text = vec![];
+    req.write_to_vec(&mut plain_text).unwrap();
+    let mut encrypted_data =
+        Vec::with_capacity(4 + plain_text.len() + encryption_key.encryption_block_size());
+    encrypted_data.extend_from_slice(&encryption_key.encryption_header().to_be_bytes());
+    encryption_key.encrypt(
+        &plain_text,
+        tag.id_ver.id(),
+        index as u32,
+        &mut encrypted_data,
+    );
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(1);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+    entry.set_data(encrypted_data.into());
+
+    let key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+    let mut pending_state = cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager.clone(),
+        &target_meta_bytes,
+        None,
+    );
+    cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager,
+        &restored_meta_bytes,
+        Some(target_keyspace_id),
+    );
+
+    let parsed = crate::store::util::try_parse_raft_cmd_with_encryption_state(
+        tag,
+        &entry,
+        &mut pending_state,
+        &mut vec![],
+    )
+    .expect("pending state should resolve from retained metadata after restore meta replacement");
+    assert_eq!(
+        parsed.write_to_bytes().unwrap(),
+        req.write_to_bytes().unwrap()
+    );
+    assert_eq!(
+        pending_state.data_key_id(),
+        Some(target_meta.get_current().get_data_key_id())
+    );
+    assert!(matches!(
+        pending_state,
+        cloud_encryption::EncryptionState::Ready(_)
+    ));
 }
 
 #[test]
@@ -2337,7 +2764,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -2366,12 +2793,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         key1.get_key_id().unwrap()
     );
     assert!(

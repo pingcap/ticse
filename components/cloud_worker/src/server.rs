@@ -19,7 +19,7 @@ use hyper::{
 };
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -56,7 +56,6 @@ use tikv_util::{
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
@@ -93,7 +92,6 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
@@ -311,6 +309,11 @@ async fn handle_compaction_internal(
     resp
 }
 
+/// Execute a remote compaction request submitted by a tikv node.
+///
+/// Performs three layers of admission control before building a
+/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
+/// thread-pool worker.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
@@ -339,6 +342,9 @@ async fn execute_remote_compaction(
         // TODO: `debug_assert!(false)`.
     }
 
+    // Vector-index throttle (only for `CompactionType::VectorIndex`): tries a
+    // non-blocking permit acquire; returns HTTP 503 immediately on failure so
+    // the tikv node can retry another worker instance.
     let _vector_index_permit =
         if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
             // Try acquire permit without waiting. If failed, return ASAP to make the client
@@ -359,8 +365,9 @@ async fn execute_remote_compaction(
             None
         };
 
+    // Memory limit: acquires `input_size * 2` from the worker-wide `memory_limiter`
+    // for both reading and writing. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
-    // The memory usage is 2x input size for both reading and writing.
     let request_size = comp_req.input_size * 2;
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
@@ -385,16 +392,24 @@ async fn execute_remote_compaction(
         ) {
             Ok(key) => Some(key),
             Err(e) => {
+                let is_retryable = e.is_retryable();
                 warn!(
                     "failed to parse exported encryption meta in remote compaction request";
                     "tag" => comp_req.get_tag(),
                     "keyspace_id" => comp_req.keyspace_id(),
                     "err" => %e,
                 );
-                return Ok(hyper::Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(format!("invalid exported encryption meta: {}", e).into())
-                    .unwrap());
+                if is_retryable {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(format!("encryption key is not ready: {}", e).into())
+                        .unwrap());
+                } else {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(format!("invalid exported encryption meta: {}", e).into())
+                        .unwrap());
+                }
             }
         }
     } else if !comp_req.exported_encryption_key.is_empty() {
@@ -418,6 +433,7 @@ async fn execute_remote_compaction(
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
     };
 
+    // The actual compaction runs asynchronously on the thread pool.
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);
         let _guard = mem_limiter_guard;
@@ -426,14 +442,33 @@ async fn execute_remote_compaction(
 
     match task.await {
         Ok(Ok(cs)) => {
+            // serialized as `pb::ChangeSet` in the HTTP response body.
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
                 .status(StatusCode::OK)
                 .body(data.into())
                 .unwrap())
         }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            error!("compaction failed {}", err_str);
+            let (status, body) = match &e {
+                kvengine::Error::TableError(kvengine::table::Error::SchemaOutOfDate(info)) => (
+                    SCHEMA_OUT_OF_DATE_ERROR_CODE,
+                    hyper::Body::from(serde_json::to_string(info).unwrap()),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    hyper::Body::from(err_str),
+                ),
+            };
+            Ok(hyper::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap())
+        }
+        Err(join_err) => {
+            let err_str = join_err.to_string();
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder()
@@ -672,9 +707,20 @@ async fn handle_remote_coprocessor_internal(
                 }
                 Err(err) => {
                     error!("{} prefetch failed, error {:?}", tag, err);
+                    // Encode as a coprocessor pb error so DeadlineExceeded maps
+                    // to a server_is_busy region error and tidb-server retries.
+                    if accept_pb {
+                        let cop_resp = tikv::coprocessor::make_error_response(err);
+                        let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                        return Ok(hyper::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                            .body(body)
+                            .unwrap());
+                    }
                     return http_response!(
                         http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        format!("prefetch segments failed: {:?}", err)
                     );
                 }
             }
@@ -707,7 +753,6 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;

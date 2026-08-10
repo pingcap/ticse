@@ -395,6 +395,7 @@ struct PdCluster {
     region_id_keys: HashMap<u64, Key>,
     region_approximate_size: HashMap<u64, u64>,
     region_approximate_keys: HashMap<u64, u64>,
+    region_cpu_stats: HashMap<u64, pdpb::CpuStats>,
     region_last_report_ts: HashMap<u64, UnixSecs>,
     region_last_report_term: HashMap<u64, u64>,
     base_id: AtomicUsize,
@@ -445,6 +446,7 @@ impl PdCluster {
             region_id_keys: HashMap::default(),
             region_approximate_size: HashMap::default(),
             region_approximate_keys: HashMap::default(),
+            region_cpu_stats: HashMap::default(),
             region_last_report_ts: HashMap::default(),
             region_last_report_term: HashMap::default(),
             base_id,
@@ -602,6 +604,10 @@ impl PdCluster {
 
     fn get_region_approximate_keys(&self, region_id: u64) -> Option<u64> {
         self.region_approximate_keys.get(&region_id).cloned()
+    }
+
+    fn get_region_cpu_stats(&self, region_id: u64) -> Option<pdpb::CpuStats> {
+        self.region_cpu_stats.get(&region_id).cloned()
     }
 
     fn get_region_last_report_ts(&self, region_id: u64) -> Option<UnixSecs> {
@@ -881,6 +887,8 @@ impl PdCluster {
             .insert(region.get_id(), region_stat.approximate_size);
         self.region_approximate_keys
             .insert(region.get_id(), region_stat.approximate_keys);
+        self.region_cpu_stats
+            .insert(region.get_id(), region_stat.cpu_stats);
         self.region_last_report_ts
             .insert(region.get_id(), region_stat.last_report_ts);
         self.region_last_report_term.insert(region.get_id(), term);
@@ -1602,6 +1610,10 @@ impl TestPdClient {
         self.cluster.rl().get_region_approximate_keys(region_id)
     }
 
+    pub fn get_region_cpu_stats(&self, region_id: u64) -> Option<pdpb::CpuStats> {
+        self.cluster.rl().get_region_cpu_stats(region_id)
+    }
+
     pub fn get_region_last_report_ts(&self, region_id: u64) -> Option<UnixSecs> {
         self.cluster.rl().get_region_last_report_ts(region_id)
     }
@@ -2122,6 +2134,14 @@ impl PdClient for TestPdClient {
             peer_stat_sum.set_read_keys(read_keys);
             peer_stat_sum.set_read_bytes(read_bytes);
             peer_stat_sum.set_query_stats(read_query_stats.0);
+            let mut cpu_stats = peer_stat_sum.take_cpu_stats();
+            cpu_stats.set_unified_read(
+                cpu_stats.get_unified_read() + peer_stat.get_cpu_stats().get_unified_read(),
+            );
+            cpu_stats.set_scheduler(
+                cpu_stats.get_scheduler() + peer_stat.get_cpu_stats().get_scheduler(),
+            );
+            peer_stat_sum.set_cpu_stats(cpu_stats);
             peer_stat_sum.set_region_id(region_id);
         }
 
@@ -2371,6 +2391,15 @@ impl PdClient for TestPdClient {
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
 
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let info = self
+            .cluster
+            .rl()
+            .get_keyspace_info(keyspace_id)
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
+        self.keyspace_meta_from_info(info)
+    }
+
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,
@@ -2402,9 +2431,7 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
-            return Box::pin(err(Error::Other(
-                format!("keyspace not found: {}", keyspace_id).into(),
-            )));
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
         }
 
         {

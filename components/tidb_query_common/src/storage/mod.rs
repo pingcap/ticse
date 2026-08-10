@@ -46,33 +46,43 @@ pub trait Storage: Send {
 
     fn collect_statistics(&mut self, dest: &mut Self::Statistics);
 
+    /// Returns cumulative scanned bytes without draining storage statistics.
+    fn scanned_bytes(&self) -> usize;
+
     fn get_read_ts(&self) -> u64 {
         u64::MAX
     }
 
-    fn is_sync(&self) -> bool {
+    /// Returns whether the underlying snapshot can be read synchronously.
+    fn is_snapshot_sync(&self) -> bool {
         true
     }
 }
 
+#[maybe_async::async_trait]
 impl<T: Storage + ?Sized> Storage for Box<T> {
     type Statistics = T::Statistics;
 
-    fn begin_scan(
+    #[maybe_async]
+    async fn begin_scan(
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
         range: IntervalRange,
     ) -> Result<()> {
-        (**self).begin_scan(is_backward_scan, is_key_only, range)
+        (**self)
+            .begin_scan(is_backward_scan, is_key_only, range)
+            .await
     }
 
-    fn scan_next(&mut self) -> Result<Option<OwnedKvPair>> {
-        (**self).scan_next()
+    #[maybe_async]
+    async fn scan_next(&mut self) -> Result<Option<OwnedKvPair>> {
+        (**self).scan_next().await
     }
 
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>> {
-        (**self).get(is_key_only, range)
+    #[maybe_async]
+    async fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>> {
+        (**self).get(is_key_only, range).await
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
@@ -81,6 +91,14 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
 
     fn collect_statistics(&mut self, dest: &mut Self::Statistics) {
         (**self).collect_statistics(dest);
+    }
+
+    fn scanned_bytes(&self) -> usize {
+        (**self).scanned_bytes()
+    }
+
+    fn is_snapshot_sync(&self) -> bool {
+        (**self).is_snapshot_sync()
     }
 }
 

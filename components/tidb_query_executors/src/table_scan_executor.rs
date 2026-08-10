@@ -49,14 +49,21 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        allow_columnar_scanner: bool,
+        reschedule_check_keys: usize,
     ) -> Result<Self> {
-        let columnar_scanner = build_columnar_scanner(
-            snap.as_ref(),
-            &key_ranges,
-            &table_scan,
-            storage.get_read_ts(),
-        )?;
+        // Byte-budget paging relies on row-store scanned range and byte
+        // accounting. CSE columnar scans use different batch boundaries.
+        let columnar_scanner = if allow_columnar_scanner {
+            build_columnar_scanner(
+                snap.as_ref(),
+                &key_ranges,
+                &table_scan,
+                storage.get_read_ts(),
+            )?
+        } else {
+            None
+        };
 
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
@@ -117,7 +124,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
-                scan_limiter,
+                reschedule_check_keys,
             },
             columnar_scanner,
         )?;
@@ -155,6 +162,11 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.0.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.0.peek_scanned_bytes_sum()
     }
 
     #[inline]
@@ -754,7 +766,8 @@ mod tests {
             table_scan,
             ranges,
             None,
-            None,
+            true,
+            0,
         )
         .unwrap();
 
@@ -836,7 +849,8 @@ mod tests {
             table_scan,
             vec![helper.whole_table_range()],
             None,
-            None,
+            true,
+            0,
         )
         .unwrap()
         .collect_summary(1);
@@ -978,7 +992,8 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1084,7 +1099,8 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1131,7 +1147,8 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1172,7 +1189,8 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1210,7 +1228,8 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1230,7 +1249,8 @@ mod tests {
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1263,7 +1283,8 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone()],
                 None,
-                None,
+                true,
+                0,
             )
             .unwrap();
 
@@ -1312,7 +1333,8 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
-            None,
+            true,
+            0,
         )
         .unwrap();
 
@@ -1420,7 +1442,8 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
-            None,
+            true,
+            0,
         )
         .unwrap();
 
@@ -1600,7 +1623,8 @@ mod tests {
             table_scan,
             vec![key_range],
             None,
-            None,
+            true,
+            0,
         )
         .unwrap();
 

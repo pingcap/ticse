@@ -1524,7 +1524,12 @@ mod tests {
 
     fn make_sstable_from_data(file_id: u64, data: Bytes) -> SsTable {
         let file = InMemFile::new(file_id, data);
-        SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+        SsTable::new(
+            Arc::new(file),
+            BlockCache::None,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap()
     }
 
     fn make_sstable_data(
@@ -1620,8 +1625,13 @@ mod tests {
             )
             .unwrap();
         let meta_file = InMemFile::new(t.id(), meta_data);
-        let ia_file = IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None).unwrap();
-        SsTable::new(Arc::new(ia_file), BlockCache::None, None).unwrap()
+        let ia_file = IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true).unwrap();
+        SsTable::new(
+            Arc::new(ia_file),
+            BlockCache::None,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap()
     }
 
     // Helper function to create a TinyMeta with invalid SST footer data

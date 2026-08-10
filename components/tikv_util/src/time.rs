@@ -164,6 +164,21 @@ impl InstantExt for std::time::Instant {
     }
 }
 
+/// Lazily samples one standard monotonic instant for a cooperative safe point.
+///
+/// A safe point can pass the same value to independent wall-time and fair-CPU
+/// checks so that active checks share one clock read, while inactive checks do
+/// not read the clock at all.
+#[derive(Debug, Default)]
+pub struct LazyInstant(Option<std::time::Instant>);
+
+impl LazyInstant {
+    #[inline]
+    pub(crate) fn now(&mut self) -> std::time::Instant {
+        *self.0.get_or_insert_with(std::time::Instant::now)
+    }
+}
+
 /// A time in seconds since the start of the Unix epoch.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct UnixSecs(u64);
@@ -309,7 +324,7 @@ impl Drop for Monitor {
 
 #[cfg(not(target_os = "linux"))]
 mod inner {
-    use std::{sync::OnceLock, time::Instant};
+    use std::{convert::TryFrom, sync::OnceLock, time::Instant};
 
     use super::Timespec;
 

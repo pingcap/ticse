@@ -13,9 +13,10 @@ use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
 use resource_control::{ResourceController, TransferLeaderLimiter};
+use resource_metering::CollectorRegHandle;
 use rfstore::store::{
     RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
-    config_manager::RfstoreConfigManager,
+    config_manager::RfstoreConfigManager, worker::AutoSplitController,
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -107,6 +108,8 @@ fn test_rfstore_online_config() {
             HealthController::default(),
             cm,
             resource_controller,
+            AutoSplitController::default(),
+            CollectorRegHandle::new_for_test(),
         )
         .unwrap();
 
