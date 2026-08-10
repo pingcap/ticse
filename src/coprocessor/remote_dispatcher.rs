@@ -528,6 +528,7 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx.txn_start_ts,
         kv_cfg.remote_coprocessor_min_blocks_size,
     );
+    let topn_max_pushdown_rows = kv_cfg.remote_coprocessor_topn_max_pushdown_rows;
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
     if blocks_size < min_blocks_size {
@@ -545,7 +546,10 @@ pub(crate) fn try_remote_dag_handler(
         blocks_size,
         ranges.len(),
     );
-    let cop_req = build_remote_dag_request(dag, req_ctx);
+    let cop_req = build_remote_dag_request(dag, req_ctx, topn_max_pushdown_rows);
+    if cop_req.get_paging_size() != u32::MAX as u64 {
+        COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL.inc();
+    }
     Some(
         RemoteDagDispatcher::new(
             cop_req,
@@ -651,6 +655,7 @@ pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Opti
 fn build_remote_dag_request(
     dag: &DagRequest,
     req_ctx: &ReqContext,
+    topn_max_pushdown_rows: u64,
 ) -> kvproto::coprocessor::Request {
     // Preserve the existing remote DAG paging behavior after removing the
     // shared request builder helper.
@@ -660,8 +665,27 @@ fn build_remote_dag_request(
     cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
     cop_req.data = dag.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
-    cop_req.paging_size = u32::MAX as u64;
+    cop_req.paging_size =
+        large_topn_paging_size(dag, topn_max_pushdown_rows).unwrap_or(u32::MAX as u64);
     cop_req
+}
+
+/// Returns the paging size that bypasses every non-partition TopN above the
+/// configured pushdown limit. Zero disables the policy. Limits already above
+/// the remote `u32::MAX` paging sentinel need no rewrite.
+pub fn large_topn_paging_size(dag: &DagRequest, max_pushdown_rows: u64) -> Option<u64> {
+    if max_pushdown_rows == 0 {
+        return None;
+    }
+    dag.get_executors()
+        .iter()
+        .filter(|executor| executor.get_tp() == ExecType::TypeTopN)
+        .map(|executor| executor.get_top_n())
+        .filter(|topn| topn.get_partition_by().is_empty())
+        .map(|topn| topn.get_limit())
+        .filter(|limit| *limit > max_pushdown_rows && *limit <= u32::MAX as u64)
+        .map(|limit| limit - 1)
+        .min()
 }
 
 fn build_remote_db9_request(
@@ -2161,17 +2185,62 @@ mod tests {
         );
     }
 
+    fn topn_dag(limit: u64, partitioned: bool) -> DagRequest {
+        let mut topn = tipb::TopN::default();
+        topn.set_limit(limit);
+        if partitioned {
+            topn.mut_partition_by().push(Default::default());
+        }
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeTopN);
+        executor.set_top_n(topn);
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+        dag
+    }
+
     #[test]
-    fn test_build_remote_dag_request_preserves_paging_contract() {
+    fn test_build_remote_dag_request_keeps_sentinel_without_large_topn() {
         let req_ctx = ReqContext::default_for_test();
         let dag = DagRequest::default();
-        let req = build_remote_dag_request(&dag, &req_ctx);
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
 
         assert_eq!(req.get_tp(), REQ_TYPE_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_paging_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_bypasses_large_topn() {
+        let req_ctx = ReqContext::default_for_test();
+        let dag = topn_dag(50_001, false);
+        let req = build_remote_dag_request(&dag, &req_ctx, 50_000);
+
+        assert_eq!(req.get_paging_size(), 50_000);
+        assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
+    }
+
+    #[test]
+    fn test_large_topn_paging_size_boundaries() {
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_001, false), 50_000),
+            Some(50_000)
+        );
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_000, false), 50_000),
+            None
+        );
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(50_001, true), 50_000),
+            None
+        );
+        assert_eq!(large_topn_paging_size(&topn_dag(50_001, false), 0), None);
+        assert_eq!(
+            large_topn_paging_size(&topn_dag(u32::MAX as u64 + 1, false), 50_000),
+            None
+        );
     }
 
     #[test]
