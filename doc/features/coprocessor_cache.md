@@ -299,7 +299,7 @@ The focused tests for this behavior are:
   `src/coprocessor/endpoint.rs`
 - `test_cloud_store_enables_newer_ts_cacheability_check` in
   `src/storage/txn/cloud_store.rs`
-- `test_marshal_does_not_encode_write_sequence_as_data_sequence` in
+- `test_marshal_omits_snapshot_versions` in
   `components/kvengine/src/read.rs`
 
 Useful targeted commands:
@@ -310,7 +310,7 @@ cargo test -p tikv test_set_remote_cache_metadata_uses_origin_evidence
 cargo test -p kvengine test_build_mem_data_reports_filtered_newer_write
 cargo test -p tikv test_cache_hit_skips_remote_coprocessor_dispatch
 cargo test -p tikv test_cloud_store_enables_newer_ts_cacheability_check
-cargo test -p kvengine test_marshal_does_not_encode_write_sequence_as_data_sequence
+cargo test -p kvengine test_marshal_omits_snapshot_versions
 ```
 
 For a live local NextGen stack, the practical validation is two identical

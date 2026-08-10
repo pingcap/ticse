@@ -4577,7 +4577,7 @@ mod tests {
     }
 
     #[test]
-    fn test_marshal_does_not_encode_write_sequence_as_data_sequence() {
+    fn test_marshal_omits_snapshot_versions() {
         let mut properties = kvenginepb::Properties::new();
         properties.shard_id = 1;
         let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
@@ -4613,7 +4613,7 @@ mod tests {
         let snapshot = change_set.get_snapshot();
 
         assert_eq!(change_set.get_sequence(), 57);
-        assert_eq!(snapshot.get_base_version(), 13);
+        assert_eq!(snapshot.get_base_version(), 0);
         assert_eq!(snapshot.get_data_sequence(), 0);
     }
 
