@@ -39,6 +39,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -98,7 +99,8 @@ use crate::{
             Error, ProcessResult,
             commands::{
                 self, Command, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+                WriteResultLockInfo, txn_file,
+                txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -2289,7 +2291,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let encryption_key = snap.get_encryption_key();
+                            let encryption_state = snap.get_encryption_key().to_encryption_state();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
                             let prepare_res = worker_pool
@@ -2299,7 +2301,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
@@ -2327,11 +2329,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
+                        let txn_file_cmd_context = TxnFileCommandContext::new(
+                            sched.inner.region_info_accessor.clone(),
+                            max_txn_file_locks_per_region,
+                        );
                         let txn_file_cmd = match TxnFileCommand::try_from(
                             cmd,
                             snapshot,
                             manager,
-                            max_txn_file_locks_per_region,
+                            txn_file_cmd_context,
                         ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
@@ -2343,6 +2349,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 return;
                             }
                         };
+                        fail::fail_point!("txn::before_schedule_txn_file_cmd");
                         txn_file_cmd.incr_cmd_metric();
                         sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
                     }

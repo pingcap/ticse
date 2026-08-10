@@ -9,8 +9,10 @@ use std::{
 use kvengine::{
     ShardMeta,
     table::{
+        InnerKey,
         file::InMemFile,
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
+        txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
 use kvenginepb::TxnFileRef;
@@ -25,7 +27,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use raft_proto::eraftpb::{Entry, EntryType};
+use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -155,6 +157,58 @@ fn tick_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
 }
 
 #[test]
+fn test_obsolete_state_gc_waits_for_initial_flush() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let peer_id = fsm.peer.peer_id();
+    let region_id = fsm.peer.region().get_id();
+    let old_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    let old_version = old_meta.ver;
+    let old_state_keys = [
+        rfengine::raft_state_key(old_version),
+        rfengine::region_state_key(old_version),
+    ];
+    for key in &old_state_keys {
+        assert!(
+            raft_ctx
+                .global
+                .engines
+                .raft
+                .get_state(peer_id, key)
+                .is_some()
+        );
+    }
+
+    // Model a merge target whose old version is still needed by restart
+    // recovery, but is not represented in rfengine's dependent map.
+    {
+        let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+        shard_meta.ver += 1;
+        shard_meta.parent = Some(Box::new(old_meta));
+    }
+    assert!(!fsm.peer.get_store().initial_flushed());
+    assert!(!raft_ctx.global.engines.raft.has_dependents(region_id));
+
+    raft_ctx.cfg.peer_long_check_interval = raft_ctx.cfg.raft_base_tick_interval;
+    fsm.ticker.update_peer_ticker(&raft_ctx.cfg, region_id);
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert!(raft_ctx.raft_wb.get_state(peer_id, key).is_none());
+    }
+
+    // Once initial flush removes the parent, the next long-check can delete the
+    // old version.
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    for key in &old_state_keys {
+        assert_eq!(raft_ctx.raft_wb.get_state(peer_id, key), Some(&[][..]));
+    }
+    mark_shutdown();
+}
+
+#[test]
 fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let (scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
     let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
@@ -226,7 +280,7 @@ fn test_peer_fsm_create() {
 
 #[test]
 fn test_validate_raft_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -269,7 +323,7 @@ fn test_validate_raft_msg() {
 
 #[test]
 fn test_check_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let mut raft_msg = RaftMessage::default();
@@ -293,7 +347,7 @@ fn test_check_msg() {
 
 #[test]
 fn test_pre_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -482,7 +536,7 @@ fn test_pre_propose_raft_command() {
 
 #[test]
 fn test_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Test that a Raft command proposal will fail if the peer is pending removal.
@@ -498,6 +552,70 @@ fn test_propose_raft_command() {
     }));
     handler.propose_raft_command(RaftCmdRequest::default(), cb, None);
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_encryption_pause_drops_append_without_appending() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state: fsm.peer.get_store().apply_state(),
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: Some(paused_index),
+    };
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+
+    assert_eq!(fsm.peer.get_role(), Leader);
+    assert_eq!(fsm.peer.encryption_paused_index, Some(paused_index));
+
+    let last_index = fsm.peer.get_store().last_index();
+    let last_term = fsm.peer.get_store().last_term();
+    let commit_index = fsm.peer.get_store().commit_index();
+    fsm.peer.raft_group.raft.msgs.clear();
+
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut append = raft_proto::eraftpb::Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.set_from(2);
+    append.set_to(fsm.peer.peer_id());
+    append.set_term(fsm.peer.term());
+    append.set_index(last_index);
+    append.set_log_term(last_term);
+    append.set_commit(commit_index);
+    append.mut_entries().push(entry);
+
+    let mut empty_append = append.clone();
+    empty_append.clear_entries();
+
+    fsm.peer.step(&mut raft_ctx, append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    fsm.peer.step(&mut raft_ctx, empty_append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    assert_eq!(
+        raft_ctx
+            .raft_metrics
+            .message_dropped
+            .encryption_apply_paused
+            .get(),
+        2
+    );
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -594,7 +712,7 @@ fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
 
 #[test]
 fn test_half_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let mut pd_worker = LazyWorker::new("test-pd-worker");
     let pd_scheduler = pd_worker.scheduler();
@@ -1034,6 +1152,7 @@ fn test_serialize_encryption_meta_proposals() {
         apply_state,
         metrics: Default::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
     assert!(fsm.peer.pending_encryption_meta_change.is_none());
@@ -1142,7 +1261,7 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
 
 #[test]
 fn test_validate_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
@@ -1367,7 +1486,7 @@ fn test_on_delete_prefix(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
@@ -1408,7 +1527,7 @@ fn test_on_manual_major_compact(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Set the peer's raft role
@@ -1445,7 +1564,7 @@ fn test_on_update_schema_file(
     #[case] stale_file_ver: bool,
     #[case] expected_proposal: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let schema_file_ver = 10;
     let schema_restore_ver = 100;
@@ -1506,7 +1625,7 @@ fn test_on_check_leader(
     #[case] version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut shard_ver = fsm.peer.region().get_region_epoch().version;
     if version_mismatch {
@@ -1538,7 +1657,7 @@ fn test_on_ingest_files(
     #[case] shard_version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     fsm.peer.raft_group.raft.state = role;
@@ -1600,7 +1719,7 @@ fn test_on_restore_shard(
     #[case] expect_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.state = role;
 
@@ -1649,7 +1768,7 @@ fn test_on_restore_shard(
 
 #[test]
 fn test_preprocess_restore_shard_respects_scene() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
 
     let cases = [
@@ -1789,7 +1908,7 @@ fn test_is_merge_target_region_stale(
     #[case] local_state_info: Option<(PeerState, u64)>, // peer_state, epoch version
     #[case] expected_is_stale: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let target_peer_id = 1001;
     let store_id = fsm.peer.get_store().store_id;
@@ -1834,17 +1953,44 @@ fn test_is_merge_target_region_stale(
 #[case::mismatch(true)]
 #[case::correct(false)]
 fn test_on_prepared_txn_file(#[case] mismatch: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut peer_id = fsm.peer.peer.get_id();
+    let apply_generation = 7;
     if mismatch {
         peer_id += 1;
     }
+    let txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, 123),
+        vec![],
+        TxnCtx::new(
+            vec![].into(),
+            vec![].into(),
+            123,
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"z"),
+        ),
+    )
+    .unwrap();
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_prepared_txn_file(123, peer_id);
-    let pushed = !raft_ctx.apply_msgs.msgs.is_empty();
-    assert_eq!(pushed, !mismatch);
+    handler.on_prepared_txn_file(123, peer_id, apply_generation, txn_file.clone());
+    if mismatch {
+        assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    } else {
+        match raft_ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation: resumed_generation,
+                txn_file: resumed_txn_file,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(resumed_generation, apply_generation);
+                assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -1856,7 +2002,7 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
 #[case::commit_not_sibling(AdminCmdType::CommitMerge, false)]
 #[case::commit_not_same_stores(AdminCmdType::CommitMerge, true)]
 fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
 
     let mut fsm_region = fsm.peer.region().clone();
@@ -1960,7 +2106,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
@@ -1992,12 +2138,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
@@ -2044,6 +2185,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 
@@ -2070,6 +2212,108 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
+}
+
+#[test]
+fn test_pending_encryption_state_parses_entry_after_restore_meta_replacement() {
+    ::test_util::init_log_for_test();
+
+    let target_keyspace_id = 57u32;
+    let source_keyspace_id = 75u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target_meta = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            target_keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let restored_meta = loop {
+        let meta = rt
+            .block_on(crate::store::worker::build_encryption_meta(
+                source_keyspace_id,
+                11,
+                &cfg,
+                &rt,
+            ))
+            .unwrap();
+        if meta.get_current().get_data_key_id() != target_meta.get_current().get_data_key_id() {
+            break meta;
+        }
+    };
+    let target_meta_bytes = target_meta.write_to_bytes().unwrap();
+    let restored_meta_bytes = restored_meta.write_to_bytes().unwrap();
+
+    let encryption_key = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        &target_meta_bytes,
+        None,
+    )
+    .unwrap();
+
+    let mut req = RaftCmdRequest::default();
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.append_lock(b"issue-5571-key", b"issue-5571-value");
+    req.set_custom_request(custom_builder.build());
+
+    let tag = PeerTag::new(1, RegionIdVer::new(123, 1));
+    let index = 7;
+    let mut plain_text = vec![];
+    req.write_to_vec(&mut plain_text).unwrap();
+    let mut encrypted_data =
+        Vec::with_capacity(4 + plain_text.len() + encryption_key.encryption_block_size());
+    encrypted_data.extend_from_slice(&encryption_key.encryption_header().to_be_bytes());
+    encryption_key.encrypt(
+        &plain_text,
+        tag.id_ver.id(),
+        index as u32,
+        &mut encrypted_data,
+    );
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(1);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+    entry.set_data(encrypted_data.into());
+
+    let key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+    let mut pending_state = cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager.clone(),
+        &target_meta_bytes,
+        None,
+    );
+    cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager,
+        &restored_meta_bytes,
+        Some(target_keyspace_id),
+    );
+
+    let parsed = crate::store::util::try_parse_raft_cmd_with_encryption_state(
+        tag,
+        &entry,
+        &mut pending_state,
+        &mut vec![],
+    )
+    .expect("pending state should resolve from retained metadata after restore meta replacement");
+    assert_eq!(
+        parsed.write_to_bytes().unwrap(),
+        req.write_to_bytes().unwrap()
+    );
+    assert_eq!(
+        pending_state.data_key_id(),
+        Some(target_meta.get_current().get_data_key_id())
+    );
+    assert!(matches!(
+        pending_state,
+        cloud_encryption::EncryptionState::Ready(_)
+    ));
 }
 
 #[test]
@@ -2111,7 +2355,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -2140,12 +2384,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         key1.get_key_id().unwrap()
     );
     assert!(

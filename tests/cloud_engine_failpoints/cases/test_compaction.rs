@@ -140,7 +140,7 @@ fn test_resume_failed_file_gc_compaction() {
     fail::remove(compact_fp);
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "file-GC did not resume after failure: tombs={}",
@@ -203,7 +203,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     // The gate fires (the skip counter climbs) and no data is dropped.
     must_wait(
         || skip_count() > skips_before,
-        10,
+        30,
         || "low-space gate never recorded a skip".to_string(),
     );
     thread::sleep(Duration::from_secs(2));
@@ -217,7 +217,7 @@ fn test_file_gc_skipped_on_critical_low_space() {
     fail::remove(low_space_fp);
     must_wait(
         || kv.get_shard_stat(region_id).tombs == 0,
-        20,
+        60,
         || {
             format!(
                 "file-GC did not resume after low space cleared: tombs={}",

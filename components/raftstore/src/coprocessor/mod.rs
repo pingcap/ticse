@@ -9,13 +9,16 @@ use std::{
     vec::IntoIter,
 };
 
+use bytes::Bytes;
 use engine_traits::{CfName, SstMetaInfo};
+use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::Region,
     raft_cmdpb::{AdminRequest, AdminResponse, RaftCmdRequest, RaftCmdResponse, Request},
     raft_serverpb::RaftApplyState,
 };
 use pd_client::BucketMeta;
+use protobuf::Message;
 use raft::{StateRole, eraftpb};
 
 pub mod config;
@@ -298,16 +301,84 @@ pub struct Cmd {
     pub term: u64,
     pub request: RaftCmdRequest,
     pub response: RaftCmdResponse,
+    pub cdc_extra: CdcExtra,
 }
 
 impl Cmd {
     pub fn new(index: u64, term: u64, request: RaftCmdRequest, response: RaftCmdResponse) -> Cmd {
+        Self::new_with_extra(index, term, request, response, CdcExtra::default())
+    }
+
+    pub fn new_with_extra(
+        index: u64,
+        term: u64,
+        request: RaftCmdRequest,
+        response: RaftCmdResponse,
+        cdc_extra: CdcExtra,
+    ) -> Cmd {
         Cmd {
             index,
             term,
             request,
             response,
+            cdc_extra,
         }
+    }
+}
+
+/// CDC-only effects attached to an applied raft command.
+///
+/// The record is carried beside ordinary raft command requests so CDC can
+/// handle storage-side state that is not represented as normal CF mutations.
+#[derive(Clone, Default)]
+pub struct CdcExtra {
+    pub txn_file: Option<TxnFileCdcRecord>,
+}
+
+impl fmt::Debug for CdcExtra {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut de = f.debug_struct("CdcExtra");
+        if let Some(TxnFileCdcRecord { region_version, .. }) = self.txn_file.as_ref() {
+            de.field(
+                "txn_file",
+                &format!("TxnFileCdcRecord {{ region_version: {} }}", region_version),
+            );
+        }
+        de.finish()
+    }
+}
+
+impl CdcExtra {
+    fn size(&self) -> usize {
+        self.txn_file
+            .as_ref()
+            .map_or(0, |record| record.txn_file_refs_bin.len())
+    }
+}
+
+/// Compact txn-file CDC record decoded from a `TXN_FILE_REF` write-batch
+/// property.
+#[derive(Clone, Debug)]
+pub struct TxnFileCdcRecord {
+    pub region_version: u64,
+    /// Marshaled `kvenginepb::TxnFileRefs`.
+    txn_file_refs_bin: Bytes,
+}
+
+impl TxnFileCdcRecord {
+    /// Creates a CDC record from marshaled `kvenginepb::TxnFileRefs` bytes.
+    pub fn new(region_version: u64, txn_file_refs_bin: Bytes) -> Self {
+        Self {
+            region_version,
+            txn_file_refs_bin,
+        }
+    }
+
+    /// Unmarshals the stored `kvenginepb::TxnFileRefs` bytes.
+    pub fn unmarshal_txn_file_refs(&self) -> protobuf::ProtobufResult<TxnFileRefs> {
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs.merge_from_bytes(self.txn_file_refs_bin.as_ref())?;
+        Ok(txn_file_refs)
     }
 }
 
@@ -478,6 +549,7 @@ impl CmdBatch {
             let Cmd {
                 ref request,
                 ref response,
+                ref cdc_extra,
                 ..
             } = cmd;
             if !response.get_header().has_error() && !request.has_admin_request() {
@@ -487,6 +559,7 @@ impl CmdBatch {
                     cmd_bytes += put.get_value().len();
                 }
             }
+            cmd_bytes += cdc_extra.size();
         }
         cmd_bytes
     }

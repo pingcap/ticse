@@ -16,7 +16,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -62,7 +62,10 @@ use crate::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
             FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
+        memtable::{
+            ARENA_MAX_ENCODED_VALUE_SIZE, CfTable, Hint, MemTableImplementation, SkipList,
+            WriteBatch,
+        },
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -167,6 +170,10 @@ impl SnapAccess {
         }
     }
 
+    /// Constructs a snapshot from a prepared change set.
+    ///
+    /// This helper does not perform the key-readiness gate. Callers that will
+    /// access encrypted data should use [`Self::construct_snapshot`] instead.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -225,7 +232,13 @@ impl SnapAccess {
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-        );
+        )
+        .map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data",
+                tag
+            ))
+        })?;
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -234,7 +247,7 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.clone(),
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
@@ -289,6 +302,17 @@ impl SnapAccess {
                 &row.value,
             );
         }
+        // A Crossbeam-enabled CSE can send a large in-memory row to a remote
+        // reader. Select the only backend capable of reconstructing it; small
+        // remote memtables retain the default Arena implementation.
+        if mem_tbl.implementation() == MemTableImplementation::Arena
+            && wb
+                .entries
+                .iter()
+                .any(|entry| entry.encoded_val_size() > ARENA_MAX_ENCODED_VALUE_SIZE)
+        {
+            *mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         Ok(())
     }
@@ -320,11 +344,12 @@ impl SnapAccess {
             let txn_chunk_manager = txn_chunk_manager.clone();
             let txn_files = worker_pool
                 .spawn_blocking(move || {
+                    let encryption_state = encryption_key.to_encryption_state();
                     txn_chunk_manager.load_txn_files_from_refs(
                         shard_id,
                         shard_ver,
                         txn_file_refs.get_txn_file_refs(),
-                        encryption_key,
+                        encryption_state,
                     )
                 })
                 .await
@@ -411,7 +436,15 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.get_encryption_key(),
+            // Production callers must enter through `try_new_snap_access`, which
+            // ensures the key is ready before constructing `SnapAccessCore`.
+            encryption_key: shard.try_get_encryption_key().unwrap_or_else(|err| {
+                panic!(
+                    "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                    shard.tag(),
+                    err
+                )
+            }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
@@ -672,10 +705,9 @@ impl SnapAccessCore {
                 }
             }
         }
-        for i in 0..self.data.mem_tbls.len() {
-            let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = if i == 0 && cf == 0 {
-                // only use hint for the first mem-table and cf 0.
+        for (index, mem_table) in self.data.mem_tbls.iter().enumerate() {
+            let tbl = mem_table.get_cf(cf);
+            let v = if index == 0 && cf == WRITE_CF && tbl.supports_get_hint() {
                 let mut hint = self.get_hint.lock().unwrap();
                 tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
@@ -1255,10 +1287,7 @@ impl SnapAccessCore {
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
     ) {
-        let skl_iters = skls
-            .iter()
-            .map(|skl| Box::new(skl.new_iterator(false)) as _)
-            .collect();
+        let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
         let merge_iter = table::new_merge_iterator(skl_iters, false);
 
         let data = self.data.clone();
@@ -2674,6 +2703,10 @@ impl Iterator {
     pub fn take_iter_stats(&mut self) -> IterStats {
         std::mem::take(&mut self.iter_stats)
     }
+
+    pub fn iter_stats(&self) -> IterStats {
+        self.iter_stats
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3678,7 +3711,9 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig};
+    use cloud_encryption::{
+        EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig, ToEncryptionState,
+    };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -3700,7 +3735,7 @@ mod tests {
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
-            memtable::CfTable,
+            memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
             sstable::{BlockCache, test_util::build_test_table_with_kvs},
             vector_index::VectorIndexes,
@@ -3710,6 +3745,28 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    #[test]
+    fn test_reconstruct_large_remote_memtable_with_crossbeam() {
+        let value = vec![b'x'; 16 * 1024 * 1024 + 1];
+        let rows = vec![table::Row {
+            key: b"large".to_vec(),
+            user_meta: UserMeta::new(1, 2),
+            value: value.clone(),
+        }];
+        let data = bincode::serialize(&rows).unwrap();
+        let mut memtable = CfTable::new();
+
+        SnapAccess::construct_skip_list(&data, &mut memtable).unwrap();
+
+        assert_eq!(memtable.implementation(), MemTableImplementation::Crossbeam);
+        let mut owner = Vec::new();
+        let stored =
+            memtable
+                .get_cf(WRITE_CF)
+                .get(InnerKey::from_outer_key(b"large"), u64::MAX, &mut owner);
+        assert_eq!(stored.get_value(), value);
+    }
 
     fn build_encryption_meta_for_test(
         runtime: &tokio::runtime::Runtime,
@@ -4197,8 +4254,9 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
+                        let encryption_state = enc_key.to_encryption_state();
                         let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                            TxnChunk::new(chunk_file, BlockCache::None, encryption_state).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 

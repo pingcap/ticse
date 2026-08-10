@@ -23,7 +23,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs};
+use kvengine::dfs::{self, Dfs, FileType};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -113,7 +113,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpRequestError::Http(uri_str, security::HttpClientError::Hyper(err)).into())
         }
     }
 }
@@ -1338,6 +1338,19 @@ pub struct TableFile {
     pub(crate) id: u64,
     pub(crate) ftype: kvengine::dfs::FileType,
     pub(crate) shard_id: u64,
+    /// Estimated file size in bytes. Used for rate limiting pre-consume.
+    pub(crate) size: u64,
+}
+
+/// Returns whether a file can be rebuilt from retained row and schema data.
+pub(crate) fn is_derived_file_type(ftype: FileType) -> bool {
+    matches!(
+        ftype,
+        FileType::Columnar
+            | FileType::VectorIndex
+            | FileType::FtsPackedFile
+            | FileType::FtsDedicatedFile
+    )
 }
 
 pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(

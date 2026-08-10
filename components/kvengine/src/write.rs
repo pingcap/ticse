@@ -4,11 +4,10 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
-use cloud_encryption::current_data_key_from_encryption_meta_bytes;
+use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
-use tikv_util::defer;
 
 use crate::{
     metrics::*,
@@ -22,6 +21,7 @@ pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
     properties: HashMap<String, Bytes>,
+    prepared_txn_file: Option<TxnFile>,
     sequence: u64,
     switch_mem_table: bool,
 }
@@ -37,6 +37,7 @@ impl Default for WriteBatch {
             shard_id: 0,
             cf_batches,
             properties: HashMap::new(),
+            prepared_txn_file: None,
             sequence: 0,
             switch_mem_table: false,
         }
@@ -50,6 +51,7 @@ impl WriteBatch {
         }
         self.shard_id = shard_id;
         self.properties.clear();
+        self.prepared_txn_file = None;
         self.sequence = 0;
         self.switch_mem_table = false;
     }
@@ -97,6 +99,17 @@ impl WriteBatch {
     pub fn set_property(&mut self, key: &str, val: &[u8]) {
         self.properties
             .insert(key.to_string(), Bytes::copy_from_slice(val));
+    }
+
+    /// Attaches a prepared txn file to this write batch so `Engine::write()`
+    /// can consume it without reloading chunks from `TxnChunkManager`.
+    pub fn set_prepared_txn_file(&mut self, txn_file: TxnFile) {
+        self.prepared_txn_file = Some(txn_file);
+    }
+
+    /// Takes the attached prepared txn file, if any.
+    pub fn take_prepared_txn_file(&mut self) -> Option<TxnFile> {
+        self.prepared_txn_file.take()
     }
 
     pub fn get_property(&self, key: &str) -> Option<&Bytes> {
@@ -166,7 +179,7 @@ impl Engine {
             debug::trace_switch_mem_table(&shard, &mem_table, write_sequence);
         }
 
-        let new_tbl = memtable::CfTable::new();
+        let new_tbl = mem_table.new_empty_like();
         let mut new_mem_tbls = Vec::with_capacity(data.mem_tbls.len() + 1);
         new_mem_tbls.push(new_tbl);
         new_mem_tbls.extend_from_slice(data.mem_tbls.as_slice());
@@ -192,11 +205,27 @@ impl Engine {
     pub fn write(
         &self,
         wb: &mut WriteBatch,
-        _custom_log: &[u8],
+        custom_log: &[u8],
     ) -> Option<(
         u64,   // mem_tbl_size
         usize, // unpersisted_props_size
     )> {
+        self.write_checked(wb, custom_log)
+            .unwrap_or_else(|err| panic!("kvengine write failed: {}", err))
+    }
+
+    // Return `None` when mem table is switched.
+    // `_custom_log` is for debug trace only.
+    pub fn write_checked(
+        &self,
+        wb: &mut WriteBatch,
+        _custom_log: &[u8],
+    ) -> Result<
+        Option<(
+            u64,   // mem_tbl_size
+            usize, // unpersisted_props_size
+        )>,
+    > {
         let _t = ENGINE_WRITE_DURATION.start_timer();
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
@@ -206,18 +235,10 @@ impl Engine {
             panic!("{} unable to get shard", tag);
         });
         let sequence = wb.sequence;
-        defer! {
-            // Untrack pending txn files.
-            // Both txn file and normal writes will execute this cleanup step. This is safe
-            // for performance because unapplied_pending_files is empty in most cases, making
-            // the cleanup operation very lightweight. The cleanup ensures no memory leaks
-            // even when previous operations were aborted abnormally.
-            self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile)
-        }
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl
@@ -281,7 +302,7 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    self.write_txn_file_ref(&shard, v.chunk());
+                    self.write_txn_file_ref(&shard, wb, v.chunk());
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -295,27 +316,19 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
                         continue;
                     } else {
-                        match current_data_key_from_encryption_meta_bytes(
+                        let key_state = encryption_state_from_meta_bytes(
                             self.encryption_key_manager.clone(),
                             v.chunk(),
                             Some(shard.range.keyspace_id),
-                        ) {
-                            Ok(key) => {
-                                shard.set_encryption_key(Some(key.clone()));
-                                let _ = self
-                                    .encryption_key_manager
-                                    .register_current_key_for_shard(shard.id, key);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "{} kvengine::write: failed to update encryption key from encryption meta",
-                                    shard.tag();
-                                    "err" => ?e,
-                                );
-                            }
-                        }
+                        );
+                        shard.set_encryption_state(key_state.clone());
+                        let _ = self
+                            .encryption_key_manager
+                            .register_current_encryption_state_for_shard(shard.id, &key_state);
                     }
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -345,30 +358,36 @@ impl Engine {
             debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
         }
 
-        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+        let write_result = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, snap_version, false, wb.sequence);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
-            None
+            Ok(None)
         } else {
-            Some((size, unpersisted_props_size))
-        }
+            Ok(Some((size, unpersisted_props_size)))
+        };
+        // Untrack pending txn files only after the write has actually succeeded.
+        // If key resolution fails before apply consumes a TxnFileRef entry, the
+        // pending chunk IDs must stay protected from local-file GC for retry.
+        self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile);
+        write_result
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) {
+    fn write_txn_file_ref(&self, shard: &Shard, wb: &mut WriteBatch, v: &[u8]) {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
-        let encryption_key = shard.get_encryption_key();
+        let encryption_state = shard.get_encryption_state();
 
-        let txn_file = self
-            .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
-            .unwrap();
+        let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
+            self.txn_chunk_mgr
+                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
+                .unwrap()
+        });
 
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);
 
@@ -434,6 +453,17 @@ impl Engine {
             txn_file_refs.merge_from_bytes(txn_file_refs_bin).unwrap();
             for txn_file_ref in txn_file_refs.mut_txn_file_refs().iter_mut() {
                 txn_file_ref.version = snap_version.into_inner();
+            }
+            if let Some(txn_file) = wb.take_prepared_txn_file() {
+                let txn_file_ref = txn_file_refs.get_txn_file_refs().first().unwrap();
+                let rebased_txn_file =
+                    txn_file.clone_with_ref(txn_file_ref).unwrap_or_else(|err| {
+                        panic!(
+                            "shard {} failed to rebase prepared txn file: {:?}, txn_file_ref {:?}",
+                            wb.shard_id, err, txn_file_ref
+                        )
+                    });
+                wb.set_prepared_txn_file(rebased_txn_file);
             }
             wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
         }

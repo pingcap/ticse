@@ -235,7 +235,11 @@ Batching in the raft worker.
 
 Tick segmentation.
 - Peer ticks are segmented by region id hash.
-- This spreads tick work over multiple loops.
+- Base tick delivery is spread over multiple loops. The initial PD heartbeat,
+  maintenance, and long-check schedules are additionally placed at a stable
+  region-id-hashed offset across their own intervals; interval changes
+  recompute the offset without postponing an existing earlier deadline, while
+  subsequent runs retain the regular cadence.
 - Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as
@@ -628,15 +632,35 @@ This flow is easy to break if ordering is not respected.
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
 - The txn file ref is merged into shard metadata at the log index.
-- If txn chunks already exist locally, no apply blocking is needed.
-- If chunks are missing, `ApplyMsg::PrepareTxnFile` is scheduled.
+- In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
+- Restore and merged-engine scenes still skip online preparation and rely on
+  kvengine fallback during replay.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
-- `handle_prepare_txn_file` prepares txn chunks via `txn_chunk_manager`.
-- `PeerMsg::PrepareTxnFileResult` resumes apply with `ApplyMsg::ResumeTxnFile`.
+- The applier records GC protection for txn chunks before dispatching the
+  txn-chunk worker, so re-registration and destroy cleanup can always observe
+  and clear that state.
+- `handle_prepare_txn_file` prepares txn chunks and materializes a full
+  `TxnFile` on the txn-chunk worker pool.
+- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+  in-memory `apply_generation` token in addition to peer/log identity.
+- Snapshot-ready re-registration bumps `Peer.apply_generation` before
+  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  applier lifetime can be identified later.
+- Generation validation happens only in the applier. Peer FSM still checks
+  `peer_id`, but it must not reject results by generation because the old
+  applier stays current until registration is actually applied.
+- The applier keeps prepared txn files ordered by raft log index and prunes
+  stale entries on snapshot jumps.
+- Re-registration and destroy may bulk-drop the old lifetime's txn-file
+  pending-file tracking, while a stale same-peer cross-generation result only
+  removes pending-file tracking for its exact log index.
+- After generation matches, missing pause entries are still treated as logic
+  bugs; `pick_unpause()` must continue to succeed for same-generation results.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
-- It also sets `TXN_FILE_REF` property in the write batch for kvengine.
+- It only attaches the prepared `TxnFile` when the entry reaches the real
+  write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
@@ -836,6 +860,11 @@ Dependency mechanics.
 - rfengine stores dependent relationships between region ids.
 - `remove_dependent` is called after preprocess is persisted.
 - When dependents drop to zero, `StoreMsg::DependentsEmpty` is emitted.
+- The long-check tick only garbage-collects versioned region/raft state after
+  the current shard has completed initial flush and the dependent set is
+  strictly empty. It writes tombstones for at most 4096 distinct old versions
+  through the normal rfengine write batch, retaining the current version and
+  retrying any remainder on later ticks.
 
 Truncation and destroy gates.
 - Raft log truncation checks `has_dependents` before truncating.
@@ -893,6 +922,15 @@ Encryption flow.
     instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
+- When an encrypted raft entry cannot be parsed or decrypted because of an
+  encryption error, live apply pauses at that raft index instead of panicking.
+  The applier keeps the failed entry and later entries in the paused apply
+  queue. Periodic apply maintenance retries key resolution; once key resolution
+  succeeds, apply resumes from the paused raft index.
+- Raft tick, raft message handling, destroy checks, and leader transfer do not
+  get special KMS-pause bypasses. Operational recovery for a permanently lost
+  key should be handled by an explicit unsafe recovery flow rather than hidden
+  peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
 
 Snapshot and encryption.
@@ -911,6 +949,10 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- If replay reaches an encrypted raft command that cannot be parsed or
+  decrypted because of an encryption error, startup recovery defers the
+  remaining work to live apply so the process can start and the affected region
+  can enter encryption apply pause.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -994,6 +1036,13 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
+  it drains the same local-peer scoped counters as read bytes, read keys, and
+  query stats, so follower or stale reads served by this store can be included.
+  Real store heartbeat consumes the store-side copy for hot read peer
+  reporting. Fake store heartbeats must not drain these records because the
+  next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1050,7 +1099,21 @@ Raft timing and elections.
 Worker pools and batching.
 - `apply_batch_system.pool_size` controls apply pool parallelism.
 - `aux_worker_count` enables extra raft workers under CPU load.
+- Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
+  counts before validation; direct `Config::validate` still rejects unsanitized
+  values above those limits.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
+- `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
+  Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
+  account for normal and custom proposals, including idle-peer inboxes, and do
+  not receive another message after the current batch exceeds its target.
+  `RaftCommand` caches its protobuf size when constructed because the same
+  message can be accounted by idle and main worker batching before proposal.
+- Startup and online validation require `max(raft_entry_max_size,
+  raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
+  three target-sized allowances cover idle-worker wake-up aggregation, main
+  Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
+  below rfengine's `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
 Metadata persistence.
@@ -1080,6 +1143,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
@@ -1100,6 +1167,11 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
+- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
+  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
+  keyspaces whose aggregate storage size reaches the threshold, and stale
+  series are removed when a keyspace falls below it or reports a zero safe
+  point, or disappears from PD GC state responses.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

@@ -2,9 +2,12 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::{
+    FilePrepareType,
+    table::{TxnFile, schema_file::SchemaFile},
+};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -14,6 +17,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
 };
 use pd_client::{BucketMeta, BucketStat};
+use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
@@ -54,6 +58,8 @@ pub enum PeerMsg {
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
@@ -73,12 +79,7 @@ impl PeerMsg {
                 }
                 size
             }
-            PeerMsg::RaftCommand(cmd) => {
-                if cmd.request.has_custom_request() {
-                    return cmd.request.get_custom_request().data.len();
-                }
-                0
-            }
+            PeerMsg::RaftCommand(cmd) => cmd.request_size,
             PeerMsg::RaftlogFetched(res) => {
                 if let Ok(ents) = &res.logs.ents {
                     let mut size = 0;
@@ -88,6 +89,9 @@ impl PeerMsg {
                     return size;
                 }
                 0
+            }
+            PeerMsg::Idle(inbox) | PeerMsg::WakeUp(inbox) => {
+                inbox.msgs.iter().map(|msg| msg.size()).sum()
             }
             _ => 0,
         }
@@ -149,7 +153,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -173,9 +177,13 @@ pub(crate) enum ApplyMsg {
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     },
-    ResumeTxnFile(u64 /* commit index */),
+    ResumeTxnFile {
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    },
     TriggerRefreshShardStates,
     Change {
         cmd: ChangeObserver,
@@ -299,16 +307,20 @@ pub(crate) enum IoWorkerTask {
 #[derive(Debug)]
 pub struct RaftCommand {
     pub send_time: Instant,
-    pub request: RaftCmdRequest,
+    pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
+    request_size: usize,
 }
 
 impl RaftCommand {
     pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+        let send_time = Instant::now();
+        let request_size = request.compute_size() as usize;
         Self {
             request,
             callback,
-            send_time: Instant::now(),
+            send_time,
+            request_size,
         }
     }
 }
@@ -388,6 +400,7 @@ pub struct MsgApplyResult {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) metrics: ApplyMetrics,
     pub(crate) bucket_stat: Option<Box<BucketStat>>,
+    pub(crate) encryption_paused_index: Option<u64>,
 }
 
 #[derive(Derivative)]
@@ -395,10 +408,11 @@ pub struct MsgApplyResult {
 pub struct MsgRegistration {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    pub(crate) apply_generation: u64,
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl MsgRegistration {
@@ -406,9 +420,10 @@ impl MsgRegistration {
         Self {
             peer: peer.peer.clone(),
             term: peer.term(),
+            apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
-            encryption_key: peer.encryption_key.clone(),
+            encryption_state: peer.encryption_state.clone(),
         }
     }
 }
@@ -726,5 +741,28 @@ impl fmt::Debug for CasualMessage {
                 write!(fmt, "manual flush")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::raft_cmdpb::{CmdType, Request};
+
+    use super::*;
+
+    #[test]
+    fn test_raft_command_size_includes_normal_write_value() {
+        let value = vec![b'x'; 1024 * 1024];
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.mut_put().set_key(b"key".to_vec());
+        request.mut_put().set_value(value.clone());
+        let mut command = RaftCmdRequest::default();
+        command.set_requests(vec![request].into());
+        let expected_size = command.compute_size() as usize;
+
+        let message = PeerMsg::RaftCommand(RaftCommand::new(command, Callback::None));
+        assert_eq!(message.size(), expected_size);
+        assert!(message.size() >= value.len());
     }
 }

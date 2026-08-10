@@ -111,6 +111,16 @@ pub fn check_index_key(key: &[u8]) -> Result<()> {
     check_key_type(key, INDEX_PREFIX_SEP)
 }
 
+/// Returns whether the key has a table index-key prefix.
+#[inline]
+pub fn is_index_key(key: &[u8]) -> bool {
+    if key.len() < PREFIX_LEN {
+        return false;
+    }
+    let trimmed_key = &key[..PREFIX_LEN];
+    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+}
+
 /// `check_key_type` checks if the key is the type we want, `wanted_type` should
 /// be `table::RECORD_PREFIX_SEP` or `table::INDEX_PREFIX_SEP` .
 #[inline]
@@ -1038,6 +1048,30 @@ mod tests {
         let too_small_key = vec![0];
         check_key_type(too_small_key.as_slice(), RECORD_PREFIX_SEP).unwrap_err();
         check_key_type(too_small_key.as_slice(), INDEX_PREFIX_SEP).unwrap_err();
+    }
+
+    #[test]
+    fn test_is_index_key() {
+        let (_, index_key) =
+            generate_index_data_for_test(TABLE_ID, INDEX_ID, 1, &Datum::I64(1), true);
+        assert!(is_index_key(&index_key));
+
+        let mut index_prefix = Vec::new();
+        index_prefix.append_table_index_prefix(TABLE_ID).unwrap();
+        assert!(is_index_key(&index_prefix));
+
+        let record_key = encode_row_key(TABLE_ID, 1);
+        assert!(!is_index_key(&record_key));
+
+        let mut wrong_sep_key = Vec::new();
+        wrong_sep_key.write_bytes(TABLE_PREFIX).unwrap();
+        wrong_sep_key.write_i64(TABLE_ID).unwrap();
+        wrong_sep_key.write_bytes(b"_x").unwrap();
+        assert!(!is_index_key(&wrong_sep_key));
+
+        assert!(!is_index_key(b""));
+        assert!(!is_index_key(b"t"));
+        assert!(!is_index_key(b"not-a-table-index-key"));
     }
 
     #[test]

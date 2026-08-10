@@ -99,7 +99,7 @@ dependencies = [
  "chrono",
  "cloud",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "rusoto_core",
  "rusoto_credential",
@@ -406,6 +406,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b7d0a076c1b63363b0c9834bc0bbc43e5ca3b63d3cff75ea739e082aabc169d"
 
 [[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
 name = "atty"
 version = "0.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -451,7 +457,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "kvproto",
  "lazy_static",
@@ -785,7 +791,7 @@ dependencies = [
  "http-body 0.4.5",
  "http-body 1.0.1",
  "httparse",
- "hyper",
+ "hyper 0.14.26",
  "indexmap 2.10.0",
  "once_cell",
  "pin-project-lite",
@@ -876,7 +882,7 @@ dependencies = [
  "futures-util",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "itoa",
  "matchit 0.5.0",
  "memchr",
@@ -905,7 +911,7 @@ dependencies = [
  "futures-util",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "itoa",
  "matchit 0.7.0",
  "memchr",
@@ -1395,7 +1401,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "kvengine",
  "kvproto",
  "pd_client",
@@ -1578,7 +1584,9 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bitflags 1.3.2",
+ "bytes",
  "causal_ts",
+ "cloud_encryption",
  "cloud_server",
  "collections",
  "concurrency_manager",
@@ -1592,6 +1600,7 @@ dependencies = [
  "grpcio",
  "keys",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -1614,6 +1623,7 @@ dependencies = [
  "test_rfstore",
  "test_util",
  "thiserror 1.0.44",
+ "tidb_query_datatype",
  "tikv",
  "tikv_kv",
  "tikv_util",
@@ -1983,7 +1993,7 @@ dependencies = [
  "grpcio-health",
  "health_controller",
  "hex 0.4.3",
- "hyper",
+ "hyper 0.14.26",
  "hyper-rustls",
  "itertools 0.10.5",
  "keys",
@@ -2081,7 +2091,7 @@ dependencies = [
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-rustls",
  "k8s-openapi",
  "kube",
@@ -2121,6 +2131,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -2564,7 +2575,7 @@ dependencies = [
  "futures 0.3.28",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "kvengine",
  "kvenginepb",
  "kvproto",
@@ -3143,7 +3154,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "cloud_encryption",
- "hyper",
+ "hyper 0.14.26",
  "kvengine",
  "kvenginepb",
  "kvproto",
@@ -3359,7 +3370,7 @@ version = "0.10.2"
 source = "git+https://github.com/pingcap/etcd-client?rev=14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e#14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e"
 dependencies = [
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-openssl",
  "openssl",
  "prost 0.11.9",
@@ -3986,7 +3997,7 @@ dependencies = [
  "cloud",
  "futures-util",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "kvproto",
  "matches",
@@ -4473,10 +4484,30 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "socket2",
+ "socket2 0.4.7",
  "tokio",
  "tower-service",
  "tracing",
+ "want",
+]
+
+[[package]]
+name = "hyper"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55281c53a1894c864990125767da440a4e630446785086f52523b20033b74498"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "futures-channel",
+ "futures-core",
+ "http 1.4.0",
+ "http-body 1.0.1",
+ "httparse",
+ "itoa",
+ "pin-project-lite",
+ "smallvec",
+ "tokio",
  "want",
 ]
 
@@ -4487,7 +4518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6ee5d7a8f718585d1c3c61dfde28ef5b0bb14734b4db13f5ada856cdc6c612b"
 dependencies = [
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "linked_hash_set",
  "once_cell",
  "openssl",
@@ -4500,18 +4531,19 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.24.2"
+version = "0.27.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
+checksum = "e3c93eb611681b207e1fe55d5a71ecf91572ec8a6705cdb6857f7d8d5242cf58"
 dependencies = [
- "futures-util",
- "http 0.2.9",
- "hyper",
+ "http 1.4.0",
+ "hyper 1.10.1",
+ "hyper-util",
  "log",
- "rustls 0.21.11",
- "rustls-native-certs",
+ "rustls 0.23.42",
+ "rustls-pki-types",
  "tokio",
- "tokio-rustls 0.24.1",
+ "tokio-rustls 0.26.4",
+ "tower-service",
 ]
 
 [[package]]
@@ -4520,7 +4552,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbb958482e8c7be4bc3cf272a766a2b0bf1a6755e7a6ae777f017a31d11b13b1"
 dependencies = [
- "hyper",
+ "hyper 0.14.26",
  "pin-project-lite",
  "tokio",
  "tokio-io-timeout",
@@ -4533,10 +4565,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6183ddfa99b85da61a140bea0efc93fdf56ceaa041b37d553518030827f9905"
 dependencies = [
  "bytes",
- "hyper",
+ "hyper 0.14.26",
  "native-tls",
  "tokio",
  "tokio-native-tls",
+]
+
+[[package]]
+name = "hyper-util"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "http 1.4.0",
+ "http-body 1.0.1",
+ "hyper 1.10.1",
+ "libc 0.2.174",
+ "pin-project-lite",
+ "socket2 0.6.5",
+ "tokio",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -4958,14 +5010,14 @@ dependencies = [
  "futures 0.3.28",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "hyper-openssl",
  "hyper-timeout",
  "jsonpath_lib",
  "k8s-openapi",
  "kube-core",
  "openssl",
- "pem",
+ "pem 1.1.1",
  "pin-project",
  "rand 0.8.5",
  "secrecy",
@@ -5045,6 +5097,7 @@ dependencies = [
  "aliyun",
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "arrow-buffer",
  "async-once-cell",
  "async-recursion 1.1.1",
@@ -5071,6 +5124,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
+ "crossbeam-skiplist",
  "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
@@ -5084,7 +5138,7 @@ dependencies = [
  "hex 0.4.3",
  "hexhex",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-rustls",
  "hyper-tls",
  "itertools 0.10.5",
@@ -5119,6 +5173,7 @@ dependencies = [
  "rusoto_s3",
  "schema",
  "security",
+ "seize",
  "serde",
  "serde_derive",
  "serde_json",
@@ -5162,7 +5217,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#1e6ff1c80df24a9ead2b4408133af23c09273718"
+source = "git+https://github.com/pingcap/kvproto.git?rev=b41e86365ce0e0fba482005c0dfa5e2ca967d74c#b41e86365ce0e0fba482005c0dfa5e2ca967d74c"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5378,7 +5433,7 @@ dependencies = [
 [[package]]
 name = "lindera"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5407,7 +5462,7 @@ dependencies = [
 [[package]]
 name = "lindera-cc-cedict"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5419,7 +5474,7 @@ dependencies = [
 [[package]]
 name = "lindera-dictionary"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5446,7 +5501,7 @@ dependencies = [
 [[package]]
 name = "lindera-ipadic"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5458,7 +5513,7 @@ dependencies = [
 [[package]]
 name = "lindera-ipadic-neologd"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5470,7 +5525,7 @@ dependencies = [
 [[package]]
 name = "lindera-ko-dic"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5482,7 +5537,7 @@ dependencies = [
 [[package]]
 name = "lindera-unidic"
 version = "0.43.1"
-source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#3e266dd69cae7ff1e894208cbfb9afa20d3e9965"
+source = "git+https://github.com/breezewish/lindera?branch=v0.43.1-tokio-1.24#25d36a02558ff1a523d2439345d03a28eb9beb3a"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5540,7 +5595,7 @@ dependencies = [
  "futures 0.3.28",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "keys",
  "kvengine",
  "kvenginepb",
@@ -6067,7 +6122,7 @@ dependencies = [
  "grpcio",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "itertools 0.10.5",
  "kvengine",
  "kvenginepb",
@@ -6755,6 +6810,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8835c273a76a90455d7344889b0964598e3316e2a79ede8e36f16bdcf2228b8"
 dependencies = [
  "base64 0.13.0",
+]
+
+[[package]]
+name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
 ]
 
 [[package]]
@@ -7615,6 +7680,7 @@ dependencies = [
  "into_other",
  "itertools 0.10.5",
  "keys",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log",
@@ -7839,6 +7905,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52c4f3084aa3bc7dfbba4eff4fab2a54db4324965d8872ab933565e6fbd83bc6"
+dependencies = [
+ "pem 3.0.6",
+ "ring 0.16.20",
+ "time 0.3.41",
+ "yasna",
+]
+
+[[package]]
 name = "rdrand"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7853,7 +7931,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap 6.1.0",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "lazy_static",
  "security",
  "serde",
@@ -7977,7 +8055,7 @@ dependencies = [
  "grpcio",
  "grpcio-health",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "k8s-openapi",
  "kube",
  "kvengine",
@@ -8038,8 +8116,7 @@ dependencies = [
  "h2",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
- "hyper-rustls",
+ "hyper 0.14.26",
  "hyper-tls",
  "ipnet",
  "js-sys",
@@ -8049,15 +8126,12 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "pin-project-lite",
- "rustls 0.21.11",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "system-configuration",
  "tokio",
  "tokio-native-tls",
- "tokio-rustls 0.24.1",
  "tokio-util",
  "tower-service",
  "url",
@@ -8065,7 +8139,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots 0.25.4",
  "winreg",
 ]
 
@@ -8119,7 +8192,7 @@ dependencies = [
  "futures-timer",
  "futures-util",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "kvengine",
  "kvproto",
  "lazy_static",
@@ -8181,6 +8254,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "arc-swap 1.7.1",
+ "async-trait",
  "byteorder",
  "bytes",
  "chrono",
@@ -8436,7 +8510,7 @@ dependencies = [
  "crc32fast",
  "futures 0.3.28",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "lazy_static",
  "log",
@@ -8458,7 +8532,7 @@ dependencies = [
  "chrono",
  "dirs-next 2.0.0",
  "futures 0.3.28",
- "hyper",
+ "hyper 0.14.26",
  "serde",
  "serde_json",
  "shlex 0.1.1",
@@ -8505,7 +8579,7 @@ dependencies = [
  "hex 0.4.3",
  "hmac 0.10.1",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "log",
  "md-5 0.9.1",
  "percent-encoding",
@@ -8641,20 +8715,23 @@ checksum = "7fecbfb7b1444f477b345853b1fce097a2c6fb637b2bfb87e6bc5db0f043fae4"
 dependencies = [
  "log",
  "ring 0.17.5",
- "rustls-webpki",
+ "rustls-webpki 0.101.7",
  "sct 0.7.0",
 ]
 
 [[package]]
-name = "rustls-native-certs"
-version = "0.6.3"
+name = "rustls"
+version = "0.23.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9aace74cb666635c918e9c12bc0d348266037aa8eb599b5cba565709a8dff00"
+checksum = "3c54fcab019b409d04215d3a17cb438fd7fbf192ee61461f20f4fe18704bc138"
 dependencies = [
- "openssl-probe",
- "rustls-pemfile",
- "schannel",
- "security-framework",
+ "log",
+ "once_cell",
+ "ring 0.17.5",
+ "rustls-pki-types",
+ "rustls-webpki 0.103.13",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -8667,12 +8744,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "764899a24af3980067ee14bc143654f297b22eaebfe3c7b6b211920a5a59b046"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "rustls-webpki"
 version = "0.101.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
 dependencies = [
  "ring 0.17.5",
+ "untrusted 0.9.0",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+dependencies = [
+ "ring 0.17.5",
+ "rustls-pki-types",
  "untrusted 0.9.0",
 ]
 
@@ -8870,15 +8976,22 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "encryption",
+ "futures-util",
  "grpcio",
  "http 0.2.9",
- "hyper",
+ "http 1.4.0",
+ "http-body 1.0.1",
+ "http-body-util",
+ "hyper 0.14.26",
+ "hyper 1.10.1",
  "hyper-rustls",
+ "hyper-util",
  "kvproto",
  "lazy_static",
  "prometheus",
- "rustls 0.21.11",
- "rustls-pemfile",
+ "rcgen",
+ "rustls 0.23.42",
+ "rustls-pemfile 2.2.0",
  "serde",
  "serde_derive",
  "serde_json",
@@ -8889,6 +9002,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
+ "tokio-rustls 0.26.4",
  "workspace-hack",
 ]
 
@@ -8973,10 +9087,11 @@ checksum = "f97841a747eef040fcd2e7b3b9a220a7205926e60488e673d9e4926d27772ce5"
 
 [[package]]
 name = "serde"
-version = "1.0.219"
+version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f0e2c6ed6606019b4e29e69dbaba95b11854410e5347d525002456dbbb786b6"
+checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
+ "serde_core",
  "serde_derive",
 ]
 
@@ -9001,10 +9116,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_derive"
-version = "1.0.219"
+name = "serde_core"
+version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0276cf7f2c73365f7157c8123c21cd9a50fbbd844757af28ca1f5925fc2a00"
+checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9425,6 +9549,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+dependencies = [
+ "libc 0.2.174",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spin"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9523,7 +9657,7 @@ dependencies = [
  "tokio-stream",
  "url",
  "webpki",
- "webpki-roots 0.21.1",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -10044,7 +10178,7 @@ dependencies = [
  "hex 0.4.3",
  "hmac 0.12.1",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "rusoto_credential",
  "serde",
@@ -10109,12 +10243,13 @@ dependencies = [
  "grpcio",
  "health_controller",
  "hex 0.4.3",
- "hyper",
+ "hyper 0.14.26",
  "kvengine",
  "kvproto",
  "lazy_static",
  "libc 0.2.174",
  "load_data",
+ "log",
  "log_wrappers",
  "native_br",
  "nix 0.24.3",
@@ -10301,7 +10436,7 @@ dependencies = [
  "grpcio",
  "health_controller",
  "hex 0.4.3",
- "hyper",
+ "hyper 0.14.26",
  "keys",
  "kvengine",
  "kvproto",
@@ -10317,6 +10452,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rfstore",
  "rstest",
@@ -10445,7 +10581,7 @@ dependencies = [
  "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "keys",
  "kvengine",
  "kvenginepb",
@@ -10516,6 +10652,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "url",
  "uuid 0.8.2",
  "workspace-hack",
 ]
@@ -10801,7 +10938,7 @@ dependencies = [
  "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "hyper-openssl",
  "hyper-rustls",
  "hyper-tls",
@@ -11073,7 +11210,7 @@ dependencies = [
  "gag",
  "grpcio",
  "http 0.2.9",
- "hyper",
+ "hyper 0.14.26",
  "kvproto",
  "lazy_static",
  "libc 0.2.174",
@@ -11226,7 +11363,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2",
+ "socket2 0.4.7",
  "tokio-macros",
  "windows-sys 0.45.0",
 ]
@@ -11318,6 +11455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
+dependencies = [
+ "rustls 0.23.42",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11392,7 +11539,7 @@ dependencies = [
  "h2",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "hyper-timeout",
  "percent-encoding",
  "pin-project",
@@ -11423,7 +11570,7 @@ dependencies = [
  "h2",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "hyper-timeout",
  "percent-encoding",
  "pin-project",
@@ -11451,13 +11598,13 @@ dependencies = [
  "h2",
  "http 0.2.9",
  "http-body 0.4.5",
- "hyper",
+ "hyper 0.14.26",
  "hyper-timeout",
  "percent-encoding",
  "pin-project",
  "prost 0.12.1",
  "rustls 0.21.11",
- "rustls-pemfile",
+ "rustls-pemfile 1.0.3",
  "tokio",
  "tokio-rustls 0.24.1",
  "tokio-stream",
@@ -11977,7 +12124,7 @@ dependencies = [
  "chrono",
  "hex 0.4.3",
  "hmac 0.12.1",
- "hyper",
+ "hyper 0.14.26",
  "hyper-tls",
  "rusoto_credential",
  "serde",
@@ -12160,12 +12307,6 @@ checksum = "aabe153544e473b775453675851ecc86863d2a81d786d741f6b76778f2a48940"
 dependencies = [
  "webpki",
 ]
-
-[[package]]
-name = "webpki-roots"
-version = "0.25.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
 
 [[package]]
 name = "whatlang"
@@ -12498,6 +12639,7 @@ dependencies = [
  "ahash 0.8.11",
  "aho-corasick",
  "base64 0.21.2",
+ "base64 0.22.1",
  "bytes",
  "cc",
  "chrono",
@@ -12553,8 +12695,8 @@ dependencies = [
  "regex-automata 0.4.9",
  "regex-syntax 0.8.5",
  "reqwest",
- "rustls 0.21.11",
  "serde",
+ "serde_core",
  "serde_json",
  "slog",
  "smallvec",
@@ -12566,7 +12708,6 @@ dependencies = [
  "tikv-jemallocator",
  "time 0.3.41",
  "tokio",
- "tokio-rustls 0.24.1",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -12657,6 +12798,15 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time 0.3.41",
+]
 
 [[package]]
 name = "yatp"

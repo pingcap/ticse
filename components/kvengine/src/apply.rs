@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use tikv_util::defer;
@@ -129,7 +129,7 @@ impl ChangeSet {
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
         fts_cache: FtsCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         columnar_meta_cache: ColumnarMetaCache,
         tiny_meta: TypedTinyMeta,
         meta_pack_scheduler: Option<&MetaPackScheduler>,
@@ -137,14 +137,14 @@ impl ChangeSet {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_state)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
-                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
+                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_state, &mut ctx)?;
 
                     try_pack_sstable_meta(&ln_table, meta_pack_scheduler, ctx);
                     self.ln_tables.insert(id, ln_table);
@@ -1430,11 +1430,11 @@ impl EngineCore {
             &update_vector_index.removed,
         );
         if update_vector_index.snap_version == 0 {
-            vector_indexes.retain(|idx| {
-                idx.table_id != update_vector_index.table_id
-                    || idx.index_id != update_vector_index.index_id
-                    || idx.col_id != update_vector_index.col_id
-            });
+            vector_indexes.remove_index(
+                update_vector_index.table_id,
+                update_vector_index.index_id,
+                update_vector_index.col_id,
+            );
         } else {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,

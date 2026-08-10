@@ -410,6 +410,7 @@ async fn handle_existing_exclusive_lock<S: Snapshot>(
             start_ts: reader.start_ts,
             key: key.into_raw()?,
             pessimistic: false,
+            is_txn_file: false,
         }
         .into());
     }
@@ -510,6 +511,7 @@ async fn handle_existing_shared_lock<S: Snapshot>(
                 start_ts: reader.start_ts,
                 key: key.clone().into_raw()?,
                 pessimistic: false,
+                is_txn_file: false,
             }
             .into());
         }

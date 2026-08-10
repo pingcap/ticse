@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -154,6 +159,15 @@ Rules of thumb:
   internal ordering.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
+- `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
+  v2 that means the outer key, including the keyspace prefix when one exists.
+  Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
+  known to come from `InnerKey::from_inner_buf` into `Key::from_raw` unless the
+  caller has first reconstructed the correct outer key.
+- Crossing the kvengine boundary must be explicit: either stay in the
+  `InnerKey` domain for LSM/table operations, or convert back to the outer-key
+  domain before using APIs that compare with region/downstream ranges,
+  `ObservedRange`, CDC event keys, or other TiKV-facing `Key` values.
 
 Why:
 
@@ -289,7 +303,11 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
 - `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
   only the lock payload prefix and avoids duplicating full user keys.
@@ -335,6 +353,39 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
+  original Arena skiplist is the default; every new, split, or switched
+  memtable inherits the selected backend.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -346,6 +397,9 @@ Invariant:
 - Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
+- CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
+  encryption key. If the key is unavailable, the flush worker delays retry
+  instead of failing before the task reaches the retry queue.
 
 Why:
 
@@ -569,6 +623,14 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Its level selector must not place an SST
+  below the topmost existing SST level across all CFs, preserving the original
+  conservative guard against an in-flight compaction creating a same-level
+  conflict before the ingest ChangeSet applies.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -628,6 +690,9 @@ Why:
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
 - Flush emits a ChangeSet with L0Create entries and properties.
+- For CMEK/keyspace-aware shards, builders may run only after the task resolves
+  to a Ready key or Disabled state. Pending state must not be treated as
+  Disabled, because that would write plaintext files for encrypted shards.
 
 Property handling during flush:
 
@@ -780,6 +845,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -790,6 +857,9 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
 
@@ -964,11 +1034,21 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
+  raft log sequence while rfstore is waiting for async preparation or apply.
 
 Why:
 
 - Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
+
+Cleanup rules that matter to correctness:
+
+- Normal apply progress can clean txn-file pending records by watermark because
+  the applier has already proven older log indexes are obsolete.
+- When an entire applier lifetime is abandoned (for example re-registration
+  after snapshot reset), rfstore may bulk-remove all txn-file pending records
+  for that old lifetime.
 
 ### 21.4 Lock Reads
 
@@ -1122,6 +1202,13 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
+  uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
+  async; the uploader keeps a synchronous buffering API for callers that only
+  feed bytes and later hand off completion ownership.
+- S3 multipart upload uses the same AWS CRC32 checksum representation as
+  single-object uploads. Uploaded part metadata carries the optional checksum
+  through to the complete request.
 
 ### 24.2 File Naming And Directories
 
@@ -1160,6 +1247,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:
@@ -1232,6 +1321,11 @@ Why:
 - Clearing data on merge is required when keyspace boundaries differ.
 - Loading files without respecting DfsLoadLimiter can trigger OOM.
 - Skipping TXN_FILE_REF persistence can break lock visibility.
+- Mixing inner and outer key domains can make range filters and lock accounting
+  disagree. A common red flag is `Key::from_raw(&key)` where `key` is an
+  `InnerKey` from a kvengine iterator or txn-file path. It compiles because
+  `InnerKey` derefs to `[u8]`, but the result is an outer/raw `Key` built from
+  stripped inner bytes.
 
 ## 28. Maintainer Playbook For Changes
 
@@ -1269,6 +1363,33 @@ Why:
 - Keep StorageClassSpec and pending ops consistent.
 - Ensure transitions are idempotent and safe for concurrent reads.
 - Update stats and metrics to reflect new tiers.
+
+### 28.6 Changing Key Encoding, TxnFile, Or CDC Boundary Logic
+
+- Review every conversion between `InnerKey` and `txn_types::Key`. Treat
+  `Key::from_raw` near `InnerKey`, `OwnedInnerKey`, `Iterator::key()`, txn-file
+  iterators, or keyspace-prefix code as suspicious until proven safe.
+- For CDC and downstream-facing paths, event rows and lock accounting must use
+  TiKV raw outer keys; in API v2, those keys include the keyspace prefix. If an
+  input path starts from `InnerKey`, reconstruct the correct outer key before
+  updating `Delegate.lock_tracker`, building event rows, or comparing with
+  observed ranges.
+- Prefer explicit helper names that state the domain, for example
+  `*_outer_key`, `*_inner_key`, or `build_*_event_key`, over generic local names
+  like `key` when both domains are present in one function.
+- When changing key APIs, prefer semantic newtypes or explicit conversion
+  helpers over generic byte-slice constructors. Avoid adding implicit
+  conversions, such as `Deref<Target = [u8]>`, to invariant-bearing key wrappers
+  unless the wrapper is truly byte-transparent in every caller context.
+- Mechanical review recipe:
+  - `rg -n "Key::from_raw\\(" components src tests`
+  - `rg -n "Key::from_raw\\(&?key\\)|Key::from_raw\\(.*iter\\.key\\(\\)" components src tests`
+  - `rg -n "use .*InnerKey|InnerKey::from_inner_buf|OwnedInnerKey|Iterator::key" <files with Key::from_raw>`
+  - If `ast-grep` is available: `sg -l rust -p 'Key::from_raw(&$KEY)' components src tests`
+- When a suspicious site is intentional, leave a short comment explaining which
+  domain the bytes are in and why `Key::from_raw` is correct there. Otherwise,
+  reconstruct the outer key before calling `Key::from_raw`, or keep the code in
+  the `InnerKey` domain.
 
 ## 29. Glossary
 

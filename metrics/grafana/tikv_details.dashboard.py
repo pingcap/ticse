@@ -372,6 +372,7 @@ def Cluster() -> RowPanel:
                 description="The storage size per TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -388,6 +389,7 @@ def Cluster() -> RowPanel:
                 description="The available capacity size of each TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -404,6 +406,7 @@ def Cluster() -> RowPanel:
                 description="The capacity size per TiKV instance",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
+                fill_gradient=1,
                 stack=True,
                 legend=graph_legend(max=False),
                 targets=[
@@ -3852,7 +3855,7 @@ def GC() -> RowPanel:
                             skip_default_instance=True,
                             use_shared_pool=True,
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
             ),
@@ -3868,6 +3871,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}}-{{type}}",
                     ),
                 ],
             ),
@@ -3888,6 +3892,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
                 ],
             ),
@@ -3931,18 +3936,31 @@ def GC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="TiKV Auto GC SafePoint",
-                description="SafePoint used for TiKV's Auto GC",
+                title="TiKV Side GC Safe Points",
+                description="The GC safe points that has been fetched by TiKV",
                 yaxes=yaxes(left_format=UNITS.DATE_TIME_ISO),
+                null_point_mode=NULL_AS_NULL,
                 targets=[
                     target(
                         expr=expr_max(
                             "tikv_gcworker_autogc_safe_point",
                             by_labels=["instance", "keyspace_name"],
                         )
-                        .extra("/ (2^18)")
+                        .extra("/ (2^18) != 0")
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format="{{instance}}-null_keyspace",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_raftstore_keyspace_gc_safe_points",
+                            by_labels=["instance", "keyspace_name"],
+                        )
+                        .extra("/ (2^18) != 0")
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -3951,10 +3969,10 @@ def GC() -> RowPanel:
     )
     layout.half_row(
         [
-            stat_panel(
+            graph_panel(
                 title="GC lifetime",
                 description="The lifetime of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -3964,13 +3982,17 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
-            stat_panel(
+            graph_panel(
                 title="GC interval",
                 description="The interval of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -3980,8 +4002,12 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
         ]
     )
@@ -6468,10 +6494,10 @@ def RaftEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_avg(
+                        expr=expr_sum_delta(
                             "raft_engine_backup_counter",
                             by_labels=["status"],
-                        ),
+                        ).extra("> -10"),
                         additional_groupby=True,
                     ),
                 ],
@@ -8226,6 +8252,31 @@ def Encryption() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Encryption errors",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_encryption_key_unavailable_count",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format=r"key-unavailable-{{instance}}-{{reason}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_encryption_keyspace_cmek_health_check_failure_count",
+                        ),
+                        legend_format=r"health-check-failed-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_rfstore_encryption_apply_paused_peers",
+                        ),
+                        legend_format=r"cmek-apply-paused-{{instance}}",
+                    ),
+                ],
+                thresholds=[GraphThreshold(value=0.0)],
+            ),
         ]
     )
     layout.row(
@@ -8274,11 +8325,12 @@ def Encryption() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Encrypted key switch count",
-                description="Number of times TiKV switches to a previous data key to decrypt older data.",
+                title="Encrypted key switch rate",
+                description="Rate of TiKV switching to a previous data key to decrypt older data.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
-                        expr=expr_sum(
+                        expr=expr_sum_rate(
                             "tikv_encryption_key_switch_count",
                         ),
                         legend_format="{{instance}}",

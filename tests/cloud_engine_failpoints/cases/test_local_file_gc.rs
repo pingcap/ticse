@@ -205,11 +205,6 @@ fn test_no_mistakenly_delete_txn_files() {
 
     // Enable failpoint to pause after load local files before apply.
     fail::cfg("after_load_local_txn_files", "pause").unwrap();
-    // Leader preloads txn files to local during Scheduler module processing.
-    // During preprocess, we should skip txn file exist-checks, to ensure that our
-    // tests actually cover the logic where the local files are loaded but not
-    // yet applied.
-    fail::cfg("skip_check_txn_file_exists_when_preprocess", "return").unwrap();
 
     let mut client = cluster.new_client_opt(ClusterClientOptions {
         txn_file_max_chunk_size: Some(1024),
@@ -240,6 +235,8 @@ fn test_no_mistakenly_delete_txn_files() {
     // Wait for GC to run (while txn file apply is paused)
     thread::sleep(Duration::from_secs(1));
 
+    // Async prepare tracks unapplied txn files before apply resumes, so GC
+    // must not delete the downloaded files while apply is paused here.
     // Check txn directory: <temp_dir>/cluster_<id>/<node_id>/db/txn/ Assert txn
     // files should NOT be empty (should be protected from GC)
     let config = cluster.get_node_config(node_id);
@@ -283,9 +280,6 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
     // Enable failpoint to pause after file download but before apply
     fail::cfg("after_load_local_txn_files", "pause").unwrap();
     fail::cfg("after_gc_collect_kvengine_files", "pause").unwrap();
-    // See the comment in test_no_mistakenly_delete_txn_files for the purpose of
-    // this line.
-    fail::cfg("skip_check_txn_file_exists_when_preprocess", "return").unwrap();
 
     // Create client with txn file support and write data using txn file method
     let mut client = cluster.new_client_opt(ClusterClientOptions {

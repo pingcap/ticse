@@ -62,6 +62,11 @@ use crate::{
 const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
 
+// Retired entries keep old shards alive and can pin substantial memory.
+// Registry mutations are rare, so prioritize reclamation latency over batching
+// throughput.
+const SHARD_REGISTRY_RECLAIM_BATCH_SIZE: usize = 1;
+
 #[derive(Clone)]
 pub struct Engine {
     pub core: Arc<EngineCore>,
@@ -171,7 +176,9 @@ impl Engine {
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
-            shards: papaya::HashMap::new(),
+            shards: papaya::HashMap::builder()
+                .collector(seize::Collector::new().batch_size(SHARD_REGISTRY_RECLAIM_BATCH_SIZE))
+                .build(),
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
@@ -397,7 +404,6 @@ impl Engine {
                     cs,
                     PrepareOpts {
                         prepare_type,
-                        encryption_key: None, // Get from snapshot.
                         ..Default::default()
                     },
                 )?;
@@ -597,7 +603,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -622,7 +627,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -712,8 +716,28 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Returns a snapshot after requiring its encryption key to be ready.
+    ///
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::try_get_snap_access`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
         self.get_shard(id).map(|shard| shard.new_snap_access())
+    }
+
+    /// Returns a snapshot for the specified shard version after requiring its
+    /// encryption key to be ready.
+    ///
+    /// This try API returns encryption-key readiness failures to the caller
+    /// instead of panicking.
+    pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        let Some(shard) = self.get_shard(id) else {
+            return Ok(None);
+        };
+        if shard.ver != ver {
+            return Ok(None);
+        }
+        Ok(Some(shard.try_new_snap_access()?))
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -982,7 +1006,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
 
@@ -1021,7 +1045,7 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level(DataBound::new(
+                    let level = meta.get_ingest_level_legacy(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
                         true,

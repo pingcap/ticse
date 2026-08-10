@@ -9,10 +9,10 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ShardMeta, encryption_key_from_shard_properties};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -876,9 +876,11 @@ impl PeerStorage {
             .unwrap_or(true)
     }
 
-    pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        let meta = self.shard_meta.as_ref()?;
-        encryption_key_from_shard_properties(
+    pub(crate) fn get_encryption_state(&self) -> EncryptionState {
+        let Some(meta) = self.shard_meta.as_ref() else {
+            return EncryptionState::Disabled;
+        };
+        encryption_state_from_shard_properties(
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),

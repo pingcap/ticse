@@ -11,7 +11,10 @@ use crate::storage::{
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result, SnapshotReader, TxnCommitRecord,
         metrics::MVCC_CHECK_TXN_STATUS_COUNTER_VEC, reader::OverlappedWrite,
     },
-    txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    txn::{
+        actions::reject_txn_file_lock,
+        commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    },
 };
 
 /// Rejects suspicious rollback keys only after the target lock is confirmed
@@ -44,6 +47,7 @@ pub async fn check_txn_status_lock_exists(
     resolving_pessimistic_lock: bool,
     verify_is_primary: bool,
 ) -> Result<(TxnStatus, Option<ReleasedLock>)> {
+    reject_txn_file_lock(&lock, &primary_key)?;
     if verify_is_primary && !primary_key.is_encoded_from(&lock.primary) {
         // Return the current lock info to tell the client what the actual primary is.
         return Err(

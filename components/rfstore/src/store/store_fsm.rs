@@ -53,6 +53,7 @@ use raftstore::{
     },
 };
 use resource_control::ResourceController;
+use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -150,6 +151,7 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -328,6 +330,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
+            collector_reg_handle,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -682,7 +685,7 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
@@ -733,7 +736,7 @@ impl RaftBatchSystem {
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_store_usage_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_memory_usage as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
@@ -2617,7 +2620,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key,
+            peer.peer.encryption_state,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -3495,8 +3498,8 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
-        // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        // Reload encryption_key from peer's store.
+        peer_fsm.peer.encryption_state = peer_fsm.peer.get_store().get_encryption_state();
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

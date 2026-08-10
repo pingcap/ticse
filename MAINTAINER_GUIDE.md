@@ -840,6 +840,9 @@ kvengine invariants:
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.
+- `txn_types::Key::from_raw` must receive outer/raw keys. Do not pass
+  `kvengine::table::InnerKey`, `OwnedInnerKey`, or inner-key iterator bytes to
+  it unless the correct outer key has first been reconstructed.
 
 merged_engine invariants:
 - Store progress must be monotonic across epochs and offsets.
@@ -849,6 +852,11 @@ merged_engine invariants:
 CDC invariants:
 - resolved-ts must not advance past synced regions.
 - Event feed initialization must flush apply observer before scans.
+- CDC event rows and CDC lock accounting must use TiKV raw outer keys; in API
+  v2, those keys include the keyspace prefix. Observed ranges, downstream
+  filtering, and `Delegate.lock_tracker` must not use stripped
+  `kvengine::table::InnerKey` bytes unless they have first been reconstructed
+  back into the correct outer key.
 
 ## 16. Failure modes and recovery playbook
 
@@ -927,6 +935,19 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- Non-prewrite txn-file commands compare the build-time optional txn-file
+  snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
+  When present, the command snapshot starts from live txn-file lock metadata:
+  `lock_val_prefix` is set and `user_meta` stays empty so the snapshot is still
+  classified as locked. Finalizing paths such as commit, rollback, and expired
+  check-txn-status convert that same snapshot into committed or rolled-back
+  metadata by setting `user_meta` and clearing `lock_val_prefix`; prewrite,
+  heartbeat, min-commit-ts pushes, missing-lock, and no-op paths must not be
+  treated as always-finalizing. Missing build-time
+  locks must stay explicit; do not reintroduce synthetic whole-region
+  `TxnFileRef` metadata. The missing-lock scheduler latch marker is only for
+  txn-file command ordering and must never be persisted or used as lock coverage
+  for normal per-key commands.
 - rfstore now schedules txn-file active resolve only from the leader
   maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
   start key as synthetic routing metadata; split rejection paths must stay

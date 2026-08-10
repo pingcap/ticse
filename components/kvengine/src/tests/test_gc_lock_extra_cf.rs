@@ -71,7 +71,12 @@ fn new_old_version_table(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data1, opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -302,5 +307,10 @@ fn new_lock_cf_table(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data1, opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
 }

@@ -95,6 +95,11 @@ fn test_kvengine_online_config_via_http() {
         "kvengine.remote-coprocessor-min-process-duration",
         "500ms",
     );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-topn-max-pushdown-rows",
+        "12345",
+    );
     let cfg = get_config(status_addr);
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "http://cop:3");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-min-blocks-size"], 4096);
@@ -102,5 +107,9 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(
         cfg["kvengine"]["remote-coprocessor-min-process-duration"],
         "500ms"
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-topn-max-pushdown-rows"],
+        12345
     );
 }

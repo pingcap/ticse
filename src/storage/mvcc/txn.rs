@@ -338,6 +338,7 @@ pub(crate) fn make_txn_error(
                 start_ts,
                 key: key.to_raw().unwrap(),
                 pessimistic: false,
+                is_txn_file: false,
             },
             "writeconflict" => ErrorInner::WriteConflict {
                 start_ts,

@@ -590,16 +590,16 @@ impl<E: Engine> Endpoint<E> {
             }
         }
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
-            read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {
-            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
         };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
@@ -609,21 +609,20 @@ impl<E: Engine> Endpoint<E> {
 
         const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
         const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        let max_retry_interval = read_limiter
-            .cpu_throttle_refill_interval()
-            .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
-            .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
+        let max_retry_interval =
+            Duration::from_millis(cpu_throttle_manager.refill_interval_ms().max(1))
+                .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
         let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
@@ -1004,6 +1003,10 @@ impl<E: Engine> Endpoint<E> {
                     0 => None,
                     i => Some(i),
                 };
+                let paging_size_bytes = match req.get_paging_size_bytes() {
+                    0 => None,
+                    i => Some(i),
+                };
                 remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
                     &dag,
                     &req_ctx,
@@ -1045,6 +1048,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_quota_limiter = quota_limiter.clone();
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
+                    let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
                     let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
@@ -1069,6 +1073,7 @@ impl<E: Engine> Endpoint<E> {
                             local_batch_row_limit,
                             local_is_cache_enabled,
                             local_paging_size,
+                            local_paging_size_bytes,
                             local_max_resp_size,
                             local_quota_limiter,
                         )
@@ -2320,6 +2325,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 0 => None,
                 i => Some(i),
             };
+            let paging_size_bytes = match req.get_paging_size_bytes() {
+                0 => None,
+                i => Some(i),
+            };
             dag::DagHandlerBuilder::new(
                 dag,
                 req_ctx.ranges.clone(),
@@ -2329,6 +2338,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 64,
                 req.get_is_cache_enabled(),
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
             )
@@ -2467,6 +2477,12 @@ pub async fn prefetch_ia_remote_segments(
         debug_assert!(false, "IA must be enabled when snap is async");
         return Ok(None);
     };
+    fail_point!("prefetch_ia_remote_segments_err", |action| {
+        match action.as_deref() {
+            Some("deadline") => Err(Error::DeadlineExceeded),
+            _ => Err(box_err!("injected prefetch segments failure")),
+        }
+    });
 
     let mut segments = vec![];
     let mut total_segments = 0;

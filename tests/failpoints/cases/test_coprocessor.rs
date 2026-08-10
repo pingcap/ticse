@@ -6,10 +6,12 @@ use protobuf::Message;
 use test_coprocessor::*;
 use test_storage::*;
 use tidb_query_datatype::{
+    FieldTypeTp,
     codec::{Datum, datum},
     expr::EvalContext,
 };
-use tipb::SelectResponse;
+use tipb::{ScalarFuncSig, SelectResponse};
+use tipb_helper::ExprDefBuilder;
 
 #[test]
 fn test_deadline() {
@@ -278,6 +280,178 @@ fn test_paging_scan() {
         let resp = handle_request(&endpoint, agg_req);
         assert!(resp.range.is_some());
     }
+}
+
+#[test]
+fn test_paging_scan_bytes() {
+    let data = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:4"), 3),
+        (4, Some("name:3"), 1),
+        (5, Some("name:1"), 4),
+    ];
+
+    let product = ProductTable::new();
+    let (_, endpoint) = init_with_data(&product, &data);
+    // Force one row per batch so the byte budget is evaluated after every row,
+    // making the truncation point deterministic without depending on the exact
+    // per-row encoded size.
+    fail::cfg("copr_batch_initial_size", "return(1)").unwrap();
+    fail::cfg("copr_batch_grow_size", "return(1)").unwrap();
+
+    // Plain table scan, both directions, with the precise resume-range check. A
+    // 1-byte budget is exceeded after the first row's MVCC processed_size
+    // (encoded key + value, always > 1 byte), so the scan stops after exactly
+    // one row and hands back a resume range that starts at the table boundary and
+    // stops within that single row's key range. An unbounded budget drains
+    // naturally and returns no resume range.
+    for desc in [false, true] {
+        let req = DagSelect::from(&product)
+            .paging_size_bytes(1)
+            .desc(desc)
+            .build();
+        let resp = handle_request(&endpoint, req);
+        let mut select_resp = SelectResponse::default();
+        select_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let row_count = DagChunkSpliter::new(select_resp.take_chunks().into(), 3).count();
+        assert_eq!(row_count, 1, "byte budget must truncate to a single row");
+
+        let res_range = resp.get_range();
+        let (res_start_key, res_end_key) = match desc {
+            true => (res_range.get_end(), res_range.get_start()),
+            false => (res_range.get_start(), res_range.get_end()),
+        };
+        let start_key = match desc {
+            true => product.get_record_range_one(i64::MAX),
+            false => product.get_record_range_one(i64::MIN),
+        };
+        let stop_id = match desc {
+            true => data[data.len() - 1].0,
+            false => data[0].0,
+        };
+        let end_key = product.get_record_range_one(stop_id);
+        assert_eq!(res_start_key, start_key.get_start());
+        assert_ge!(res_end_key, end_key.get_start());
+        assert_le!(res_end_key, end_key.get_end());
+
+        let req = DagSelect::from(&product)
+            .paging_size_bytes(u64::MAX)
+            .desc(desc)
+            .build();
+        let resp = handle_request(&endpoint, req);
+        let mut select_resp = SelectResponse::default();
+        select_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let row_count = DagChunkSpliter::new(select_resp.take_chunks().into(), 3).count();
+        assert_eq!(
+            row_count,
+            data.len(),
+            "ample byte budget must return all rows"
+        );
+        assert!(
+            resp.range.is_none(),
+            "a draining scan must not set a resume range"
+        );
+    }
+
+    // Selection above the scan, the subtle case: the byte budget is charged on
+    // *storage-scanned* bytes, below filtering, so a page that emits zero rows
+    // still stops -- and its resume range must advance past the scanned row, or
+    // the caller re-scans it forever. `id > 1` drops the first scanned row (asc
+    // handle order starts at id = 1), so a 1-byte budget stops after scanning it
+    // and resumes with zero rows; the resume range must still start at the table
+    // boundary and stop within that first row's key range. An unbounded budget
+    // keeps the three matching rows and drains with no range.
+    let selection = |bytes: u64| {
+        DagSelect::from(&product)
+            .where_expr(
+                ExprDefBuilder::scalar_func(ScalarFuncSig::GtInt, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                    .push_child(ExprDefBuilder::constant_int(1))
+                    .build(),
+            )
+            .paging_size_bytes(bytes)
+            .build()
+    };
+    let resp = handle_request(&endpoint, selection(1));
+    let mut select_resp = SelectResponse::default();
+    select_resp.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(
+        DagChunkSpliter::new(select_resp.take_chunks().into(), 3).count(),
+        0,
+        "a fully-filtered page must emit no rows"
+    );
+    let res_range = resp.get_range();
+    let first_row = product.get_record_range_one(data[0].0);
+    assert_eq!(
+        res_range.get_start(),
+        product.get_record_range_one(i64::MIN).get_start()
+    );
+    assert_ge!(res_range.get_end(), first_row.get_start());
+    assert_le!(res_range.get_end(), first_row.get_end());
+
+    let resp = handle_request(&endpoint, selection(u64::MAX));
+    let mut select_resp = SelectResponse::default();
+    select_resp.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(
+        DagChunkSpliter::new(select_resp.take_chunks().into(), 3).count(),
+        3,
+        "an ample budget must return every matching row"
+    );
+    assert!(resp.range.is_none(), "a drained scan must not resume");
+
+    // The remaining gate-allowed executors: an IndexScan leaf and a Projection
+    // pass-through. They must forward `peek_scanned_bytes_sum` so a 1-byte budget
+    // truncates to the first scanned row with a resume range, and drain with none
+    // under an unbounded budget. The resume-range *boundary* is already pinned by
+    // the table-scan and selection cases above, which share this RangesScanner.
+    let check = |make: &dyn Fn() -> DagSelect, col_cnt: usize, label: &str| {
+        let resp = handle_request(&endpoint, make().paging_size_bytes(1).build());
+        let mut select_resp = SelectResponse::default();
+        select_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let row_count = DagChunkSpliter::new(select_resp.take_chunks().into(), col_cnt).count();
+        assert_eq!(
+            row_count, 1,
+            "{}: 1-byte budget must truncate to one row",
+            label
+        );
+        assert!(
+            resp.range.is_some(),
+            "{}: a truncated scan must resume",
+            label
+        );
+
+        let resp = handle_request(&endpoint, make().paging_size_bytes(u64::MAX).build());
+        let mut select_resp = SelectResponse::default();
+        select_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let row_count = DagChunkSpliter::new(select_resp.take_chunks().into(), col_cnt).count();
+        assert_eq!(
+            row_count,
+            data.len(),
+            "{}: ample budget returns all rows",
+            label
+        );
+        assert!(
+            resp.range.is_none(),
+            "{}: a drained scan must not resume",
+            label
+        );
+    };
+    check(
+        &|| DagSelect::from_index(&product, &product["name"]),
+        3,
+        "index scan",
+    );
+    check(
+        &|| {
+            DagSelect::from(&product)
+                .projection(vec![
+                    ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+                ])
+                .output_offsets(Some(vec![0]))
+        },
+        1,
+        "projection",
+    );
 }
 
 #[test]

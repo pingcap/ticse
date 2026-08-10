@@ -12,12 +12,14 @@ use std::{
 };
 
 use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
+use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
@@ -64,6 +66,10 @@ use crate::{
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
+
+fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
+    local_file_gc_lifetime * 2 / 3
+}
 
 fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
     for (cf, details) in statistics.details() {
@@ -166,6 +172,16 @@ pub enum Validate {
     UnresolvedRegion(Box<dyn FnOnce(usize) + Send>),
 }
 
+/// Context required to expand ordered txn-file CDC records outside raft apply.
+#[derive(Clone)]
+pub struct TxnFileLoaderContext {
+    pub region_id: u64,
+    pub region_version: u64,
+    pub keyspace_id: u32,
+    pub txn_chunk_manager: TxnChunkManager,
+    pub encryption_key: Option<EncryptionKey>,
+}
+
 pub enum Task {
     Register {
         request: ChangeDataRequest,
@@ -178,6 +194,7 @@ pub enum Task {
     MultiBatch {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
     },
     MinTs {
         regions: Vec<u64>,
@@ -440,6 +457,7 @@ pub struct Endpoint<T, S> {
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
+    incremental_scan_timeout: Duration,
     sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
@@ -470,6 +488,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
+        local_file_gc_lifetime: Duration,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
             .thread_name("cdcwkr")
@@ -543,6 +562,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter,
             max_scan_batch_bytes,
             max_scan_batch_size,
+            incremental_scan_timeout: incremental_scan_timeout(local_file_gc_lifetime),
             sink_memory_quota,
 
             old_value_cache,
@@ -883,6 +903,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
+            incremental_scan_timeout: self.incremental_scan_timeout,
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             filter_loop,
@@ -908,7 +929,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
-    pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
+    pub fn on_multi_batch(
+        &mut self,
+        multi: Vec<CmdBatch>,
+        old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
+    ) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
@@ -924,6 +950,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Err(e) = delegate.on_batch(
                     batch,
                     &old_value_cb,
+                    txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
@@ -1133,7 +1160,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
+                txn_file_loader,
+            } => self.on_multi_batch(multi, old_value_cb, txn_file_loader),
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,
@@ -1443,6 +1471,7 @@ pub mod tests {
             security_mgr,
             memory_quota,
             causal_ts_provider,
+            rfstore::store::Config::default().local_file_gc_timeout.0,
         );
 
         TestEndpointSuite {
@@ -1454,6 +1483,14 @@ pub mod tests {
             leader_resolver: Some(leader_resolver),
             kv_engine,
         }
+    }
+
+    #[test]
+    fn test_incremental_scan_timeout_uses_two_thirds_of_local_file_gc_lifetime() {
+        assert_eq!(
+            incremental_scan_timeout(Duration::from_secs(30)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]
