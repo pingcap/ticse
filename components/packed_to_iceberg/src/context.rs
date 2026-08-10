@@ -874,7 +874,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(batches.len(), 1);
-        let record_batch = batches[0].record_batch();
+        let record_batch = &batches[0];
 
         assert_eq!(record_batch.num_columns(), 2);
         assert_eq!(record_batch.num_rows(), 1);
@@ -903,7 +903,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(filtered_batches.len(), 1);
-        let filtered_record_batch = filtered_batches[0].record_batch();
+        let filtered_record_batch = &filtered_batches[0];
         assert_eq!(filtered_record_batch.num_columns(), 1);
         assert_eq!(filtered_record_batch.num_rows(), 1);
         let filtered_names = filtered_record_batch

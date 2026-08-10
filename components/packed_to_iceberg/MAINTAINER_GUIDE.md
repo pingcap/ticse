@@ -12,13 +12,17 @@ Unless explicitly requested and this guide is updated in the same change, TiDB t
 
 `data::to_arrow::ToArrow<E>` is the internal terminal adapter for a `BatchExecutor`. It does not implement `BatchExecutor`. It pulls decoded column batches, applies `logical_rows`, and emits Arrow record batches while carrying executor statistics and Arrow memory reservations to the scan pipeline. Keep this path pull-based; do not reintroduce decoder visitors or scan callbacks.
 
-The executor's output `FieldType` schema is authoritative for interpreting decoded vectors. `ToArrow` snapshots that schema when it is constructed and verifies that its column count, Iceberg primitive types, and nullability are compatible with the target `Schemas`.
+The executor's output `FieldType` schema is authoritative for interpreting decoded vectors. `ToArrow` validates it once against `Schemas` using TiDB type metadata; it does not retain a second schema copy or compare Iceberg types.
 
 ## Type mapping maintenance
 
-After schema conversion, full visible TiDB/TiPB scan columns, projected export columns, Iceberg schema, Arrow schema, and Arrow value codecs must live in the read-only, internally consistent `Schemas`. Do not trim the TableScan schema for export column filtering; keep the full visible table shape for coprocessor scanning and apply export filtering through a coprocessor Projection executor. Do not add extra schema consistency checks unless explicitly requested and this guide is updated in the same change.
+Full visible TiDB/TiPB scan columns, projected export columns, the canonical Arrow schema, and Arrow value codecs live in the read-only `Schemas`. Do not trim the TableScan schema for export column filtering; keep the full visible table shape for coprocessor scanning and apply export filtering through a coprocessor Projection executor.
 
-The authoritative TiDB-to-Iceberg type mapping table lives in `src/type_codec.rs`. Mapping changes must update the module-level documentation in `src/type_codec.rs` in the same change. Iceberg-to-Arrow schema mapping is provided by arrow-rs, while conversion to concrete Arrow value types is maintained by this crate's `type_codec::arrow` module.
+The authoritative TiDB-to-Arrow mapping table lives in `src/type_codec.rs`. Mapping changes must update its module-level documentation. The shared scan/write boundary carries Arrow `RecordBatch` directly; do not add a parallel column-plan or logical-type representation.
+
+## Iceberg sink boundary
+
+Iceberg schema state does not belong in `Schemas` or `type_codec.rs`. `IcebergSinkSchema` assigns sink-local field IDs, lowers only Arrow types that Iceberg cannot write losslessly, and derives the Iceberg schema with `iceberg::arrow::arrow_schema_to_schema`. Supported values retain their Arrow type; Arrow performs any schema-only cast needed to attach nested field IDs. Empty tables use the same write schema.
 
 ## Playgrounds
 

@@ -39,6 +39,7 @@ use crate::{
         PackedExportContextConfig, PackedExportIo, PackedExportProgressObserver,
         PackedExportTablePublishedEvent,
     },
+    iceberg_schema::IcebergSinkSchema,
     utils::{Range, shard_scan_ranges_with_metas},
 };
 
@@ -85,36 +86,7 @@ fn build_iceberg_data_file_descriptor(
         })
 }
 
-/// One Arrow record batch plus the immutable table schema it belongs to.
-#[derive(Clone, Debug)]
-pub(crate) struct PackedArrowBatch {
-    schema: Arc<Schemas>,
-    record_batch: RecordBatch,
-}
-
-impl PackedArrowBatch {
-    pub(crate) fn new(schema: Arc<Schemas>, record_batch: RecordBatch) -> Self {
-        Self {
-            schema,
-            record_batch,
-        }
-    }
-
-    pub(crate) fn schema(&self) -> &Arc<Schemas> {
-        &self.schema
-    }
-
-    pub(crate) fn record_batch(&self) -> &RecordBatch {
-        &self.record_batch
-    }
-}
-
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
-
-fn empty_arrow_batch(schema: Arc<Schemas>) -> PackedArrowBatch {
-    let record_batch = RecordBatch::new_empty(schema.arrow_schema());
-    PackedArrowBatch::new(schema, record_batch)
-}
 
 /// File facts for one shard batch that became one Iceberg data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,7 +345,7 @@ impl Drop for DataFileMemoryReservation {
 }
 
 pub(super) struct ScannedDataBatch {
-    batch: PackedArrowBatch,
+    record_batch: RecordBatch,
     row_count: u64,
     executor_stats: ExecuteStats,
     _memory: Vec<DataFileMemoryReservation>,
@@ -404,10 +376,6 @@ enum DataFilePipelineStageEvent {
 
 pub(crate) struct DataFilePipeline {
     hook: Box<PackedExportProgressObserver>,
-    /// Immutable table schema shared by scan batches, Arrow record batches,
-    /// Parquet writers, and Iceberg metadata.
-    schema: Arc<Schemas>,
-
     scan: DataFileScanStage,
     write: DataFileWriteStage,
 }
@@ -423,7 +391,9 @@ impl DataFilePipeline {
         shard_metas: &[ShardMeta],
     ) -> Result<Self> {
         let schema = Arc::new(Schemas::new(table)?);
-        let metadata = schema.build_table_metadata(table_location.location())?;
+        let iceberg_schema = Arc::new(IcebergSinkSchema::new(schema.arrow_schema())?);
+        let metadata =
+            iceberg_schema.build_table_metadata(schema.table_name(), table_location.location())?;
         let hook = std::mem::replace(
             &mut export_config.export_progress_observer,
             Box::new(|_| {}),
@@ -436,16 +406,18 @@ impl DataFilePipeline {
             max_arrow_batch_size_bytes: export_config.max_arrow_batch_size_bytes,
         };
         config.max_arrow_batch_size_bytes = config.max_arrow_batch_size_bytes.max(1);
-        let writer =
-            IcebergParquetWriter::new(io.clone(), config.cluster_id, table_location, metadata);
+        let writer = IcebergParquetWriter::new(
+            io.clone(),
+            config.cluster_id,
+            table_location,
+            iceberg_schema,
+            schema.database_name(),
+            schema.table_name(),
+            metadata,
+        );
         let write = DataFileWriteStage::new(writer);
         let scan = DataFileScanStage::new(io, config.clone(), schema.clone());
-        let mut pipeline = Self {
-            hook,
-            schema,
-            scan,
-            write,
-        };
+        let mut pipeline = Self { hook, scan, write };
         let scan_range = Range::of_table(keyspace_id, &table.table_info);
         let scan_tasks = shard_scan_ranges_with_metas(shard_metas, &scan_range)
             .into_iter()
@@ -466,7 +438,7 @@ impl DataFilePipeline {
             }
         }
 
-        let (published, facts) = self.write.publish(self.schema.clone()).await?;
+        let (published, facts) = self.write.publish().await?;
         self.emit(DataFilePipelineEvent::TablePublished(published));
         Ok(facts)
     }

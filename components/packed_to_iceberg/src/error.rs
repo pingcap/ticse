@@ -2,7 +2,7 @@
 
 use std::{backtrace::Backtrace, fmt, num::TryFromIntError, time::SystemTimeError};
 
-use arrow_schema::{ArrowError, DataType as ArrowDataType};
+use arrow_schema::ArrowError;
 use engine_traits::Error as EngineError;
 use kvengine::dfs::Error as DfsError;
 use parquet::errors::ParquetError as RawParquetError;
@@ -61,14 +61,14 @@ impl fmt::Display for VecValKind {
     }
 }
 
-/// Structured failures raised while converting TiDB datums to Parquet values.
+/// Structured failures raised while converting TiDB values to Arrow.
 #[derive(Clone, Debug, PartialEq, Eq, ThisError)]
 #[non_exhaustive]
 pub enum ParquetTypeConversionError {
-    #[error("column {column_name} is null but the Iceberg field is required")]
+    #[error("column {column_name} is null but the Arrow field is required")]
     RequiredFieldNull { column_name: String },
     #[error(
-        "column {column_name} expected i64-compatible integer for parquet encoding, got u64 value {value}"
+        "column {column_name} expected an i64-compatible integer for Arrow conversion, got u64 value {value}"
     )]
     IntegerOutOfRange { column_name: String, value: u64 },
     #[error(
@@ -86,8 +86,6 @@ pub enum ParquetTypeConversionError {
     },
 }
 
-pub(crate) type ParquetColumnValueResult<T> = std::result::Result<T, ParquetColumnValueError>;
-
 /// Failure while converting one decoded TiDB value without column or row
 /// context. Callers that know the output column attach that context later.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,169 +93,6 @@ pub(crate) enum ArrowValueConversionError {
     InvalidDateTime(Time),
     IntegerOutOfI32Range { value: String },
     InvalidDecimalValue { value: String, reason: String },
-}
-
-/// Failure while appending one decoded vector column to an Arrow builder.
-///
-/// The caller that owns the output column name turns this into the public
-/// error.
-#[derive(Debug)]
-pub(crate) enum ParquetColumnValueError {
-    RequiredFieldNull,
-    InvalidBooleanInteger {
-        value: i64,
-    },
-    IntegerOutOfRange {
-        value: u64,
-    },
-    InvalidDateTime {
-        value: Time,
-    },
-    IntegerOutOfI32Range {
-        value: String,
-    },
-    InvalidDecimalValue {
-        value: String,
-        reason: String,
-    },
-    UnexpectedVectorValue {
-        expected: VecValKind,
-        actual: VecValKind,
-    },
-    UnexpectedVectorValues {
-        expected: &'static [VecValKind],
-        actual: VecValKind,
-    },
-    BuilderMismatch {
-        expected: &'static str,
-    },
-    UnsupportedArrowType {
-        actual: ArrowDataType,
-    },
-}
-
-impl ParquetColumnValueError {
-    pub(crate) fn value_conversion(source: ArrowValueConversionError) -> Self {
-        match source {
-            ArrowValueConversionError::InvalidDateTime(value) => Self::InvalidDateTime { value },
-            ArrowValueConversionError::IntegerOutOfI32Range { value } => {
-                Self::IntegerOutOfI32Range { value }
-            }
-            ArrowValueConversionError::InvalidDecimalValue { value, reason } => {
-                Self::InvalidDecimalValue { value, reason }
-            }
-        }
-    }
-
-    pub(crate) fn unexpected_vector_value(expected: VecValKind, actual: &VectorValue) -> Self {
-        Self::UnexpectedVectorValue {
-            expected,
-            actual: VecValKind::of(actual),
-        }
-    }
-
-    pub(crate) fn unexpected_vector_values(
-        expected: &'static [VecValKind],
-        actual: &VectorValue,
-    ) -> Self {
-        Self::UnexpectedVectorValues {
-            expected,
-            actual: VecValKind::of(actual),
-        }
-    }
-
-    pub(crate) fn builder_mismatch(expected: &'static str) -> Self {
-        Self::BuilderMismatch { expected }
-    }
-
-    pub(crate) fn into_error(self, column_name: &str) -> Error {
-        match self {
-            Self::RequiredFieldNull => {
-                ParquetTypeConversionError::RequiredFieldNull {
-                    column_name: column_name.to_owned(),
-                }
-                .into()
-            }
-            Self::InvalidBooleanInteger { value } => ErrorKind::RawMessage(
-                format_args!("column {column_name} has invalid boolean integer value {value}")
-                    .to_string(),
-            )
-            .into(),
-            Self::IntegerOutOfRange { value } => {
-                ParquetTypeConversionError::IntegerOutOfRange {
-                    column_name: column_name.to_owned(),
-                    value,
-                }
-                .into()
-            }
-            Self::InvalidDateTime { value } => {
-                ParquetTypeConversionError::InvalidDateTime {
-                    column_name: column_name.to_owned(),
-                    year: value.year(),
-                    month: value.month(),
-                    day: value.day(),
-                    hour: value.hour(),
-                    minute: value.minute(),
-                    second: value.second(),
-                    microsecond: value.micro(),
-                }
-                .into()
-            }
-            Self::IntegerOutOfI32Range { value } => ErrorKind::RawMessage(
-                format_args!(
-                    "column {column_name} expected i32-compatible integer for parquet encoding, got value {value}"
-                )
-                .to_string(),
-            )
-            .into(),
-            Self::InvalidDecimalValue { value, reason } => ErrorKind::RawMessage(
-                format_args!("column {column_name} has invalid decimal value {value}: {reason}")
-                    .to_string(),
-            )
-            .into(),
-            Self::UnexpectedVectorValue { expected, actual } => ErrorKind::RawMessage(
-                format_args!(
-                    "column {column_name} expected {expected} value but decoded vector has {actual}"
-                )
-                .to_string(),
-            )
-            .into(),
-            Self::UnexpectedVectorValues { expected, actual } => ErrorKind::RawMessage(
-                format_args!(
-                    "column {column_name} expected {} value but decoded vector has {actual}",
-                    VecValKindList(expected)
-                )
-                .to_string(),
-            )
-            .into(),
-            Self::BuilderMismatch { expected } => ErrorKind::RawMessage(
-                format_args!("internal Arrow column builder mismatch while appending {expected}")
-                    .to_string(),
-            )
-            .into(),
-            Self::UnsupportedArrowType { actual } => ErrorKind::RawMessage(
-                format_args!(
-                    "column {column_name} has unsupported Arrow type {actual:?} for packed Iceberg export"
-                )
-                .to_string(),
-            )
-            .into(),
-        }
-    }
-}
-
-struct VecValKindList(&'static [VecValKind]);
-
-impl fmt::Display for VecValKindList {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (idx, kind) in self.0.iter().enumerate() {
-            if idx > 0 {
-                f.write_str(" or ")?;
-            }
-            kind.fmt(f)?;
-        }
-        Ok(())
-    }
 }
 
 /// Packed-to-Iceberg failure with a typed category, context stack, and captured
@@ -392,11 +227,10 @@ impl From<ParquetTypeConversionError> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut l = f.debug_struct("Error");
-        l.field("kind", &self.kind);
-        l.field("contexts", &self.contexts);
-        l.field("backtrace", &self.backtrace);
-        l.finish()
+        match self.contexts.last() {
+            Some(context) => context.fmt(f),
+            None => self.kind.fmt(f),
+        }
     }
 }
 

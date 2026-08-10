@@ -6,7 +6,7 @@ use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
-        mysql::{Duration, Enum, Time},
+        mysql::{Duration, Enum, Time, VectorFloat32},
         table::{append_row_key, encode_row},
     },
     expr::EvalContext,
@@ -114,6 +114,9 @@ fn export_all_types_table() -> TableInfo {
     let bit_idx = append_all_types_column(&mut columns, "c_bit", FieldTypeTp::Bit, 0);
     let wide_bit_idx = append_all_types_column(&mut columns, "c_wide_bit", FieldTypeTp::Bit, 0);
     let enum_idx = append_all_types_column(&mut columns, "c_enum", FieldTypeTp::Enum, 0);
+    append_all_types_column(&mut columns, "c_json", FieldTypeTp::Json, 0);
+    let vector_idx =
+        append_all_types_column(&mut columns, "c_vector", FieldTypeTp::TiDbVectorFloat32, 0);
 
     columns[decimal_idx].field_type.flen = 12;
     columns[decimal_idx].field_type.decimal = 4;
@@ -123,6 +126,7 @@ fn export_all_types_table() -> TableInfo {
     columns[bit_idx].field_type.flen = 1;
     columns[wide_bit_idx].field_type.flen = 8;
     columns[enum_idx].field_type.elems = Some(vec!["red".to_owned(), "green".to_owned()]);
+    columns[vector_idx].field_type.flen = 3;
     TableInfo {
         pk_is_handle: true,
         max_col_id: columns.len() as i64,
@@ -161,7 +165,7 @@ fn export_all_types_row(
         Datum::I64(3),
         Datum::I64(4),
         Datum::I64(5),
-        Datum::U64(6),
+        Datum::U64(u64::MAX),
         Datum::I64(2026),
         Datum::Dec("12345.6789".parse().unwrap()),
         Datum::F64(1.25),
@@ -185,6 +189,8 @@ fn export_all_types_row(
         Datum::U64(1),
         Datum::U64(0b1010),
         Datum::Enum(Enum::new(b"green".to_vec(), 2)),
+        Datum::Json(r#"{"active": true, "count": 2}"#.parse().unwrap()),
+        Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.25, -2.5, 3.75])),
     ];
     let col_ids = (2..=row.len() as i64 + 1).collect::<Vec<_>>();
     let row_values = std::iter::once(Datum::I64(handle))

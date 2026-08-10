@@ -6,7 +6,6 @@ use arrow_array::{ArrayRef, RecordBatch};
 use tidb_query_common::execute_stats::{BatchExecType, ExecuteStats};
 use tidb_query_datatype::codec::batch::LazyBatchColumnVec;
 use tidb_query_executors::interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor};
-use tipb::FieldType;
 
 use super::{DataFileMemoryBudget, DataFileMemoryReservation};
 use crate::{
@@ -27,7 +26,6 @@ pub(super) struct ToArrowBatch {
 /// after reaching `max_record_batch_size_bytes` or draining the executor.
 pub(super) struct ToArrow<E> {
     executor: E,
-    cop_output_schema: Box<[FieldType]>,
     schemas: Arc<Schemas>,
     builder: ArrowRecordBatchBuilder,
     decode_batch_rows: usize,
@@ -61,8 +59,7 @@ impl<E: BatchExecutor> ToArrow<E> {
             .into());
         }
 
-        let cop_output_schema = executor.schema().to_vec().into_boxed_slice();
-        schemas.validate_cop_output_schema(&cop_output_schema)?;
+        schemas.validate_cop_output_schema(executor.schema())?;
         let builder = ArrowRecordBatchBuilder::new(
             schemas.clone(),
             schemas.arrow_codecs(),
@@ -70,7 +67,6 @@ impl<E: BatchExecutor> ToArrow<E> {
         );
         Ok(Self {
             executor,
-            cop_output_schema,
             schemas,
             builder,
             decode_batch_rows,
@@ -117,11 +113,8 @@ impl<E: BatchExecutor> ToArrow<E> {
             }
 
             if !logical_rows.is_empty() {
-                self.builder.append_columns(
-                    physical_columns,
-                    &logical_rows,
-                    &self.cop_output_schema,
-                )?;
+                self.builder
+                    .append_columns(physical_columns, &logical_rows)?;
                 self.reserve_builder_memory();
             }
             if status == BatchExecIsDrain::Drain {
@@ -195,7 +188,7 @@ struct ArrowRecordBatchBuilder {
 }
 
 impl ArrowRecordBatchBuilder {
-    fn new(schemas: Arc<Schemas>, codecs: &[ArrowColumnCodec], row_capacity: usize) -> Self {
+    fn new(schemas: Arc<Schemas>, codecs: &[Arc<ArrowColumnCodec>], row_capacity: usize) -> Self {
         let builders = codecs
             .iter()
             .cloned()
@@ -216,10 +209,9 @@ impl ArrowRecordBatchBuilder {
         &mut self,
         physical_columns: LazyBatchColumnVec,
         logical_rows: &[usize],
-        cop_output_schema: &[FieldType],
     ) -> Result<()> {
         let column_count = physical_columns.columns_len();
-        if column_count != self.builders.len() || column_count != cop_output_schema.len() {
+        if column_count != self.builders.len() {
             return Err(ErrorKind::RawMessage(
                 format_args!(
                     "coprocessor batch has {column_count} columns but packed export expects {}",
@@ -256,16 +248,18 @@ impl ArrowRecordBatchBuilder {
             }
         }
 
-        for (column_idx, ((builder, column), field_type)) in self
+        for (column_idx, (builder, column)) in self
             .builders
             .iter_mut()
             .zip(physical_columns.as_slice())
-            .zip(cop_output_schema)
             .enumerate()
         {
             builder
-                .append_vector_values(logical_rows, column.decoded(), field_type)
-                .map_err(|err| err.into_error(self.schemas.column_name(column_idx)))?;
+                .append_vector_values(logical_rows, column.decoded())
+                .with_context(format_args!(
+                    "failed to append Arrow column {} at index {column_idx}",
+                    self.schemas.column_name(column_idx)
+                ))?;
         }
         self.row_count += logical_rows.len();
         Ok(())
@@ -342,6 +336,7 @@ mod tests {
         expr::EvalWarnings,
     };
     use tidb_query_executors::interface::{BatchExecIsDrain, BatchExecuteResult};
+    use tipb::FieldType;
 
     use super::*;
     use crate::{

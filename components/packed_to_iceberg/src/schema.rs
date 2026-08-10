@@ -3,21 +3,12 @@
 use std::sync::Arc;
 
 use ::schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
-use arrow_schema::SchemaRef as ArrowSchemaRef;
-use iceberg::{
-    TableCreation,
-    arrow::schema_to_arrow_schema,
-    spec::{
-        NestedField as IcebergSpecNestedField, Schema as IcebergSpecSchema,
-        TableMetadata as IcebergSpecTableMetadata,
-        TableMetadataBuilder as IcebergSpecTableMetadataBuilder,
-    },
-};
+use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag};
 
 use crate::{
-    ErrorKind, ResolvedExportTable, Result, ResultContext,
-    type_codec::{arrow::ArrowColumnCodec, tidb_to_iceberg},
+    ErrorKind, ResolvedExportTable, Result,
+    type_codec::arrow::{ArrowColumnCodec, canonical_arrow_field},
 };
 
 const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
@@ -25,8 +16,7 @@ const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
 /// Immutable table-level schema authority for one packed-to-Iceberg export.
 ///
 /// The object is built once from a resolved TiDB table and owns every schema
-/// representation needed by scan, projection, Iceberg metadata, Arrow batches,
-/// and Parquet writing.
+/// representation needed by scan, projection, and canonical Arrow batches.
 #[derive(Debug)]
 pub(crate) struct Schemas {
     database_name: String,
@@ -45,16 +35,14 @@ pub(crate) struct Schemas {
     export_column_scan_offsets: Box<[usize]>,
     primary_column_ids: Vec<i64>,
     primary_prefix_column_ids: Vec<i64>,
-    /// Iceberg schema for the projected export columns, not the full scan set.
-    iceberg_schema: IcebergSpecSchema,
     /// Arrow schema for the projected export columns, not the full scan set.
     arrow_schema: ArrowSchemaRef,
-    arrow_codecs: Box<[ArrowColumnCodec]>,
+    arrow_codecs: Box<[Arc<ArrowColumnCodec>]>,
 }
 
 #[derive(Debug)]
 struct PackedExportColumnSchema {
-    name: String,
+    column: ColumnInfo,
     tipb_column: tipb::ColumnInfo,
 }
 
@@ -111,21 +99,19 @@ impl Schemas {
             (Vec::new(), Vec::new())
         };
 
-        let iceberg_fields = export_columns
+        let arrow_fields = export_columns
             .iter()
-            .enumerate()
-            .map(|(field_idx, column)| fresh_iceberg_field(field_idx, column))
-            .collect::<Result<Vec<_>>>()?
-            .into_boxed_slice();
-        let iceberg_schema = iceberg_schema_from_fields(&iceberg_fields)?;
-        let arrow_schema = Arc::new(
-            schema_to_arrow_schema(&iceberg_schema)
-                .with_context("failed to convert packed export Iceberg schema to Arrow schema")?,
-        );
+            .map(|column| canonical_arrow_field(&column.column, &column.tipb_column))
+            .collect::<Result<Vec<_>>>()?;
+        let arrow_schema = Arc::new(ArrowSchema::new(arrow_fields));
         let arrow_codecs = arrow_schema
             .fields()
             .iter()
-            .map(|field| ArrowColumnCodec::from_arrow_field(field))
+            .zip(export_columns.iter())
+            .map(|(field, column)| {
+                ArrowColumnCodec::from_arrow_field(field, &column.column, &column.tipb_column)
+                    .map(Arc::new)
+            })
             .collect::<Result<Vec<_>>>()?
             .into_boxed_slice();
 
@@ -137,7 +123,6 @@ impl Schemas {
             export_column_scan_offsets,
             primary_column_ids,
             primary_prefix_column_ids,
-            iceberg_schema,
             arrow_schema,
             arrow_codecs,
         })
@@ -159,7 +144,7 @@ impl Schemas {
         self.arrow_schema.clone()
     }
 
-    pub(crate) fn arrow_codecs(&self) -> &[ArrowColumnCodec] {
+    pub(crate) fn arrow_codecs(&self) -> &[Arc<ArrowColumnCodec>] {
         &self.arrow_codecs
     }
 
@@ -186,19 +171,19 @@ impl Schemas {
             .zip(self.export_columns.iter())
             .enumerate()
         {
-            let actual_type = tidb_to_iceberg::iceberg_primitive_type(&expected.name, actual)?;
-            let expected_type =
-                tidb_to_iceberg::iceberg_primitive_type(&expected.name, &expected.tipb_column)?;
-            let actual_required = actual.flag().contains(FieldTypeFlag::NOT_NULL);
-            let expected_required = expected
-                .tipb_column
-                .flag()
-                .contains(FieldTypeFlag::NOT_NULL);
-            if actual_type != expected_type || actual_required != expected_required {
+            if !cop_output_type_matches(actual, &expected.tipb_column) {
                 return Err(ErrorKind::RawMessage(
                     format_args!(
-                        "coprocessor output column {} at index {index} has type {actual_type:?} and required={actual_required}, expected {expected_type:?} and required={expected_required}",
-                        expected.name,
+                        "coprocessor output column {} at index {index} has incompatible TiDB metadata: actual type={:?}, flags={:?}, flen={}, decimal={}; expected type={:?}, flags={:?}, flen={}, decimal={}",
+                        expected.column.name.o,
+                        actual.tp(),
+                        actual.flag(),
+                        actual.flen(),
+                        actual.decimal(),
+                        expected.tipb_column.tp(),
+                        expected.tipb_column.flag(),
+                        expected.tipb_column.flen(),
+                        expected.tipb_column.decimal(),
                     )
                     .to_string(),
                 )
@@ -209,7 +194,7 @@ impl Schemas {
     }
 
     pub(crate) fn column_name(&self, index: usize) -> &str {
-        &self.export_columns[index].name
+        &self.export_columns[index].column.name.o
     }
 
     pub(crate) fn tipb_scan_columns(&self) -> impl Iterator<Item = &tipb::ColumnInfo> {
@@ -227,46 +212,37 @@ impl Schemas {
     pub(crate) fn primary_prefix_column_ids(&self) -> &[i64] {
         &self.primary_prefix_column_ids
     }
+}
 
-    pub(crate) fn to_iceberg_table_creation(
-        &self,
-        table_location: impl Into<String>,
-    ) -> Result<TableCreation> {
-        let table_location = table_location.into();
-        if table_location.is_empty() {
-            return Err(ErrorKind::EmptyIcebergValue {
-                name: "iceberg table location",
-            }
-            .into());
-        }
-
-        Ok(TableCreation::builder()
-            .name(self.table_info.name.o.clone())
-            .location(table_location)
-            .schema(self.iceberg_schema.clone())
-            .build())
+fn cop_output_type_matches(actual: &tipb::FieldType, expected: &tipb::ColumnInfo) -> bool {
+    if actual.tp() != expected.tp() {
+        return false;
     }
 
-    pub(crate) fn build_table_metadata(
-        &self,
-        table_location: impl Into<String>,
-    ) -> Result<IcebergSpecTableMetadata> {
-        let table_creation = self.to_iceberg_table_creation(table_location.into())?;
-        let builder = IcebergSpecTableMetadataBuilder::from_table_creation(table_creation)
-            .with_context(format_args!(
-                "failed to start iceberg table metadata builder for {}.{}",
-                self.database_name,
-                self.table_name()
-            ))?;
+    let value_flags = FieldTypeFlag::NOT_NULL | FieldTypeFlag::UNSIGNED;
+    if actual.flag() & value_flags != expected.flag() & value_flags {
+        return false;
+    }
 
-        builder
-            .build()
-            .map(|result| result.metadata)
-            .with_context(format_args!(
-                "failed to build iceberg table metadata for {}.{}",
-                self.database_name,
-                self.table_name()
-            ))
+    match expected.tp() {
+        tidb_query_datatype::FieldTypeTp::NewDecimal => {
+            actual.flen() == expected.flen() && actual.decimal() == expected.decimal()
+        }
+        tidb_query_datatype::FieldTypeTp::Bit
+        | tidb_query_datatype::FieldTypeTp::TiDbVectorFloat32 => actual.flen() == expected.flen(),
+        tidb_query_datatype::FieldTypeTp::VarChar
+        | tidb_query_datatype::FieldTypeTp::VarString
+        | tidb_query_datatype::FieldTypeTp::String
+        | tidb_query_datatype::FieldTypeTp::TinyBlob
+        | tidb_query_datatype::FieldTypeTp::MediumBlob
+        | tidb_query_datatype::FieldTypeTp::LongBlob
+        | tidb_query_datatype::FieldTypeTp::Blob => {
+            actual.is_binary_string_like() == expected.is_binary_string_like()
+        }
+        tidb_query_datatype::FieldTypeTp::Enum | tidb_query_datatype::FieldTypeTp::Set => {
+            actual.get_elems() == expected.get_elems()
+        }
+        _ => true,
     }
 }
 
@@ -286,30 +262,11 @@ fn packed_export_column_schemas(
         .into_iter()
         .zip(tipb_columns)
         .map(|(column, tipb_column)| PackedExportColumnSchema {
-            name: column.name.o,
+            column,
             tipb_column,
         })
         .collect::<Vec<_>>()
         .into_boxed_slice())
-}
-
-fn fresh_iceberg_field(
-    field_idx: usize,
-    column: &PackedExportColumnSchema,
-) -> Result<IcebergSpecNestedField> {
-    let field_id = i32::try_from(field_idx + 1).with_context(format_args!(
-        "too many iceberg fields to assign fresh id for column {}",
-        column.name
-    ))?;
-    tidb_to_iceberg::iceberg_field(field_id, &column.name, &column.tipb_column)
-}
-
-fn iceberg_schema_from_fields(fields: &[IcebergSpecNestedField]) -> Result<IcebergSpecSchema> {
-    let fields = fields.iter().cloned().map(Arc::new).collect::<Vec<_>>();
-    IcebergSpecSchema::builder()
-        .with_fields(fields)
-        .build()
-        .with_context("failed to build packed export Iceberg schema")
 }
 
 struct PrimaryIndexColumnRef {

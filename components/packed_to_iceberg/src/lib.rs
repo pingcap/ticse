@@ -2,18 +2,13 @@
 
 //! Export packed TiDB backup rows as Iceberg tables.
 //!
-//! `schema::PackedExportTableSchema` normalizes TiDB table metadata once
-//! and owns both the full TiPB scan columns used by coprocessor TableScan and
-//! the projected export columns used by Iceberg schema, Arrow schema, and Arrow
-//! value codecs. Decoded scan batches remain data-only.
+//! `schema::Schemas` derives its state from TiDB table metadata once and owns
+//! the full TiPB scan columns, projected export columns, canonical Arrow
+//! schema, and Arrow value codecs. Decoded scan batches remain data-only.
 //! `data` owns the terminal `ToArrow` adapter, which pulls decoded coprocessor
 //! output and appends its logical rows into Arrow record batches.
-//! TiDB-type-to-Iceberg-primitive mapping is centralized in
-//! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
-//! centralized in `type_codec::arrow`. Parquet files are written through
-//! arrow-rs `ArrowWriter`, so Iceberg-to-Arrow schema conversion plus arrow-rs
-//! owns the final Parquet physical encoding. The authoritative mapping table
-//! lives with the codec implementation in `type_codec`.
+//! `iceberg_schema` assigns sink-local field IDs, lowers only incompatible
+//! Arrow types, and derives the Iceberg schema through iceberg-rust.
 
 #![feature(let_chains)]
 #![cfg_attr(not(test), allow(dead_code))]
@@ -21,6 +16,7 @@
 pub(crate) mod context;
 pub(crate) mod data;
 pub(crate) mod error;
+pub(crate) mod iceberg_schema;
 pub(crate) mod parquet_files;
 pub(crate) mod schema;
 pub(crate) mod type_codec;
@@ -34,7 +30,6 @@ pub use context::{
     PackedExportContext, PackedExportContextConfig, PackedExportProgressObserver,
     PackedExportTablePublishedEvent,
 };
-pub(crate) use data::PackedArrowBatch;
 pub use data::{
     DataFilePipelineEvent, DataFileScannedBatchEvent, FileStat, IcebergMetadataFileFacts,
     IcebergSnapshotManifestFacts, IcebergTableMetadataExt, PackedExportTableStatistics,

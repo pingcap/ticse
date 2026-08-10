@@ -3,6 +3,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
+use arrow_array::RecordBatch;
 use kvengine::{ShardMeta, SnapAccess, dfs::FileType, table::columnar::HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
@@ -18,9 +19,9 @@ use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
 use super::{
-    DATA_FILE_DECODE_BATCH_ROWS, DataFileMemoryBudget, DataFilePipelineConfig, PackedArrowBatch,
-    PipelinePerfEvent, PipelinePerfEventKind, PipelineScanPerfEventKind,
-    PipelineSchedulerPerfEventKind, ScannedDataBatch, data_file_scan_join_error,
+    DATA_FILE_DECODE_BATCH_ROWS, DataFileMemoryBudget, DataFilePipelineConfig, PipelinePerfEvent,
+    PipelinePerfEventKind, PipelineScanPerfEventKind, PipelineSchedulerPerfEventKind,
+    ScannedDataBatch, data_file_scan_join_error,
     to_arrow::{ToArrow, ToArrowBatch},
 };
 use crate::{
@@ -187,7 +188,7 @@ pub(crate) async fn scan_table_arrow_batches(
     read_ts: TimeStamp,
     table: ResolvedExportTable,
     shard_ranges: Vec<(ShardMeta, Range)>,
-) -> Result<Vec<PackedArrowBatch>> {
+) -> Result<Vec<RecordBatch>> {
     let schema = Arc::new(Schemas::new(&table)?);
     let memory_budget = DataFileMemoryBudget::for_standalone_scan();
     let mut batches = Vec::new();
@@ -208,7 +209,7 @@ pub(crate) async fn scan_table_arrow_batches(
             )?;
             let mut range_batches = Vec::new();
             while let Some(output) = to_arrow.next_record_batch().await? {
-                range_batches.push(PackedArrowBatch::new(schema.clone(), output.record_batch));
+                range_batches.push(output.record_batch);
             }
             Ok::<_, crate::Error>(range_batches)
         })
@@ -323,9 +324,8 @@ impl ShardScanContext {
                 self.schemas.database_name(),
                 self.schemas.table_name()
             ))?;
-            let batch = PackedArrowBatch::new(self.schemas.clone(), record_batch);
             let scanned = ScannedDataBatch {
-                batch,
+                record_batch,
                 row_count,
                 executor_stats,
                 _memory: memory,

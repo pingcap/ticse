@@ -431,6 +431,7 @@ arc-swap = { version = "1.7", default-features = true }
 arrow = { version = "13.0", default-features = true }
 arrow-array = { version = "53.4.0", default-features = true }
 arrow-buffer = { version = "53.1.0", default-features = true }
+arrow-cast = { version = "53.4.0", default-features = true }
 arrow-schema = { version = "53.4.1", default-features = true }
 async-channel = { version = "1.4", default-features = true }
 async-compression = { version = "0.3.14", features = [

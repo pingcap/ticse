@@ -7,6 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use arrow_array::RecordBatch;
 use bytes::Bytes;
 use iceberg::{
     io::FileIOBuilder as IcebergFileIOBuilder,
@@ -28,11 +29,13 @@ use uuid::Uuid;
 
 use super::{
     FileStat, PipelinePerfEvent, PipelinePerfEventKind, PipelineWritePerfEventKind,
-    ScannedDataBatch, empty_arrow_batch, scan::ScannedShardBatch, write::WriteStageEvent,
+    ScannedDataBatch, scan::ScannedShardBatch, write::WriteStageEvent,
 };
 use crate::{
-    ErrorKind, Result, ResultContext, Schemas,
+    ErrorKind, Result, ResultContext,
     context::{PackedExportIo, PackedExportTablePublishedEvent},
+    iceberg_schema::IcebergSinkSchema,
+    parquet_files::encode_record_batch_as_parquet_bytes,
 };
 
 /// Minimal persisted object facts returned after writing one Iceberg file.
@@ -357,6 +360,9 @@ pub(super) struct IcebergParquetWriter {
     io: Arc<PackedExportIo>,
     cluster_id: u64,
     table_root: IcebergTableLocation,
+    iceberg_schema: Arc<IcebergSinkSchema>,
+    database_name: Arc<str>,
+    table_name: Arc<str>,
     metadata: IcebergSpecTableMetadata,
     data_files: Vec<IcebergSpecDataFile>,
 }
@@ -367,12 +373,18 @@ impl IcebergParquetWriter {
         io: Arc<PackedExportIo>,
         cluster_id: u64,
         table_root: ObjectLocation,
+        iceberg_schema: Arc<IcebergSinkSchema>,
+        database_name: impl Into<Arc<str>>,
+        table_name: impl Into<Arc<str>>,
         metadata: IcebergSpecTableMetadata,
     ) -> Self {
         Self {
             io,
             cluster_id,
             table_root: IcebergTableLocation::new(table_root),
+            iceberg_schema,
+            database_name: database_name.into(),
+            table_name: table_name.into(),
             metadata,
             data_files: Vec::new(),
         }
@@ -400,15 +412,31 @@ impl IcebergParquetWriter {
             batch_idx,
         );
         let io = self.io.clone();
+        let iceberg_schema = self.iceberg_schema.clone();
+        let database_name = self.database_name.clone();
+        let table_name = self.table_name.clone();
 
         async move {
-            Self::put_data_file_at_location(io, sender, data_location, shard_id, batch_idx, scanned)
-                .await
+            Self::put_data_file_at_location(
+                io,
+                iceberg_schema,
+                &database_name,
+                &table_name,
+                sender,
+                data_location,
+                shard_id,
+                batch_idx,
+                scanned,
+            )
+            .await
         }
     }
 
     async fn put_data_file_at_location(
         io: Arc<PackedExportIo>,
+        iceberg_schema: Arc<IcebergSinkSchema>,
+        database_name: &str,
+        table_name: &str,
         sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
         data_location: ObjectLocation,
         shard_id: u64,
@@ -424,7 +452,9 @@ impl IcebergParquetWriter {
                 },
             ))),
         )?;
-        let parquet = scanned.batch.encode_parquet_bytes()?;
+        let record_batch = iceberg_schema.lower_batch(&scanned.record_batch)?;
+        let parquet =
+            encode_record_batch_as_parquet_bytes(&record_batch, database_name, table_name)?;
         let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
             "failed to report encoded parquet size for shard {shard_id} batch {batch_idx}"
         ))?;
@@ -478,11 +508,16 @@ impl IcebergParquetWriter {
         Ok(())
     }
 
-    async fn put_empty_data_file(&self, schema: Arc<Schemas>) -> Result<IcebergSpecDataFile> {
+    async fn put_empty_data_file(&self) -> Result<IcebergSpecDataFile> {
         let data_location = self
             .table_root
             .data_location_for_placeholder(self.cluster_id);
-        let parquet = empty_arrow_batch(schema).encode_parquet_bytes()?;
+        let record_batch = RecordBatch::new_empty(self.iceberg_schema.write_arrow_schema());
+        let parquet = encode_record_batch_as_parquet_bytes(
+            &record_batch,
+            &self.database_name,
+            &self.table_name,
+        )?;
         let parquet_facts = self
             .io
             .write_parquet_object(&parquet, data_location.key())
@@ -515,10 +550,9 @@ impl IcebergParquetWriter {
     /// Publish completed data files and write the table metadata artifacts.
     pub(super) async fn publish(
         &mut self,
-        schema: Arc<Schemas>,
     ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
         if self.data_files.is_empty() {
-            let descriptor = self.put_empty_data_file(schema).await?;
+            let descriptor = self.put_empty_data_file().await?;
             self.record_data_file(descriptor);
         }
 
@@ -980,7 +1014,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        IcebergDataFileFacts, PackedExportContext, ResolvedExportTable, Schemas, test_util::*,
+        IcebergDataFileFacts, PackedExportContext, ResolvedExportTable, Schemas,
+        iceberg_schema::IcebergSinkSchema, test_util::*,
     };
 
     fn test_orders_table() -> ResolvedExportTable {
@@ -1001,9 +1036,10 @@ mod tests {
 
     fn test_orders_table_metadata(location: &str) -> IcebergSpecTableMetadata {
         let table = test_orders_table();
-        Schemas::new(&table)
+        let schemas = Schemas::new(&table).unwrap();
+        IcebergSinkSchema::new(schemas.arrow_schema())
             .unwrap()
-            .build_table_metadata(location.to_owned())
+            .build_table_metadata(schemas.table_name(), location.to_owned())
             .unwrap()
     }
 
@@ -1012,8 +1048,21 @@ mod tests {
         table_location_key: &str,
     ) -> IcebergParquetWriter {
         let table_location = ctx.io().object_location(table_location_key).unwrap();
-        let metadata = test_orders_table_metadata(&table_location.location());
-        IcebergParquetWriter::new(ctx.io(), 0, table_location, metadata)
+        let table = test_orders_table();
+        let schemas = Schemas::new(&table).unwrap();
+        let iceberg_schema = Arc::new(IcebergSinkSchema::new(schemas.arrow_schema()).unwrap());
+        let metadata = iceberg_schema
+            .build_table_metadata(schemas.table_name(), table_location.location())
+            .unwrap();
+        IcebergParquetWriter::new(
+            ctx.io(),
+            0,
+            table_location,
+            iceberg_schema,
+            schemas.database_name(),
+            schemas.table_name(),
+            metadata,
+        )
     }
 
     #[test]

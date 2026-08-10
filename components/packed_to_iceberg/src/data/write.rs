@@ -1,7 +1,5 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
-
 use iceberg::spec::DataFile as IcebergSpecDataFile;
 use tokio::sync::mpsc;
 
@@ -9,7 +7,7 @@ use super::{
     FileStat, PipelinePerfEvent, PublishedIcebergTableFacts, iceberg_parquet::IcebergParquetWriter,
     scan::ScannedShardBatch,
 };
-use crate::{Result, Schemas, context::PackedExportTablePublishedEvent};
+use crate::{Result, context::PackedExportTablePublishedEvent};
 
 pub(super) enum WriteStageEvent {
     DataFileWritten {
@@ -109,8 +107,7 @@ impl DataFileWriteStage {
     /// Publish completed data files through the stage's writer.
     pub(super) async fn publish(
         &mut self,
-        schema: Arc<Schemas>,
     ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
-        self.writer.publish(schema).await
+        self.writer.publish().await
     }
 }

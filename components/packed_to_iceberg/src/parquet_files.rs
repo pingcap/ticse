@@ -11,7 +11,7 @@ use parquet::{
     file::properties::WriterProperties,
 };
 
-use crate::{PackedArrowBatch, Result, ResultContext};
+use crate::{Result, ResultContext};
 
 /// One in-memory parquet data file payload built from one Arrow record batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,19 +51,8 @@ pub(crate) struct PlaygroundParquetEncodeProfile {
     pub(crate) file_finish_elapsed: Duration,
 }
 
-impl PackedArrowBatch {
-    /// Encode this Arrow batch into one parquet data file payload, ready for a
-    /// later DFS/object-store write seam.
-    pub(crate) fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes> {
-        encode_record_batch_as_parquet_bytes(
-            self.record_batch(),
-            self.schema().database_name(),
-            self.schema().table_name(),
-        )
-    }
-}
-
-fn encode_record_batch_as_parquet_bytes(
+/// Encode one Iceberg write batch into a Parquet data file payload.
+pub(crate) fn encode_record_batch_as_parquet_bytes(
     record_batch: &RecordBatch,
     database_name: &str,
     table_name: &str,

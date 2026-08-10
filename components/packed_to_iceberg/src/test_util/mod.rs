@@ -8,6 +8,7 @@ use std::{
 
 use ::parquet::file::reader::{FileReader, SerializedFileReader};
 use api_version::ApiV2;
+use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -39,7 +40,7 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedArrowBatch, PackedExportContext,
+    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedExportContext,
     PackedExportContextConfig, PublishedIcebergTableFacts, ResolvedExportTable,
     data::{ObjectLocation, scan_table_arrow_batches},
     utils::Range,
@@ -177,7 +178,7 @@ pub(crate) async fn scan_table_arrow_batches_in_range(
     ctx: &PackedExportContext,
     table: &ResolvedExportTable,
     range: &Range,
-) -> crate::Result<Vec<PackedArrowBatch>> {
+) -> crate::Result<Vec<RecordBatch>> {
     scan_table_arrow_batches(
         ctx.io(),
         ctx.read_ts(),
