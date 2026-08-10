@@ -814,13 +814,14 @@ Why it is designed this way:
 - Safe point update after success avoids blocking GC on failed backups.
 - Raw KV backup avoids tight coupling to PD metadata formats.
 
-Slow backup is client-orchestrated. cloud_worker temporarily enables the normal
-DFS workers, polls until every store reports healthy, and then uses the ordinary
-`/rfengine/backup` request to capture each store's WAL boundary. native_br sends
-the existing ordered WAL Flush request immediately afterwards and publishes
-`ClusterBackupMeta` only after every recorded store boundary is durable. The
-workers are then disabled again. Store-side rfengine keeps no slow-backup
-session, pending request, recovery-anchor API, or durability callback.
+On-demand backup is client-orchestrated. cloud_worker temporarily enables the
+normal DFS workers, polls until every store reports healthy, and then uses the
+ordinary `/rfengine/backup` request to capture each store's WAL boundary.
+native_br sends the existing ordered WAL Flush request immediately afterwards
+and publishes `ClusterBackupMeta` only after every recorded store boundary is
+durable. The workers are then disabled again. Store-side rfengine keeps no
+on-demand backup session, pending request, recovery-anchor API, or durability
+callback.
 
 ### 13.2 WAL and snapshot artifacts
 

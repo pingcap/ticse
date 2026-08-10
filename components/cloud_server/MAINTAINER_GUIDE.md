@@ -1242,7 +1242,7 @@ If status endpoints fail.
 For backup.
 - Confirm cluster id match in backup config.
 - Ensure concurrency manager backup ts is advanced.
-- Slow backup orchestration lives in cloud_worker. It enables the normal DFS
+- On-demand backup orchestration lives in cloud_worker. It enables the normal DFS
   worker through the runtime endpoint, polls health, captures the ordinary
   backup boundary, flushes WAL, and disables the worker again.
 

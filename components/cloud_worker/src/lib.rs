@@ -1145,9 +1145,9 @@ impl Config {
         }
     }
 
-    fn to_slow_backup_config(&self) -> BackupConfig {
+    fn to_on_demand_backup_config(&self) -> BackupConfig {
         let mut config = self.to_backup_config();
-        config.timeout = self.native_br.slow_backup_timeout;
+        config.timeout = self.native_br.on_demand_backup_timeout;
         config
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
     fn test_backup_timeout_is_selected_by_mode() {
         let mut cfg = Config::default();
         cfg.native_br.instant_backup_timeout = ReadableDuration::secs(80);
-        cfg.native_br.slow_backup_timeout = ReadableDuration::minutes(7);
+        cfg.native_br.on_demand_backup_timeout = ReadableDuration::minutes(7);
 
         let cases = [
             (
@@ -1264,8 +1264,8 @@ mod tests {
                 ReadableDuration::secs(40),
             ),
             (
-                "slow",
-                cfg.to_slow_backup_config(),
+                "on-demand",
+                cfg.to_on_demand_backup_config(),
                 ReadableDuration::minutes(7),
             ),
         ];

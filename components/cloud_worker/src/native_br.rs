@@ -1298,9 +1298,9 @@ pub struct NativeBrConfig {
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
-    /// The timeout budget for a slow backup, including store-side on-demand
-    /// WAL durability.
-    pub slow_backup_timeout: ReadableDuration,
+    /// The timeout budget for an on-demand backup, including store-side WAL
+    /// durability.
+    pub on_demand_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
     /// Interval for gathering backup requests as a batch.
@@ -1358,7 +1358,7 @@ impl Default for NativeBrConfig {
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
-            slow_backup_timeout: ReadableDuration::minutes(10),
+            on_demand_backup_timeout: ReadableDuration::minutes(10),
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
@@ -2137,9 +2137,9 @@ pub mod v1x {
         OnDemand,
     }
 
-    /// Result returned after a slow backup task completes.
+    /// Result returned after an on-demand backup task completes.
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SlowBackupResponse {
+    pub struct OnDemandBackupResponse {
         /// Object-storage path of the cluster backup metadata.
         pub path: String,
         /// How remote durability was established for this backup.
@@ -2252,7 +2252,7 @@ pub mod v1x {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
-        SlowBackup(CreateSlowBackupRequest),
+        OnDemandBackup(CreateOnDemandBackupRequest),
     }
 
     impl TaskRequest {
@@ -2261,7 +2261,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
-                TaskRequest::SlowBackup(r) => r.id,
+                TaskRequest::OnDemandBackup(r) => r.id,
             }
         }
 
@@ -2270,7 +2270,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
                 TaskRequest::CopyPacked(_) => "copy_packed",
-                TaskRequest::SlowBackup(_) => "slow_backup",
+                TaskRequest::OnDemandBackup(_) => "on_demand_backup",
             }
         }
 
@@ -2286,10 +2286,11 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
-                TaskRequest::SlowBackup(req) => {
-                    let backup_guard = backup_guard
-                        .expect("slow backup task must reserve backup execution before spawning");
-                    Self::run_slow_backup(br_mgr, req, backup_guard).await
+                TaskRequest::OnDemandBackup(req) => {
+                    let backup_guard = backup_guard.expect(
+                        "on-demand backup task must reserve backup execution before spawning",
+                    );
+                    Self::run_on_demand_backup(br_mgr, req, backup_guard).await
                 }
             }
         }
@@ -2322,16 +2323,16 @@ pub mod v1x {
             br_cx.finish_task(req.id, exec.await)
         }
 
-        async fn run_slow_backup(
+        async fn run_on_demand_backup(
             br: Arc<NativeBrManager>,
-            req: CreateSlowBackupRequest,
+            req: CreateOnDemandBackupRequest,
             backup_guard: tokio::sync::OwnedMutexGuard<()>,
         ) {
             let br_cx = &br.context;
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
             let cfg = br.config.rl().clone();
-            let res = run_slow_backup_inner(br_cx, &cfg, req.id).await;
+            let res = run_on_demand_backup_inner(br_cx, &cfg, req.id).await;
             br_cx.finish_task(req.id, res);
             drop(backup_guard);
         }
@@ -2525,7 +2526,7 @@ pub mod v1x {
     }
 
     #[derive(Deserialize, Clone, Serialize, Debug, PartialEq, Eq)]
-    pub struct CreateSlowBackupRequest {
+    pub struct CreateOnDemandBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
     }
@@ -2800,10 +2801,11 @@ pub mod v1x {
                 )));
             }
 
-            let backup_guard = if matches!(&request, TaskRequest::SlowBackup(_)) {
+            let backup_guard = if matches!(&request, TaskRequest::OnDemandBackup(_)) {
                 if self.context.periodic_backup_enabled {
                     return Err(Error::CheckError(
-                        "slow backup is unavailable while periodic backup is enabled".to_string(),
+                        "on-demand backup is unavailable while periodic backup is enabled"
+                            .to_string(),
                     ));
                 }
                 Some(self.context.try_acquire_backup_execution()?)
@@ -2920,12 +2922,12 @@ pub mod v1x {
         }
     }
 
-    async fn run_slow_backup_inner(
+    async fn run_on_demand_backup_inner(
         cx: &Arc<BrContext>,
         cfg: &crate::Config,
         task_id: u64,
-    ) -> Result<SlowBackupResponse> {
-        let backup_config = cfg.to_slow_backup_config();
+    ) -> Result<OnDemandBackupResponse> {
+        let backup_config = cfg.to_on_demand_backup_config();
         let timeout = backup_config.timeout.0;
         let initial = get_cluster_dfs_worker_status(&cx.pd_client).await?;
         let disable_after = match initial.state {
@@ -2933,7 +2935,7 @@ pub mod v1x {
             ClusterDfsWorkerState::Enabled => false,
             state => {
                 return Err(Error::CheckError(format!(
-                    "cannot start slow backup while DFS worker state is {state:?}"
+                    "cannot start on-demand backup while DFS worker state is {state:?}"
                 )));
             }
         };
@@ -2964,8 +2966,10 @@ pub mod v1x {
                 )
             })
             .await
-            .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
-            Ok(SlowBackupResponse {
+            .map_err(|err| {
+                Error::Other(box_err!("on-demand backup task join failed: {:?}", err))
+            })??;
+            Ok(OnDemandBackupResponse {
                 path: backup_path,
                 durability_mode: DurabilityMode::OnDemand,
             })
@@ -2980,7 +2984,7 @@ pub mod v1x {
                 if backup_result.is_ok() {
                     return Err(cleanup_err);
                 }
-                warn!("failed to disable DFS workers after slow backup"; "err" => ?cleanup_err);
+                warn!("failed to disable DFS workers after on-demand backup"; "err" => ?cleanup_err);
             }
         }
         backup_result
@@ -3110,13 +3114,13 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
-            [.., "task", "slow_backup", id] => match method {
+            [.., "task", "on_demand_backup", id] => match method {
                 Method::PUT => {
                     ctx.request_params.insert("id".to_string(), id.to_string());
-                    let res = handle_create_slow_backup(ctx)
+                    let res = handle_create_on_demand_backup(ctx)
                         .await
                         .json_with_status(StatusCode::CREATED);
-                    (res, "x_create_slow_backup")
+                    (res, "x_create_on_demand_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -3305,10 +3309,10 @@ pub mod v1x {
             .map_err(HttpError::from)
     }
 
-    async fn handle_create_slow_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let req: CreateSlowBackupRequest = ctx.query_params()?;
+    async fn handle_create_on_demand_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateOnDemandBackupRequest = ctx.query_params()?;
         ctx.br
-            .spawn_task(TaskRequest::SlowBackup(req.clone()))
+            .spawn_task(TaskRequest::OnDemandBackup(req.clone()))
             .map_err(HttpError::from)
     }
 
@@ -4350,6 +4354,11 @@ pub mod test_utils {
             self.inner.set_timeout(request_timeout, retry_timeout);
         }
 
+        /// Controls whether HTTP 5xx responses are retried by the REST client.
+        pub fn set_retry_on_server_error(&mut self, retry: bool) {
+            self.inner.set_retry_on_server_error(retry);
+        }
+
         pub async fn list_backups(
             &self,
             last_backup_time: &DateTime<Utc>,
@@ -4552,10 +4561,13 @@ pub mod test_utils {
             ))
         }
 
-        pub async fn slow_backup(&self, id: u64) -> HttpResult<super::v1x::Task> {
+        pub async fn on_demand_backup(&self, id: u64) -> HttpResult<super::v1x::Task> {
             Ok(box_try!(
                 self.inner
-                    .put(format!("api/v1/x/task/slow_backup/{id}"), &DummyRequest {})
+                    .put(
+                        format!("api/v1/x/task/on_demand_backup/{id}"),
+                        &DummyRequest {}
+                    )
                     .await
             ))
         }

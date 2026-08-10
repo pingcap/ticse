@@ -1,16 +1,21 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
+    ops::RangeInclusive,
     sync::{Arc, atomic::Ordering},
     thread::{JoinHandle, sleep},
     time::Duration,
 };
 
+use cloud_worker::native_br::{
+    test_utils::NativeBrSvcClient,
+    v1x::{ClusterDfsWorkerState, DurabilityMode, OnDemandBackupResponse, TaskState},
+};
 use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
-    backup::BackupConfig,
-    backup_worker,
+    backup::{BackupConfig, IncrementalBackupFile},
+    backup_worker::BackupWorker,
     error::Error,
     limiter::ThroughputLimiter,
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
@@ -29,14 +34,17 @@ use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
-    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
-    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
+    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
+    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
 // Use small duration to cover scene of error tolerance more easily.
 const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(1);
 const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
+const BACKUP_NAME_BOUNDARY: Duration = Duration::from_millis(1100);
+const DFS_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const ON_DEMAND_BACKUP_RETRY_TIMES: usize = 2;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -76,102 +84,395 @@ pub(crate) fn do_restore_keyspace(
     )
 }
 
-pub(crate) fn spawn_backup(
-    client: ClusterClient,
-    keyspace_manager: KeyspaceManager,
-    config: BackupConfig,
-    backup_worker: Arc<backup_worker::BackupWorker>,
-    dfs: Arc<dyn Dfs>,
-    interval: Duration,
-    timeout: Duration,
-) -> tokio::task::JoinHandle<()> {
-    let dfs = dfs.clone();
-    tokio::spawn(async move {
-        let start_time = Instant::now();
-        let mut last_backup_time = start_time;
-        while start_time.saturating_elapsed() < timeout {
-            // Note:
-            // 1. Backup for RefStore of single keyspace to avoid global locking.
-            // 2. The backup of TiKV is still for the whole cluster.
-            // 3. As the keyspace of backup determines the keyspace to restore, we pick the
-            //    random keyspace uniformly, to generate the scenario that some big
-            //    keyspaces are never restored.
-            let keyspace_id = {
-                let mut rng = rand::thread_rng();
-                keyspace_manager.get_uniform_random_keyspace(&mut rng)
-            };
-
-            let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-            let guard = lock.mutex_lock().await;
-            let backup_ts = client.get_ts().into_inner();
-            let mut keyspace_backup = keyspace_manager.backup_keyspace(keyspace_id, backup_ts);
-            // Downgrade to shared lock, to enable write workloads on the keyspace, but
-            // block restore workload.
-            // As in scene of restoration, `truncate_ts` cannot truncate the extra restored
-            // data after `backup_ts`.
-            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
-            let shared_guard = guard.downgrade();
-
-            let backup_res = match backup_worker.instant_backup().await {
-                Ok(backup_res) => backup_res,
-                Err(err) if is_backup_error_retryable(&err) => {
-                    warn!("backup failed, retry: {:?}", err);
-                    continue;
-                }
-                Err(err) => {
-                    panic!("backup failed: {:?}", err);
-                }
-            };
-
-            keyspace_backup.backup_name = Some(backup_res.backup_file.name().to_string());
-            keyspace_manager.add_backup(keyspace_backup);
-            drop(shared_guard);
-
-            let backup_meta = get_cluster_backup_meta_async(
-                dfs.as_ref(),
-                backup_res.backup_file.name().to_string(),
-            )
-            .await;
-            info!(
-                "instant backup success, keyspace {}, res {:?}, backup_meta {:?}",
-                keyspace_id, backup_res, backup_meta,
-            );
-
-            BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
-
-            assert!(backup_meta.tolerated_err as usize <= config.tolerate_err);
-            if backup_meta.tolerated_err > 0 {
-                BACKUP_TOLERATED_ERR_COUNTER
-                    .fetch_add(backup_meta.tolerated_err as usize, Ordering::Relaxed);
-            }
-
-            let backup_elapsed = last_backup_time.saturating_elapsed();
-            // No less than 1 second to avoid generating the same backup name.
-            let sleep_time = interval
-                .saturating_sub(backup_elapsed)
-                .max(Duration::from_millis(1100));
-            tokio::time::sleep(sleep_time).await;
-            last_backup_time = Instant::now();
-        }
-        info!("backup thread exit");
-    })
+pub(crate) struct BackupWorkloadConfig {
+    pub periodic_interval: Duration,
+    pub batch_interval: Duration,
+    pub instant_interval: Duration,
+    pub on_demand_interval_range: RangeInclusive<Duration>,
+    pub operation_timeout: Duration,
+    pub workload_timeout: Duration,
 }
 
-// `Error::HttpError` is retryable even thought `tolerate_err` > 0, as there are
-// chances that backup is performed across the restart of more than one store.
-fn is_backup_error_retryable(err: &Error) -> bool {
-    match err {
-        Error::MetaNotFound(_)
-        | Error::HttpRequestError(_)
-        | Error::RfengineDfsWorkerUnhealthy(_) => true,
-        Error::BackupErrorOnStores(errs, _) => errs.iter().all(|e| is_backup_error_retryable(e)),
-        Error::SharedError(err) => is_backup_error_retryable(err.inner()),
-        _ => false,
+pub(crate) struct BackupWorkload {
+    client: ClusterClient,
+    pd_client: Arc<TestPdClient>,
+    br_client: NativeBrSvcClient,
+    keyspace_manager: KeyspaceManager,
+    backup_config: BackupConfig,
+    backup_worker: BackupWorker,
+    dfs: Arc<dyn Dfs>,
+    config: BackupWorkloadConfig,
+}
+
+impl BackupWorkload {
+    fn new(
+        client: ClusterClient,
+        pd_client: Arc<TestPdClient>,
+        br_client: NativeBrSvcClient,
+        keyspace_manager: KeyspaceManager,
+        backup_config: BackupConfig,
+        dfs: Arc<dyn Dfs>,
+        config: BackupWorkloadConfig,
+    ) -> Self {
+        let backup_worker = BackupWorker::new(
+            backup_config.clone(),
+            pd_client.clone(),
+            config.periodic_interval,
+            config.batch_interval,
+        );
+        Self {
+            client,
+            pd_client,
+            br_client,
+            keyspace_manager,
+            backup_config,
+            backup_worker,
+            dfs,
+            config,
+        }
+    }
+
+    pub(crate) fn spawn(
+        client: ClusterClient,
+        pd_client: Arc<TestPdClient>,
+        br_client: NativeBrSvcClient,
+        keyspace_manager: KeyspaceManager,
+        backup_config: BackupConfig,
+        dfs: Arc<dyn Dfs>,
+        config: BackupWorkloadConfig,
+    ) -> tokio::task::JoinHandle<()> {
+        let workload = Self::new(
+            client,
+            pd_client,
+            br_client,
+            keyspace_manager,
+            backup_config,
+            dfs,
+            config,
+        );
+        tokio::spawn(workload.run())
+    }
+
+    async fn run(mut self) {
+        let start_time = Instant::now();
+        let instant_interval = self.config.instant_interval.max(BACKUP_NAME_BOUNDARY);
+        let mut last_instant_backup_time = start_time - instant_interval;
+        let mut last_on_demand_backup_time = start_time;
+        let mut on_demand_interval = self.next_on_demand_interval();
+
+        while let Some(remaining) = remaining_timeout(start_time, self.config.workload_timeout) {
+            if last_on_demand_backup_time.saturating_elapsed() >= on_demand_interval
+                && remaining >= self.config.operation_timeout
+            {
+                if let Err(err) = self.run_on_demand_cycle().await {
+                    warn!("on-demand backup cycle failed, retry later"; "err" => err);
+                }
+                last_on_demand_backup_time = Instant::now();
+                last_instant_backup_time = Instant::now();
+                on_demand_interval = self.next_on_demand_interval();
+                continue;
+            }
+
+            if last_instant_backup_time.saturating_elapsed() >= instant_interval {
+                match self.backup_instant().await {
+                    Ok(()) => last_instant_backup_time = Instant::now(),
+                    Err(err) if Self::is_backup_error_retryable(&err) => {
+                        warn!("backup failed, retry: {:?}", err);
+                        tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+                    }
+                    Err(err) => panic!("backup failed: {:?}", err),
+                }
+                continue;
+            }
+
+            let instant_wait =
+                instant_interval.saturating_sub(last_instant_backup_time.saturating_elapsed());
+            let on_demand_wait = if remaining >= self.config.operation_timeout {
+                on_demand_interval.saturating_sub(last_on_demand_backup_time.saturating_elapsed())
+            } else {
+                remaining
+            };
+            tokio::time::sleep(instant_wait.min(on_demand_wait).min(remaining)).await;
+        }
+
+        self.backup_worker.stop();
+        info!("backup thread exit");
+    }
+
+    fn next_on_demand_interval(&self) -> Duration {
+        let interval = rand::thread_rng().gen_range(self.config.on_demand_interval_range.clone());
+        info!("scheduled next on-demand backup"; "interval" => ?interval);
+        interval
+    }
+
+    async fn backup_instant(&self) -> Result<(), Error> {
+        // Back up the RefStore of one random keyspace while TiKV still creates a
+        // cluster-wide backup. Uniform selection intentionally leaves some large
+        // keyspaces without a restorable backup in a run.
+        let keyspace_id = {
+            let mut rng = rand::thread_rng();
+            self.keyspace_manager.get_uniform_random_keyspace(&mut rng)
+        };
+
+        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
+        let guard = lock.mutex_lock().await;
+        let backup_ts = self.client.get_ts().into_inner();
+        let mut keyspace_backup = self
+            .keyspace_manager
+            .backup_keyspace(keyspace_id, backup_ts);
+        // Let writes continue after the captured timestamp, but keep restore from
+        // replacing this keyspace until the cluster backup is durable.
+        let shared_guard = guard.downgrade();
+
+        let backup_res = self.backup_worker.instant_backup().await?;
+        keyspace_backup.backup_name = Some(backup_res.backup_file.name().to_string());
+        self.keyspace_manager.add_backup(keyspace_backup);
+        drop(shared_guard);
+
+        let backup_meta = get_cluster_backup_meta_async(
+            self.dfs.as_ref(),
+            backup_res.backup_file.name().to_string(),
+        )
+        .await;
+        info!(
+            "instant backup success, keyspace {}, res {:?}, backup_meta {:?}",
+            keyspace_id, backup_res, backup_meta,
+        );
+
+        self.record_backup_result(&backup_meta);
+        Ok(())
+    }
+
+    async fn run_on_demand_cycle(&mut self) -> Result<(), String> {
+        info!("stopping automatic backup for an on-demand backup cycle");
+        self.backup_worker.stop();
+
+        // Backup names have second granularity. Keep the last automatic backup and
+        // the first on-demand attempt in different name buckets.
+        tokio::time::sleep(BACKUP_NAME_BOUNDARY).await;
+        let backup_result = self.backup_on_demand().await;
+
+        self.restart_automatic_backup()
+            .await
+            .unwrap_or_else(|err| panic!("failed to restart automatic backup: {}", err));
+        backup_result
+    }
+
+    async fn backup_on_demand(&self) -> Result<(), String> {
+        let keyspace_id = {
+            let mut rng = rand::thread_rng();
+            self.keyspace_manager.get_uniform_random_keyspace(&mut rng)
+        };
+
+        // Keep the RefStore snapshot aligned with the backup's actual backup_ts.
+        // Other keyspaces remain available to concurrent workloads.
+        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
+        let _guard = lock.mutex_lock().await;
+        self.set_dfs_worker_enabled(false).await?;
+        self.backup_on_demand_with_retry(keyspace_id).await
+    }
+
+    async fn backup_on_demand_with_retry(&self, keyspace_id: u32) -> Result<(), String> {
+        let mut last_error = None;
+        for attempt in 0..ON_DEMAND_BACKUP_RETRY_TIMES {
+            if attempt > 0 {
+                // A failed task normally restores its initial disabled state. Set it
+                // explicitly before retrying to also cover partial cleanup failures.
+                self.set_dfs_worker_enabled(false).await?;
+                tokio::time::sleep(BACKUP_NAME_BOUNDARY).await;
+            }
+
+            let task_id = self.pd_client.alloc_id().map_err(|err| err.to_string())?;
+            match self.submit_and_wait_on_demand_backup(task_id).await {
+                Ok(response) => {
+                    return self
+                        .record_on_demand_backup(keyspace_id, task_id, response)
+                        .await;
+                }
+                Err(err) => {
+                    warn!("on-demand backup failed";
+                        "keyspace" => keyspace_id,
+                        "task_id" => task_id,
+                        "attempt" => attempt + 1,
+                        "err" => %err);
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| "on-demand backup was not attempted".to_owned()))
+    }
+
+    async fn submit_and_wait_on_demand_backup(
+        &self,
+        task_id: u64,
+    ) -> Result<OnDemandBackupResponse, String> {
+        self.br_client
+            .on_demand_backup(task_id)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let start_time = Instant::now();
+        let hard_timeout = self.config.operation_timeout.saturating_mul(2);
+        let mut last_query_error = None;
+        let mut timeout_reported = false;
+        loop {
+            match self.br_client.get_task_status(task_id).await {
+                Ok(task) => match task.state() {
+                    TaskState::Done { info } => {
+                        return serde_json::from_value(info.clone()).map_err(|err| err.to_string());
+                    }
+                    TaskState::Error { error } => return Err(error.clone()),
+                    _ => {}
+                },
+                Err(err) => last_query_error = Some(err.to_string()),
+            }
+
+            let elapsed = start_time.saturating_elapsed();
+            if elapsed >= hard_timeout {
+                panic!(
+                    "on-demand backup task {} did not finish within {:?}: {:?}",
+                    task_id, hard_timeout, last_query_error
+                );
+            }
+            if elapsed >= self.config.operation_timeout && !timeout_reported {
+                warn!("on-demand backup task is still running";
+                    "task_id" => task_id,
+                    "elapsed" => ?elapsed,
+                    "last_query_error" => ?last_query_error);
+                timeout_reported = true;
+            }
+            tokio::time::sleep(DFS_WORKER_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn record_on_demand_backup(
+        &self,
+        keyspace_id: u32,
+        task_id: u64,
+        response: OnDemandBackupResponse,
+    ) -> Result<(), String> {
+        if response.durability_mode != DurabilityMode::OnDemand {
+            return Err(format!(
+                "task {task_id} returned unexpected durability mode {:?}",
+                response.durability_mode
+            ));
+        }
+        let backup_file = IncrementalBackupFile::try_from_full_path(&response.path)
+            .ok_or_else(|| format!("invalid on-demand backup path: {}", response.path))?;
+        let backup_name = backup_file.into_name();
+        let backup_meta =
+            get_cluster_backup_meta_async(self.dfs.as_ref(), backup_name.clone()).await;
+
+        let mut keyspace_backup = self
+            .keyspace_manager
+            .backup_keyspace(keyspace_id, backup_meta.backup_ts);
+        keyspace_backup.backup_name = Some(backup_name);
+        self.keyspace_manager.add_backup(keyspace_backup);
+        self.record_backup_result(&backup_meta);
+        ON_DEMAND_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+
+        info!("on-demand backup success";
+            "keyspace" => keyspace_id,
+            "task_id" => task_id,
+            "response" => ?response,
+            "backup_meta" => ?backup_meta);
+        Ok(())
+    }
+
+    fn record_backup_result(&self, backup_meta: &rfenginepb::ClusterBackupMeta) {
+        BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        assert!(backup_meta.tolerated_err as usize <= self.backup_config.tolerate_err);
+        if backup_meta.tolerated_err > 0 {
+            BACKUP_TOLERATED_ERR_COUNTER
+                .fetch_add(backup_meta.tolerated_err as usize, Ordering::Relaxed);
+        }
+    }
+
+    async fn set_dfs_worker_enabled(&self, enabled: bool) -> Result<(), String> {
+        let start_time = Instant::now();
+        let mut last_error = None;
+        while let Some(remaining) = remaining_timeout(start_time, self.config.operation_timeout) {
+            match self.br_client.set_dfs_worker_enabled(enabled).await {
+                Ok(status)
+                    if status.state
+                        == if enabled {
+                            ClusterDfsWorkerState::Enabled
+                        } else {
+                            ClusterDfsWorkerState::Disabled
+                        } =>
+                {
+                    info!("set DFS worker state"; "enabled" => enabled, "status" => ?status);
+                    return Ok(());
+                }
+                Ok(status) => last_error = Some(format!("unexpected status: {status:?}")),
+                Err(err) => last_error = Some(err.to_string()),
+            }
+            tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+        }
+
+        Err(format!(
+            "timed out setting DFS worker enabled={enabled}: {}",
+            last_error.unwrap_or_else(|| "request was not sent".to_owned())
+        ))
+    }
+
+    async fn wait_dfs_workers_ready(&self) -> Result<(), String> {
+        let start_time = Instant::now();
+        let mut last_status = None;
+        while let Some(remaining) = remaining_timeout(start_time, self.config.operation_timeout) {
+            match self.br_client.get_dfs_worker_status().await {
+                Ok(status) if status.ready => {
+                    info!("DFS workers are ready"; "status" => ?status);
+                    return Ok(());
+                }
+                Ok(status) => last_status = Some(format!("{status:?}")),
+                Err(err) => last_status = Some(err.to_string()),
+            }
+            tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+        }
+
+        Err(format!(
+            "timed out waiting for DFS workers: {}",
+            last_status.unwrap_or_else(|| "status was not queried".to_owned())
+        ))
+    }
+
+    async fn restart_automatic_backup(&mut self) -> Result<(), String> {
+        self.set_dfs_worker_enabled(true).await?;
+        self.wait_dfs_workers_ready().await?;
+
+        // Separate the on-demand backup from the first backup produced by the
+        // reconstructed worker.
+        tokio::time::sleep(BACKUP_NAME_BOUNDARY).await;
+        self.backup_worker = BackupWorker::new(
+            self.backup_config.clone(),
+            self.pd_client.clone(),
+            self.config.periodic_interval,
+            self.config.batch_interval,
+        );
+        Ok(())
+    }
+
+    // `Error::HttpError` is retryable even when `tolerate_err` > 0 because a
+    // backup can overlap the restart of more than one store.
+    fn is_backup_error_retryable(err: &Error) -> bool {
+        match err {
+            Error::MetaNotFound(_)
+            | Error::HttpRequestError(_)
+            | Error::RfengineDfsWorkerUnhealthy(_) => true,
+            Error::BackupErrorOnStores(errs, _) => {
+                errs.iter().all(|err| Self::is_backup_error_retryable(err))
+            }
+            Error::SharedError(err) => Self::is_backup_error_retryable(err.inner()),
+            _ => false,
+        }
     }
 }
 
 pub(crate) fn check_br() {
     let total_backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
+    let total_on_demand_backup_count = ON_DEMAND_BACKUP_COUNTER.load(Ordering::SeqCst);
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
 
     assert!(
@@ -180,6 +481,11 @@ pub(crate) fn check_br() {
         total_backup_count > 0,
         "backup count too small: {}",
         total_backup_count
+    );
+    assert!(
+        total_on_demand_backup_count > 0,
+        "on-demand backup count too small: {}",
+        total_on_demand_backup_count
     );
     assert!(
         total_restore_count > 0,

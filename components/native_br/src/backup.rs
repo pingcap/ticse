@@ -265,7 +265,7 @@ fn pin_on_demand_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
                 current_minimal,
             })) => {
                 debug_assert_eq!(requested, backup_ts.into());
-                info!("gc advanced past slow backup ts before it was pinned, retry";
+                info!("gc advanced past on-demand backup ts before it was pinned, retry";
                     "service_id" => BACKUP_GC_SERVICE_NAME,
                     "backup_ts" => backup_ts,
                     "current" => current_minimal.into_inner());
@@ -336,7 +336,7 @@ pub fn backup_cluster_on_demand(
     let backup_result =
         backup_cluster_on_demand_body(config, name, pd_client, backup_ts, last_backup_meta);
 
-    // Slow backup does not maintain an incremental GC-retention window. Its
+    // On-demand backup does not maintain an incremental GC-retention window. Its
     // service safepoint exists only while the selected backup_ts is in use.
     // A TTL remains as crash protection, but every normal return removes it.
     let remove_result = remove_service_safe_point(pd_client);
@@ -345,7 +345,7 @@ pub fn backup_cluster_on_demand(
         (Err(backup_err), Ok(())) => Err(backup_err),
         (Ok(_), Err(remove_err)) => Err(remove_err),
         (Err(backup_err), Err(remove_err)) => {
-            error!("slow backup failed and its gc service safepoint could not be removed";
+            error!("on-demand backup failed and its gc service safepoint could not be removed";
                 "backup_err" => ?backup_err,
                 "remove_err" => ?remove_err);
             Err(backup_err)

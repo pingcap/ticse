@@ -16,8 +16,8 @@ use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
     v1x::{
-        Backup, BackupStatusResponse, ClusterDfsWorkerState, DurabilityMode, PackedBackupView,
-        S3Override, SlowBackupResponse, StoreDfsWorkerStatus, TaskState,
+        Backup, BackupStatusResponse, ClusterDfsWorkerState, DurabilityMode,
+        OnDemandBackupResponse, PackedBackupView, S3Override, StoreDfsWorkerStatus, TaskState,
     },
 };
 use collections::HashMap;
@@ -407,13 +407,13 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-    let slow_backup_err = block_on(br_cli.slow_backup(u64::MAX)).unwrap_err();
+    let on_demand_backup_err = block_on(br_cli.on_demand_backup(u64::MAX)).unwrap_err();
     assert!(
-        slow_backup_err
+        on_demand_backup_err
             .to_string()
-            .contains("slow backup is unavailable while periodic backup is enabled"),
-        "unexpected slow backup error: {}",
-        slow_backup_err
+            .contains("on-demand backup is unavailable while periodic backup is enabled"),
+        "unexpected on-demand backup error: {}",
+        on_demand_backup_err
     );
     let backup = if !use_api_v1x {
         let backup = TryWaiter::timeout(10)
@@ -820,7 +820,7 @@ fn test_native_br_service_x(
 }
 
 #[test]
-fn test_slow_backup() {
+fn test_on_demand_backup() {
     native_br::common::step_to_stdout();
 
     const KEYSPACE_ID: u32 = 1;
@@ -828,12 +828,12 @@ fn test_slow_backup() {
     const RESTORE_TASK_ID: u64 = 3;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
-    const SLOW_BACKUP_FP: &str = "native_br::backup_cluster_on_demand";
+    const ON_DEMAND_BACKUP_FP: &str = "native_br::backup_cluster_on_demand";
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
 
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("slow_backup_");
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("on_demand_backup_");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
@@ -916,11 +916,11 @@ fn test_slow_backup() {
     };
     assert_regular_backup_rejected();
 
-    let slow_backup_calls = Arc::new(AtomicUsize::new(0));
-    let slow_backup_gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let callback_calls = slow_backup_calls.clone();
-    let callback_gate = slow_backup_gate.clone();
-    fail::cfg_callback(SLOW_BACKUP_FP, move || {
+    let on_demand_backup_calls = Arc::new(AtomicUsize::new(0));
+    let on_demand_backup_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let callback_calls = on_demand_backup_calls.clone();
+    let callback_gate = on_demand_backup_gate.clone();
+    fail::cfg_callback(ON_DEMAND_BACKUP_FP, move || {
         callback_calls.fetch_add(1, Ordering::SeqCst);
         let (released, condvar) = &*callback_gate;
         let mut released = released.lock().unwrap();
@@ -929,16 +929,16 @@ fn test_slow_backup() {
         }
     })
     .unwrap();
-    let cleanup_gate = slow_backup_gate.clone();
+    let cleanup_gate = on_demand_backup_gate.clone();
     defer!({
         let (released, condvar) = &*cleanup_gate;
         *released.lock().unwrap() = true;
         condvar.notify_all();
-        fail::remove(SLOW_BACKUP_FP);
+        fail::remove(ON_DEMAND_BACKUP_FP);
     });
 
-    let task = block_on(br_cli.slow_backup(1)).unwrap();
-    info!("slow backup task created: {:?}", task);
+    let task = block_on(br_cli.on_demand_backup(1)).unwrap();
+    info!("on-demand backup task created: {:?}", task);
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
             let task = block_on(br_cli.get_task_status(1)).unwrap();
@@ -947,14 +947,14 @@ fn test_slow_backup() {
                 TaskState::Running { step, .. } if step == "backup_lightweight"
             )
         },
-        || "first slow backup did not reach backup step".to_string(),
+        || "first on-demand backup did not reach backup step".to_string(),
     );
     TryWaiter::timeout(30).interval(1).must_wait(
-        || slow_backup_calls.load(Ordering::SeqCst) > 0,
-        || "first slow backup did not start execution".to_string(),
+        || on_demand_backup_calls.load(Ordering::SeqCst) > 0,
+        || "first on-demand backup did not start execution".to_string(),
     );
 
-    // The client-side slow path enables the normal workers and polls until
+    // The client-side on-demand path enables the normal workers and polls until
     // they are healthy before entering native BR.
     let running_status = block_on(br_cli.get_dfs_worker_status()).unwrap();
     assert_eq!(running_status.state, ClusterDfsWorkerState::Enabled);
@@ -969,15 +969,15 @@ fn test_slow_backup() {
         "unexpected instant backup error: {}",
         instant_backup_err
     );
-    let slow_backup_err = block_on(br_cli.slow_backup(2)).unwrap_err();
+    let on_demand_backup_err = block_on(br_cli.on_demand_backup(2)).unwrap_err();
     assert!(
-        slow_backup_err
+        on_demand_backup_err
             .to_string()
             .contains("another backup is already running"),
-        "unexpected slow backup error: {}",
-        slow_backup_err
+        "unexpected on-demand backup error: {}",
+        on_demand_backup_err
     );
-    assert_eq!(slow_backup_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(on_demand_backup_calls.load(Ordering::SeqCst), 1);
 
     let native_br_safe_points = pd_client
         .get_gc_service_safe_points()
@@ -986,21 +986,21 @@ fn test_slow_backup() {
         .collect::<Vec<_>>();
     assert_eq!(native_br_safe_points.len(), 1);
 
-    let (released, condvar) = &*slow_backup_gate;
+    let (released, condvar) = &*on_demand_backup_gate;
     *released.lock().unwrap() = true;
     condvar.notify_all();
-    fail::remove(SLOW_BACKUP_FP);
+    fail::remove(ON_DEMAND_BACKUP_FP);
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
             let task = block_on(br_cli.get_task_status(1)).unwrap();
             assert!(
                 !matches!(task.state(), TaskState::Error { .. }),
-                "slow backup failed: {:?}",
+                "on-demand backup failed: {:?}",
                 task
             );
             task.state().is_done()
         },
-        || "slow backup not done".to_string(),
+        || "on-demand backup not done".to_string(),
     );
 
     assert!(
@@ -1013,13 +1013,13 @@ fn test_slow_backup() {
     // Keep writes local while DFS workers are disabled. Restoring the first
     // backup below must recover the values from before these overwrites.
     client.put_kv(0..DATA_LEN / 2, &i_to_key, |_| {
-        b"written after first slow backup".to_vec()
+        b"written after first on-demand backup".to_vec()
     });
     client.verify_data_with_ref_store();
 
-    let task = block_on(br_cli.slow_backup(2)).unwrap();
+    let task = block_on(br_cli.on_demand_backup(2)).unwrap();
     info!(
-        "second slow backup task created after releasing the lock: {:?}",
+        "second on-demand backup task created after releasing the lock: {:?}",
         task
     );
     TryWaiter::timeout(30).interval(1).must_wait(
@@ -1027,28 +1027,28 @@ fn test_slow_backup() {
             let task = block_on(br_cli.get_task_status(2)).unwrap();
             assert!(
                 !matches!(task.state(), TaskState::Error { .. }),
-                "second slow backup failed: {:?}",
+                "second on-demand backup failed: {:?}",
                 task
             );
             task.state().is_done()
         },
-        || "second slow backup not done".to_string(),
+        || "second on-demand backup not done".to_string(),
     );
 
     let task = block_on(br_cli.get_task_status(1)).unwrap();
     let TaskState::Done { info } = task.state() else {
-        panic!("slow backup not done: {:?}", task);
+        panic!("on-demand backup not done: {:?}", task);
     };
-    let resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
+    let resp = serde_json::from_value::<OnDemandBackupResponse>(info.clone()).unwrap();
     assert_eq!(resp.durability_mode, DurabilityMode::OnDemand);
     assert!(resp.path.contains("/backup/"), "{:?}", resp);
     assert!(resp.path.ends_with(".meta"), "{:?}", resp);
 
     let second_task = block_on(br_cli.get_task_status(2)).unwrap();
     let TaskState::Done { info } = second_task.state() else {
-        panic!("second slow backup not done: {:?}", second_task);
+        panic!("second on-demand backup not done: {:?}", second_task);
     };
-    let second_resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
+    let second_resp = serde_json::from_value::<OnDemandBackupResponse>(info.clone()).unwrap();
     assert_eq!(second_resp.durability_mode, DurabilityMode::OnDemand);
     assert_ne!(resp.path, second_resp.path);
     let native_br_safe_points = pd_client
@@ -1083,7 +1083,7 @@ fn test_slow_backup() {
                     })
             })
         },
-        || "slow backup did not restore the original DFS worker states".to_string(),
+        || "on-demand backup did not restore the original DFS worker states".to_string(),
     );
 
     assert_regular_backup_rejected();
@@ -1097,7 +1097,7 @@ fn test_slow_backup() {
     );
 
     let backup_file = backup::IncrementalBackupFile::try_from_full_path(&resp.path)
-        .unwrap_or_else(|| panic!("invalid slow backup path: {}", resp.path));
+        .unwrap_or_else(|| panic!("invalid on-demand backup path: {}", resp.path));
     let backup_item: BackupItem = backup_file.into();
     let progress = block_on(br_cli.restore_keyspace_to_backup(
         RESTORE_TASK_ID,
@@ -1106,7 +1106,7 @@ fn test_slow_backup() {
         &backup_item,
     ))
     .unwrap();
-    info!("create restore from slow backup: {:?}", progress);
+    info!("create restore from on-demand backup: {:?}", progress);
 
     TryWaiter::timeout(60).interval(1).must_wait(
         || {
@@ -1117,12 +1117,12 @@ fn test_slow_backup() {
             assert_ne!(
                 progress.status,
                 RestoreState::Error,
-                "restore from slow backup failed: {:?}",
+                "restore from on-demand backup failed: {:?}",
                 progress
             );
             progress.status == RestoreState::Succeed
         },
-        || "restore from slow backup did not finish".to_string(),
+        || "restore from on-demand backup did not finish".to_string(),
     );
 
     let mut restored_ref_store = backup_ref_store;

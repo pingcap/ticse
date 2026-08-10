@@ -713,10 +713,10 @@ It runs inside the worker process and handles:
 
 Cluster backup ownership is an exception to the general multi-worker deployment
 model: cluster backup requests are routed to one designated cloud worker. Its
-`BackupWorker` owns periodic and instant backups. Slow backups run separately on
-the Tokio blocking pool and are accepted only when periodic backup is disabled.
-An API-layer mutex prevents overlap with explicit instant backups, and lock
-conflicts fail immediately instead of waiting.
+`BackupWorker` owns periodic and instant backups. On-demand backups run
+separately on the Tokio blocking pool and are accepted only when periodic
+backup is disabled. An API-layer mutex prevents overlap with explicit instant
+backups, and lock conflicts fail immediately instead of waiting.
 
 ### API surface (conceptual)
 
@@ -731,16 +731,16 @@ conflicts fail immediately instead of waiting.
   change runtime lightweight-backup state on those stores. The response is
   `200` when every store reaches the requested enable value and `503` for a
   partial result. Per-store errors are retained, and no rollback is attempted.
-- `PUT /api/v1/x/task/slow_backup/<id>`: start a slow backup on the Tokio
-  blocking pool. Before creating the task, the endpoint returns `409 Conflict`
-  if another explicit backup holds the execution lock, and rejects requests
-  while periodic backup is enabled. The current implementation reports
+- `PUT /api/v1/x/task/on_demand_backup/<id>`: start an on-demand backup on the
+  Tokio blocking pool. Before creating the task, the endpoint returns `409
+  Conflict` if another explicit backup holds the execution lock, and rejects
+  requests while periodic backup is enabled. The current implementation reports
   `durability_mode = OnDemand`: cloud_worker enables the ordinary DFS workers,
   polls until every store is healthy, runs the ordinary backup fan-out, and
   disables the workers again. native_br flushes each captured store boundary
-  before publishing cluster metadata. Slow backups use the independently
-  configured `native-br.slow-backup-timeout` (10 minutes by default), because
-  normal worker recovery can require uploading a snapshot.
+  before publishing cluster metadata. On-demand backups use the independently
+  configured `native-br.on-demand-backup-timeout` (10 minutes by default),
+  because normal worker recovery can require uploading a snapshot.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -1325,10 +1325,12 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
-  - The random-test harness starts one dedicated `tikv_api_worker` for explicit
-    instant and slow backup plus restore APIs. Periodic backup is disabled so
-    the worker can accept slow backups. Its ordinary `tikv_workers` also keep
-    periodic backup disabled and continue serving non-BR worker workloads.
+  - The random-test harness starts one dedicated `tikv_api_worker` for on-demand
+    backup and DFS-worker runtime control. Periodic backup is disabled on this
+    API worker so it can accept on-demand backups. The random backup workload
+    owns, stops, and rebuilds its regular `BackupWorker` around those requests.
+    Ordinary `tikv_workers` keep periodic backup disabled and continue serving
+    non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 
