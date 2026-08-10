@@ -290,6 +290,10 @@ fn prepare_cluster(
     );
     let update_conf_fn_override = |node_id: u16, conf: &mut TikvConfig| {
         update_conf_fn(node_id, conf);
+
+        // Old version (release build) will check the config value (see #3494).
+        conf.rfengine.rlog_file_size = ReadableSize(rfengine::engine::MIN_RLOG_FILE_SIZE);
+
         apply_old_version_config_overrides(node_id, conf);
     };
     let pd_wrapper =
