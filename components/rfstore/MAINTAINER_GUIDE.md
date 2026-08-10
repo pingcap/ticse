@@ -1237,10 +1237,13 @@ Peer idling and cold regions.
   scan or wake peers in bulk.
 - Other `cold_region` fields require restart. The defaults are a 24-hour
   `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
-  nominal `region_heartbeat_interval`.
+  nominal `region_heartbeat_interval`, and 30-minute nominal
+  `leader_heartbeat_interval`.
 - `split_region_check_tick_interval` must be nonzero in cold-region mode, and
   `region_heartbeat_interval` must not be shorter than
-  `raft_base_tick_interval`.
+  `raft_base_tick_interval`. When leaders may enter `Cold`, the configured
+  leader heartbeat rounded up to a whole cold sweep must remain shorter than
+  `max_leader_missing_duration`.
 
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.

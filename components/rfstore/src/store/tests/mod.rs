@@ -215,6 +215,7 @@ fn new_test_raft_ctx(
         store: metapb::Store::default(),
         readers: StoreMeta::new(PENDING_MSG_CAP).readers.clone(),
         router,
+        cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
         trans_idle: Box::new(trans_idle),
         pd_scheduler,

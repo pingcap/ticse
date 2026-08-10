@@ -1740,8 +1740,8 @@ impl Peer {
         down_peers
     }
 
-    fn collect_cold_down_peers(&mut self, router: &RaftRouter) -> Vec<PeerStats> {
-        let snapshot = router.cold_store_liveness_snapshot();
+    fn collect_cold_down_peers(&mut self, liveness: &ColdStoreLiveness) -> Vec<PeerStats> {
+        let snapshot = liveness.snapshot();
         let mut down_peers = Vec::new();
         let mut down_peer_ids = Vec::new();
         for peer in self.region().get_peers() {
@@ -2213,7 +2213,7 @@ impl Peer {
             })
             .unwrap_or(self.peer_stat.approximate_keys);
         let down_peers = if self.cold_state() != ColdPeerState::Regular {
-            self.collect_cold_down_peers(&ctx.global.router)
+            self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
         } else {
             self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
         };

@@ -100,10 +100,10 @@ use yatp::Remote;
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, Config as RfStoreConfig,
-        CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator,
-        StoreInfo, StoreMsg, encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
-        raw_end_key, raw_start_key,
+        AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
+        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -1106,6 +1106,7 @@ pub struct PdRunner {
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
+    cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
@@ -1395,12 +1396,13 @@ impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
 
-    pub fn new(
+    pub(crate) fn new(
         cfg: &RfStoreConfig,
         cold_region_cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
+        cold_store_liveness: Arc<ColdStoreLiveness>,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -1448,6 +1450,7 @@ impl PdRunner {
             store_id,
             pd_client,
             router,
+            cold_store_liveness,
             store_heartbeat_interval,
             cold_region_cfg_tracker,
             cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
@@ -2185,7 +2188,7 @@ impl PdRunner {
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
                 self.pd_client.clone(),
-                self.router.clone(),
+                self.cold_store_liveness.clone(),
                 self.store_id,
                 grace_period,
             )
@@ -2210,11 +2213,9 @@ impl PdRunner {
                         // Log when the server readiness condition changes.
                         info!("ServerReadiness: connected to PD");
                     }
-                    if let Some((pd_client, router, store_id, grace_period)) = liveness_refresh {
+                    if let Some((pd_client, liveness, store_id, grace_period)) = liveness_refresh {
                         match pd_client.get_all_stores_async(true).await {
-                            Ok(stores) => {
-                                router.update_cold_store_liveness(store_id, grace_period, &stores)
-                            }
+                            Ok(stores) => liveness.update(store_id, grace_period, &stores),
                             Err(err) => warn!(
                                 "failed to refresh cold store liveness";
                                 "store_id" => store_id,

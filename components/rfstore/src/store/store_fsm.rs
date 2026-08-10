@@ -257,12 +257,14 @@ impl RaftBatchSystem {
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
+        let cold_store_liveness = Arc::default();
         let ctx = GlobalContext {
             cfg: cfg.clone(),
             engines: engines.clone(),
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
+            cold_store_liveness,
             trans,
             trans_idle,
             pd_scheduler,
@@ -323,6 +325,7 @@ impl RaftBatchSystem {
             store_id,
             pd_client,
             self.router.clone(),
+            ctx.cold_store_liveness.clone(),
             workers.pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -1004,6 +1007,91 @@ impl RegionMap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ColdStoreLiveness {
+    state: Mutex<ColdStoreLivenessState>,
+}
+
+#[derive(Default)]
+struct ColdStoreLivenessState {
+    stale: HashMap<u64, i64>,
+    down: HashMap<u64, ColdStoreLivenessObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColdStoreLivenessObservation {
+    pub(crate) last_heartbeat: i64,
+    pub(crate) down_seconds: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ColdStoreLivenessSnapshot {
+    pub(crate) down: Vec<(u64, ColdStoreLivenessObservation)>,
+}
+
+impl ColdStoreLiveness {
+    pub(crate) fn update(
+        &self,
+        local_store_id: u64,
+        grace_period: Duration,
+        stores: &[metapb::Store],
+    ) {
+        let Some(reference_heartbeat) = stores
+            .iter()
+            .find(|store| store.get_id() == local_store_id)
+            .map(|store| store.get_last_heartbeat())
+            .filter(|heartbeat| *heartbeat > 0)
+        else {
+            return;
+        };
+        // Both timestamps come from PD. Requiring the same stale remote token in
+        // two snapshots avoids acting on briefly stale metadata after PD changes
+        // leader; a fresh token still clears confirmed-down state immediately.
+        let grace_nanos = grace_period.as_nanos().min(i64::MAX as u128) as i64;
+        let mut stale = HashMap::default();
+        for store in stores {
+            let store_id = store.get_id();
+            let last_heartbeat = store.get_last_heartbeat();
+            let elapsed_nanos = reference_heartbeat.saturating_sub(last_heartbeat);
+            if store_id != local_store_id && last_heartbeat > 0 && elapsed_nanos >= grace_nanos {
+                stale.insert(store_id, last_heartbeat);
+            }
+        }
+
+        let mut state = self.state.lock().unwrap();
+        let down = stale
+            .iter()
+            .filter_map(|(&store_id, &last_heartbeat)| {
+                (state.stale.get(&store_id) == Some(&last_heartbeat)).then_some((
+                    store_id,
+                    ColdStoreLivenessObservation {
+                        last_heartbeat,
+                        down_seconds: reference_heartbeat.saturating_sub(last_heartbeat) as u64
+                            / 1_000_000_000,
+                    },
+                ))
+            })
+            .collect();
+        state.stale = stale;
+        state.down = down;
+    }
+
+    pub(crate) fn snapshot(&self) -> ColdStoreLivenessSnapshot {
+        let state = self.state.lock().unwrap();
+        let mut down = state
+            .down
+            .iter()
+            .map(|(&store_id, &observation)| (store_id, observation))
+            .collect::<Vec<_>>();
+        down.sort_unstable_by_key(|(store_id, _)| *store_id);
+        ColdStoreLivenessSnapshot { down }
+    }
+
+    pub(crate) fn is_down(&self, store_id: u64) -> bool {
+        self.state.lock().unwrap().down.contains_key(&store_id)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GlobalContext {
     pub(crate) cfg: Arc<VersionTrack<Config>>,
@@ -1011,6 +1099,7 @@ pub(crate) struct GlobalContext {
     pub(crate) store: metapb::Store,
     pub(crate) readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     pub(crate) router: RaftRouter,
+    pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
@@ -3573,6 +3662,54 @@ impl<'a> StoreMsgHandler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
+        let mut store = metapb::Store::default();
+        store.set_id(id);
+        store.set_last_heartbeat(last_heartbeat);
+        store
+    }
+
+    #[test]
+    fn test_cold_store_liveness_requires_stable_pd_heartbeat() {
+        let liveness = ColdStoreLiveness::default();
+        let second = 1_000_000_000;
+        let grace = Duration::from_secs(10);
+
+        liveness.update(1, grace, &[store(1, 100 * second), store(2, 80 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 101 * second), store(2, 80 * second)]);
+        let first_snapshot = liveness.snapshot();
+        assert_eq!(first_snapshot.down.len(), 1);
+        assert_eq!(first_snapshot.down[0].0, 2);
+        assert_eq!(first_snapshot.down[0].1.last_heartbeat, 80 * second);
+        assert_eq!(first_snapshot.down[0].1.down_seconds, 21);
+        assert!(liveness.is_down(2));
+
+        // Unrelated PD store changes do not invalidate the target token.
+        for local_heartbeat in 102..=104 {
+            let unrelated_heartbeat = if local_heartbeat == 104 { 104 } else { 80 };
+            liveness.update(
+                1,
+                grace,
+                &[
+                    store(1, local_heartbeat * second),
+                    store(2, 80 * second),
+                    store(3, unrelated_heartbeat * second),
+                ],
+            );
+        }
+        assert!(liveness.is_down(2));
+
+        // Recovery clears the target immediately. A later failure must be
+        // confirmed again with its new heartbeat value.
+        liveness.update(1, grace, &[store(1, 105 * second), store(2, 105 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 120 * second), store(2, 105 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 121 * second), store(2, 105 * second)]);
+        assert!(liveness.is_down(2));
+    }
 
     #[test]
     fn test_current_region_is_newer() {

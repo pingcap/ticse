@@ -55,7 +55,10 @@ const MAX_LEADER_LEASE: Duration = Duration::from_millis(100);
 const SPLIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_TS_THRESHOLD: Duration = Duration::from_millis(300);
 const STORE_DOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
-const COLD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+// Keep the production 5m:30m:2h ratio at one tenth of the duration.
+const COLD_REGION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const COLD_LEADER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3 * 60);
+const MAX_LEADER_MISSING_DURATION: Duration = Duration::from_secs(12 * 60);
 
 const STATE_QUERY_INTERVAL: Duration = Duration::from_millis(100);
 const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1014,7 +1017,10 @@ fn configure_cold_region(_: u16, cfg: &mut TikvConfig) {
     cfg.raft_store.cold_region.max_ts_threshold = ReadableDuration(MAX_TS_THRESHOLD);
     cfg.raft_store.cold_region.store_down_grace_period = ReadableDuration(STORE_DOWN_GRACE_PERIOD);
     cfg.raft_store.cold_region.region_heartbeat_interval =
-        ReadableDuration(COLD_HEARTBEAT_INTERVAL);
+        ReadableDuration(COLD_REGION_HEARTBEAT_INTERVAL);
+    cfg.raft_store.cold_region.leader_heartbeat_interval =
+        ReadableDuration(COLD_LEADER_HEARTBEAT_INTERVAL);
+    cfg.raft_store.max_leader_missing_duration = ReadableDuration(MAX_LEADER_MISSING_DURATION);
 }
 
 fn put(client: &mut ClusterClient, key: &[u8], value: &[u8]) {

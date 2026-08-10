@@ -98,7 +98,8 @@ When a cold peer is ticked, it first rechecks eligibility.
 A cold leader:
 
 - sends a normal region heartbeat to PD on each cold tick; and
-- sends one standard Raft heartbeat round on a nominal thirty-minute cadence.
+- sends one standard Raft heartbeat round on the configured
+  `cold_region.leader_heartbeat_interval` cadence, defaulting to 30 minutes.
 
 The Raft heartbeat cadence is distributed by hashing each Region into a sweep
 phase. The phase advances only after every segment has been processed, so a
@@ -169,6 +170,8 @@ Stores:
 - a Store is confirmed down only when two consecutive snapshots contain the
   same stale remote heartbeat token beyond the grace period.
 
+A Store-level `ColdStoreLiveness` shared by `GlobalContext` and the PD worker
+publishes the completed observation to peers without coupling it to routing.
 A fresh heartbeat clears the down state immediately. A failed PD request leaves
 the last completed state unchanged.
 
@@ -209,10 +212,14 @@ reads still recover on demand, and stale-peer validation remains available.
   down-Store recovery; default 10 minutes.
 - `cold_region.region_heartbeat_interval`: nominal cold sweep and region
   heartbeat interval; default 5 minutes.
+- `cold_region.leader_heartbeat_interval`: nominal Raft heartbeat interval for
+  cold leaders; default 30 minutes.
 
 `split_region_check_tick_interval` must be nonzero because it drives runtime
 re-evaluation into `Cold`. `region_heartbeat_interval` must not be shorter than
-`raft_base_tick_interval`.
+`raft_base_tick_interval`. When leaders may enter `Cold`, the leader heartbeat
+interval rounded up to a whole sweep must remain shorter than
+`max_leader_missing_duration`.
 
 Online activation must follow this order:
 

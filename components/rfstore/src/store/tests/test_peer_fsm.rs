@@ -289,7 +289,7 @@ fn start_cold_leader_probe(
 
 fn wait_cold_leader_probe_timeout(fsm: &mut PeerFsm, raft_ctx: &RaftContext) {
     let deadline = fsm
-        .cold_leader_probe_task(&raft_ctx.global.router)
+        .cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
         .expect("leader probe should have a timeout")
         .deadline;
     thread::sleep(
@@ -305,7 +305,7 @@ fn test_cold_leader_probe_response_cancels_campaign() {
     let (_sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
 
     let probe_id = fsm
-        .cold_leader_probe_task(&raft_ctx.global.router)
+        .cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
         .expect("leader probe should install a timeout task")
         .probe_id;
     let response_context =
@@ -321,7 +321,7 @@ fn test_cold_leader_probe_response_cancels_campaign() {
 
     assert_eq!(fsm.peer.leader_id(), 2);
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
@@ -344,7 +344,7 @@ fn test_cold_leader_probe_timeout_rejects_delayed_response() {
     );
 
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     assert!(matches!(
@@ -400,7 +400,7 @@ fn test_cold_learner_leader_probe_timeout_validates_peer_without_retrying_campai
             if region.get_id() == fsm.region_id() && peer.get_id() == fsm.peer_id()
     ));
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     mark_shutdown();
@@ -413,6 +413,7 @@ fn test_cold_leader_pings_lagging_replica_and_sends_periodic_heartbeat() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+    raft_ctx.cfg.cold_region.leader_heartbeat_interval = ReadableDuration::minutes(15);
     fsm.peer.raft_group.raft.state = Leader;
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
     fsm.peer.saturate_election_elapsed();
@@ -427,8 +428,8 @@ fn test_cold_leader_pings_lagging_replica_and_sends_periodic_heartbeat() {
         progress.recent_active = false;
     }
 
-    let heartbeat_sweep = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 6;
-    let non_heartbeat_sweep = (heartbeat_sweep + 1) % 6;
+    let heartbeat_sweep = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 3;
+    let non_heartbeat_sweep = (heartbeat_sweep + 1) % 3;
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,
@@ -546,7 +547,7 @@ fn test_cold_foreground_read_preempts_leader_probe() {
         assert!(
             handler
                 .fsm
-                .cold_leader_probe_task(&handler.ctx.global.router)
+                .cold_leader_probe_task(&handler.ctx.global.cold_store_liveness)
                 .is_none()
         );
         assert!(matches!(
@@ -562,7 +563,7 @@ fn test_cold_foreground_read_preempts_leader_probe() {
     );
     assert_eq!(fsm.peer.leader_id(), raft::INVALID_ID);
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     mark_shutdown();
@@ -701,7 +702,7 @@ fn test_cold_leaderless_reads_share_campaign() {
         assert!(
             handler
                 .fsm
-                .cold_leader_probe_task(&handler.ctx.global.router)
+                .cold_leader_probe_task(&handler.ctx.global.cold_store_liveness)
                 .is_none()
         );
 
@@ -751,7 +752,7 @@ fn test_cold_get_with_cached_leader_starts_probe() {
     ));
     let task = handler
         .fsm
-        .cold_leader_probe_task(&handler.ctx.global.router)
+        .cold_leader_probe_task(&handler.ctx.global.cold_store_liveness)
         .expect("valid cold follower Get should probe the cached leader");
     assert_eq!(task.leader_id, 2);
     assert_eq!(task.campaign_reason, ColdCampaignReason::LeaderUnknown);
@@ -779,7 +780,7 @@ fn test_cold_tick_probes_confirmed_down_leader_store() {
     let second = 1_000_000_000;
     let grace = Duration::from_secs(10);
     for local_heartbeat in [100, 101] {
-        raft_ctx.global.router.update_cold_store_liveness(
+        raft_ctx.global.cold_store_liveness.update(
             1,
             grace,
             &[
@@ -793,12 +794,12 @@ fn test_cold_tick_probes_confirmed_down_leader_store() {
     handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(0)]);
     assert_eq!(sent_messages.lock().unwrap().len(), 2);
     let task = fsm
-        .cold_leader_probe_task(&raft_ctx.global.router)
+        .cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
         .expect("cold tick should probe a leader on a confirmed-down store");
     assert_eq!(task.leader_id, 2);
     assert_eq!(task.campaign_reason, ColdCampaignReason::LeaderStoreDown);
 
-    raft_ctx.global.router.update_cold_store_liveness(
+    raft_ctx.global.cold_store_liveness.update(
         1,
         grace,
         &[
@@ -808,7 +809,7 @@ fn test_cold_tick_probes_confirmed_down_leader_store() {
         ],
     );
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     handle_peer_msgs(
@@ -852,7 +853,7 @@ fn test_cold_read_timeout_starts_campaign_and_returns_stale() {
     ));
     assert!(!fsm.peer.has_pending_reads());
     assert!(
-        fsm.cold_leader_probe_task(&raft_ctx.global.router)
+        fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
     assert_eq!(fsm.cold_read_timeout_after(&raft_ctx.cfg), None);
@@ -868,7 +869,8 @@ fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
     raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
-    fsm.ticker.update_peer_ticker(&raft_ctx.cfg);
+    let region_id = fsm.region_id();
+    fsm.ticker.update_peer_ticker(&raft_ctx.cfg, region_id);
 
     let shard = raft_ctx
         .global
@@ -1585,7 +1587,7 @@ fn test_cold_heartbeat_reports_only_pd_down_peers() {
     assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
 
     let grace = Duration::from_secs(1);
-    raft_ctx.global.router.update_cold_store_liveness(
+    raft_ctx.global.cold_store_liveness.update(
         1,
         grace,
         &[
@@ -1594,7 +1596,7 @@ fn test_cold_heartbeat_reports_only_pd_down_peers() {
             pd_store(3, 4_000_000_000),
         ],
     );
-    raft_ctx.global.router.update_cold_store_liveness(
+    raft_ctx.global.cold_store_liveness.update(
         1,
         grace,
         &[
@@ -2900,7 +2902,7 @@ fn test_on_ingest_files(
         assert!(
             handler
                 .fsm
-                .cold_leader_probe_task(&handler.ctx.global.router)
+                .cold_leader_probe_task(&handler.ctx.global.cold_store_liveness)
                 .is_some()
         );
     }
@@ -2994,7 +2996,7 @@ fn test_on_restore_shard(
         assert!(
             handler
                 .fsm
-                .cold_leader_probe_task(&handler.ctx.global.router)
+                .cold_leader_probe_task(&handler.ctx.global.cold_store_liveness)
                 .is_some()
         );
     }

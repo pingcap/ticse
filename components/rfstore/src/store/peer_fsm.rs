@@ -64,13 +64,12 @@ use super::{
     ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
 };
 use crate::{
-    DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftRouter, RaftStoreRouter,
-    Result,
+    DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
         ApplyMetrics, ApplyMsg, CasualMessage, ColdCampaignReason, ColdLeaderProbeTask,
-        ColdRegionPolicy, Config, CustomBuilder, CustomRaftLogType, Engines, MsgApplyResult,
-        PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK, PEER_TICK_MAINTENANCE,
-        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        ColdRegionPolicy, ColdStoreLiveness, Config, CustomBuilder, CustomRaftLogType, Engines,
+        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
+        PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
         SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
@@ -224,7 +223,11 @@ fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id
         .region_heartbeat_interval
         .as_millis()
         .max(1);
-    let phase_count = crate::store::COLD_LEADER_HEARTBEAT_INTERVAL_MS
+    let phase_count = ctx
+        .cfg
+        .cold_region
+        .leader_heartbeat_interval
+        .as_millis()
         .div_ceil(cold_tick_interval_ms)
         .max(1);
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
@@ -473,7 +476,7 @@ impl PeerFsm {
 
     pub(crate) fn cold_leader_probe_task(
         &mut self,
-        router: &RaftRouter,
+        liveness: &ColdStoreLiveness,
     ) -> Option<ColdLeaderProbeTask> {
         let task = self.cold_leader_probe_task?;
         if !self.peer.is_cold() || self.peer.is_leader() {
@@ -485,7 +488,7 @@ impl PeerFsm {
         let reason_still_valid = match task.campaign_reason {
             ColdCampaignReason::LeaderStoreDown => self
                 .cold_cached_leader_store_id()
-                .is_some_and(|store_id| router.is_cold_store_down(store_id)),
+                .is_some_and(|store_id| liveness.is_down(store_id)),
             ColdCampaignReason::LeaderUnknown | ColdCampaignReason::ReadIndexTimeout => true,
         };
         if leader_unchanged && reason_still_valid {
@@ -495,12 +498,15 @@ impl PeerFsm {
         None
     }
 
-    fn cold_tick_campaign_reason(&self, router: &RaftRouter) -> Option<ColdCampaignReason> {
+    fn cold_tick_campaign_reason(
+        &self,
+        liveness: &ColdStoreLiveness,
+    ) -> Option<ColdCampaignReason> {
         if self.peer.leader_id() == raft::INVALID_ID {
             return Some(ColdCampaignReason::LeaderUnknown);
         }
         self.cold_cached_leader_store_id()
-            .filter(|store_id| router.is_cold_store_down(*store_id))
+            .filter(|store_id| liveness.is_down(*store_id))
             .map(|_| ColdCampaignReason::LeaderStoreDown)
     }
 
@@ -809,6 +815,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_cold() {
             return;
         }
+        self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
@@ -828,7 +835,10 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.on_check_peer_stale_state(false);
-        if let Some(reason) = self.fsm.cold_tick_campaign_reason(&self.ctx.global.router) {
+        if let Some(reason) = self
+            .fsm
+            .cold_tick_campaign_reason(&self.ctx.global.cold_store_liveness)
+        {
             self.start_cold_recovery_probe(reason);
         }
     }
@@ -860,7 +870,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn start_cold_recovery_probe(&mut self, reason: ColdCampaignReason) {
         if self
             .fsm
-            .cold_leader_probe_task(&self.ctx.global.router)
+            .cold_leader_probe_task(&self.ctx.global.cold_store_liveness)
             .is_some()
         {
             return;
@@ -943,7 +953,10 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_cold_leader_probe_timeout(&mut self) {
         self.fsm.refresh_cold_state(self.ctx);
-        let Some(task) = self.fsm.cold_leader_probe_task(&self.ctx.global.router) else {
+        let Some(task) = self
+            .fsm
+            .cold_leader_probe_task(&self.ctx.global.cold_store_liveness)
+        else {
             return;
         };
         // The message may refer to an older task that was replaced before the

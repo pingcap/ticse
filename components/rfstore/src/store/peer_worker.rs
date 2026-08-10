@@ -186,7 +186,8 @@ impl PeerInbox {
             peer_fsm.refresh_cold_state(ctx);
         }
         if ctx.worker_type != WorkerType::Idle && (was_cold || peer_fsm.peer.is_cold()) {
-            let cold_leader_probe_task = peer_fsm.cold_leader_probe_task(&ctx.global.router);
+            let cold_leader_probe_task =
+                peer_fsm.cold_leader_probe_task(&ctx.global.cold_store_liveness);
             ctx.peer_tick_schedule_updates.push(PeerTickScheduleUpdate {
                 region_id,
                 cold: peer_fsm.peer.is_cold(),
@@ -1309,7 +1310,7 @@ struct SegmentTicker {
     tick_interval_ms: u64,
     last_tick: Instant,
     tick_segment_idx: usize,
-    /// Identifies the sweep currently being processed by `tick_next_segment`.
+    /// Identifies the sweep currently being processed.
     sweep_id: u64,
     len: usize,
 }
@@ -1339,6 +1340,7 @@ impl SegmentTicker {
             segment_count,
         );
         if next_tick_seg_idx == segment_count {
+            self.sweep_id = self.sweep_id.wrapping_add(1);
             self.last_tick = Instant::now();
             self.tick_segment_idx = 0;
         } else {
@@ -1709,6 +1711,10 @@ mod tests {
         assert!(ticker.insert(42));
         assert_eq!(ticker.tick_segment_idx, 0);
         assert!(ticker.tick().is_empty());
+
+        ticker.last_tick = Instant::now() - Duration::from_secs(60);
+        assert_eq!(ticker.tick().len(), 16);
+        assert_eq!(ticker.sweep_id, 1);
     }
 
     #[test]

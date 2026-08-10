@@ -143,8 +143,6 @@ impl BatchSystemConfigOverrides {
     }
 }
 
-pub(crate) const COLD_LEADER_HEARTBEAT_INTERVAL_MS: u64 = 30 * 60 * 1000;
-
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 
@@ -256,9 +254,12 @@ pub struct ColdRegionConfig {
     /// Required PD Store heartbeat age before cold recovery is allowed.
     #[online_config(skip)]
     pub store_down_grace_period: ReadableDuration,
-    /// Low-frequency region heartbeat interval for cold leaders.
+    /// Nominal interval for a full cold-region sweep.
     #[online_config(skip)]
     pub region_heartbeat_interval: ReadableDuration,
+    /// Nominal Raft heartbeat interval for cold leaders.
+    #[online_config(skip)]
+    pub leader_heartbeat_interval: ReadableDuration,
 }
 
 impl Default for ColdRegionConfig {
@@ -268,6 +269,7 @@ impl Default for ColdRegionConfig {
             max_ts_threshold: ReadableDuration::hours(24),
             store_down_grace_period: ReadableDuration::minutes(10),
             region_heartbeat_interval: ReadableDuration::minutes(5),
+            leader_heartbeat_interval: ReadableDuration::minutes(30),
         }
     }
 }
@@ -1008,7 +1010,14 @@ impl Config {
                  or equal to raft-base-tick-interval"
             ));
         }
-        let leader_heartbeat_interval = COLD_LEADER_HEARTBEAT_INTERVAL_MS
+        let configured_leader_heartbeat_interval =
+            self.cold_region.leader_heartbeat_interval.as_millis();
+        if configured_leader_heartbeat_interval == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.leader-heartbeat-interval should be greater than 0"
+            ));
+        }
+        let leader_heartbeat_interval = configured_leader_heartbeat_interval
             .div_ceil(region_heartbeat_interval)
             * region_heartbeat_interval;
         if self.cold_region.policy.is_enabled()
@@ -1575,6 +1584,7 @@ mod tests {
         max-ts-threshold = "12h"
         store-down-grace-period = "2m"
         region-heartbeat-interval = "6m"
+        leader-heartbeat-interval = "36m"
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1614,6 +1624,10 @@ mod tests {
         assert_eq!(
             cfg.cold_region.region_heartbeat_interval,
             ReadableDuration::minutes(6)
+        );
+        assert_eq!(
+            cfg.cold_region.leader_heartbeat_interval,
+            ReadableDuration::minutes(36)
         );
     }
 
@@ -1834,6 +1848,10 @@ mod tests {
         zero_down_grace.cold_region.policy = ColdRegionPolicy::Enabled;
         zero_down_grace.cold_region.store_down_grace_period = ReadableDuration::secs(0);
 
+        let mut zero_leader_heartbeat = Config::new();
+        zero_leader_heartbeat.cold_region.policy = ColdRegionPolicy::Enabled;
+        zero_leader_heartbeat.cold_region.leader_heartbeat_interval = ReadableDuration::secs(0);
+
         let mut split_check_disabled = Config::new();
         split_check_disabled.cold_region.policy = ColdRegionPolicy::Enabled;
         split_check_disabled.split_region_check_tick_interval = ReadableDuration::secs(0);
@@ -1846,6 +1864,10 @@ mod tests {
             (
                 zero_down_grace,
                 "cold-region.store-down-grace-period should be greater than 0",
+            ),
+            (
+                zero_leader_heartbeat,
+                "cold-region.leader-heartbeat-interval should be greater than 0",
             ),
             (
                 split_check_disabled,

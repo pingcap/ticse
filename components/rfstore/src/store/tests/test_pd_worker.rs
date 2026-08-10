@@ -69,6 +69,7 @@ impl TestPdRunnerSuite {
             1,
             pd_client,
             router,
+            Arc::default(),
             pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
