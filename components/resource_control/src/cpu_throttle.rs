@@ -684,9 +684,10 @@ pub struct CpuTokenBucket {
     /// Current refill rate (tokens per refill interval), can be adjusted
     /// dynamically
     current_refill_rate_us: AtomicU64,
-    /// Token charge scale used only to preserve the CPU-microsecond contract
-    /// of global bucket metrics. Non-global buckets leave this at 1.0.
-    metric_charge_scale_q: AtomicU64,
+    /// CPU microseconds represented by one token, in fixed point, used only to
+    /// preserve the `_us` contract of global bucket metrics. Non-global
+    /// buckets leave this at 1.0.
+    metric_cpu_per_token_q: AtomicU64,
     /// Refill interval
     refill_interval: Duration,
     /// Last refill timestamp, as elapsed milliseconds since `start_instant`.
@@ -726,7 +727,7 @@ impl CpuTokenBucket {
             token_balance: AtomicI64::new(token_amount_to_i64(capacity_us)),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
-            metric_charge_scale_q: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
+            metric_cpu_per_token_q: AtomicU64::new(FAIR_CHARGE_SCALE_ONE),
             refill_interval,
             last_refill_elapsed_ms: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
@@ -749,14 +750,20 @@ impl CpuTokenBucket {
     }
 
     fn set_metric_charge_scale(&self, scale_q: u64) {
-        self.metric_charge_scale_q
-            .store(scale_q.max(1), Ordering::Release);
+        let scale_q = scale_q.max(1);
+        let numerator =
+            u128::from(FAIR_CHARGE_SCALE_ONE).saturating_mul(u128::from(FAIR_CHARGE_SCALE_ONE));
+        let cpu_per_token_q = numerator / u128::from(scale_q);
+        self.metric_cpu_per_token_q.store(
+            cpu_per_token_q.min(u128::from(u64::MAX)) as u64,
+            Ordering::Release,
+        );
     }
 
     fn metric_cpu_us(&self, tokens: u64) -> u64 {
-        let scale_q = self.metric_charge_scale_q.load(Ordering::Acquire).max(1);
-        let cpu_us = u128::from(tokens).saturating_mul(u128::from(FAIR_CHARGE_SCALE_ONE))
-            / u128::from(scale_q);
+        let cpu_per_token_q = self.metric_cpu_per_token_q.load(Ordering::Acquire);
+        let cpu_us = u128::from(tokens).saturating_mul(u128::from(cpu_per_token_q))
+            >> FAIR_CHARGE_RESIDUE_BITS;
         cpu_us.min(u128::from(u64::MAX)) as u64
     }
 
