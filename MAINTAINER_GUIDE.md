@@ -554,11 +554,13 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
-For cache-enabled HTTP offload, the worker determines `can_be_cached`, while
-the origin TiKV's `RemoteDagDispatcher` sets `cache_last_version` from the
-captured `SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit
-both `Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the
-write sequence by overloading either persisted snapshot metadata field.
+For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
+while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
+serialization observed data absent from that snapshot. The origin
+`RemoteDagDispatcher` also sets `cache_last_version` from the captured
+`SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit both
+`Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
+sequence by overloading either persisted snapshot metadata field.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.

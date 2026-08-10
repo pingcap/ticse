@@ -95,11 +95,13 @@ captured `write_sequence`: `Snapshot.data_sequence` represents persisted shard
 data and must not be reused as an in-memory apply sequence.
 
 Instead, the production TiKV offload path keeps the source `SnapAccess` in
-`RemoteDagDispatcher`. The worker reports `can_be_cached` after newer-MVCC-state
-checks. Once the response returns, `RemoteDagDispatcher::handle_request`
-overwrites `cache_last_version` with the retained snapshot's
-`write_sequence`. That is the same captured applied index used by local cache
-validation, without extending or overloading the worker snapshot protocol.
+`RemoteDagDispatcher`. The worker reports `can_be_cached` after checking its
+reconstructed snapshot. The origin separately remembers newer WRITE_CF versions
+filtered from serialized memtables and locks found before dispatch, then vetoes
+worker cache admission if either exists. It also overwrites `cache_last_version`
+with the retained snapshot's `write_sequence`. That is the same captured applied
+index used by local cache validation, without extending or overloading the
+worker snapshot protocol.
 
 Remote workers do not perform the cache-hit fast path. In the TiKV offload
 route, the TiKV endpoint checks unary `CachedRequestHandler` eligibility after
@@ -108,8 +110,9 @@ cache-valid unary request never reaches `tikv-worker`. Streaming requests do
 not use `CachedRequestHandler`; they follow normal local or remote execution and
 can only return ordinary response chunks. The rebuilt offload request only
 preserves `Request.is_cache_enabled`; this lets a normal remote DAG response run
-newer-timestamp checks and return `can_be_cached`. The origin dispatcher adds
-`cache_last_version` before responding to TiDB.
+newer-timestamp checks. The origin dispatcher combines worker and origin
+cache-admission evidence and adds `cache_last_version` before responding to
+TiDB.
 
 Normal responses are admitted to TiDB's cache only when TiKV sets
 `can_be_cached`. CloudStore therefore opts into newer-timestamp checking for DAG

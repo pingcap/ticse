@@ -1405,6 +1405,20 @@ impl SnapAccessCore {
     }
 
     pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+        self.build_mem_data_and_detect_newer_ts(outer_ranges, start_ts)
+            .0
+    }
+
+    /// Builds remote memtable data and reports whether serialization skipped a
+    /// WRITE_CF version newer than `start_ts`.
+    ///
+    /// Remote cache admission needs this evidence because skipped versions are
+    /// intentionally absent from the serialized memtable data.
+    pub fn build_mem_data_and_detect_newer_ts(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> (Vec<u8>, bool) {
         let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
@@ -1419,9 +1433,9 @@ impl SnapAccessCore {
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
+        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
-        mem_data
+        (mem_data, met_newer_ts)
     }
 
     fn build_skl_data(
@@ -1430,7 +1444,7 @@ impl SnapAccessCore {
         start_ts: u64,
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
-    ) {
+    ) -> bool {
         let skl_iters = skls
             .iter()
             .map(|skl| Box::new(skl.new_iterator(false)) as _)
@@ -1496,6 +1510,7 @@ impl SnapAccessCore {
         mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
         mem_data.put_u64_le(mem_size);
         bincode::serialize_into(mem_data, &rows).unwrap();
+        mem_iterator.met_newer_ts()
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
@@ -5093,6 +5108,49 @@ mod tests {
             }
         }
         (mem_tbls, ref_store)
+    }
+
+    #[test]
+    fn test_build_mem_data_reports_filtered_newer_write() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (mem_tbls, _) = make_mem_tables(
+            vec![MemTableOp::WriteBatch(vec![0], false, 0)],
+            &kb,
+            dfs,
+            None,
+        );
+
+        let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let props = kvenginepb::Properties {
+            shard_id: 1,
+            ..Default::default()
+        };
+        let shard = Shard::new(
+            1,
+            &props,
+            1,
+            range,
+            KEYSPACE_PREFIX_LEN,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        shard.set_data(builder.build());
+        let snap = shard.new_snap_access();
+        let ranges = [(
+            Bytes::from(kb.i_to_outer_key(0)),
+            Bytes::from(kb.i_to_outer_key(1)),
+        )];
+
+        let (_, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(&ranges, 50);
+        assert!(met_newer_ts);
+
+        let (_, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(&ranges, 100);
+        assert!(!met_newer_ts);
     }
 
     fn verify_mem_tables(

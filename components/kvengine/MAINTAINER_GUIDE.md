@@ -458,13 +458,18 @@ Why:
   preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- Skiplist serialization filters WRITE_CF versions newer than the request
+  timestamp. It also reports whether such a version was skipped so the origin
+  TiKV can veto remote coprocessor cache admission; the worker cannot recover
+  evidence that was omitted from its reconstructed snapshot.
 - Marshaled remote-read snapshots intentionally leave both
   `Snapshot.base_version` and `Snapshot.data_sequence` unset. These fields
   describe persisted shard snapshot metadata, while this ChangeSet contains a
   range-selected read view and `SnapAccess` cannot report an accurate persisted
   `data_sequence`. Do not encode the captured in-memory `write_sequence` into
-  either field. The origin TiKV retains `SnapAccess` and stamps remote
-  coprocessor `cache_last_version` after worker execution instead.
+  either field. The origin TiKV retains `SnapAccess`, combines origin and
+  worker cache-admission evidence, and stamps remote coprocessor
+  `cache_last_version` after worker execution instead.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 

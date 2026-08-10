@@ -78,9 +78,11 @@ origin TiKV:
 
 - `RemoteDagDispatcher` retains the exact `SnapAccess` used to serialize the
   remote request.
-- The worker executes the DAG and decides `Response.can_be_cached` by checking
-  for hidden newer MVCC state. It does not supply the authoritative
-  `cache_last_version`.
+- The worker executes the DAG and checks its reconstructed snapshot for hidden
+  newer MVCC state.
+- The origin also records newer WRITE_CF versions filtered from serialized
+  memtables and locks found by its pre-dispatch scan. Either signal vetoes
+  `Response.can_be_cached`, because the worker cannot observe omitted data.
 - After decoding a successful worker response,
   `RemoteDagDispatcher::handle_request` sets `Response.cache_last_version` from
   `SnapAccess::get_write_sequence()` when cache admission is enabled.
@@ -164,12 +166,13 @@ remote execution.
 
 The rebuilt offload request still preserves cache enablement, but not the match
 version. Preserving `Request.is_cache_enabled` lets the normal worker-side DAG
-execution run newer-timestamp checks and return `can_be_cached`. The worker does
-not compare `cache_if_match_version`, does not return `CachedRequestHandler`,
-and does not need the origin snapshot's `write_sequence`. When the worker
-response returns, `RemoteDagDispatcher::handle_request` stamps
-`cache_last_version` from the retained origin snapshot before TiKV responds to
-TiDB.
+execution run newer-timestamp checks. The origin separately retains evidence
+for newer memtable versions filtered during serialization and locks found
+before dispatch. When the response returns,
+`RemoteDagDispatcher::handle_request` vetoes `can_be_cached` if that origin
+evidence exists and stamps `cache_last_version` from the retained origin
+snapshot. The worker does not compare `cache_if_match_version`, return
+`CachedRequestHandler`, or need the origin snapshot's `write_sequence`.
 
 DB9 DAG requests still do not participate in this generic DAG cache metadata
 path.
@@ -288,8 +291,10 @@ The focused tests for this behavior are:
 
 - `test_build_remote_dag_request_preserves_cache_enablement` in
   `src/coprocessor/remote_dispatcher.rs`
-- `test_set_remote_cache_last_version_uses_dispatch_snapshot` in
+- `test_set_remote_cache_metadata_uses_origin_evidence` in
   `src/coprocessor/remote_dispatcher.rs`
+- `test_build_mem_data_reports_filtered_newer_write` in
+  `components/kvengine/src/read.rs`
 - `test_cache_hit_skips_remote_coprocessor_dispatch` in
   `src/coprocessor/endpoint.rs`
 - `test_cloud_store_enables_newer_ts_cacheability_check` in
@@ -301,7 +306,8 @@ Useful targeted commands:
 
 ```bash
 cargo test -p tikv test_build_remote_dag_request_preserves_cache_enablement
-cargo test -p tikv test_set_remote_cache_last_version_uses_dispatch_snapshot
+cargo test -p tikv test_set_remote_cache_metadata_uses_origin_evidence
+cargo test -p kvengine test_build_mem_data_reports_filtered_newer_write
 cargo test -p tikv test_cache_hit_skips_remote_coprocessor_dispatch
 cargo test -p tikv test_cloud_store_enables_newer_ts_cacheability_check
 cargo test -p kvengine test_marshal_does_not_encode_write_sequence_as_data_sequence

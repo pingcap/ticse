@@ -980,12 +980,16 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
-fn set_remote_cache_last_version(
+fn set_remote_cache_metadata(
     resp: &mut Response,
     is_cache_enabled: bool,
     snapshot_write_sequence: u64,
+    origin_met_uncacheable_data: bool,
 ) {
     if is_cache_enabled {
+        if origin_met_uncacheable_data {
+            resp.set_can_be_cached(false);
+        }
         resp.set_cache_last_version(snapshot_write_sequence);
     }
 }
@@ -1026,28 +1030,30 @@ impl RemoteDagDispatcher {
         }
     }
 
-    fn check_locks(&self) -> Result<()> {
+    fn check_locks(&self) -> Result<bool> {
         let mut stats = Statistics::default();
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
+        let mut met_uncacheable_lock = if self.req.get_is_cache_enabled() {
+            NewerTsCheckState::NotMetYet
+        } else {
+            NewerTsCheckState::Unknown
+        };
         for (start, end) in &self.ranges {
             lock_iter.set_range(start.clone(), end.clone());
-            // Newer-ts validation is performed during remote coprocessor
-            // execution, so it can be skipped before dispatch.
-            let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
                 self.req.start_ts,
                 &mut stats,
-                &mut disable_newer_ts_check,
+                &mut met_uncacheable_lock,
             )?;
         }
-        Ok(())
+        Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<Vec<u8>> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body) = encode_remote_request_body(
+        let (_, req_body, met_newer_ts) = encode_remote_request_body_and_detect_newer_ts(
             &cop_req,
             &self.ranges,
             self.req.start_ts,
@@ -1076,7 +1082,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1119,21 +1125,23 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
-        self.check_locks()?;
+        let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
                 // The worker snapshot message does not carry the origin
-                // shard's write sequence. Stamp the cache token from the exact
-                // snapshot used to build this remote request so a later local
-                // cache validation compares like-for-like.
-                set_remote_cache_last_version(
+                // shard's write sequence. Veto worker-side cache admission if
+                // the origin observed newer data omitted from the serialized
+                // request, then stamp the cache token from the exact snapshot
+                // used to build this request.
+                set_remote_cache_metadata(
                     &mut resp,
                     self.req.get_is_cache_enabled(),
                     self.snap.get_write_sequence(),
+                    met_uncacheable_lock || met_newer_ts,
                 );
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
@@ -1347,10 +1355,22 @@ pub fn encode_remote_request_body(
     snap: &SnapAccess,
     cache_key: bool,
 ) -> (String, Vec<u8>) {
-    let mem_data = snap.build_mem_data(ranges, start_ts);
+    let (key, body, _) =
+        encode_remote_request_body_and_detect_newer_ts(cop_req, ranges, start_ts, snap, cache_key);
+    (key, body)
+}
+
+fn encode_remote_request_body_and_detect_newer_ts(
+    cop_req: &[u8],
+    ranges: &[(Bytes, Bytes)],
+    start_ts: u64,
+    snap: &SnapAccess,
+    cache_key: bool,
+) -> (String, Vec<u8>, bool) {
+    let (mem_data, met_newer_ts) = snap.build_mem_data_and_detect_newer_ts(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
     let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
-    (key, req_body)
+    (key, req_body, met_newer_ts)
 }
 
 pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
@@ -2221,15 +2241,21 @@ mod tests {
     }
 
     #[test]
-    fn test_set_remote_cache_last_version_uses_dispatch_snapshot() {
+    fn test_set_remote_cache_metadata_uses_origin_evidence() {
         let mut resp = Response::default();
+        resp.set_can_be_cached(true);
         resp.set_cache_last_version(7);
 
-        set_remote_cache_last_version(&mut resp, true, 89);
+        set_remote_cache_metadata(&mut resp, true, 89, false);
+        assert!(resp.get_can_be_cached());
         assert_eq!(resp.get_cache_last_version(), 89);
 
-        set_remote_cache_last_version(&mut resp, false, 144);
-        assert_eq!(resp.get_cache_last_version(), 89);
+        set_remote_cache_metadata(&mut resp, true, 144, true);
+        assert!(!resp.get_can_be_cached());
+        assert_eq!(resp.get_cache_last_version(), 144);
+
+        set_remote_cache_metadata(&mut resp, false, 233, false);
+        assert_eq!(resp.get_cache_last_version(), 144);
     }
 
     #[test]
