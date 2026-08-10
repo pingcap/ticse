@@ -50,6 +50,7 @@ pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
+pub const DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS: u64 = 50_000;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
@@ -141,6 +142,11 @@ pub struct Config {
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
     pub remote_coprocessor_min_process_duration: ReadableDuration,
+
+    /// Maximum non-partition TopN limit executed by the remote cop-worker.
+    /// Larger TopN operators receive `limit - 1` paging so the worker returns
+    /// resumable source rows instead. Zero disables the TiKV-side rewrite.
+    pub remote_coprocessor_topn_max_pushdown_rows: u64,
 
     /// If enabled, TiKV keeps coprocessor requests local when the load-aware
     /// signal is low, even if they match the existing remote offload rules.
@@ -309,6 +315,8 @@ impl Default for Config {
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_topn_max_pushdown_rows:
+                DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
             remote_coprocessor_load_aware: false,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
@@ -455,6 +463,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_remote_coprocessor_topn_max_pushdown_rows_default() {
+        assert_eq!(
+            Config::default().remote_coprocessor_topn_max_pushdown_rows,
+            DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
+        );
+    }
+
+    #[test]
     fn test_validate_remote_coprocessor_load_aware_thresholds() {
         let mut config = Config::default();
         config.remote_coprocessor_load_aware_idle_threshold = 0.8;
@@ -514,6 +530,8 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_topn_max_pushdown_rows =
+            cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
         new_cfg.fts_new_index_use_legacy_field_layout = false;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
@@ -526,6 +544,7 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "remote_coprocessor_topn_max_pushdown_rows",
             "fts_new_index_use_legacy_field_layout",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
