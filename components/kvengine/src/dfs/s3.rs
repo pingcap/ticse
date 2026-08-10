@@ -821,8 +821,8 @@ impl S3FsCore {
             return Ok(headers
                 .get(GCS_DELETED_METADATA_HEADER)
                 .or_else(|| headers.get(S3_DELETED_METADATA_HEADER))
-                .map(String::as_str)
-                == Some("true"));
+                .map(|value| value.trim().eq_ignore_ascii_case("true"))
+                == Some(true));
         }
 
         let mut retry_cnt = 0;
@@ -3629,7 +3629,7 @@ mod tests {
     fn test_gcs_s3_reads_deleted_marker_from_metadata() {
         let s3c = rusoto_core::Client::new_with(
             MockCredentialsProvider,
-            MockRequestDispatcher::with_status(200).with_header("x-goog-meta-deleted", "true"),
+            MockRequestDispatcher::with_status(200).with_header("x-goog-meta-deleted", " TrUe "),
         );
         let core = S3FsCore::new_with_s3_client(
             s3c,
