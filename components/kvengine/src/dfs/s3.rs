@@ -602,7 +602,7 @@ impl S3FsCore {
     fn add_tagging_headers(&self, req: &mut SignedRequest, tagging: &Tagging) {
         if self.is_on_gcs() {
             for tag in &tagging.tag_set.tag {
-                req.add_header(format!("x-amz-meta-{}", tag.key), &tag.value);
+                req.add_header(format!("x-goog-meta-{}", tag.key), &tag.value);
             }
         } else {
             req.add_header("x-amz-tagging", &tagging.to_url_encoded());
@@ -1418,7 +1418,8 @@ impl S3FsCore {
 
     /// Copy object from `source_key` to `target_key`.
     ///
-    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    /// "raw" means the source key is used directly as the provider's
+    /// copy-source header.
     ///
     /// So this can be used to copy objects across buckets. For now copying a
     /// packed backup uses this.
@@ -1450,8 +1451,13 @@ impl S3FsCore {
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
-            req.add_header("x-amz-copy-source", source_key);
-            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if self.is_on_gcs() {
+                req.add_header("x-goog-copy-source", source_key);
+                req.add_header("x-goog-metadata-directive", "REPLACE");
+            } else {
+                req.add_header("x-amz-copy-source", source_key);
+                req.add_header("x-amz-metadata-directive", "REPLACE");
+            }
             if let Some(target_tagging) = target_tagging {
                 self.add_tagging_headers(&mut req, target_tagging);
                 if !self.is_on_gcs() {
@@ -3542,10 +3548,11 @@ mod tests {
         let mut gcs_req = gcs.new_request("PUT", "key");
         gcs.add_tagging_headers(&mut gcs_req, &tagging);
         assert_eq!(
-            gcs_req.headers().get("x-amz-meta-deleted").unwrap()[0],
+            gcs_req.headers().get("x-goog-meta-deleted").unwrap()[0],
             b"true"
         );
         assert!(!gcs_req.headers().contains_key("x-amz-tagging"));
+        assert!(!gcs_req.headers().contains_key("x-amz-meta-deleted"));
 
         let s3c = rusoto_core::Client::new_with(
             MockCredentialsProvider,
@@ -3567,6 +3574,55 @@ mod tests {
             b"deleted=true"
         );
         assert!(!aws_req.headers().contains_key("x-amz-meta-deleted"));
+    }
+
+    #[test]
+    fn test_gcs_s3_copy_uses_gcs_headers() {
+        let copy = MockRequestDispatcher::with_status(200)
+            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_request_checker(|request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                assert_eq!(
+                    request.headers().get("x-goog-copy-source").unwrap()[0],
+                    b"/bucket/prefix/key"
+                );
+                assert_eq!(
+                    request.headers().get("x-goog-metadata-directive").unwrap()[0],
+                    b"REPLACE"
+                );
+                assert_eq!(
+                    request.headers().get("x-goog-meta-deleted").unwrap()[0],
+                    b"true"
+                );
+                assert!(!request.headers().contains_key("x-amz-copy-source"));
+                assert!(!request.headers().contains_key("x-amz-metadata-directive"));
+                assert!(!request.headers().contains_key("x-amz-meta-deleted"));
+            });
+        let head = MockRequestDispatcher::with_status(200).with_header("Content-Length", "1");
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![copy, head]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.copy_object(
+                "prefix/key",
+                "prefix/key",
+                Some(&Tagging::new_single_deleted()),
+                None,
+            ))
+            .unwrap();
     }
 
     #[test]
