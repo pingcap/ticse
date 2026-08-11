@@ -35,6 +35,11 @@ fn test_stale_prepare_txn_file_result_is_ignored_after_registration() {
 
 #[test]
 fn test_txn_file_conflict_scan_waits_for_overlapping_apply() {
+    // Follow-up coverage for cloud-storage-engine#5705. Txn-file conflict
+    // detection shares the WRITE_CF delta iterator and therefore uses its Skip
+    // policy. That is safe here because the txn-file region latch waits for a
+    // prior overlapping apply before starting the scan; this test pins both
+    // that ordering and the resulting conflict visibility.
     test_util::init_log_for_test();
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("txn_file_conflict_scan_latch");

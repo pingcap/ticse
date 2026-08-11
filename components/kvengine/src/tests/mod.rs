@@ -763,6 +763,11 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
 fn test_delta_write_iterator_skips_initially_empty_writable_memtable(
     #[case] enable_crossbeam_memtable: bool,
 ) {
+    // Regression coverage for cloud-storage-engine#5705. The EXTRA_CF pruning
+    // port made CDC WRITE_CF delta scans share `collect_cf_iters_above_ts`.
+    // Retaining an initially empty writable memtable lets its live iterator
+    // admit post-snapshot commits, duplicating CDC scan/observe events, so the
+    // WRITE_CF caller must skip that source. Cover both memtable backends.
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
@@ -793,6 +798,11 @@ fn test_delta_write_iterator_skips_initially_empty_writable_memtable(
 fn test_pruned_extra_cf_iterator_includes_initially_empty_writable_memtable(
     #[case] enable_crossbeam_memtable: bool,
 ) {
+    // Complementary coverage for cloud-storage-engine#5705. Unlike the CDC
+    // caller above, EXTRA_CF conflict pruning must retain an initially empty
+    // writable memtable: its empty-state metadata can lag a concurrent entry,
+    // and the retained live iterator must expose a later insert. Cover both
+    // memtable backends because #5705 was rebased across the Crossbeam port.
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {

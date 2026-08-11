@@ -17,6 +17,10 @@ const AFTER_LINK_BEFORE_SIZE_UPDATE: &str = "extra_cf_after_link_before_size_upd
 
 #[test]
 fn test_pruned_extra_cf_iterator_sees_concurrent_writable_memtable_insert() {
+    // Regression coverage for cloud-storage-engine#5705's pruned EXTRA_CF
+    // conflict scan. An Arena skiplist publishes its node before updating the
+    // size counter used by `SkipListExt::is_empty`; pause in that exact window
+    // to prove the PR's Include policy cannot prune away a visible conflict.
     let (engine, _) = new_test_engine();
     let shard_id = 1;
     let raw_key = b"extra-cf-concurrent-insert";
