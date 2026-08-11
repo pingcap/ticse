@@ -23,6 +23,7 @@ use native_br::{
     archive,
     backup::{self, BackupType},
     common::now,
+    error::Error,
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
@@ -2113,9 +2114,51 @@ fn test_restore_keyspace_restore_on_restore() {
         .unwrap();
     assert_eq!(verified_cnt, (1, 0));
 
-    // Write large data c to the right region to trigger backup snapshot.
-    // Without the backup snapshot, the restore will be rejected because we can not
-    // preprocess restore_shard.
+    // Create an intermediate backup before a fresh snapshot covers the restore
+    // entry.
+    client.put_kv(
+        LEFT_KEY_A + 1..(LEFT_KEY_A + 2),
+        &i_to_key,
+        i_to_val(BASIC_DATA_LEN),
+    );
+    let ref_store_b = client.dump_ref_store();
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before intermediate backup");
+    let backup_b = generate_backup_name();
+    backup::backup_cluster_with_ts(
+        backup_config.clone(),
+        BackupType::Lightweight,
+        backup_b.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster for intermediate backup");
+
+    let err = restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &backup_b,
+        None,
+        s3fs.clone(),
+        restore_config.clone(),
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter.clone(),
+        object_cache.clone(),
+        limiter.clone(),
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::RejectReplayRestore));
+    let verified_cnt = client
+        .verify_data_with_given_ref_store(&ref_store_b, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(verified_cnt, (2, 0));
+
+    // Write large data c to the right region to trigger a fresh backup snapshot.
     for k in RIGHT_KEY_C..(RIGHT_KEY_C + 16) {
         client.put_kv(
             std::iter::once(k),
@@ -2126,11 +2169,11 @@ fn test_restore_keyspace_restore_on_restore() {
     let ref_store_c = client.dump_ref_store();
 
     wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup B");
-    let backup_b = generate_backup_name();
+    let backup_c = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config,
         BackupType::Lightweight,
-        backup_b.clone(),
+        backup_c.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
         None,
@@ -2146,12 +2189,12 @@ fn test_restore_keyspace_restore_on_restore() {
     let verified_cnt = client.verify_data_with_ref_store();
     assert_eq!(verified_cnt, (18, 0));
 
-    // Restore to backup B and verify state c.
+    // Restore to backup C and verify state c.
     // The left region just restore to previous restore.
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_b,
+        &backup_c,
         None,
         s3fs,
         restore_config,
@@ -2169,7 +2212,7 @@ fn test_restore_keyspace_restore_on_restore() {
     let verified_cnt = client
         .verify_data_with_given_ref_store(&ref_store_c, None, &RequestOptions::default())
         .unwrap();
-    assert_eq!(verified_cnt, (17, 0));
+    assert_eq!(verified_cnt, (18, 0));
 
     cluster.stop();
     oss.shutdown();
