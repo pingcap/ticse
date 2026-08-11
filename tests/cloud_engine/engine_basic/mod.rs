@@ -22,11 +22,11 @@ use replication_worker::CdcApplyObserver;
 use rfstore::store::ApplyContext;
 use test_cloud_server::{
     ServerCluster,
-    client::{MutateOptions, TxnMutations},
+    client::{ClusterClient, MutateOptions, TxnMutations},
     must_wait, try_wait,
     util::Mutation,
 };
-use tikv::storage::{Scanner, mvcc::CloudReader, txn::CloudStoreScanner};
+use tikv::storage::{Scanner, config::ExtraCfScanMode, mvcc::CloudReader, txn::CloudStoreScanner};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 use txn_types::{Key, TsSet};
 
@@ -240,6 +240,398 @@ fn test_cloud_reader_scan_write_for_key() {
             writes
         );
     }
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_self_rollback() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(11);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &i_to_val(11), Op::Put);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    client.kv_rollback(muts, start_ts).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let user_meta = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&key), start_ts, txn_types::TimeStamp::max())
+        .unwrap()
+        .expect("self rollback should be found");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, 0);
+    assert!(user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_newer_lock_conflict() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(12);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            probe_ts,
+            (commit_ts.into_inner() - 1).into(),
+        )
+        .unwrap()
+        .expect("newer lock conflict should be found");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_all_candidates_pruned() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(13);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let probe_ts = client.get_ts();
+    let result = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&key), probe_ts, commit_ts)
+        .unwrap();
+
+    assert!(result.is_none());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_for_exact_non_rollback_on_self_rollback_check()
+ {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(15);
+    let start_ts = commit_single_extra_cf_record(&mut client, &key, Op::Lock);
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let result = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&key), start_ts, txn_types::TimeStamp::max())
+        .unwrap();
+
+    assert!(
+        result.is_none(),
+        "exact non-rollback record must not be treated as self rollback"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_surviving_source_has_no_conflict()
+ {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let target_key = i_to_key(16);
+    let other_key = i_to_key(17);
+
+    let target_start_ts = commit_single_extra_cf_record(&mut client, &target_key, Op::Lock);
+    let target_commit_ts = must_get_extra_cf_commit_ts(&mut client, &target_key, target_start_ts);
+
+    let other_start_ts = commit_single_extra_cf_record(&mut client, &other_key, Op::Lock);
+    let other_commit_ts = must_get_extra_cf_commit_ts(&mut client, &other_key, other_start_ts);
+    assert!(other_commit_ts > target_commit_ts);
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let probe_ts = client.get_ts();
+    let result = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&target_key),
+            probe_ts,
+            (target_commit_ts.into_inner() + 1).into(),
+        )
+        .unwrap();
+
+    assert!(
+        result.is_none(),
+        "source should survive because of another key, but target key should still have no conflict"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_ignores_commit_ts_equal_to_threshold() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let target_key = i_to_key(18);
+    let other_key = i_to_key(19);
+
+    let target_start_ts = commit_single_extra_cf_record(&mut client, &target_key, Op::Lock);
+    let target_commit_ts = must_get_extra_cf_commit_ts(&mut client, &target_key, target_start_ts);
+
+    let other_start_ts = commit_single_extra_cf_record(&mut client, &other_key, Op::Lock);
+    let other_commit_ts = must_get_extra_cf_commit_ts(&mut client, &other_key, other_start_ts);
+    assert!(other_commit_ts > target_commit_ts);
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Pruned);
+    let probe_ts = client.get_ts();
+    let result = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&target_key), probe_ts, target_commit_ts)
+        .unwrap();
+
+    assert!(
+        result.is_none(),
+        "commit_ts equal to threshold must not be reported as conflict"
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_legacy_mode_returns_newer_lock_conflict() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(20);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_scan_mode(snapshot, false, ExtraCfScanMode::Legacy);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            probe_ts,
+            (commit_ts.into_inner() - 1).into(),
+        )
+        .unwrap()
+        .expect("legacy mode should still find newer lock conflict");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_legacy_restores_ordered_conflict_selection_across_strategy_boundary() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(22);
+    let rollback_start_ts = client.get_ts();
+    let threshold_at_boundary = txn_types::TimeStamp::compose(
+        rollback_start_ts.physical() + 1_000,
+        rollback_start_ts.logical(),
+    );
+    let threshold_above_boundary = txn_types::TimeStamp::compose(
+        rollback_start_ts.physical() + 1_001,
+        rollback_start_ts.logical(),
+    );
+
+    // Write an exact rollback record for the transaction being checked.
+    let rollback_muts = single_key_txn_mutations(&key, &i_to_val(22), Op::Put);
+    client
+        .kv_prewrite_with_retry(
+            rollback_muts.primary(),
+            None,
+            rollback_muts.clone(),
+            rollback_start_ts,
+        )
+        .unwrap();
+    client
+        .kv_rollback(rollback_muts, rollback_start_ts)
+        .unwrap();
+
+    // Commit a newer LOCK record that precedes the rollback in EXTRA_CF order.
+    // Move the test PD clock forward so its commit timestamp is beyond both
+    // conflict thresholds without relying on wall-clock sleeps.
+    let current_ts = client.get_ts();
+    cluster
+        .get_pd_client()
+        .set_tso(txn_types::TimeStamp::compose(
+            current_ts.physical() + 2_000,
+            current_ts.logical(),
+        ));
+    let newer_lock_start_ts = client.get_ts();
+    let newer_lock_muts = single_key_txn_mutations(&key, &[], Op::Lock);
+    client
+        .kv_prewrite_with_retry(
+            newer_lock_muts.primary(),
+            None,
+            newer_lock_muts.clone(),
+            newer_lock_start_ts,
+        )
+        .unwrap();
+    let newer_lock_commit_ts = client.get_ts();
+    client
+        .kv_commit(
+            newer_lock_muts,
+            newer_lock_start_ts,
+            newer_lock_commit_ts,
+            false,
+        )
+        .unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let find_conflict = |mode, max_allowed_write| {
+        let mut reader = CloudReader::new_with_scan_mode(snapshot.clone(), false, mode);
+        reader
+            .find_extra_cf_conflict_record(
+                &Key::from_raw(&key),
+                rollback_start_ts,
+                max_allowed_write,
+            )
+            .unwrap()
+            .expect("a rollback or newer LOCK conflict should be found")
+    };
+
+    // Legacy preserves the pre-PR ordered full scan on both sides of the
+    // strategy boundary, so the newer LOCK record is selected first.
+    for threshold in [threshold_at_boundary, threshold_above_boundary] {
+        let conflict = find_conflict(ExtraCfScanMode::Legacy, threshold);
+        assert!(!conflict.is_rollback());
+        assert_eq!(conflict.start_ts, newer_lock_start_ts.into_inner());
+        assert_eq!(conflict.commit_ts, newer_lock_commit_ts.into_inner());
+    }
+
+    // Pruned mode still uses the heuristic: unified at the boundary, then
+    // point-GET-first two-step selection above it.
+    let conflict = find_conflict(ExtraCfScanMode::Pruned, threshold_at_boundary);
+    assert!(!conflict.is_rollback());
+    assert_eq!(conflict.start_ts, newer_lock_start_ts.into_inner());
+
+    let conflict = find_conflict(ExtraCfScanMode::Pruned, threshold_above_boundary);
+    assert!(conflict.is_rollback());
+    assert_eq!(conflict.start_ts, rollback_start_ts.into_inner());
+
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_uses_test_build_default_mode() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(21);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            probe_ts,
+            (commit_ts.into_inner() - 1).into(),
+        )
+        .unwrap()
+        .expect("default CloudReader mode should use the test build default");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
+    cluster.stop();
+}
+
+fn new_cloud_reader_test_cluster() -> (ServerCluster, ClusterClient, u16) {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+    cluster.wait_pd_region_count(3);
+    (cluster, client, node_id)
+}
+
+fn snapshot_for_key(
+    cluster: &ServerCluster,
+    client: &mut ClusterClient,
+    node_id: u16,
+    key: &[u8],
+) -> SnapAccess {
+    let region_id = client.get_region_id(key);
+    cluster
+        .get_kvengine(node_id)
+        .get_snap_access(region_id)
+        .unwrap()
+}
+
+fn single_key_txn_mutations(key: &[u8], value: &[u8], op: Op) -> TxnMutations {
+    TxnMutations::from_normal(vec![Mutation {
+        key: key.to_vec().into(),
+        value: value.to_vec().into(),
+        op,
+        assertion: kvproto::kvrpcpb::Assertion::None,
+    }])
+}
+
+fn commit_single_extra_cf_record(
+    client: &mut ClusterClient,
+    key: &[u8],
+    op: Op,
+) -> txn_types::TimeStamp {
+    let value = match op {
+        Op::Put => i_to_val(100),
+        _ => Vec::new(),
+    };
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(key, &value, op);
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+    start_ts
+}
+
+fn must_get_extra_cf_commit_ts(
+    client: &mut ClusterClient,
+    key: &[u8],
+    start_ts: txn_types::TimeStamp,
+) -> txn_types::TimeStamp {
+    let info = client
+        .kv_get_mvcc_by_key(key)
+        .unwrap()
+        .expect("mvcc info should exist");
+    let write = info
+        .get_writes()
+        .iter()
+        .find(|write| write.get_start_ts() == start_ts.into_inner())
+        .expect("write record should exist");
+    write.get_commit_ts().into()
 }
 
 #[test]

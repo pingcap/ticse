@@ -183,13 +183,17 @@ impl ServiceLimitFetcher {
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32) {
-        if !self.known_keyspaces.contains(&keyspace_id) {
+        // Registration is called from the coprocessor admission path. Avoid a
+        // write lock on every request once the keyspace is known.
+        if self.known_keyspaces.contains(&keyspace_id) {
+            return;
+        }
+        if self.known_keyspaces.insert(keyspace_id) {
             info!(
                 "[ServiceLimitFetcher] register keyspace";
                 "keyspace_id" => keyspace_id,
             );
         }
-        self.known_keyspaces.insert(keyspace_id);
     }
 
     /// Hot-update the fetcher's configuration. The fetcher thread is long-lived
@@ -616,7 +620,7 @@ impl ServiceLimitFetcher {
         }
 
         let total_limit: f64 = limited_keyspaces.iter().map(|(_, limit)| *limit).sum();
-        let global_capacity_us = self.cpu_throttle_manager.global_capacity();
+        let global_refill_rate_us = self.cpu_throttle_manager.global_refill_rate();
 
         for (keyspace_id, limit) in service_limits {
             if !self.can_apply_fetch_result(fetch_generation) {
@@ -640,7 +644,7 @@ impl ServiceLimitFetcher {
             }
         }
 
-        if total_limit <= 0.0 || global_capacity_us == 0 {
+        if total_limit <= 0.0 || global_refill_rate_us == 0 {
             return;
         }
 
@@ -650,7 +654,7 @@ impl ServiceLimitFetcher {
                 return;
             }
             let ratio = limit / total_limit;
-            let mut quota_us = (global_capacity_us as f64 * ratio) as u64;
+            let mut quota_us = (global_refill_rate_us as f64 * ratio) as u64;
             if quota_us == 0 {
                 quota_us = 1;
             }
@@ -688,7 +692,7 @@ impl ServiceLimitFetcher {
                     "limit" => limit,
                     "applied_quota_us" => applied_quota,
                     "total_limit" => total_limit,
-                    "global_capacity_us" => global_capacity_us,
+                    "global_refill_rate_us" => global_refill_rate_us,
                     "self ratio" => ratio,
                     "need update" => should_update,
                 );
@@ -821,8 +825,11 @@ mod tests {
         service_limits.insert(7u32, 100.0);
         fetcher.apply_quotas(service_limits, fetch_generation);
 
-        // Same generation + service_limit applicable => quota is applied.
-        assert!(manager.keyspace_available(7).is_some());
+        // The service-limit share is a per-interval refill rate. With the
+        // default 10ms refill and 100ms burst window, a 100,000us refill rate
+        // produces a 1,000,000us capacity, not a second 10x scale-up.
+        assert_eq!(fetcher.last_quota_us.get(&7).map(|v| *v), Some(100_000));
+        assert_eq!(manager.keyspace_available(7), Some(1_000_000));
     }
 
     #[test]

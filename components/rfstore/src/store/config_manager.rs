@@ -9,10 +9,13 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use crate::store::{Config, IoWorkerTask, TxnFileLockResolveLimiter};
+use crate::store::{
+    Config, IoWorkerTask, TxnFileLockResolveLimiter, config::validate_raft_batch_sizes,
+};
 
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
+    initial_local_file_gc_timeout: ReadableDuration,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
     apply_pool: FuturePool,
     txn_file_limiter: TxnFileLockResolveLimiter,
@@ -25,8 +28,10 @@ impl RfstoreConfigManager {
         apply_pool: FuturePool,
         txn_file_limiter: TxnFileLockResolveLimiter,
     ) -> Self {
+        let initial_local_file_gc_timeout = config.value().local_file_gc_timeout;
         Self {
             config,
+            initial_local_file_gc_timeout,
             io_worker_sender,
             apply_pool,
             txn_file_limiter,
@@ -58,6 +63,48 @@ impl ConfigManager for RfstoreConfigManager {
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1",
             )
             .into());
+        }
+
+        let (current_entry_size, current_message_size, current_worker_batch_size) = {
+            let current = self.config.value();
+            (
+                current.raft_entry_max_size,
+                current.raft_max_size_per_msg,
+                current.raft_worker_max_batch_size,
+            )
+        };
+        let raft_entry_max_size = change
+            .get("raft_entry_max_size")
+            .map(|value| ReadableSize::from(value.clone()))
+            .unwrap_or(current_entry_size);
+        let raft_max_size_per_msg = change
+            .get("raft_max_size_per_msg")
+            .map(|value| ReadableSize::from(value.clone()))
+            .unwrap_or(current_message_size);
+        let raft_worker_max_batch_size = change
+            .get("raft_worker_max_batch_size")
+            .map(|value| ReadableSize::from(value.clone()))
+            .unwrap_or(current_worker_batch_size);
+        if let Err(error) = validate_raft_batch_sizes(
+            raft_entry_max_size,
+            raft_max_size_per_msg,
+            raft_worker_max_batch_size,
+        ) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into());
+        }
+
+        if let Some(v) = change.get("local_file_gc_timeout") {
+            let timeout = ReadableDuration::from(v.clone());
+            if timeout < self.initial_local_file_gc_timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "raftstore.local-file-gc-timeout must not be less than its startup value {}",
+                        self.initial_local_file_gc_timeout
+                    ),
+                )
+                .into());
+            }
         }
 
         // Mirror the startup floor in `Config::validate`: a non-zero interval
@@ -114,6 +161,7 @@ impl ConfigManager for RfstoreConfigManager {
 #[cfg(test)]
 mod tests {
     use online_config::{ConfigChange, ConfigValue};
+    use raftstore::store::config::MAX_RAFT_ENTRY_SIZE;
     use tikv_util::{
         mpsc,
         yatp_pool::{Config as YatpPoolConfig, DefaultTicker, YatpPoolBuilder},
@@ -190,6 +238,102 @@ mod tests {
                 .file_gc_compaction_check_tick_interval
                 .as_millis(),
             10_000,
+        );
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_validates_raft_entry_batch_limits() {
+        let (mut manager, _limiter, apply_pool) = build_manager(1);
+        let update_entry_size = |size| {
+            let mut change = ConfigChange::new();
+            change.insert("raft_entry_max_size".to_owned(), ConfigValue::Size(size));
+            change
+        };
+
+        manager
+            .dispatch(update_entry_size(MAX_RAFT_ENTRY_SIZE.0))
+            .unwrap();
+        assert_eq!(
+            manager.get_config().raft_entry_max_size,
+            MAX_RAFT_ENTRY_SIZE
+        );
+
+        let error = manager
+            .dispatch(update_entry_size(MAX_RAFT_ENTRY_SIZE.0 + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("less than or equal to 128MiB"));
+        assert_eq!(
+            manager.get_config().raft_entry_max_size,
+            MAX_RAFT_ENTRY_SIZE
+        );
+
+        let mut change = ConfigChange::new();
+        change.insert(
+            "raft_worker_max_batch_size".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(38).0),
+        );
+        let error = manager.dispatch(change).unwrap_err().to_string();
+        assert!(error.contains("plus three times"));
+        assert_eq!(
+            manager.get_config().raft_worker_max_batch_size,
+            ReadableSize::mb(1)
+        );
+
+        let mut change = ConfigChange::new();
+        change.insert(
+            "raft_max_size_per_msg".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(239).0),
+        );
+        let error = manager.dispatch(change).unwrap_err().to_string();
+        assert!(error.contains("the larger of"));
+        assert_eq!(
+            manager.get_config().raft_max_size_per_msg,
+            ReadableSize::mb(1)
+        );
+
+        let mut change = ConfigChange::new();
+        change.insert("raft_max_size_per_msg".to_owned(), ConfigValue::Size(0));
+        let error = manager.dispatch(change).unwrap_err().to_string();
+        assert!(error.contains("greater than 0"));
+        assert_eq!(
+            manager.get_config().raft_max_size_per_msg,
+            ReadableSize::mb(1)
+        );
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_limits_local_file_gc_timeout_decrease() {
+        let (mut manager, _limiter, apply_pool) = build_manager(1);
+
+        let update_timeout = |minutes| {
+            let mut change = ConfigChange::new();
+            change.insert(
+                "local_file_gc_timeout".to_owned(),
+                ConfigValue::Duration(ReadableDuration::minutes(minutes).as_millis()),
+            );
+            change
+        };
+
+        manager.dispatch(update_timeout(60)).unwrap();
+        manager.dispatch(update_timeout(40)).unwrap();
+        assert_eq!(
+            manager.get_config().local_file_gc_timeout,
+            ReadableDuration::minutes(40)
+        );
+
+        let err = manager
+            .dispatch(update_timeout(20))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must not be less than its startup value 30m"));
+        assert_eq!(
+            manager.get_config().local_file_gc_timeout,
+            ReadableDuration::minutes(40)
         );
 
         apply_pool.shutdown();

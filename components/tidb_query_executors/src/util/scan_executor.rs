@@ -65,6 +65,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_backward: bool,
     pub is_key_only: bool,
     pub accept_prefix_next_point: bool,
+    pub reschedule_check_keys: usize,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -76,6 +77,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_backward,
             is_key_only,
             accept_prefix_next_point,
+            reschedule_check_keys,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
@@ -93,6 +95,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
+                reschedule_check_keys,
             }),
             columnar_scanner,
             is_ended: false,

@@ -9,9 +9,9 @@ use online_config::OnlineConfig;
 use raftstore::{
     Result,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
-    store::config::SPLIT_REGION_MAX_KEYS_DEF,
+    store::config::{MAX_RAFT_ENTRY_SIZE, SPLIT_REGION_MAX_KEYS_DEF},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
@@ -30,13 +30,141 @@ use time::Duration as TimeDuration;
 ///   tick"; we keep the same effective ceiling for compatibility.
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
+const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
+// An idle worker can overshoot its target by one entry or append message. The
+// main Raft worker and IO worker can each combine it with almost one more
+// target-sized batch.
+const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
+    ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
+
+fn max_raft_wal_batch_data_size(
+    raft_entry_max_size: ReadableSize,
+    raft_max_size_per_msg: ReadableSize,
+    raft_worker_max_batch_size: ReadableSize,
+) -> u64 {
+    raft_worker_max_batch_size
+        .0
+        .saturating_mul(3)
+        .saturating_add(raft_entry_max_size.0.max(raft_max_size_per_msg.0))
+}
+
+pub(crate) fn validate_raft_batch_sizes(
+    raft_entry_max_size: ReadableSize,
+    raft_max_size_per_msg: ReadableSize,
+    raft_worker_max_batch_size: ReadableSize,
+) -> std::result::Result<(), String> {
+    if raft_max_size_per_msg.0 == 0 || raft_max_size_per_msg.0 > ReadableSize::gb(3).0 {
+        return Err(
+            "raft max size per message should be greater than 0 and less than or equal to 3GiB"
+                .to_owned(),
+        );
+    }
+    if raft_entry_max_size.0 == 0 || raft_entry_max_size.0 > MAX_RAFT_ENTRY_SIZE.0 {
+        return Err(format!(
+            "raft entry max size should be greater than 0 and less than or equal to {}MiB",
+            MAX_RAFT_ENTRY_SIZE.as_mb()
+        ));
+    }
+    if max_raft_wal_batch_data_size(
+        raft_entry_max_size,
+        raft_max_size_per_msg,
+        raft_worker_max_batch_size,
+    ) > MAX_RFENGINE_WAL_BATCH_DATA_SIZE.0
+    {
+        return Err(format!(
+            "the larger of raft entry max size and raft max size per message plus three times raft worker max batch size should be less than or equal to {}MiB",
+            MAX_RFENGINE_WAL_BATCH_DATA_SIZE.as_mb()
+        ));
+    }
+    Ok(())
+}
 
 /// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
+const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
+// For example, a 16-core TiDB X machine reserves one core for sidecars,
+// leaving a 15-core quota for TiKV.
+const RESERVED_CPU_CORES: f64 = 1.0;
+
+fn default_aux_worker_count(cpu_quota: f64) -> usize {
+    ((cpu_quota + RESERVED_CPU_CORES) / 8.0).floor() as usize
+}
+
+fn default_schema_worker_count(cpu_quota: f64) -> usize {
+    (((cpu_quota + RESERVED_CPU_CORES) / 16.0).floor() as usize).max(1)
+}
+
+fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
+    BatchSystemConfig {
+        pool_size: (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).max(2),
+        ..Default::default()
+    }
+}
+
+fn default_store_batch_system() -> BatchSystemConfig {
+    BatchSystemConfig {
+        max_batch_size: Some(1024),
+        ..Default::default()
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+// Flattened fields are deserialized even when no matching prefixed key exists.
+// Keep overrides optional so omitted keys preserve rfstore's outer defaults.
+struct BatchSystemConfigOverrides {
+    max_batch_size: Option<usize>,
+    pool_size: Option<usize>,
+    reschedule_duration: Option<ReadableDuration>,
+}
+
+impl BatchSystemConfigOverrides {
+    fn apply_to(self, mut config: BatchSystemConfig) -> BatchSystemConfig {
+        // Keep this pattern exhaustive so adding a batch-system field requires
+        // handling its override here as well.
+        let BatchSystemConfig {
+            max_batch_size,
+            pool_size,
+            reschedule_duration,
+        } = &mut config;
+
+        if let Some(value) = self.max_batch_size {
+            *max_batch_size = Some(value);
+        }
+        if let Some(value) = self.pool_size {
+            *pool_size = value;
+        }
+        if let Some(value) = self.reschedule_duration {
+            *reschedule_duration = value;
+        }
+        config
+    }
+}
 
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
+
+fn deserialize_apply_batch_system<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BatchSystemConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides: BatchSystemConfigOverrides = prefix_apply::deserialize(deserializer)?;
+    Ok(overrides.apply_to(default_apply_batch_system(SysQuota::cpu_cores_quota())))
+}
+
+fn deserialize_store_batch_system<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BatchSystemConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides: BatchSystemConfigOverrides = prefix_store::deserialize(deserializer)?;
+    Ok(overrides.apply_to(default_store_batch_system()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -379,11 +507,19 @@ pub struct Config {
     pub allow_remove_leader: bool,
 
     #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_apply")]
+    #[serde(
+        flatten,
+        serialize_with = "prefix_apply::serialize",
+        deserialize_with = "deserialize_apply_batch_system"
+    )]
     pub apply_batch_system: BatchSystemConfig,
 
     #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_store")]
+    #[serde(
+        flatten,
+        serialize_with = "prefix_store::serialize",
+        deserialize_with = "deserialize_store_batch_system"
+    )]
     pub store_batch_system: BatchSystemConfig,
 
     #[online_config(skip)]
@@ -525,10 +661,11 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
-    /// Discount factor for IA kv size when folding it into approximate kv size.
-    /// `0.0` disables discounting and preserves separate IA reporting; any
-    /// non-zero value keeps the legacy discounted single-bucket accounting.
-    // TODO: Deprecate this when metering no longer relies on it.
+    // Deprecated! This configuration no longer has any effect.
+    // It is retained so old configuration files continue to be accepted.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
@@ -550,7 +687,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
+        let cpu_quota = SysQuota::cpu_cores_quota();
         Config {
             // Deprecated configs [for compatibility to Raftstore]
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
@@ -635,7 +772,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(16),
+            raft_entry_max_size: RAFT_ENTRY_MAX_SIZE_DEFAULT,
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -654,14 +791,8 @@ impl Default for Config {
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),
             allow_remove_leader: false,
             local_read_batch_size: 1024,
-            apply_batch_system: BatchSystemConfig {
-                pool_size: (num_cpus / 2).max(2),
-                ..Default::default()
-            },
-            store_batch_system: BatchSystemConfig {
-                max_batch_size: Some(1024),
-                ..Default::default()
-            },
+            apply_batch_system: default_apply_batch_system(cpu_quota),
+            store_batch_system: default_store_batch_system(),
             store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
@@ -676,8 +807,8 @@ impl Default for Config {
             // Extra configs for Next-gen
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
-            aux_worker_count: num_cpus / 8,
-            schema_worker_count: (num_cpus / 16).max(1),
+            aux_worker_count: default_aux_worker_count(cpu_quota),
+            schema_worker_count: default_schema_worker_count(cpu_quota),
             // The CPU utilization determines how many aux worker we use.
             // When the main raft worker utilization exceeds this value, we use aux worker
             // to help.
@@ -703,7 +834,7 @@ impl Default for Config {
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
-            ia_kv_size_discount: 0.5,
+            ia_kv_size_discount: 0.0,
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
@@ -757,6 +888,40 @@ impl Config {
     #[cfg(not(any(test, feature = "testexport")))]
     pub fn allow_remove_leader(&self) -> bool {
         false
+    }
+
+    /// Adjusts worker counts that are bounded by the current CPU quota.
+    pub fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        let pool_size_limit = max_apply_pool_size(cpu_cores_quota);
+        if self.apply_batch_system.pool_size > pool_size_limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.apply-pool-size",
+                "configured" => self.apply_batch_system.pool_size,
+                "limit" => pool_size_limit,
+            );
+            self.apply_batch_system.pool_size = pool_size_limit;
+        }
+        if self.store_batch_system.pool_size > pool_size_limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.store-pool-size",
+                "configured" => self.store_batch_system.pool_size,
+                "limit" => pool_size_limit,
+            );
+            self.store_batch_system.pool_size = pool_size_limit;
+        }
+
+        let aux_worker_limit = cpu_cores_quota.ceil() as usize;
+        if self.aux_worker_count > aux_worker_limit {
+            warn!(
+                "configured worker count exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.aux-worker-count",
+                "configured" => self.aux_worker_count,
+                "limit" => aux_worker_limit,
+            );
+            self.aux_worker_count = aux_worker_limit;
+        }
     }
 
     pub fn validate(
@@ -814,17 +979,12 @@ impl Config {
             ));
         }
 
-        if self.raft_max_size_per_msg.0 == 0 || self.raft_max_size_per_msg.0 > ReadableSize::gb(3).0
-        {
-            return Err(box_err!(
-                "raft max size per message should be greater than 0 and less than or equal to 3GiB"
-            ));
-        }
-
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
-            return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
-            ));
+        if let Err(error) = validate_raft_batch_sizes(
+            self.raft_entry_max_size,
+            self.raft_max_size_per_msg,
+            self.raft_worker_max_batch_size,
+        ) {
+            return Err(box_err!(error));
         }
 
         if self.txn_file_lock_active_resolve.concurrency == 0 {
@@ -1082,14 +1242,6 @@ impl Config {
             ));
         }
 
-        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-        if self.aux_worker_count > cpu_cores_quota {
-            return Err(box_err!(
-                "aux_worker_count must be smaller or equal to {}",
-                cpu_cores_quota
-            ));
-        }
-
         (|| {
             fail_point!(
                 "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -1133,15 +1285,118 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
+fn max_apply_pool_size(cpu_cores_quota: f64) -> usize {
+    let cpu_cores_quota = cpu_cores_quota.ceil() as usize;
+    std::cmp::max(cpu_cores_quota.div_ceil(2), 2)
+}
+
 // the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
-    let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota.div_ceil(2), 2)
+    max_apply_pool_size(SysQuota::cpu_cores_quota())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_partial_config_preserves_batch_system_defaults() {
+        let default_cfg = Config::default();
+        let cfg: Config = toml::from_str("aux-worker-count = 1").unwrap();
+
+        assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
+        assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+    }
+
+    #[test]
+    fn test_raft_batch_size_limits() {
+        let mut cfg = Config::new();
+        assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+
+        cfg.raft_entry_max_size = ReadableSize(MAX_RAFT_ENTRY_SIZE.0 + 1);
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("less than or equal to 128MiB"));
+
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(37);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(129);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(130);
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("plus three times")
+        );
+        cfg.raft_max_size_per_msg = ReadableSize::mb(1);
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(38);
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("plus three times")
+        );
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_worker_defaults() {
+        assert_eq!(default_apply_batch_system(7.0).pool_size, 4);
+        assert_eq!(default_apply_batch_system(15.0).pool_size, 8);
+        assert_eq!(default_apply_batch_system(31.0).pool_size, 16);
+
+        assert_eq!(default_aux_worker_count(7.0), 1);
+        assert_eq!(default_aux_worker_count(15.0), 2);
+        assert_eq!(default_aux_worker_count(31.0), 4);
+
+        assert_eq!(default_schema_worker_count(7.0), 1);
+        assert_eq!(default_schema_worker_count(15.0), 1);
+        assert_eq!(default_schema_worker_count(31.0), 2);
+    }
+
+    #[test]
+    fn test_fractional_cpu_does_not_advance_worker_tiers() {
+        assert_eq!(default_apply_batch_system(8.1).pool_size, 4);
+        assert_eq!(default_aux_worker_count(8.1), 1);
+        assert_eq!(default_schema_worker_count(16.1), 1);
+    }
 
     #[test]
     fn test_serde_with_custom_config() {
@@ -1156,6 +1411,8 @@ mod tests {
         apply-pool-size = 3
         store-max-batch-size = 128
         apply-max-batch-size = 64
+        store-reschedule-duration = "9s"
+        apply-reschedule-duration = "7s"
 
         ### extra config
         raft-log-gc-no-kv-count = 55
@@ -1174,8 +1431,16 @@ mod tests {
         assert_eq!(cfg.raftdb_path, "tmp1_path");
         assert_eq!(cfg.store_batch_system.pool_size, 4);
         assert_eq!(cfg.store_batch_system.max_batch_size.unwrap(), 128);
+        assert_eq!(
+            cfg.store_batch_system.reschedule_duration,
+            ReadableDuration::secs(9)
+        );
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
+        assert_eq!(
+            cfg.apply_batch_system.reschedule_duration,
+            ReadableDuration::secs(7)
+        );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
@@ -1205,6 +1470,49 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
+    }
+
+    #[test]
+    fn test_adjust_cpu_limited_worker_counts() {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let pool_size_limit = get_max_apply_pool_size();
+        let aux_worker_limit = cpu_cores_quota.ceil() as usize;
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = pool_size_limit + 1;
+        cfg.store_batch_system.pool_size = pool_size_limit + 1;
+        cfg.aux_worker_count = aux_worker_limit + 1;
+        validate(&mut cfg).unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        validate(&mut cfg).unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, pool_size_limit);
+        assert_eq!(cfg.store_batch_system.pool_size, pool_size_limit);
+        assert_eq!(cfg.aux_worker_count, aux_worker_limit);
+
+        let adjusted = cfg.clone();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        assert_eq!(cfg, adjusted);
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.store_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.aux_worker_count = 0;
+        validate(&mut cfg).unwrap();
+        assert_eq!(cfg.aux_worker_count, 0);
     }
 
     #[test]

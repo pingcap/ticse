@@ -21,8 +21,8 @@ use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
     store::{
-        self, Engines, PdTask, RaftBatchSystem, Transport, TxnFileLockResolveScheduler,
-        initial_region, store_fsm::StoreMeta,
+        self, AutoSplitController, Engines, PdTask, RaftBatchSystem, Transport,
+        TxnFileLockResolveScheduler, initial_region, store_fsm::StoreMeta,
     },
 };
 use tikv::{
@@ -174,6 +174,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = self.id();
@@ -209,6 +210,7 @@ impl Node {
             concurrency_manager,
             resource_controller,
             health_controller,
+            auto_split_controller,
             collector_reg_handle,
         )?;
 
@@ -386,6 +388,7 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
@@ -413,6 +416,7 @@ impl Node {
             health_controller,
             concurrency_manager,
             resource_controller,
+            auto_split_controller,
             collector_reg_handle,
         )?;
         Ok(())
