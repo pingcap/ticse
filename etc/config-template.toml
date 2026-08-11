@@ -426,6 +426,11 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+[kvengine]
+## Use the Crossbeam-backed MemTable implementation. This startup-only switch
+## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
+# enable-crossbeam-memtable = false
+
 [raftstore]
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
@@ -464,8 +469,10 @@
 ## The interval of triggering Region split check.
 # split-region-check-tick-interval = "10s"
 
-## When the number of Raft entries exceeds the max size, TiKV rejects to propose the entry.
-# raft-entry-max-size = "8MB"
+## TiKV rejects a Raft entry when its size exceeds this limit.
+## Values above 16MiB, up to 128MiB, require
+## `kvengine.enable-crossbeam-memtable = true`.
+# raft-entry-max-size = "16MB"
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"

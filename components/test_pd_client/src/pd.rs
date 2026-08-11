@@ -2124,6 +2124,15 @@ impl PdClient for TestPdClient {
         // Cache it directly now.
         let store_id = stats.get_store_id();
         let mut cluster = self.cluster.wl();
+        if let Some(store) = cluster.stores.get_mut(&store_id) {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            store
+                .store
+                .set_last_heartbeat(now.min(i64::MAX as u128) as i64);
+        }
         let hot_spots = cluster
             .store_hotspots
             .entry(store_id)
