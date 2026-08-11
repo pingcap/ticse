@@ -57,9 +57,24 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
         let rows = self.keys.len();
         let mut released_locks = ReleasedLocks::new();
         for k in self.keys {
+            let key = k.clone();
+            let modifies_before = txn.modifies.len();
             // Rollback is called only if the transaction is known to fail. Under the
             // circumstances, the rollback record needn't be protected.
             let released_lock = cleanup(&mut txn, &mut reader, k, TimeStamp::zero(), false).await?;
+            let wrote_rollback = txn.modifies.len() > modifies_before;
+            if released_lock.is_some() || wrote_rollback {
+                tikv_util::txn_info!(trace_event::types::Category::WriteDetails,
+                    "rollback rolled back lock";
+                    "key" => %key,
+                    "start_ts" => self.start_ts,
+                    "protect_rollback" => false,
+                    "released_lock" => ?released_lock,
+                    "wrote_rollback" => wrote_rollback,
+                    "is_txn_file" => self.is_txn_file,
+                    "request_source" => %self.ctx.get_request_source(),
+                );
+            }
             released_locks.push(released_lock);
         }
 
