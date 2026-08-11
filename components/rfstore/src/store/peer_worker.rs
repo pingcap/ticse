@@ -768,24 +768,13 @@ impl RaftWorker {
     }
 
     fn append_cold_read_index_timeouts(&mut self, inboxes: &mut Inboxes) {
-        if self.cold_read_timeout_heap.is_empty() {
-            return;
-        }
-        let now = StdInstant::now();
-        let mut work_count = 0;
-        while work_count < COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK {
-            let Some(&Reverse((deadline, region_id))) = self.cold_read_timeout_heap.peek() else {
-                break;
-            };
-            if deadline > now {
-                break;
-            }
-            self.cold_read_timeout_heap.pop();
-            work_count += 1;
-            if self.cold_read_timeout_deadlines.get(&region_id).copied() != Some(deadline) {
-                continue;
-            }
-            self.cold_read_timeout_deadlines.remove(&region_id);
+        let expired = take_expired_cold_deadlines(
+            &mut self.cold_read_timeout_deadlines,
+            &mut self.cold_read_timeout_heap,
+            StdInstant::now(),
+            COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK,
+        );
+        for region_id in expired {
             if self.ctx.try_get_peer(region_id).is_some() {
                 self.append_msg(inboxes, region_id, Box::new(PeerMsg::ColdReadIndexTimeout));
             }
@@ -794,7 +783,7 @@ impl RaftWorker {
 
     fn append_cold_leader_probe_timeouts(&mut self, inboxes: &mut Inboxes, max_work_count: usize) {
         let now = StdInstant::now();
-        let expired = take_expired_cold_probe_deadlines(
+        let expired = take_expired_cold_deadlines(
             &mut self.cold_leader_probe_deadlines,
             &mut self.cold_leader_probe_heap,
             now,
@@ -1404,12 +1393,18 @@ fn update_cold_deadline(
     heap.push(Reverse((deadline, region_id)));
 }
 
-fn take_expired_cold_probe_deadlines(
+fn take_expired_cold_deadlines(
     deadlines: &mut HashMap<u64, StdInstant>,
     heap: &mut BinaryHeap<Reverse<(StdInstant, u64)>>,
     now: StdInstant,
     max_work_count: usize,
 ) -> Vec<u64> {
+    let Some(&Reverse((first_deadline, _))) = heap.peek() else {
+        return Vec::new();
+    };
+    if first_deadline > now {
+        return Vec::new();
+    }
     let mut expired = Vec::with_capacity(max_work_count.min(deadlines.len()));
     for _ in 0..max_work_count {
         let Some(&Reverse((deadline, region_id))) = heap.peek() else {
@@ -1742,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn test_expired_cold_probe_deadlines_respect_segment_limit() {
+    fn test_expired_cold_deadlines_respect_limit() {
         let now = StdInstant::now();
         let deadline = now - Duration::from_secs(1);
         let mut deadlines = HashMap::default();
@@ -1751,11 +1746,11 @@ mod tests {
             update_cold_deadline(&mut deadlines, &mut heap, region_id, deadline);
         }
 
-        let first = take_expired_cold_probe_deadlines(&mut deadlines, &mut heap, now, 2);
+        let first = take_expired_cold_deadlines(&mut deadlines, &mut heap, now, 2);
         assert_eq!(first.len(), 2);
         assert_eq!(deadlines.len(), 1);
 
-        let second = take_expired_cold_probe_deadlines(&mut deadlines, &mut heap, now, 2);
+        let second = take_expired_cold_deadlines(&mut deadlines, &mut heap, now, 2);
         assert_eq!(second.len(), 1);
         assert!(deadlines.is_empty());
     }
