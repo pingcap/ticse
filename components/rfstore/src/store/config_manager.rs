@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{convert::TryFrom, sync::Arc};
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use tikv_util::{
@@ -10,7 +10,8 @@ use tikv_util::{
 };
 
 use crate::store::{
-    Config, IoWorkerTask, TxnFileLockResolveLimiter, config::validate_raft_batch_sizes,
+    ColdRegionPolicy, Config, IoWorkerTask, TxnFileLockResolveLimiter,
+    config::validate_raft_batch_sizes,
 };
 
 pub struct RfstoreConfigManager {
@@ -51,6 +52,41 @@ impl RfstoreConfigManager {
 
 impl ConfigManager for RfstoreConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        let cold_region_policy = match change.get("cold_region") {
+            Some(ConfigValue::Module(cold_region_change)) => cold_region_change.get("policy"),
+            _ => None,
+        };
+        if let Some(policy) = cold_region_policy {
+            let new_policy = ColdRegionPolicy::try_from(policy.clone())
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+            let current_policy = self.config.value().cold_region.policy;
+            let valid_transition = matches!(
+                (current_policy, new_policy),
+                (ColdRegionPolicy::Disabled, ColdRegionPolicy::EnableFollower)
+                    | (ColdRegionPolicy::EnableFollower, ColdRegionPolicy::Enabled)
+                    | (ColdRegionPolicy::Enabled, ColdRegionPolicy::EnableFollower)
+            );
+            if new_policy != current_policy && !valid_transition {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "raftstore.cold-region.policy allows online transitions \
+                         disabled -> enable-follower and enable-follower <-> enabled, got \
+                         {current_policy} to {new_policy}"
+                    ),
+                )
+                .into());
+            }
+        }
+        if cold_region_policy.is_some()
+            || change.contains_key("split_region_check_tick_interval")
+            || change.contains_key("max_leader_missing_duration")
+        {
+            let mut new_config = self.config.value().clone();
+            new_config.update(change.clone())?;
+            new_config.validate_cold_region()?;
+        }
+
         let new_concurrency = match change.get("txn_file_lock_active_resolve") {
             Some(ConfigValue::Module(active_resolve_change)) => {
                 active_resolve_change.get("concurrency").map(usize::from)
@@ -361,6 +397,102 @@ mod tests {
         );
         assert_eq!(limiter.configured_concurrency(), 4);
         assert_eq!(limiter.available_permits(), 4);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_cold_region_policy_transitions() {
+        fn policy_change(policy: ColdRegionPolicy) -> ConfigChange {
+            let mut cold_region_change = ConfigChange::new();
+            cold_region_change.insert("policy".to_owned(), policy.into());
+            let mut change = ConfigChange::new();
+            change.insert(
+                "cold_region".to_owned(),
+                ConfigValue::Module(cold_region_change),
+            );
+            change
+        }
+
+        let (mut manager, _limiter, apply_pool) = build_manager(1);
+        let err = manager
+            .dispatch(policy_change(ColdRegionPolicy::Enabled))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disabled -> enable-follower and enable-follower <-> enabled"));
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::Disabled
+        );
+
+        manager
+            .config
+            .update(|cfg| {
+                cfg.cold_region.region_heartbeat_interval = ReadableDuration::millis(0);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+        let err = manager
+            .dispatch(policy_change(ColdRegionPolicy::EnableFollower))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("region-heartbeat-interval"));
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::Disabled
+        );
+        manager
+            .config
+            .update(|cfg| {
+                cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+
+        manager
+            .dispatch(policy_change(ColdRegionPolicy::EnableFollower))
+            .unwrap();
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::EnableFollower
+        );
+
+        let split_check_change = [(
+            "split_region_check_tick_interval".to_owned(),
+            ConfigValue::Duration(0),
+        )]
+        .into();
+        let err = manager
+            .dispatch(split_check_change)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("split-region-check-tick-interval"));
+
+        manager
+            .dispatch(policy_change(ColdRegionPolicy::Enabled))
+            .unwrap();
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::Enabled
+        );
+
+        manager
+            .dispatch(policy_change(ColdRegionPolicy::EnableFollower))
+            .unwrap();
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::EnableFollower
+        );
+
+        let err = manager
+            .dispatch(policy_change(ColdRegionPolicy::Disabled))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disabled -> enable-follower and enable-follower <-> enabled"));
+        assert_eq!(
+            manager.get_config().cold_region.policy,
+            ColdRegionPolicy::EnableFollower
+        );
 
         apply_pool.shutdown();
     }

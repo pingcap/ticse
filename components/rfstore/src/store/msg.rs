@@ -1,7 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "testexport"))]
+use std::collections::HashSet;
+use std::{
+    collections::VecDeque,
+    fmt,
+    fmt::Debug,
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
+};
 
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
@@ -28,6 +36,7 @@ use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
 use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
+use uuid::Uuid;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
@@ -67,9 +76,28 @@ pub enum PeerMsg {
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
+    ColdRegionTick(u64 /* sweep id */),
+    ColdReadIndexTimeout,
+    ColdLeaderProbeTimeout,
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColdCampaignReason {
+    ReadIndexTimeout,
+    LeaderUnknown,
+    LeaderStoreDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdLeaderProbeTask {
+    /// Time at which the follower may campaign if the probe has not completed.
+    pub(crate) deadline: StdInstant,
+    pub(crate) probe_id: Uuid,
+    pub(crate) leader_id: u64,
+    pub(crate) campaign_reason: ColdCampaignReason,
 }
 
 impl PeerMsg {
@@ -117,6 +145,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
+            PeerMsg::ColdRegionTick(_) => "ColdRegionTick",
+            PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
+            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -139,6 +170,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
+            PeerMsg::ColdRegionTick(_) => 18,
+            PeerMsg::ColdReadIndexTimeout => 19,
+            PeerMsg::ColdLeaderProbeTimeout => 20,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -282,7 +316,48 @@ pub enum StoreMsg {
     },
     Stop,
     #[cfg(any(test, feature = "testexport"))]
+    QueryColdPeerStates {
+        region_ids: Arc<HashSet<u64>>,
+        callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
+    },
+    #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
+}
+
+/// Observable non-Cold states exposed only to tests.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColdPeerStateKind {
+    Regular,
+    TempRegular,
+}
+
+/// Identifies a tracked peer that is not currently Cold.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonColdPeerState {
+    /// Region containing the peer.
+    pub region_id: u64,
+    /// Peer ID local to the region.
+    pub peer_id: u64,
+    /// Current non-Cold scheduling state.
+    pub state: ColdPeerStateKind,
+}
+
+/// Aggregate Cold state for the tracked peers on one store.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Debug, Default)]
+pub struct ColdPeerStateSnapshot {
+    /// Number of tracked peers found on the store.
+    pub peer_count: usize,
+    /// Number of tracked peers in Cold.
+    pub cold_count: usize,
+    /// Number of tracked peers in Regular.
+    pub regular_count: usize,
+    /// Number of tracked peers in TempRegular.
+    pub temp_regular_count: usize,
+    /// Details for Regular and TempRegular peers.
+    pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
 impl fmt::Debug for StoreMsg {
