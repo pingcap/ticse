@@ -929,8 +929,10 @@ durability and retention implications.
 - Only used when lightweight backup is enabled.
 - The default is 128 MiB.
 - `0` disables multipart upload.
-- Snapshot rlog objects at or above a non-zero threshold use DFS multipart
-  upload. The DFS worker completes the upload after writing snapshot meta.
+- When non-zero, snapshot rlog objects at or above this threshold are uploaded
+  with DFS multipart upload while the compact worker builds the object; the DFS
+  worker only completes the prepared multipart upload after writing snapshot
+  meta.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
 
 ### `snapshot_rlog_multipart_upload_concurrency`
