@@ -81,6 +81,16 @@ Invariant:
 - A peer's in-memory `keyspace_id` is updated by manifest or state keys.
 - Keyspace is used for snapshot grouping and restore filtering.
 
+### Versioned peer state
+
+- Raft state and region state keys encode the region version.
+- `collect_obsolete_state_versions` returns a bounded, deduplicated set of
+  versions older than the caller-provided current version, including versions
+  represented by only one of the two state-key types.
+- RfEngine only identifies candidates. The rfstore caller owns dependency and
+  lifecycle safety checks and persists paired empty-value tombstones through
+  the normal write path.
+
 ### Truncated index and tombstones
 
 - `truncated_idx` is the smallest index that may still be retained.
@@ -901,7 +911,9 @@ Operational guidance:
 
 - `cli_mode` skips durable sync on the sync writer to speed CLI tools.
 - `disable_compaction` disables background compaction (tests and debugging).
-- `max_batch_size` rejects unexpectedly large batches and tags the region.
+- `max_batch_size` rejects unexpectedly large batches and tags the region. Its
+  production value comes from the exported `WAL_BATCH_SIZE_LIMIT`, which lets
+  rfstore derive its lower data threshold without duplicating the WAL limit.
 
 These should not be enabled in production servers unless you understand the
 durability and retention implications.
@@ -936,8 +948,13 @@ durability and retention implications.
 - Only used when lightweight backup and snapshot rlog multipart upload are
   enabled.
 - The default is 64 MiB.
+- Configuration validation rejects zero and values above the 64 MiB local-buffer
+  limit. This is below S3's 5 GiB per-part protocol limit and keeps the
+  per-part allocation bounded.
 - Smaller values create more parts and increase request count; larger values
   increase per-part retry cost and memory held by each in-flight upload.
+- The uploader allocates its initial bounded part buffer before creating the
+  remote multipart upload, avoiding an initial orphan-upload window.
 - Test configs may lower this value together with the multipart threshold to
   exercise multi-part and concurrent uploads on small random-test snapshots.
 

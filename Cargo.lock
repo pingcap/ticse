@@ -2382,6 +2382,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -5503,6 +5504,7 @@ dependencies = [
  "aliyun",
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "arrow-buffer",
  "async-once-cell",
  "async-recursion 1.1.1",
@@ -5529,6 +5531,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
+ "crossbeam-skiplist",
  "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
@@ -5576,6 +5579,7 @@ dependencies = [
  "rusoto_s3",
  "schema",
  "security",
+ "seize",
  "serde",
  "serde_derive",
  "serde_json",
@@ -5618,7 +5622,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#a15c348f8713e5c492b6dfb41224c464b5824979"
+source = "git+https://github.com/pingcap/kvproto.git?rev=683dad8fa3689deb243f2ff8ab5847c97af53e38#683dad8fa3689deb243f2ff8ab5847c97af53e38"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10429,7 +10433,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
+ "slog",
+ "slog-global",
  "thiserror 1.0.69",
+ "tokio",
  "workspace-hack",
 ]
 
@@ -11099,7 +11106,6 @@ dependencies = [
  "tokio",
  "txn_types",
  "workspace-hack",
- "yatp",
 ]
 
 [[package]]
@@ -13011,6 +13017,27 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "libc",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
 ]
 
 [[package]]

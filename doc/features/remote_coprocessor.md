@@ -51,10 +51,16 @@ example config:
 [kvengine]
 remote-coprocessor-addr = "http://127.0.0.1:19000/coprocessor"
 remote-coprocessor-min-blocks-size = 32000000
+remote-coprocessor-topn-max-pushdown-rows = 50000
 ```
 
 - The `remote-coprocessor-addr` parameter specifies the address of the remote coprocessor worker to which heavy coprocessor requests will be offloaded.
 - The `remote-coprocessor-min-blocks-size` parameter defines the blocks size threshold for offloading a coprocessor request to the remote worker.
+- The `remote-coprocessor-topn-max-pushdown-rows` parameter limits which
+  non-partition TopN operators are pushed down to the remote worker. Its default
+  is 50,000, and zero disables the policy. For a larger TopN, TiKV sends
+  `TopN.limit - 1` as the paging size so the worker returns resumable source
+  batches instead of building and draining the entire TopN heap in one batch.
 
 The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
 
@@ -66,6 +72,23 @@ The tikv-worker using `/coprocessor` endpoint to handle the offload request.
 - Construct the SnapAccess using the received memory table data and snapshot change set.
 - Reads the SST files in the cachefs.
 - Handle the request via `parse_request_and_handle_remote_cop`.
+
+For a worker-first rolling upgrade, an upgraded tikv-worker can temporarily
+apply the same TopN paging policy to requests from older TiKV servers:
+
+```
+cop-topn-max-pushdown-rows = 50000
+```
+
+The worker setting defaults to zero. With zero, the worker does not decode the
+nested DAG or change its paging size. After all TiKV servers have been upgraded
+and `remote-coprocessor-topn-max-pushdown-rows` is active there, reset the worker
+setting to zero; finite paging from the upgraded TiKV servers is passed through
+without a second DAG decode.
+
+Both settings are row-count heuristics, not hard response-memory limits. Choose
+a lower threshold if the workload contains wide rows, and continue to monitor
+remote response sizes and process memory during rollout.
 
 ### cop-limiter
 

@@ -183,7 +183,11 @@ fn test_scored_exact_text_uses_raw_tokenizer_and_basic_postings() -> Result<()> 
 
 #[test]
 fn test_scored_exact_filter_prepares_filter_only_field_token_totals() -> Result<()> {
-    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let layout = crate::IndexLayout::new(vec![crate::SingleFieldLayout::new_with_field_and_bm25(
+        Field::from_field_id(0),
+        "0",
+        false,
+    )]);
     let index_fields = vec![exact_index_field(101, false)];
     let mut writer =
         crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
@@ -479,16 +483,17 @@ fn test_non_exact_analyzer_rejects_native_field() -> Result<()> {
         Ok(_) => panic!("expected non-exact analyzer on native field to fail"),
         Err(err) => err,
     };
-    assert!(
-        err.to_string()
-            .contains("requires a text physical field, got I64")
-    );
+    assert!(format!("{err:#}").contains("requires a text physical field, got I64"));
     Ok(())
 }
 
 #[test]
 fn test_text_field_rejects_numeric_query_payload() -> Result<()> {
-    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let layout = crate::IndexLayout::new(vec![crate::SingleFieldLayout::new_with_field_and_bm25(
+        Field::from_field_id(0),
+        "0",
+        false,
+    )]);
     let index_fields = vec![standard_index_field(101, false)];
     let mut info = PlainFtsQueryInfo::default().as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
@@ -502,7 +507,7 @@ fn test_text_field_rejects_numeric_query_payload() -> Result<()> {
         Ok(_) => panic!("expected numeric text query rejection"),
         Err(err) => err,
     };
-    assert!(err.to_string().contains("requires a string query payload"));
+    assert!(format!("{err:#}").contains("requires a string query payload"));
     Ok(())
 }
 

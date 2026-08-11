@@ -192,6 +192,11 @@ lazy_static! {
         &["reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
+    )
+    .unwrap();
     pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_db9_string_output_limit_exceeded_total",
         "Total number of DB9 string output limit errors by evaluation context",
@@ -223,6 +228,7 @@ lazy_static! {
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
+    read_stats_window_start: tikv_util::time::Instant,
 }
 
 impl CopLocalMetrics {
@@ -237,6 +243,7 @@ thread_local! {
         CopLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
+            read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -274,6 +281,9 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_COP_METRICS.with(|m| {
         // Flush Prometheus metrics
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        m.read_stats_window_start = now;
 
         for (req_tag, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -289,8 +299,8 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
-            let mut read_stats = ReadStats::default();
-            mem::swap(&mut read_stats, &mut m.local_read_stats);
+            let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
     });

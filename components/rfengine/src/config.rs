@@ -10,8 +10,15 @@ use tikv_util::{
 use crate::{
     DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
     DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD, MAX_EPOCH_ROTATE_LEN,
-    MAX_SNAPSHOT_RLOG_OBJECT_SIZE, MIN_EPOCH_ROTATE_LEN,
+    MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, MAX_SNAPSHOT_RLOG_OBJECT_SIZE,
+    MIN_EPOCH_ROTATE_LEN,
 };
+
+/// Maximum uncompressed write batch accepted by the production WAL writer.
+///
+/// Tests can override the corresponding private config field with a smaller
+/// value.
+pub const WAL_BATCH_SIZE_LIMIT: ReadableSize = ReadableSize::mb(256);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -219,7 +226,7 @@ impl Default for Config {
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
             max_wal_chunk_gap_duration: None,
-            max_batch_size: ReadableSize::mb(256),
+            max_batch_size: WAL_BATCH_SIZE_LIMIT,
             rlog_soft_memory_limit: ReadableSize::gb(4),
             force_rotate_interval: None,
         }
@@ -242,8 +249,17 @@ impl Config {
             if self.snapshot_rlog_multipart_upload_part_size.0 == 0 {
                 return Err(
                     "rfengine snapshot_rlog_multipart_upload_part_size is invalid, it must be non-zero when snapshot_rlog_multipart_upload_threshold is non-zero"
-                        .to_owned(),
+                    .to_owned(),
                 );
+            }
+            if self.snapshot_rlog_multipart_upload_part_size.0
+                > MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE
+            {
+                return Err(format!(
+                    "rfengine snapshot_rlog_multipart_upload_part_size {} is invalid, it must be at most {} bytes",
+                    self.snapshot_rlog_multipart_upload_part_size.0,
+                    MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE
+                ));
             }
             if self.snapshot_rlog_multipart_upload_concurrency == 0 {
                 return Err(
@@ -386,6 +402,12 @@ mod tests {
         // Invalid snapshot rlog multipart part size - zero when multipart is enabled
         let mut cfg = Config::default();
         cfg.snapshot_rlog_multipart_upload_part_size = ReadableSize(0);
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Invalid snapshot rlog multipart part size - above the local buffer limit
+        let mut cfg = Config::default();
+        cfg.snapshot_rlog_multipart_upload_part_size =
+            ReadableSize(MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE + 1);
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
         // Test 6: Existing WAL files - should adjust epoch_rotate_len
