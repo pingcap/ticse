@@ -757,6 +757,73 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
     assert_eq!(expected, 25);
 }
 
+#[rstest]
+#[case::arena(false)]
+#[case::crossbeam(true)]
+fn test_delta_write_iterator_skips_initially_empty_writable_memtable(
+    #[case] enable_crossbeam_memtable: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = enable_crossbeam_memtable;
+        });
+    let shard = engine.get_shard(1).unwrap();
+    let snap = shard.new_snap_access();
+
+    let mut delta_iter = snap.new_delta_write_iterator(0);
+    put_write_cf_memtable_record(
+        &shard.get_writable_mem_table(),
+        b"write-after-delta-iterator-created",
+        10,
+        20,
+    );
+
+    let mut current_iter = snap.new_mem_table_iterator(WRITE_CF, false);
+    current_iter.rewind();
+    assert!(current_iter.valid());
+
+    delta_iter.rewind();
+    assert!(!delta_iter.valid());
+}
+
+#[rstest]
+#[case::arena(false)]
+#[case::crossbeam(true)]
+fn test_pruned_extra_cf_iterator_includes_initially_empty_writable_memtable(
+    #[case] enable_crossbeam_memtable: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = enable_crossbeam_memtable;
+        });
+    let shard = engine.get_shard(1).unwrap();
+    let snap = shard.new_snap_access();
+    let raw_key = b"extra-after-pruned-iterator-created";
+    let start_ts = 10;
+    let commit_ts = 20;
+
+    let mut stats = read::TsFilterStats::default();
+    let mut extra_iter = snap.build_pruned_extra_cf_iter(raw_key, start_ts, true, &mut stats);
+    assert_eq!(stats.candidate_memtables, 1);
+    assert_eq!(stats.surviving_memtables, 1);
+
+    put_extra_cf_memtable_record(
+        &shard.get_writable_mem_table(),
+        raw_key,
+        start_ts,
+        commit_ts,
+    );
+
+    extra_iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(extra_iter.valid());
+    assert!(extra_iter.key().starts_with(raw_key));
+    let user_meta = UserMeta::from_slice(extra_iter.value().user_meta());
+    assert_eq!(user_meta.start_ts, start_ts);
+    assert_eq!(user_meta.commit_ts, commit_ts);
+}
+
 #[test]
 fn test_iterator_range_clamped_to_snapshot_bounds() {
     ::test_util::init_log_for_test();

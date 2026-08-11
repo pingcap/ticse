@@ -182,6 +182,18 @@ struct TsFilteredCfIters {
     stable_iters: Vec<Box<dyn table::Iterator>>,
 }
 
+/// Controls whether a timestamp-pruned scan retains a writable memtable that
+/// appears empty while its source iterators are collected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyWritableMemtablePolicy {
+    /// Exclude an empty writable memtable so later inserts do not enter the
+    /// iterator through that source.
+    Skip,
+    /// Retain the writable memtable because its empty-state metadata may lag a
+    /// concurrently published entry.
+    Include,
+}
+
 impl TsFilteredCfIters {
     fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
         self.sync_iters.append(&mut self.stable_iters);
@@ -921,6 +933,7 @@ impl SnapAccessCore {
             since_ts,
             None,
             true,
+            EmptyWritableMemtablePolicy::Skip,
             |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
             &mut stats,
         );
@@ -955,6 +968,7 @@ impl SnapAccessCore {
                 threshold,
                 Some(&data_bound),
                 fill_cache,
+                EmptyWritableMemtablePolicy::Include,
                 |skl: &SkipListExt, _| skl.new_iterator(false),
                 stats,
             )
@@ -968,6 +982,7 @@ impl SnapAccessCore {
         ts_threshold: u64,
         key_bound: Option<&DataBound<'_>>,
         fill_cache: bool,
+        empty_writable_memtable_policy: EmptyWritableMemtablePolicy,
         make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
         stats: &mut TsFilterStats,
     ) -> TsFilteredCfIters {
@@ -975,7 +990,9 @@ impl SnapAccessCore {
 
         for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
             let cf_skl = mem_tbl.get_cf(cf);
-            if i > 0 && cf_skl.is_empty() {
+            if cf_skl.is_empty()
+                && (i > 0 || empty_writable_memtable_policy == EmptyWritableMemtablePolicy::Skip)
+            {
                 continue;
             }
             stats.candidate_memtables += 1;
@@ -1728,9 +1745,17 @@ impl SnapAccessCore {
         None
     }
 
-    // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
-    // These writes are not seen by clients and should be considered as conflicts.
-    // Ref: `SnapAccessCore::get_newer`.
+    /// Finds writes with `commit_ts` greater than `txn_file.start_ts()`.
+    /// These writes are not seen by clients and should be considered conflicts.
+    /// See [`SnapAccessCore::get_newer`].
+    ///
+    /// # Concurrency
+    ///
+    /// Callers must serialize writes whose keys overlap `txn_file` until this
+    /// scan completes. The delta iterator can skip a writable WRITE_CF memtable
+    /// that is empty when its sources are collected, so an unordered caller
+    /// could otherwise miss a concurrently published write whose size metadata
+    /// has not been updated yet.
     #[maybe_async::both]
     pub async fn get_txn_file_conflict_write(
         &self,
