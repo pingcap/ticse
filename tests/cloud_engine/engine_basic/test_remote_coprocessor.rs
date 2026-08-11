@@ -55,7 +55,6 @@ use tikv_util::{
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
-use txn_types::LockType;
 
 use crate::{alloc_node_id, alloc_node_id_vec, wait_for_keyspace_stats};
 
@@ -524,161 +523,6 @@ fn test_table_scan_and_index_lookup_with_commit_ts() {
             ]
         );
     }
-}
-
-#[test]
-fn test_table_scan_commit_ts_with_committed_lock_requires_write_cf() {
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-
-    let row_mutation = |id: i64, name: &str, count: i64| {
-        let key = add_txn_prefix(&table::encode_row_key(
-            product.table_info().get_table_id(),
-            id,
-        ));
-        let value = table::encode_row(
-            &mut EvalContext::default(),
-            vec![
-                Datum::I64(id),
-                Datum::Bytes(name.as_bytes().to_vec()),
-                Datum::I64(count),
-            ],
-            &[product["id"].id, product["name"].id, product["count"].id],
-        )
-        .unwrap();
-        let mut mutation = Mutation::default();
-        mutation.set_op(kvproto::kvrpcpb::Op::Put);
-        mutation.set_key(key);
-        mutation.set_value(value);
-        mutation
-    };
-
-    let primary = row_mutation(1, "primary", 1);
-    let secondary = row_mutation(2, "secondary", 2);
-    let primary_key = primary.get_key().to_vec();
-    let secondary_key = secondary.get_key().to_vec();
-    let start_ts = dag_test.get_ts();
-    let prewrite_mutations = TxnMutations::from_normal(vec![primary.clone(), secondary.clone()]);
-    dag_test
-        .client
-        .kv_prewrite_with_retry(
-            primary_key.clone().into(),
-            None,
-            prewrite_mutations,
-            start_ts,
-        )
-        .expect("prewrite primary and secondary rows");
-
-    // Commit only the primary. The transaction is now known to be committed,
-    // while the target secondary Put remains in LOCK_CF.
-    let commit_ts = dag_test
-        .client
-        .kv_commit(
-            TxnMutations::from_normal(vec![primary]),
-            start_ts,
-            dag_test.get_ts(),
-            false,
-        )
-        .expect("commit primary row");
-    dag_test.client.must_locked_with_properties(
-        &secondary_key,
-        &primary_key,
-        start_ts,
-        LockType::Put,
-    );
-
-    let read_ts = dag_test.get_ts().into_inner();
-    assert!(read_ts >= commit_ts.into_inner());
-
-    let mut commit_ts_column = tipb::ColumnInfo::default();
-    commit_ts_column.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
-    commit_ts_column
-        .as_mut_accessor()
-        .set_tp(FieldTypeTp::LongLong);
-
-    // Use a point range so this TableScan exercises incremental_get_entry.
-    let mut select = DagSelect::from(&product);
-    select.execs[0]
-        .mut_tbl_scan()
-        .mut_columns()
-        .push(commit_ts_column);
-    select.key_ranges = vec![product.get_record_range_one(2)];
-    select.output_offsets = Some(vec![0, 1, 2, 3]);
-    select.start_ts = Some(read_ts);
-    let mut request = select.build();
-    for range in request.mut_ranges().iter_mut() {
-        encode_key_range(range);
-    }
-    assert_eq!(request.get_ranges()[0].get_start(), secondary_key);
-
-    let region = dag_test.client.get_region_by_key(&secondary_key);
-    let mut request_context = dag_test
-        .client
-        .new_rpc_ctx(region.id, &secondary_key)
-        .unwrap();
-    request_context.set_api_version(ApiVersion::V2);
-    request_context.set_keyspace_id(KEYSPACE_ID);
-    request_context.set_committed_locks(vec![start_ts.into_inner()]);
-    let store_id = request_context.get_peer().get_store_id();
-    request.set_context(request_context);
-
-    // CloudStore does not consume ReqContext::access_locks. Requiring the
-    // commit timestamp therefore treats the secondary Put as a conflict
-    // instead of reading through its lock value.
-    let response = dag_test
-        .client
-        .get_kv_client(store_id)
-        .coprocessor(&request)
-        .unwrap();
-    assert!(
-        response.has_locked(),
-        "expected KeyIsLocked, got {:?}",
-        response
-    );
-    let lock_info = response.get_locked();
-    assert_eq!(lock_info.get_key(), secondary_key);
-    assert_eq!(lock_info.get_primary_lock(), primary_key);
-    assert_eq!(lock_info.get_lock_version(), start_ts.into_inner());
-
-    // Apply the secondary with the transaction's original commit timestamp.
-    // A fresh snapshot can now obtain both the row and its commit timestamp
-    // from WRITE_CF, even though committed_locks remains populated.
-    let secondary_commit_ts = dag_test
-        .client
-        .kv_commit(
-            TxnMutations::from_normal(vec![secondary]),
-            start_ts,
-            commit_ts,
-            false,
-        )
-        .expect("commit secondary row");
-    assert_eq!(secondary_commit_ts, commit_ts);
-
-    let mut cop_response = dag_test
-        .client
-        .get_kv_client(store_id)
-        .coprocessor(&request)
-        .expect("send TableScan after the Put reaches WRITE_CF");
-    assert!(
-        !cop_response.has_locked(),
-        "TableScan should succeed after the Put reaches WRITE_CF: {:?}",
-        cop_response
-    );
-    let mut select_response = tipb::SelectResponse::default();
-    select_response
-        .merge_from_bytes(&cop_response.take_data())
-        .unwrap();
-    assert!(!select_response.has_error(), "{:?}", select_response);
-    let rows = DagChunkSpliter::new(select_response.take_chunks().into(), 4).collect::<Vec<_>>();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Datum::I64(2),
-            Datum::Bytes(b"secondary".to_vec()),
-            Datum::I64(2),
-            Datum::I64(commit_ts.into_inner() as i64),
-        ]]
-    );
 }
 
 #[test]
@@ -2839,7 +2683,7 @@ impl DagTestContext {
     }
 }
 
-const KEYSPACE_ID: u32 = 1;
+pub(super) const KEYSPACE_ID: u32 = 1;
 
 const MEM_TABLE_SIZE: usize = 256;
 const BLOCK_SIZE: usize = 256;
@@ -3296,13 +3140,13 @@ fn init_with_data<'a>(
     dag_test
 }
 
-fn add_txn_prefix(key: &[u8]) -> Vec<u8> {
+pub(super) fn add_txn_prefix(key: &[u8]) -> Vec<u8> {
     let mut v = api_version::ApiV2::get_txn_keyspace_prefix(1);
     v.extend_from_slice(key);
     v
 }
 
-fn encode_key_range(key_range: &mut coppb::KeyRange) {
+pub(super) fn encode_key_range(key_range: &mut coppb::KeyRange) {
     key_range.set_start(add_txn_prefix(key_range.get_start()));
     key_range.set_end(add_txn_prefix(key_range.get_end()));
 }

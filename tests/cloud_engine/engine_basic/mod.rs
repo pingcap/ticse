@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod test_blob_store;
+mod test_commit_ts;
 mod test_engine_seek_region;
 mod test_engine_snapshot;
 mod test_remote_coprocessor;
@@ -27,7 +28,6 @@ use test_cloud_server::{
     util::Mutation,
 };
 use tikv::storage::{Scanner, config::ExtraCfScanMode, mvcc::CloudReader, txn::CloudStoreScanner};
-use tikv_kv::SEEK_BOUND;
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 use txn_types::{Key, TsSet, WriteType};
 
@@ -1075,79 +1075,6 @@ fn test_cloud_store_scanner_commit_ts_ignores_lock_and_rollback() {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected, "desc: {desc}");
     }
-}
-
-#[test]
-fn test_backward_cloud_store_scanner_returns_put_commit_ts_below_many_locks() {
-    let node_id = alloc_node_id();
-    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
-    let mut client = cluster.new_client();
-
-    let key_number = 10;
-    let raw_key = i_to_key(key_number);
-    let expected_value = i_to_val(key_number);
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_key).unwrap_or_default();
-    client.split_keyspace(keyspace_id);
-
-    // Write one visible Put, then stack enough newer committed Lock records on
-    // the same key to exceed the cursor seek bound from the original bug shape.
-    let put_commit_ts = client.put_kv([key_number], i_to_key, i_to_val);
-    let lock_count = SEEK_BOUND as usize + 1;
-    let mut lock_versions = Vec::with_capacity(lock_count);
-    for _ in 0..lock_count {
-        let start_ts = client.get_ts();
-        let lock_txn = single_key_txn_mutations(&raw_key, &[], Op::Lock);
-        client
-            .kv_prewrite_with_retry(lock_txn.primary(), None, lock_txn.clone(), start_ts)
-            .expect("prewrite lock transaction");
-        let commit_ts = client.get_ts();
-        client
-            .kv_commit(lock_txn, start_ts, commit_ts, false)
-            .expect("commit lock transaction");
-        lock_versions.push((start_ts, commit_ts));
-    }
-
-    let read_ts = client.get_ts().into_inner();
-    let region_id = client.get_region_id(&raw_key);
-    let engine = cluster.get_kvengine(node_id);
-    let snap = engine.get_snap_access(region_id).unwrap();
-
-    // Cloud Engine stores committed Lock records in EXTRA_CF. Verify that the
-    // full newer stack exists before asserting that the data scanner ignores it.
-    let key = Key::from_raw(&raw_key);
-    let mut reader = CloudReader::new(snap.clone(), true);
-    for &(start_ts, commit_ts) in &lock_versions {
-        assert_eq!(
-            reader.get_txn_commit_record(&key, start_ts).unwrap().info(),
-            Some((commit_ts, WriteType::Lock))
-        );
-        assert!(commit_ts > put_commit_ts);
-    }
-
-    // A backward data scan must return the visible Put and its commit timestamp,
-    // not the timestamp of any newer committed Lock record.
-    let mut scanner = CloudStoreScanner::new(
-        snap,
-        true,
-        true,
-        TsSet::Empty,
-        read_ts,
-        None,
-        None,
-        false,
-        true,
-    )
-    .unwrap();
-    let (actual_key, entry) = scanner.next_entry().unwrap().unwrap();
-    assert_eq!(actual_key.into_raw().unwrap(), raw_key);
-    assert_eq!(entry.value, expected_value);
-    assert_eq!(entry.commit_ts, Some(put_commit_ts));
-    assert_ne!(
-        entry.commit_ts,
-        Some(lock_versions.last().unwrap().1),
-        "the returned commit ts must not come from the newest Lock record"
-    );
-    assert!(scanner.next_entry().unwrap().is_none());
 }
 
 fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner {
