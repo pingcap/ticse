@@ -320,52 +320,6 @@ fn playground_status_kib(line: &str, label: &str) -> Option<u64> {
         .ok()
 }
 
-fn playground_pipeline_perf_log_path() -> Option<String> {
-    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PIPELINE_PERF_PATH").ok()
-}
-
-fn playground_pipeline_perf_event_line(started: Instant, perf_event: &PipelinePerfEvent) -> String {
-    let elapsed = perf_event
-        .at
-        .checked_duration_since(started)
-        .unwrap_or(Duration::ZERO);
-    format!(
-        "PipelinePerfEvent elapsed_seconds={:.6} kind={:?}",
-        elapsed.as_secs_f64(),
-        perf_event.kind,
-    )
-}
-
-fn write_playground_pipeline_perf_log(
-    path: &str,
-    table_name: &str,
-    memory_budget_bytes: usize,
-    events: &[String],
-) {
-    use std::fmt::Write;
-
-    let mut output = String::new();
-    writeln!(&mut output, "table={table_name}").unwrap();
-    writeln!(&mut output, "memory_budget_bytes={memory_budget_bytes}").unwrap();
-    writeln!(&mut output, "pipeline_perf_event_count={}", events.len()).unwrap();
-    for event in events {
-        writeln!(&mut output, "{event}").unwrap();
-    }
-    if let Some(parent) = std::path::Path::new(path).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, output).unwrap();
-    eprintln!(
-        "Playground pipeline_perf_events table={} events={} memory_budget_bytes={} file={}",
-        table_name,
-        events.len(),
-        memory_budget_bytes,
-        path,
-    );
-}
-
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
     [
         "warehouse",
@@ -503,23 +457,10 @@ fn publish_playground_tpcc_table(
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
     let data_file_stats = Arc::new(Mutex::new(Vec::new()));
-    let pipeline_perf_log_path = playground_pipeline_perf_log_path();
-    let pipeline_perf_events = pipeline_perf_log_path
-        .as_ref()
-        .map(|_| Arc::new(Mutex::new(Vec::new())));
-    let memory_budget_bytes = ctx.memory_budget_bytes_for_test();
     ctx.replace_export_progress_observer_for_test({
         let table_name = table_name.clone();
         let data_file_stats = data_file_stats.clone();
-        let pipeline_perf_events = pipeline_perf_events.clone();
         move |event| {
-            if let Some(events) = &pipeline_perf_events
-                && let DataFilePipelineEvent::Perf(perf_event) = event
-            {
-                events.lock().unwrap().push(playground_pipeline_perf_event_line(
-                    started, perf_event,
-                ));
-            }
             let Some(stat) = event.data_file_stat() else {
                 return;
             };
@@ -542,14 +483,6 @@ fn publish_playground_tpcc_table(
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
     ctx.reset_export_progress_observer_for_test();
-    if let (Some(path), Some(events)) = (&pipeline_perf_log_path, &pipeline_perf_events) {
-        write_playground_pipeline_perf_log(
-            path,
-            &table_name,
-            memory_budget_bytes,
-            &events.lock().unwrap(),
-        );
-    }
     let mut data_file_stats = data_file_stats.lock().unwrap().clone();
     data_file_stats.sort_by_key(|stat| (stat.shard_id, stat.batch_index));
     let metadata_location = facts.metadata_file.location.clone();

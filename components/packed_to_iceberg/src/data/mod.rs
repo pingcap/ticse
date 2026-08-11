@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use arrow_array::RecordBatch;
@@ -30,7 +30,7 @@ pub use iceberg_parquet::{
 };
 #[cfg(any(test, feature = "testexport"))]
 pub(crate) use scan::scan_table_arrow_batches;
-use scan::{DataFileScanStage, ScanStageEvent, ShardScanTask};
+use scan::{DataFileScanStage, ScannedShardBatch, ShardScanTask};
 use write::{DataFileWriteStage, WriteStageEvent};
 
 use crate::{
@@ -113,134 +113,32 @@ pub struct DataFileScannedBatchEvent {
     pub row_count: u64,
     /// Executor statistics collected from the table-scan decode pipeline.
     pub executor_stats: ExecuteStats,
+    /// Time spent scanning, decoding, and building this Arrow batch.
+    pub scan_decode_elapsed: Duration,
 }
 
-/// Timestamped performance event emitted by the data-file pipeline.
+/// Progress event emitted after one shard batch has been encoded as a data
+/// file, immediately before its object write starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PipelinePerfEvent {
-    /// Monotonic timestamp captured when this stage boundary happened.
-    pub at: Instant,
-    /// Stage boundary or memory-pressure fact.
-    pub kind: PipelinePerfEventKind,
+pub struct DataFileEncodedEvent {
+    /// Physical shard id that produced this shard batch.
+    pub shard_id: u64,
+    /// Zero-based batch index within the shard scan task.
+    pub batch_index: usize,
+    /// Encoded data-file payload size in bytes.
+    pub bytes: u64,
+    /// Time spent lowering the Arrow batch and encoding the data file.
+    pub parquet_encode_elapsed: Duration,
 }
 
-impl PipelinePerfEvent {
-    fn new(kind: PipelinePerfEventKind) -> Self {
-        Self {
-            at: Instant::now(),
-            kind,
-        }
-    }
-
-    /// Estimate elapsed time from an earlier performance event.
-    pub fn elapsed_since(&self, earlier: &Self) -> Option<Duration> {
-        self.at.checked_duration_since(earlier.at)
-    }
-}
-
-/// Data-file pipeline stage boundary or memory-pressure fact.
+/// Progress event emitted after one shard batch has been written as a data
+/// file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PipelinePerfEventKind {
-    /// Table-scan stage performance event.
-    Scan(PipelineScanPerfEventKind),
-    /// Data-file write stage performance event.
-    Write(PipelineWritePerfEventKind),
-    /// Pipeline scheduling or back-pressure event.
-    Scheduler(PipelineSchedulerPerfEventKind),
-}
-
-/// Table-scan stage boundary or memory fact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PipelineScanPerfEventKind {
-    /// A shard scan task was spawned.
-    TaskStarted {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Snapshot memory reserved for this scan task.
-        snapshot_memory_bytes: usize,
-        /// Total data-file pipeline memory currently reserved.
-        total_memory_bytes: usize,
-    },
-    /// A shard scan task finished.
-    TaskFinished {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Total data-file pipeline memory currently reserved.
-        total_memory_bytes: usize,
-    },
-    /// Scan/decode work started for one Arrow batch.
-    BatchStarted {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-    },
-    /// Scan/decode work produced one Arrow batch.
-    BatchCreated {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-        /// Rows decoded into the batch.
-        row_count: u64,
-        /// Estimated Arrow memory reserved for this batch.
-        arrow_memory_bytes: usize,
-        /// Total data-file pipeline memory currently reserved.
-        total_memory_bytes: usize,
-    },
-}
-
-/// Data-file write stage boundary fact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PipelineWritePerfEventKind {
-    /// Data-file encoding started for one shard batch.
-    DataFileEncodeStarted {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-    },
-    /// Data-file encoding finished for one shard batch.
-    DataFileEncodeFinished {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-        /// Encoded data-file payload size in bytes.
-        bytes: u64,
-    },
-    /// Object-storage write started for one data file.
-    ObjectWriteStarted {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-        /// Encoded data-file payload size in bytes.
-        bytes: u64,
-    },
-    /// Object-storage write finished for one data file.
-    ObjectWriteFinished {
-        /// Physical shard id.
-        shard_id: u64,
-        /// Zero-based batch index within the shard scan task.
-        batch_index: usize,
-        /// Encoded data-file payload size in bytes.
-        bytes: u64,
-    },
-}
-
-/// Pipeline scheduler or back-pressure fact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PipelineSchedulerPerfEventKind {
-    /// Scan task spawning is blocked by the data-file memory budget.
-    ReadTaskSpawnBlocked {
-        /// Total data-file pipeline memory currently reserved.
-        total_memory_bytes: usize,
-        /// Memory threshold below which another scan task may be spawned.
-        threshold_memory_bytes: usize,
-        /// Scan tasks still waiting to be spawned.
-        tasks_remaining: usize,
-    },
+pub struct DataFileWrittenEvent {
+    /// Persisted data-file facts.
+    pub stat: FileStat,
+    /// Time spent writing the encoded data file to object storage.
+    pub object_write_elapsed: Duration,
 }
 
 /// Event emitted by the streamed packed-snapshot data-file pipeline.
@@ -248,20 +146,20 @@ pub enum PipelineSchedulerPerfEventKind {
 pub enum DataFilePipelineEvent {
     /// A shard scan produced one decoded shard batch and queued it for writing.
     ScannedBatch(DataFileScannedBatchEvent),
+    /// One shard batch was encoded and is ready to be written.
+    DataFileEncoded(DataFileEncodedEvent),
     /// One shard batch was encoded and written as an Iceberg data file.
-    DataFileWritten(FileStat),
+    DataFileWritten(DataFileWrittenEvent),
     /// All data files and metadata artifacts for the table have been written.
     TablePublished(PackedExportTablePublishedEvent),
-    /// A pipeline performance boundary or memory-pressure event.
-    Perf(PipelinePerfEvent),
 }
 
 impl DataFilePipelineEvent {
     /// Return data-file facts for write-completion events.
     pub fn data_file_stat(&self) -> Option<&FileStat> {
         match self {
-            Self::DataFileWritten(stat) => Some(stat),
-            Self::ScannedBatch(_) | Self::TablePublished(_) | Self::Perf(_) => None,
+            Self::DataFileWritten(event) => Some(&event.stat),
+            Self::ScannedBatch(_) | Self::DataFileEncoded(_) | Self::TablePublished(_) => None,
         }
     }
 }
@@ -348,6 +246,7 @@ pub(super) struct ScannedDataBatch {
     record_batch: RecordBatch,
     row_count: u64,
     executor_stats: ExecuteStats,
+    scan_decode_elapsed: Duration,
     _memory: Vec<DataFileMemoryReservation>,
 }
 
@@ -370,7 +269,7 @@ struct DataFilePipelineConfig {
 }
 
 enum DataFilePipelineStageEvent {
-    Scan(ScanStageEvent),
+    Scan(ScannedShardBatch),
     Write(WriteStageEvent),
 }
 
@@ -466,32 +365,29 @@ impl DataFilePipeline {
 
     async fn handle_event(&mut self, event: DataFilePipelineStageEvent) -> Result<()> {
         match event {
-            DataFilePipelineStageEvent::Scan(ScanStageEvent::ScannedBatch(scanned)) => {
+            DataFilePipelineStageEvent::Scan(scanned) => {
                 self.emit(DataFilePipelineEvent::ScannedBatch(
                     DataFileScannedBatchEvent {
                         shard_id: scanned.shard_id,
                         batch_index: scanned.batch_idx,
                         row_count: scanned.scanned.row_count,
                         executor_stats: scanned.scanned.executor_stats.clone(),
+                        scan_decode_elapsed: scanned.scanned.scan_decode_elapsed,
                     },
                 ));
                 self.write.spawn_write_task(scanned);
                 Ok(())
             }
-            DataFilePipelineStageEvent::Scan(ScanStageEvent::Perf(perf_event)) => {
-                self.emit(DataFilePipelineEvent::Perf(perf_event));
+            DataFilePipelineStageEvent::Write(WriteStageEvent::DataFileEncoded(event)) => {
+                self.emit(DataFilePipelineEvent::DataFileEncoded(event));
                 Ok(())
             }
             DataFilePipelineStageEvent::Write(WriteStageEvent::DataFileWritten {
                 descriptor,
-                stat,
+                event,
             }) => {
-                self.emit(DataFilePipelineEvent::DataFileWritten(stat));
+                self.emit(DataFilePipelineEvent::DataFileWritten(event));
                 self.write.record_data_file(descriptor);
-                Ok(())
-            }
-            DataFilePipelineStageEvent::Write(WriteStageEvent::Perf(perf_event)) => {
-                self.emit(DataFilePipelineEvent::Perf(perf_event));
                 Ok(())
             }
         }

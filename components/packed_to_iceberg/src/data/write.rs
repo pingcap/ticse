@@ -4,17 +4,17 @@ use iceberg::spec::DataFile as IcebergSpecDataFile;
 use tokio::sync::mpsc;
 
 use super::{
-    FileStat, PipelinePerfEvent, PublishedIcebergTableFacts, iceberg_parquet::IcebergParquetWriter,
-    scan::ScannedShardBatch,
+    DataFileEncodedEvent, DataFileWrittenEvent, PublishedIcebergTableFacts,
+    iceberg_parquet::IcebergParquetWriter, scan::ScannedShardBatch,
 };
 use crate::{Result, context::PackedExportTablePublishedEvent};
 
 pub(super) enum WriteStageEvent {
+    DataFileEncoded(DataFileEncodedEvent),
     DataFileWritten {
         descriptor: IcebergSpecDataFile,
-        stat: FileStat,
+        event: DataFileWrittenEvent,
     },
-    Perf(PipelinePerfEvent),
 }
 
 /// Pipeline stage that schedules data-file writes and drains write events.

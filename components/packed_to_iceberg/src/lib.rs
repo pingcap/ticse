@@ -31,11 +31,9 @@ pub use context::{
     PackedExportTablePublishedEvent,
 };
 pub use data::{
-    DataFilePipelineEvent, DataFileScannedBatchEvent, FileStat, IcebergMetadataFileFacts,
-    IcebergSnapshotManifestFacts, IcebergTableMetadataExt, PackedExportTableStatistics,
-    PipelinePerfEvent, PipelinePerfEventKind, PipelineScanPerfEventKind,
-    PipelineSchedulerPerfEventKind, PipelineWritePerfEventKind, PublishedIcebergTableFacts,
-    WrittenIcebergObject,
+    DataFileEncodedEvent, DataFilePipelineEvent, DataFileScannedBatchEvent, DataFileWrittenEvent,
+    FileStat, IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
+    PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};

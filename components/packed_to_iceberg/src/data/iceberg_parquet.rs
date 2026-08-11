@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use arrow_array::RecordBatch;
@@ -28,8 +28,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    FileStat, PipelinePerfEvent, PipelinePerfEventKind, PipelineWritePerfEventKind,
-    ScannedDataBatch, scan::ScannedShardBatch, write::WriteStageEvent,
+    DataFileEncodedEvent, DataFileWrittenEvent, FileStat, ScannedDataBatch,
+    scan::ScannedShardBatch, write::WriteStageEvent,
 };
 use crate::{
     ErrorKind, Result, ResultContext,
@@ -443,15 +443,7 @@ impl IcebergParquetWriter {
         batch_idx: usize,
         scanned: ScannedDataBatch,
     ) -> Result<()> {
-        send_write_event(
-            &sender,
-            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
-                PipelineWritePerfEventKind::DataFileEncodeStarted {
-                    shard_id,
-                    batch_index: batch_idx,
-                },
-            ))),
-        )?;
+        let encode_started = Instant::now();
         let record_batch = iceberg_schema.lower_batch(&scanned.record_batch)?;
         let parquet =
             encode_record_batch_as_parquet_bytes(&record_batch, database_name, table_name)?;
@@ -460,37 +452,18 @@ impl IcebergParquetWriter {
         ))?;
         send_write_event(
             &sender,
-            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
-                PipelineWritePerfEventKind::DataFileEncodeFinished {
-                    shard_id,
-                    batch_index: batch_idx,
-                    bytes: parquet_bytes,
-                },
-            ))),
+            WriteStageEvent::DataFileEncoded(DataFileEncodedEvent {
+                shard_id,
+                batch_index: batch_idx,
+                bytes: parquet_bytes,
+                parquet_encode_elapsed: encode_started.elapsed(),
+            }),
         )?;
-        send_write_event(
-            &sender,
-            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
-                PipelineWritePerfEventKind::ObjectWriteStarted {
-                    shard_id,
-                    batch_index: batch_idx,
-                    bytes: parquet_bytes,
-                },
-            ))),
-        )?;
+        let object_write_started = Instant::now();
         let parquet_facts = io
             .write_parquet_object(&parquet, data_location.key())
             .await?;
-        send_write_event(
-            &sender,
-            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
-                PipelineWritePerfEventKind::ObjectWriteFinished {
-                    shard_id,
-                    batch_index: batch_idx,
-                    bytes: parquet_facts.file_size_bytes,
-                },
-            ))),
-        )?;
+        let object_write_elapsed = object_write_started.elapsed();
 
         let stat = FileStat {
             shard_id,
@@ -502,7 +475,10 @@ impl IcebergParquetWriter {
             &sender,
             WriteStageEvent::DataFileWritten {
                 descriptor: parquet_facts.describe_at_location(data_location.location())?,
-                stat,
+                event: DataFileWrittenEvent {
+                    stat,
+                    object_write_elapsed,
+                },
             },
         )?;
         Ok(())

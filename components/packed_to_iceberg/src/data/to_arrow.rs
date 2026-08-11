@@ -16,7 +16,6 @@ use crate::{
 pub(super) struct ToArrowBatch {
     pub(super) record_batch: RecordBatch,
     pub(super) executor_stats: ExecuteStats,
-    pub(super) arrow_memory_bytes: usize,
     pub(super) memory: Vec<DataFileMemoryReservation>,
 }
 
@@ -172,7 +171,6 @@ impl<E: BatchExecutor> ToArrow<E> {
                 &mut self.pending_executor_stats,
                 new_execute_stats(),
             ),
-            arrow_memory_bytes: self.current_memory_bytes,
             memory: std::mem::take(&mut self.memory),
         };
         self.reserved_memory_bytes = 0;

@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use arrow_array::RecordBatch;
@@ -19,9 +19,8 @@ use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
 use super::{
-    DATA_FILE_DECODE_BATCH_ROWS, DataFileMemoryBudget, DataFilePipelineConfig, PipelinePerfEvent,
-    PipelinePerfEventKind, PipelineScanPerfEventKind, PipelineSchedulerPerfEventKind,
-    ScannedDataBatch, data_file_scan_join_error,
+    DATA_FILE_DECODE_BATCH_ROWS, DataFileMemoryBudget, DataFilePipelineConfig, ScannedDataBatch,
+    data_file_scan_join_error,
     to_arrow::{ToArrow, ToArrowBatch},
 };
 use crate::{
@@ -231,11 +230,6 @@ pub(super) struct ScannedShardBatch {
     pub(super) scanned: ScannedDataBatch,
 }
 
-pub(super) enum ScanStageEvent {
-    ScannedBatch(ScannedShardBatch),
-    Perf(PipelinePerfEvent),
-}
-
 fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
     meta.all_files()
         .values()
@@ -258,11 +252,11 @@ struct ShardScanContext {
     max_arrow_batch_size_bytes: usize,
     /// The stage clears its copy after spawning all tasks. Worker clones keep
     /// the receiver alive until their buffered events have been sent.
-    sender: Option<mpsc::UnboundedSender<Result<ScanStageEvent>>>,
+    sender: Option<mpsc::UnboundedSender<Result<ScannedShardBatch>>>,
 }
 
 impl ShardScanContext {
-    fn sender(&self) -> &mpsc::UnboundedSender<Result<ScanStageEvent>> {
+    fn sender(&self) -> &mpsc::UnboundedSender<Result<ScannedShardBatch>> {
         self.sender
             .as_ref()
             .expect("scan sender is available while a scan context is active")
@@ -304,19 +298,13 @@ impl ShardScanContext {
     ) -> Result<()> {
         let mut batch_idx = 0;
         loop {
-            let started = PipelinePerfEvent::new(PipelinePerfEventKind::Scan(
-                PipelineScanPerfEventKind::BatchStarted {
-                    shard_id,
-                    batch_index: batch_idx,
-                },
-            ));
+            let started = Instant::now();
             let Some(output) = to_arrow.next_record_batch().await? else {
                 return Ok(());
             };
             let ToArrowBatch {
                 record_batch,
                 executor_stats,
-                arrow_memory_bytes,
                 memory,
             } = output;
             let row_count = u64::try_from(record_batch.num_rows()).with_context(format_args!(
@@ -328,38 +316,17 @@ impl ShardScanContext {
                 record_batch,
                 row_count,
                 executor_stats,
+                scan_decode_elapsed: started.elapsed(),
                 _memory: memory,
             };
             if self
                 .sender()
-                .send(Ok(ScanStageEvent::Perf(started)))
-                .is_err()
-            {
-                return Ok(());
-            }
-            if self
-                .sender()
-                .send(Ok(ScanStageEvent::Perf(PipelinePerfEvent::new(
-                    PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::BatchCreated {
-                        shard_id,
-                        batch_index: batch_idx,
-                        row_count,
-                        arrow_memory_bytes,
-                        total_memory_bytes: self.memory_budget.in_use_bytes(),
-                    }),
-                ))))
-                .is_err()
-            {
-                return Ok(());
-            }
-            if self
-                .sender()
-                .send(Ok(ScanStageEvent::ScannedBatch(ScannedShardBatch {
+                .send(Ok(ScannedShardBatch {
                     shard_id,
                     shard_data_sequence,
                     batch_idx,
                     scanned,
-                })))
+                }))
                 .is_err()
             {
                 return Ok(());
@@ -372,10 +339,9 @@ impl ShardScanContext {
 pub(super) struct DataFileScanStage {
     scan_context: ShardScanContext,
     tasks: VecDeque<ShardScanTask>,
-    receiver: mpsc::UnboundedReceiver<Result<ScanStageEvent>>,
+    receiver: mpsc::UnboundedReceiver<Result<ScannedShardBatch>>,
     receiver_drained: bool,
-    join_set: tokio::task::JoinSet<Result<u64>>,
-    memory_blocked_reported: bool,
+    join_set: tokio::task::JoinSet<Result<()>>,
 }
 
 impl DataFileScanStage {
@@ -400,7 +366,6 @@ impl DataFileScanStage {
             receiver,
             receiver_drained: false,
             join_set: tokio::task::JoinSet::new(),
-            memory_blocked_reported: false,
         }
     }
 
@@ -429,10 +394,6 @@ impl DataFileScanStage {
         !self.tasks.is_empty()
     }
 
-    fn memory_in_use_bytes(&self) -> usize {
-        self.scan_context.memory_budget.in_use_bytes()
-    }
-
     /// Close the scan stage after all scan tasks are spawned.
     ///
     /// This drops only the seed sender. Worker tasks hold their own cloned
@@ -446,23 +407,17 @@ impl DataFileScanStage {
         self.tasks = tasks;
     }
 
-    pub(super) async fn next_event(&mut self) -> Result<Option<ScanStageEvent>> {
-        self.spawn_ready_tasks()?;
+    pub(super) async fn next_event(&mut self) -> Result<Option<ScannedShardBatch>> {
+        self.spawn_ready_tasks();
         self.close_if_all_tasks_spawned();
         tokio::select! {
             joined = self.join_set.join_next(), if !self.join_set.is_empty() => {
-                let shard_id = joined
+                joined
                     .expect("scan join set is non-empty")
                     .map_err(data_file_scan_join_error)??;
-                let event = ScanStageEvent::Perf(PipelinePerfEvent::new(
-                    PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::TaskFinished {
-                        shard_id,
-                        total_memory_bytes: self.memory_in_use_bytes(),
-                    }),
-                ));
-                self.spawn_ready_tasks()?;
+                self.spawn_ready_tasks();
                 self.close_if_all_tasks_spawned();
-                Ok(Some(event))
+                Ok(None)
             }
             scanned = self.receiver.recv(), if !self.receiver_drained => {
                 match scanned {
@@ -478,8 +433,8 @@ impl DataFileScanStage {
     }
 
     #[cfg(test)]
-    pub(super) async fn join_next_task_for_test(&mut self) -> Result<u64> {
-        self.spawn_ready_tasks()?;
+    pub(super) async fn join_next_task_for_test(&mut self) -> Result<()> {
+        self.spawn_ready_tasks();
         self.close_if_all_tasks_spawned();
         self.join_set
             .join_next()
@@ -494,63 +449,29 @@ impl DataFileScanStage {
         }
     }
 
-    fn spawn_ready_tasks(&mut self) -> Result<()> {
-        let mut spawned = false;
+    fn spawn_ready_tasks(&mut self) {
         while !self.tasks.is_empty() && self.scan_context.memory_budget.can_spawn_read_task() {
-            self.spawn_next_task()?;
-            spawned = true;
+            self.spawn_next_task();
         }
-        if spawned {
-            self.memory_blocked_reported = false;
-        }
-        if !self.tasks.is_empty()
-            && !self.scan_context.memory_budget.can_spawn_read_task()
-            && !self.memory_blocked_reported
-        {
-            let event = Ok(ScanStageEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::Scheduler(
-                    PipelineSchedulerPerfEventKind::ReadTaskSpawnBlocked {
-                        total_memory_bytes: self.scan_context.memory_budget.in_use_bytes(),
-                        threshold_memory_bytes: self
-                            .scan_context
-                            .memory_budget
-                            .read_task_spawn_threshold_bytes(),
-                        tasks_remaining: self.tasks.len(),
-                    },
-                ),
-            )));
-            let _ = self.scan_context.sender().send(event);
-            self.memory_blocked_reported = true;
-        }
-        Ok(())
     }
 
-    fn spawn_next_task(&mut self) -> Result<()> {
+    fn spawn_next_task(&mut self) {
         let Some(task) = self.tasks.pop_front() else {
-            return Ok(());
+            return;
         };
 
         let scan_context = self.scan_context.clone();
-        let snapshot_memory_bytes = estimated_shard_memory_bytes(&task.meta);
-        let snap_memory = scan_context.memory_budget.reserve(snapshot_memory_bytes);
-        let event = Ok(ScanStageEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::TaskStarted {
-                shard_id: task.meta.id,
-                snapshot_memory_bytes,
-                total_memory_bytes: scan_context.memory_budget.in_use_bytes(),
-            }),
-        )));
-        let _ = scan_context.sender().send(event);
+        let snap_memory = scan_context
+            .memory_budget
+            .reserve(estimated_shard_memory_bytes(&task.meta));
 
         self.join_set.spawn(async move {
-            let shard_id = task.meta.id;
             let _snap_memory = snap_memory;
             let scan_result = scan_context.scan_task(task).await;
             if let Err(err) = scan_result {
                 let _ = scan_context.sender().send(Err(err));
             }
-            Ok(shard_id)
+            Ok(())
         });
-        Ok(())
     }
 }
