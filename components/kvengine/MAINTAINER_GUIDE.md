@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -348,6 +353,39 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
+  original Arena skiplist is the default; every new, split, or switched
+  memtable inherits the selected backend.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -620,6 +658,14 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Its level selector must not place an SST
+  below the topmost existing SST level across all CFs, preserving the original
+  conservative guard against an in-flight compaction creating a same-level
+  conflict before the ingest ChangeSet applies.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -840,6 +886,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -850,6 +898,9 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
@@ -1177,8 +1228,27 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- Online cap updates require IA to be enabled at startup; they cannot enable a
+  disabled IA manager.
+- A new remote segment larger than the live small queue is rejected before
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
+- Remote-read memory admission starts at the configured small queue cap plus
+  the larger of one full small queue or the fixed concurrent-read buffer. The
+  extra queue-sized headroom guarantees that one largest legal item can finish
+  loading and trigger eviction even when the small queue is full. Admission
+  grows with online memory-cap increases but remains at its high-water mark
+  after decreases; active S3-FIFO trimming enforces the lower live cache cap
+  without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1274,6 +1344,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:
@@ -1314,6 +1386,10 @@ Why:
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
+- Block-cache lookup and miss counters cover data blocks, filters, and indexes.
+  Quick-cache probes increment lookup once, backing initialization increments
+  miss once, and disabled caches increment neither, so interval deltas preserve
+  `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.

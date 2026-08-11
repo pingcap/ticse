@@ -73,7 +73,7 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        AutoSplitController, BlackList, CheckLeaderRunner, Engines, LocalReader,
+        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
         MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
         ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
@@ -332,6 +332,7 @@ impl TikvServer {
             .get_runtime()
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
+        let engine_init_instant = std::time::Instant::now();
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -341,6 +342,15 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
+            let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
+            let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
+            if !delay.is_zero() {
+                info!("wait for pre-restart leader leases before creating peers";
+                    "wait_ms" => delay.as_millis() as u64);
+                std::thread::sleep(delay);
+            }
+        }
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -960,7 +970,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
-                storage.get_batch_get_fairness_checkpoint_keys(),
+                storage.get_read_reschedule_config(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
@@ -1019,11 +1029,14 @@ impl TikvServer {
             resource_tag_factory,
             self.security_mgr.clone(),
         );
+        copr.set_read_reschedule_config(storage.get_read_reschedule_config());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
-        copr.set_remote_url(kvengine_config.clone());
-        copr.set_resource_controller(self.resource_controller.clone());
+        copr.configure_remote_coprocessor(
+            kvengine_config.clone(),
+            self.resource_controller.clone(),
+        );
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
@@ -1499,6 +1512,7 @@ impl TikvServer {
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
             fatal!(
                 "max_mem_table_size {} is too large, should be no more than {}",
