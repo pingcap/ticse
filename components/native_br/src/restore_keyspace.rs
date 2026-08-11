@@ -14,6 +14,7 @@ use std::{
 };
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
@@ -29,11 +30,15 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
-    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag, WRITE_CF,
     dfs::{self, Dfs, FileType},
     encryption_key_from_shard_properties,
     limiter::StoreLimiter,
-    table::{BoundedDataSet, DataBound, InnerKey},
+    table::{
+        BoundedDataSet, DataBound, InnerKey,
+        file::InMemFile,
+        schema_file::{SchemaFile, build_schema_file, schema_from_table_info},
+    },
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -71,8 +76,8 @@ use crate::{
     },
     common::{
         RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
-        collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
-        retain_sst_files, send_request_to_store,
+        collect_snapshot_meta_rlog_files, is_derived_file_type, load_peer_raft_state, now,
+        replay_wal_logs, retain_sst_files, send_request_to_store,
     },
     error::{
         Error,
@@ -522,6 +527,9 @@ pub fn prepare_and_restore_cluster(
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
+    cluster.prepare_schema_at_truncate_ts(runtime)?;
+    cluster.prepare_derived_metadata_retention();
+
     reporter.report_step(RestoreStep::TruncateTs);
     let truncate_ts_cnt = runtime.block_on(cluster.truncate_ts())?;
     step!(
@@ -640,7 +648,14 @@ pub fn prepare_and_restore_cluster(
     }
 
     reporter.report_step(RestoreStep::RetainSstFiles);
-    let files = cluster.get_all_shard_files(None, None);
+    let mut files = cluster.get_all_shard_files(None, None);
+    append_restored_schema_file_to_retain(
+        cluster
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before retaining restored files"),
+        &mut files,
+    );
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
@@ -665,6 +680,20 @@ pub fn prepare_and_restore_cluster(
         resolved_ts: TimeStamp::zero(),
     };
     Ok(restore_ret)
+}
+
+fn append_restored_schema_file_to_retain(
+    restored_schema: &RestoredSchema,
+    retained_files: &mut Vec<TableFile>,
+) {
+    if let Some(schema_file) = restored_schema.target_file.as_ref() {
+        retained_files.push(TableFile {
+            id: schema_file.get_file_id(),
+            ftype: FileType::Schema,
+            shard_id: 0,
+            size: 0,
+        });
+    }
 }
 
 fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()> {
@@ -776,6 +805,146 @@ impl BoundedDataSet for BackupShard {
     }
 }
 
+#[derive(Clone)]
+struct BackupSchemaShard {
+    id: u64,
+    version: u64,
+    start_key: Bytes,
+    end_key: Bytes,
+}
+
+#[derive(Clone)]
+struct BackupSchemaReader {
+    engine: kvengine::Engine,
+    shards: Vec<BackupSchemaShard>,
+}
+
+impl BackupSchemaReader {
+    fn new(engine: kvengine::Engine, shards: impl Iterator<Item = BackupSchemaShard>) -> Self {
+        Self {
+            engine,
+            shards: shards.collect(),
+        }
+    }
+
+    fn first_shard_at_or_after(&self, key: &[u8]) -> usize {
+        self.shards
+            .partition_point(|shard| shard.end_key.as_ref() <= key)
+    }
+
+    fn shard_for_key(&self, key: &[u8]) -> Option<&BackupSchemaShard> {
+        self.shards
+            .get(self.first_shard_at_or_after(key))
+            .filter(|shard| shard.start_key.as_ref() <= key && key < shard.end_key.as_ref())
+    }
+
+    fn snapshot(
+        &self,
+        shard: &BackupSchemaShard,
+    ) -> std::result::Result<kvengine::SnapAccess, String> {
+        let load = || {
+            self.engine
+                .try_get_snap_access(shard.id, shard.version)
+                .map_err(|err| format!("load backup shard {} snapshot failed: {err}", shard.id))?
+                .ok_or_else(|| {
+                    format!(
+                        "backup shard {} version {} not found",
+                        shard.id, shard.version
+                    )
+                })
+        };
+        let mut snapshot = load()?;
+        if snapshot.has_unloaded_tables() {
+            self.engine
+                .load_unloaded_tables(shard.id, shard.version, false)
+                .map_err(|err| {
+                    format!(
+                        "load backup shard {} version {} tables failed: {err}",
+                        shard.id, shard.version
+                    )
+                })?;
+            snapshot = load()?;
+        }
+        Ok(snapshot)
+    }
+}
+
+#[async_trait]
+impl schema::KvGetter for BackupSchemaReader {
+    async fn get(
+        &self,
+        key: &[u8],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let Some(shard) = self.shard_for_key(key) else {
+            return Ok(None);
+        };
+        let snapshot = self.snapshot(shard)?;
+        let item = snapshot
+            .get_async(WRITE_CF, key, start_ts.into_inner())
+            .await;
+        let value = item.get_value();
+        // Committed MVCC deletes are stored as empty user values rather than table
+        // tombstones. Hide them to match transactional snapshot semantics.
+        if item.version == 0 || item.is_deleted() || value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(value.to_vec()))
+        }
+    }
+
+    async fn batch_get(
+        &self,
+        keys: &[Vec<u8>],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, String> {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.get(key, start_ts).await?);
+        }
+        Ok(values)
+    }
+}
+
+#[async_trait]
+impl schema::KvScanner for BackupSchemaReader {
+    async fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        start_ts: TimeStamp,
+    ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let mut pairs = Vec::with_capacity(schema::DEFAULT_SCAN_BATCH_SIZE as usize);
+        for shard in &self.shards[self.first_shard_at_or_after(start)..] {
+            if shard.start_key.as_ref() >= end {
+                break;
+            }
+            let snapshot = self.snapshot(shard)?;
+            let mut iterator = snapshot
+                .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
+                .await;
+            let scan_start = cmp::max(start, shard.start_key.as_ref());
+            iterator.seek_async(scan_start).await;
+            while iterator.valid() && iterator.key() < end {
+                let value = iterator.val().to_vec();
+                // See `get`: an empty value represents a committed MVCC delete.
+                if !value.is_empty() {
+                    pairs.push((iterator.key().to_vec(), value));
+                    if pairs.len() == schema::DEFAULT_SCAN_BATCH_SIZE as usize {
+                        return Ok(pairs);
+                    }
+                }
+                iterator.next_async().await;
+            }
+        }
+        Ok(pairs)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
@@ -847,6 +1016,11 @@ pub struct BackupCluster {
     // Set<shard_id>.
     shards_need_reset_columnar: HashSet<u64>,
 
+    // Schema at truncate_ts, prepared once and shared by all target Regions.
+    restored_schema: Option<RestoredSchema>,
+    // Derived metadata retention decided from source file IDs before truncate_ts
+    // rewrites create new files.
+    derived_metadata_retention: Option<HashMap<u64, DerivedMetadataRetention>>,
     // Source encryption meta republished with a target-PD file ID when the
     // restore is not same-cluster in-place.
     restore_encryption_meta: Option<Vec<u8>>,
@@ -869,6 +1043,27 @@ pub struct BackupCluster {
     /// Override the dfs used by kvengine.
     override_dfs: Option<Arc<dyn Dfs>>,
     // NOTE: New members need to check if need to clear in reset_keyspace.
+}
+
+struct RestoredSchema {
+    version: i64,
+    target_file: Option<SchemaFile>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DerivedMetadataRetention {
+    retain_columnar: bool,
+    retain_fts: bool,
+    retained_vector_indexes: HashSet<(i64, i64, i64)>,
+}
+
+impl RestoredSchema {
+    fn target_file_id(&self) -> u64 {
+        self.target_file
+            .as_ref()
+            .map(SchemaFile::get_file_id)
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for BackupCluster {
@@ -915,6 +1110,8 @@ impl BackupCluster {
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
         self.shards_need_reset_columnar.clear();
+        self.restored_schema = None;
+        self.derived_metadata_retention = None;
         self.restore_encryption_meta = None;
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
@@ -1020,6 +1217,8 @@ impl BackupCluster {
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
             shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
@@ -1222,6 +1421,8 @@ impl BackupCluster {
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
             shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
             restore_encryption_meta: None,
             meta_applier: None,
             meta_sender: None,
@@ -1870,6 +2071,76 @@ impl BackupCluster {
         self.verify_shards()
     }
 
+    fn get_shard_files(shard_id: u64, meta: &ShardMeta) -> Vec<TableFile> {
+        let mut files = meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| {
+                !matches!(
+                    file.file_type,
+                    FileType::VectorIndex | FileType::FtsPackedFile | FileType::FtsDedicatedFile
+                )
+            })
+            .map(|(&id, file)| {
+                let size = if file.file_type == FileType::Blob {
+                    file.table_meta_off as u64
+                } else if file.l0_size > 0 {
+                    file.l0_size as u64
+                } else {
+                    (file.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: file.file_type,
+                    shard_id,
+                    size,
+                }
+            })
+            .collect::<Vec<_>>();
+        files.extend(meta.all_txn_chunk_ids().into_iter().map(|id| TableFile {
+            id,
+            ftype: FileType::TxnChunk,
+            shard_id,
+            size: 0,
+        }));
+        if meta.schema.is_valid() {
+            files.push(TableFile {
+                id: meta.schema.file_id(),
+                ftype: FileType::Schema,
+                shard_id,
+                size: 0,
+            });
+        }
+        for vector_index in &meta.vector_indexes {
+            files.extend(vector_index.get_files().iter().map(|file| TableFile {
+                id: file.get_id(),
+                ftype: FileType::VectorIndex,
+                shard_id,
+                size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                    as u64,
+            }));
+        }
+        files.extend(
+            meta.fts_l0_files
+                .iter()
+                .chain(&meta.fts_l1_files)
+                .map(|file| TableFile {
+                    id: file.get_id(),
+                    ftype: FileType::FtsPackedFile,
+                    shard_id,
+                    size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64,
+                }),
+        );
+        files.extend(meta.fts_l2_files.iter().map(|file| TableFile {
+            id: file.get_id(),
+            ftype: FileType::FtsDedicatedFile,
+            shard_id,
+            size: (file.get_meta_offset() as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64,
+        }));
+        files
+    }
+
     // Should be called after load_shard & collect_txn_chunks_in_wal.
     pub fn get_all_shard_files(
         &self,
@@ -1904,55 +2175,7 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
-                let size = if fm.file_type == FileType::Blob {
-                    fm.table_meta_off as u64
-                } else if fm.l0_size > 0 {
-                    fm.l0_size as u64
-                } else {
-                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
-                };
-                TableFile {
-                    id,
-                    ftype: fm.file_type,
-                    shard_id: shard.region_id,
-                    size,
-                }
-            }));
-            files.extend(
-                shard
-                    .meta
-                    .all_txn_chunk_ids()
-                    .into_iter()
-                    .map(|id| TableFile {
-                        id,
-                        ftype: FileType::TxnChunk,
-                        shard_id: shard.region_id,
-                        size: 0,
-                    }),
-            );
-            if shard.meta.schema.is_valid() {
-                files.push(TableFile {
-                    id: shard.meta.schema.file_id(),
-                    ftype: FileType::Schema,
-                    shard_id: shard.region_id,
-                    size: 0,
-                });
-            }
-            for vec_idx in &shard.meta.vector_indexes {
-                for idx_file in vec_idx.get_files() {
-                    let size = (idx_file.get_meta_offset() as f64
-                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
-                        as u64;
-                    files.push(TableFile {
-                        id: idx_file.get_id(),
-                        ftype: FileType::VectorIndex,
-                        shard_id: shard.region_id,
-                        size,
-                    });
-                }
-            }
-            // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
+            files.extend(Self::get_shard_files(shard.region_id, &shard.meta));
         }
         files.extend(
             self.txn_chunk_ids_in_wal
@@ -1969,10 +2192,19 @@ impl BackupCluster {
         files
     }
 
-    #[inline]
-    fn is_file_type_need_archive(ftype: FileType) -> bool {
-        // TODO: Add more file types here. e.g. ftspacked/ftsdedicated.
-        ftype != FileType::Columnar && ftype != FileType::VectorIndex
+    fn plan_archive_file_restore(
+        not_found_files: Vec<TableFile>,
+    ) -> (HashSet<u64>, Vec<TableFile>) {
+        let mut shards_need_reset_columnar = HashSet::default();
+        let mut files_to_restore = Vec::with_capacity(not_found_files.len());
+        for file in not_found_files {
+            if !is_derived_file_type(file.ftype) {
+                files_to_restore.push(file);
+            } else {
+                shards_need_reset_columnar.insert(file.shard_id);
+            }
+        }
+        (shards_need_reset_columnar, files_to_restore)
     }
 
     // Should be called after load_shard and before setup_kv_engine.
@@ -1980,14 +2212,11 @@ impl BackupCluster {
         let files = self.get_all_shard_files(None, None);
         let mut shards_need_reset_columnar = HashSet::default();
         if let Some(archive_reader) = &self.archive_reader {
-            let mut not_found_files = get_not_found_files(self.dfs.clone(), files)?;
-            shards_need_reset_columnar = not_found_files
-                .iter()
-                .filter(|f| !Self::is_file_type_need_archive(f.ftype))
-                .map(|f| f.shard_id)
-                .collect::<HashSet<_>>();
-            not_found_files.retain(|f| !shards_need_reset_columnar.contains(&f.shard_id));
-            archive_reader.restore_files(not_found_files)?;
+            let not_found_files = get_not_found_files(self.dfs.clone(), files)?;
+            let (shards_to_reset, files_to_restore) =
+                Self::plan_archive_file_restore(not_found_files);
+            shards_need_reset_columnar = shards_to_reset;
+            archive_reader.restore_files(files_to_restore)?;
         }
         step!(
             "Keyspace {} need reset columnar shards: {:?}",
@@ -2713,44 +2942,592 @@ impl BackupCluster {
         Ok(())
     }
 
-    fn update_schema_file_restore_version(&self, schema_file_id: u64) -> Result<u64> {
-        let runtime = self.dfs.get_runtime();
-        let schema_file = runtime.block_on(
-            self.kv_engine
-                .as_ref()
-                .unwrap()
-                .load_schema_file(schema_file_id),
-        )?;
+    fn select_schema_file(shards: &[&BackupShard]) -> Option<(u64, i64)> {
+        shards
+            .iter()
+            .filter(|shard| shard.meta.schema.is_valid())
+            .map(|shard| (shard.meta.schema.file_id(), shard.meta.schema.file_ver()))
+            .max_by_key(|&(file_id, _)| file_id)
+    }
+
+    fn schema_reader(&self) -> Arc<BackupSchemaReader> {
+        Arc::new(BackupSchemaReader::new(
+            self.kv_engine.as_ref().unwrap().clone(),
+            self.sorted_shards.iter().map(|shard_id| {
+                let shard = self.get_shard(*shard_id).unwrap();
+                BackupSchemaShard {
+                    id: shard.meta.id,
+                    version: shard.meta.ver,
+                    start_key: shard.meta.range.outer_start.clone(),
+                    end_key: shard.meta.range.outer_end.clone(),
+                }
+            }),
+        ))
+    }
+
+    fn load_source_schema_file(
+        &self,
+        runtime: &Runtime,
+        file_id: u64,
+        file_version: i64,
+    ) -> Result<SchemaFile> {
+        let schema_file =
+            runtime.block_on(self.kv_engine.as_ref().unwrap().load_schema_file(file_id))?;
+        if schema_file.get_keyspace_id() != self.keyspace_id
+            || schema_file.get_version() != file_version
+        {
+            return Err(box_err!(
+                "schema file {} metadata mismatch: expected keyspace {} version {}, got keyspace {} version {}",
+                file_id,
+                self.keyspace_id,
+                file_version,
+                schema_file.get_keyspace_id(),
+                schema_file.get_version()
+            ));
+        }
+        Ok(schema_file)
+    }
+
+    fn write_restored_schema_file(
+        &self,
+        runtime: &Runtime,
+        schema_data: Vec<u8>,
+    ) -> Result<SchemaFile> {
+        let file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
+        let schema_data = Bytes::from(schema_data);
+        runtime.block_on(self.dfs.create(
+            file_id,
+            schema_data.clone(),
+            dfs::Options::default().with_type(dfs::FileType::Schema),
+        ))?;
+        SchemaFile::open(Arc::new(InMemFile::new(file_id, schema_data))).map_err(|err| {
+            box_err!(
+                "{} open restored schema file {} failed: {}",
+                self.tag(),
+                file_id,
+                err
+            )
+        })
+    }
+
+    fn rewrite_schema_file(
+        &self,
+        runtime: &Runtime,
+        schema_file: SchemaFile,
+    ) -> Result<SchemaFile> {
         info!(
-            "Keyspace {} set schema file {schema_file_id} restore version to {}",
+            "Keyspace {} set schema file {} restore version to {}",
             self.tag(),
+            schema_file.get_file_id(),
             self.truncate_ts
         );
         let new_schema_file = schema_file
             .set_restore_version_and_keyspace_id(self.truncate_ts, self.target_keyspace_id);
-        let new_schema_file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
-        let schema_data = new_schema_file.to_bytes();
-        let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
-        runtime.block_on(
-            self.dfs
-                .create(new_schema_file_id, Bytes::from(schema_data), opts),
-        )?;
+        let source_file_id = new_schema_file.get_file_id();
+        let new_schema_file =
+            self.write_restored_schema_file(runtime, new_schema_file.to_bytes())?;
         info!(
-            "Keyspace {} update schema file {schema_file_id} restore version to {} and keyspace_id to {}, new file id {new_schema_file_id}",
+            "Keyspace {} update schema file {} restore version to {} and keyspace_id to {}, new file id {}",
             self.tag(),
+            source_file_id,
             self.truncate_ts,
             self.target_keyspace_id,
+            new_schema_file.get_file_id(),
         );
-        Ok(new_schema_file_id)
+        Ok(new_schema_file)
+    }
+
+    fn rebuild_schema_file(
+        &self,
+        runtime: &Runtime,
+        reader: Arc<BackupSchemaReader>,
+        effective_schema_version: i64,
+    ) -> Result<Option<SchemaFile>> {
+        let sync_result = runtime
+            .block_on(schema::sync_schema(
+                reader.clone(),
+                reader,
+                self.keyspace_id,
+                None,
+                TimeStamp::new(self.truncate_ts),
+            ))
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} rebuild schema at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+        if !sync_result.is_full_sync || sync_result.schema_version != effective_schema_version {
+            return Err(box_err!(
+                "{} inconsistent schema at {}: expected version {}, full sync returned version {} (full_sync={})",
+                self.tag(),
+                self.truncate_ts,
+                effective_schema_version,
+                sync_result.schema_version,
+                sync_result.is_full_sync
+            ));
+        }
+
+        let schemas = sync_result
+            .table_infos
+            .iter()
+            .map(schema_from_table_info)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} convert schema at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+        if schemas.is_empty() {
+            return Ok(None);
+        }
+        self.write_restored_schema_file(
+            runtime,
+            build_schema_file(
+                self.target_keyspace_id,
+                effective_schema_version,
+                schemas,
+                self.truncate_ts,
+            ),
+        )
+        .map(Some)
+    }
+
+    fn prepare_schema_at_truncate_ts(&mut self, runtime: &Runtime) -> Result<()> {
+        if self.restored_schema.is_some() {
+            return Ok(());
+        }
+        let source_schema = {
+            let shards = self
+                .sorted_shards
+                .iter()
+                .map(|shard_id| self.get_shard(*shard_id).unwrap())
+                .collect::<Vec<_>>();
+            Self::select_schema_file(&shards)
+        };
+        let reader = self.schema_reader();
+        let effective_schema_version = runtime
+            .block_on(schema::get_effective_schema_version(
+                reader.clone(),
+                self.keyspace_id,
+                TimeStamp::new(self.truncate_ts),
+            ))
+            .map_err(|err| -> Error {
+                box_err!(
+                    "{} read schema version at {} failed: {}",
+                    self.tag(),
+                    self.truncate_ts,
+                    err
+                )
+            })?;
+
+        let target_file = match source_schema {
+            Some((file_id, file_version)) if file_version == effective_schema_version => {
+                let source_file = self.load_source_schema_file(runtime, file_id, file_version)?;
+                Some(self.rewrite_schema_file(runtime, source_file)?)
+            }
+            _ if effective_schema_version == 0 => None,
+            _ => self.rebuild_schema_file(runtime, reader, effective_schema_version)?,
+        };
+        info!(
+            "{} prepared schema at truncate timestamp", self.tag();
+            "truncate_ts" => self.truncate_ts,
+            "schema_version" => effective_schema_version,
+            "schema_file_id" => target_file.as_ref().map(SchemaFile::get_file_id).unwrap_or_default(),
+            "source_schema" => ?source_schema,
+        );
+        self.restored_schema = Some(RestoredSchema {
+            version: effective_schema_version,
+            target_file,
+        });
+        Ok(())
+    }
+
+    fn expected_columnar_table_ids(
+        restored_schema: &RestoredSchema,
+        shard: &BackupShard,
+    ) -> Vec<i64> {
+        restored_schema
+            .target_file
+            .as_ref()
+            .map(|schema_file| {
+                schema_file.overlap_columnar_tables(shard.inner_start(), shard.inner_end())
+            })
+            .unwrap_or_default()
+    }
+
+    fn fts_metadata_matches_schema(
+        restored_schema: &RestoredSchema,
+        source: &BackupShard,
+        expected_columnar_table_ids: &[i64],
+        truncate_ts: u64,
+    ) -> bool {
+        let Some(schema_file) = restored_schema.target_file.as_ref() else {
+            return source.meta.fts_indexes.is_empty()
+                && source.meta.fts_index_metas.is_empty()
+                && source.meta.fts_l0_files.is_empty()
+                && source.meta.fts_l1_files.is_empty()
+                && source.meta.fts_l2_files.is_empty()
+                && source.meta.fts_pending_l0_ids.is_empty()
+                && source.meta.fts_l0_snap_version.into_inner() == 0;
+        };
+        let expected_columnar_table_ids = expected_columnar_table_ids
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let expected_indexes = schema_file
+            .iter_tables()
+            .filter(|(table_id, _)| expected_columnar_table_ids.contains(table_id))
+            .flat_map(|(&table_id, schema)| {
+                schema
+                    .fulltext_indexes
+                    .iter()
+                    .map(move |index| ((table_id, index.get_index_id()), index))
+            })
+            .collect::<HashMap<_, _>>();
+        let expected_index_ids = expected_indexes.keys().copied().collect::<HashSet<_>>();
+        if source.meta.fts_indexes.len() != expected_index_ids.len()
+            || source
+                .meta
+                .fts_indexes
+                .iter()
+                .any(|index_id| !expected_index_ids.contains(index_id))
+        {
+            return false;
+        }
+
+        let actual_meta_ids = source
+            .meta
+            .fts_index_metas
+            .iter()
+            .flat_map(|(&table_id, indexes)| {
+                indexes.keys().map(move |&index_id| (table_id, index_id))
+            })
+            .collect::<HashSet<_>>();
+        if actual_meta_ids != expected_index_ids {
+            return false;
+        }
+        for (&(table_id, index_id), index_def) in &expected_indexes {
+            let tracked_meta = &source.meta.fts_index_metas[&table_id][&index_id];
+            let expected_col_ids = kvengine::table::fts::tracked_index_col_ids_for_layout(
+                index_def,
+                tracked_meta.get_field_layout(),
+            );
+            let actual_col_ids = kvengine::table::fts::tracked_index_col_ids_from_meta_or_index_def(
+                tracked_meta,
+                index_def,
+            );
+            if actual_col_ids != expected_col_ids {
+                return false;
+            }
+        }
+
+        let fts_file_ids = source
+            .meta
+            .fts_l0_files
+            .iter()
+            .map(|file| file.get_id())
+            .chain(source.meta.fts_l1_files.iter().map(|file| file.get_id()))
+            .chain(source.meta.fts_l2_files.iter().map(|file| file.get_id()))
+            .collect::<Vec<_>>();
+        if fts_file_ids.iter().any(|&file_id| file_id > truncate_ts) {
+            return false;
+        }
+        // Fileless watermarks cannot be placed on either side of truncate_ts.
+        // Rebuilding an empty index is cheap and avoids treating such metadata as
+        // proof of coverage.
+        if !expected_indexes.is_empty() && fts_file_ids.is_empty() {
+            return false;
+        }
+        if expected_indexes.is_empty()
+            && (!fts_file_ids.is_empty()
+                || !source.meta.fts_pending_l0_ids.is_empty()
+                || source.meta.fts_l0_snap_version.into_inner() != 0)
+        {
+            return false;
+        }
+
+        let columnar_l0_ids = source
+            .meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file() && file.get_level() == 0)
+            .map(|(&file_id, _)| file_id)
+            .collect::<HashSet<_>>();
+        source
+            .meta
+            .fts_pending_l0_ids
+            .iter()
+            .all(|file_id| columnar_l0_ids.contains(file_id))
+    }
+
+    fn vector_index_matches_schema(
+        restored_schema: &RestoredSchema,
+        expected_columnar_table_ids: &HashSet<i64>,
+        index: &VectorIndex,
+        truncate_ts: u64,
+    ) -> bool {
+        if index.get_files().is_empty() {
+            return false;
+        }
+        if index
+            .get_files()
+            .iter()
+            .any(|file| file.get_id() > truncate_ts)
+        {
+            return false;
+        }
+        if !expected_columnar_table_ids.contains(&index.get_table_id()) {
+            return false;
+        }
+        restored_schema
+            .target_file
+            .as_ref()
+            .and_then(|schema_file| schema_file.get_table(index.get_table_id()))
+            .is_some_and(|table_schema| {
+                table_schema.vector_indexes.iter().any(|definition| {
+                    definition.index_id == index.get_index_id()
+                        && definition.col_id == index.get_col_id()
+                })
+            })
+    }
+
+    fn derive_metadata_retention(
+        restored_schema: &RestoredSchema,
+        shard: &BackupShard,
+        truncate_ts: u64,
+    ) -> DerivedMetadataRetention {
+        let mut expected_columnar_table_ids =
+            Self::expected_columnar_table_ids(restored_schema, shard);
+        expected_columnar_table_ids.sort_unstable();
+        expected_columnar_table_ids.dedup();
+        let mut source_columnar_table_ids = shard.meta.columnar_table_ids.clone();
+        source_columnar_table_ids.sort_unstable();
+        source_columnar_table_ids.dedup();
+        let columnar_file_ids = shard
+            .meta
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file())
+            .map(|(&file_id, _)| file_id)
+            .collect::<Vec<_>>();
+
+        // A physical file ID is allocated after the MVCC timestamps represented
+        // by that file. Therefore ID <= truncate_ts proves that the file cannot
+        // contain post-truncate data; larger IDs are conservatively rebuilt.
+        let retain_columnar = source_columnar_table_ids == expected_columnar_table_ids
+            && columnar_file_ids
+                .iter()
+                .all(|&file_id| file_id <= truncate_ts)
+            && (expected_columnar_table_ids.is_empty()
+                || (shard.meta.schema.is_valid() && !columnar_file_ids.is_empty()));
+        let mut retention = DerivedMetadataRetention {
+            retain_columnar,
+            ..Default::default()
+        };
+        if retain_columnar {
+            retention.retain_fts = Self::fts_metadata_matches_schema(
+                restored_schema,
+                shard,
+                &expected_columnar_table_ids,
+                truncate_ts,
+            );
+            let expected_columnar_table_ids_set = expected_columnar_table_ids
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>();
+            let mut vector_index_reusable = HashMap::default();
+            for index in &shard.meta.vector_indexes {
+                let index_id = (
+                    index.get_table_id(),
+                    index.get_index_id(),
+                    index.get_col_id(),
+                );
+                let reusable = Self::vector_index_matches_schema(
+                    restored_schema,
+                    &expected_columnar_table_ids_set,
+                    index,
+                    truncate_ts,
+                );
+                vector_index_reusable
+                    .entry(index_id)
+                    // Multiple entries for one logical index make its coverage
+                    // ambiguous. Rebuild it instead of merging duplicate state.
+                    .and_modify(|all_reusable| *all_reusable = false)
+                    .or_insert(reusable);
+            }
+            retention.retained_vector_indexes.extend(
+                vector_index_reusable
+                    .into_iter()
+                    .filter_map(|(index_id, reusable)| reusable.then_some(index_id)),
+            );
+        }
+        retention
+    }
+
+    fn prepare_derived_metadata_retention(&mut self) {
+        if self.derived_metadata_retention.is_some() {
+            return;
+        }
+        let restored_schema = self
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before derived metadata retention");
+        let mut retention_by_shard = HashMap::with_capacity(self.shards.len());
+        for (&shard_id, shard) in &self.shards {
+            let retention =
+                Self::derive_metadata_retention(restored_schema, shard, self.truncate_ts);
+            info!(
+                "{} prepared derived metadata retention", self.tag();
+                "shard_id" => shard_id,
+                "retain_columnar" => retention.retain_columnar,
+                "retain_fts" => retention.retain_fts,
+                "retained_vector_indexes" => retention.retained_vector_indexes.len(),
+                "truncate_ts" => self.truncate_ts,
+            );
+            retention_by_shard.insert(shard_id, retention);
+        }
+        self.derived_metadata_retention = Some(retention_by_shard);
+    }
+
+    /// Copies FTS state already validated against schema-at-T and source file
+    /// IDs, filtering physical files and pending columnar L0s to `target`.
+    fn copy_retained_fts(source: &ShardMeta, target: &mut ShardMeta) -> usize {
+        target.fts_indexes = source
+            .fts_indexes
+            .iter()
+            .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
+            .copied()
+            .collect();
+        target.fts_index_metas = source
+            .fts_index_metas
+            .iter()
+            .filter(|(table_id, _)| target.columnar_table_ids.contains(table_id))
+            .map(|(&table_id, indexes)| (table_id, indexes.clone()))
+            .collect();
+        target.fts_l0_snap_version = source.fts_l0_snap_version;
+        target.fts_l0_files = source
+            .fts_l0_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l0_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+        target.fts_l1_files = source
+            .fts_l1_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l1_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+        target.fts_l2_files = source
+            .fts_l2_files
+            .iter()
+            .filter(|file| {
+                target.overlap_bound(kvengine::FileMeta::from_fts_l2_file(file).data_bound())
+            })
+            .cloned()
+            .collect();
+
+        let file_count =
+            target.fts_l0_files.len() + target.fts_l1_files.len() + target.fts_l2_files.len();
+        if target.fts_indexes.is_empty() || file_count == 0 {
+            // A split may filter all source FTS files out of this target range.
+            // Do not carry a fileless watermark that could suppress rebuilding
+            // historical columnar data.
+            target.fts_indexes.clear();
+            target.fts_index_metas.clear();
+            target.fts_l0_snap_version = Default::default();
+            target.fts_l0_files.clear();
+            target.fts_l1_files.clear();
+            target.fts_l2_files.clear();
+            target.fts_pending_l0_ids.clear();
+            return 0;
+        }
+
+        let columnar_l0_ids = target
+            .all_files()
+            .iter()
+            .filter(|(_, file)| file.is_columnar_file() && file.get_level() == 0)
+            .map(|(&file_id, _)| file_id)
+            .collect::<HashSet<_>>();
+        target.fts_pending_l0_ids = source
+            .fts_pending_l0_ids
+            .iter()
+            .filter(|file_id| columnar_l0_ids.contains(file_id))
+            .copied()
+            .collect();
+        file_count
+    }
+
+    /// Copies validated vector indexes and range-overlapping files to `target`.
+    fn copy_retained_vector_indexes(
+        source: &ShardMeta,
+        target: &mut ShardMeta,
+        retained_indexes: &HashSet<(i64, i64, i64)>,
+    ) -> usize {
+        let mut file_count = 0;
+        for source_index in &source.vector_indexes {
+            let index_id = (
+                source_index.get_table_id(),
+                source_index.get_index_id(),
+                source_index.get_col_id(),
+            );
+            if !target
+                .columnar_table_ids
+                .contains(&source_index.get_table_id())
+                || !retained_indexes.contains(&index_id)
+            {
+                continue;
+            }
+            let files = source_index
+                .get_files()
+                .iter()
+                .filter(|file| {
+                    target.overlap_bound(
+                        kvengine::FileMeta::from_vector_index_file(file).data_bound(),
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if files.is_empty() {
+                continue;
+            }
+            for file in &files {
+                target.add_file(
+                    file.get_id(),
+                    kvengine::FileMeta::from_vector_index_file(file),
+                );
+            }
+            file_count += files.len();
+            let mut index = source_index.clone();
+            index.set_files(files.into());
+            target.vector_indexes.push(index);
+        }
+        file_count
     }
 
     fn gather_all_tables(
         &self,
         aligned_regions: Vec<AlignedRegion>,
     ) -> Result<(Vec<ShardMeta>, usize /* number of sstables */)> {
+        let restored_schema = self
+            .restored_schema
+            .as_ref()
+            .expect("schema must be prepared before gathering target tables");
+        let retention_by_shard = self
+            .derived_metadata_retention
+            .as_ref()
+            .expect("derived metadata retention must be prepared before gathering target tables");
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
-        let mut new_schema_file_id = None;
         for region in aligned_regions {
             let shards = region
                 .backup_shards_id
@@ -2766,6 +3543,24 @@ impl BackupCluster {
                 region.target_region.get_end_key(),
             );
             meta.inner_key_off = self.target_inner_key_off();
+            let retention = if shards.len() == 1 {
+                retention_by_shard
+                    .get(&shards[0].region_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                DerivedMetadataRetention::default()
+            };
+            let target_columnar_table_ids = restored_schema
+                .target_file
+                .as_ref()
+                .map(|schema_file| {
+                    schema_file
+                        .overlap_columnar_tables(meta.range.inner_start(), meta.range.inner_end())
+                })
+                .unwrap_or_default();
+            let retain_target_columnar =
+                retention.retain_columnar && !target_columnar_table_ids.is_empty();
 
             let shards_change_inner_key_off = shards
                 .iter()
@@ -2790,10 +3585,15 @@ impl BackupCluster {
             let mut properties_helper =
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
-            let mut vector_indexes = HashMap::default();
-            for shard in shards {
+            for shard in &shards {
                 let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
+                    if file_meta.is_vector_index_file()
+                        || file_meta.is_fts_file()
+                        || (file_meta.is_columnar_file() && !retain_target_columnar)
+                    {
+                        continue;
+                    }
                     if meta.overlap_bound(file_meta.data_bound()) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
@@ -2802,18 +3602,6 @@ impl BackupCluster {
                         }
                     }
                 }
-                for vec_idx in shard.meta.vector_indexes.iter() {
-                    let entry = vector_indexes
-                        .entry((vec_idx.table_id, vec_idx.col_id, vec_idx.index_id))
-                        .or_insert((HashMap::default(), vec_idx.get_snap_version()));
-                    for file in vec_idx.files.iter() {
-                        entry.0.insert(file.get_id(), file.clone());
-                    }
-                }
-                meta.columnar_l2_snap_version = cmp::max(
-                    meta.columnar_l2_snap_version,
-                    shard.meta.columnar_l2_snap_version,
-                );
                 // Only add the filtered l0s from ShardMeta.unconverted_l0s
                 // to meta.unconverted_l0s
                 meta.unconverted_l0s.extend(
@@ -2827,38 +3615,52 @@ impl BackupCluster {
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
                 properties_helper.merge_shard_meta(&shard.meta);
-                if shard.meta.schema.is_valid() {
-                    if new_schema_file_id.is_none() {
-                        // Get the schema file and update schema_restore_version. Then put the new
-                        // schema file to dfs.
-                        new_schema_file_id = Some(
-                            self.update_schema_file_restore_version(shard.meta.schema.file_id())?,
-                        );
-                    }
-                    meta.schema.update_by_restore(
-                        new_schema_file_id.unwrap(),
-                        shard.meta.schema.file_ver(),
-                        self.truncate_ts,
+            }
+            if retain_target_columnar {
+                let source = shards[0];
+                meta.columnar_table_ids = target_columnar_table_ids;
+                meta.columnar_l2_snap_version = meta
+                    .all_files()
+                    .values()
+                    .filter(|file| file.is_columnar_file() && file.get_level() == 2)
+                    .map(|file| file.get_snap_version())
+                    .max()
+                    .unwrap_or_default();
+
+                if retention.retain_fts {
+                    sstables_cnt += Self::copy_retained_fts(&source.meta, &mut meta);
+                }
+                sstables_cnt += Self::copy_retained_vector_indexes(
+                    &source.meta,
+                    &mut meta,
+                    &retention.retained_vector_indexes,
+                );
+            } else {
+                meta.clear_columnar_related_meta();
+                if !retention.retain_columnar
+                    && shards.iter().any(|shard| {
+                        !shard.meta.columnar_table_ids.is_empty()
+                            || shard
+                                .meta
+                                .all_files()
+                                .values()
+                                .any(|file| file.is_columnar_file())
+                    })
+                {
+                    warn!(
+                        "{} reset derived metadata because columnar state is unsafe to reuse",
+                        self.tag();
+                        "target_region_id" => meta.id,
+                        "source_shards" => ?region.backup_shards_id,
+                        "truncate_ts" => self.truncate_ts,
                     );
-                    // Update columnar_snap_version to initial value to guarantee the new flushed
-                    // l0s can be added to unconverted_l0s in target shard.
-                    meta.columnar_table_ids = shard.meta.columnar_table_ids.clone();
-                } else {
-                    meta.schema.update_by_restore(0, 0, self.truncate_ts);
                 }
             }
-            meta.vector_indexes = vector_indexes
-                .into_iter()
-                .map(|((table_id, col_id, index_id), (files, snap_version))| {
-                    let mut vector_index = VectorIndex::default();
-                    vector_index.set_table_id(table_id);
-                    vector_index.set_col_id(col_id);
-                    vector_index.set_index_id(index_id);
-                    vector_index.set_files(files.into_values().collect());
-                    vector_index.set_snap_version(snap_version);
-                    vector_index
-                })
-                .collect();
+            meta.schema.update_by_restore(
+                restored_schema.target_file_id(),
+                restored_schema.version,
+                self.truncate_ts,
+            );
 
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
@@ -3821,9 +4623,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
-    use kvengine::dfs::test_util::new_test_s3fs;
+    use kvengine::{
+        UserMeta, WriteBatch,
+        dfs::test_util::new_test_s3fs,
+        test_engine::{ApplyTask, new_test_engine_api_v2},
+    };
+    use schema::{
+        KvGetter,
+        schema::{DbInfo, STATE_PUBLIC},
+    };
     use security::{GetSecurityManager, SecurityConfig};
     use tempfile::Builder as TempDirBuilder;
+    use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
     use super::*;
 
@@ -3832,6 +4643,77 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    fn test_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        key.push(b'm');
+        key.extend_from_slice(&encode_bytes(b"DBs"));
+        key.encode_u64(b'h' as u64).unwrap();
+        key.extend_from_slice(&encode_bytes(format!("DB:{db_id}").as_bytes()));
+        key
+    }
+
+    #[test]
+    fn test_backup_schema_reader_skips_deleted_values_across_batch_boundary() {
+        const KEYSPACE_ID: u32 = 1;
+        const READ_TS: u64 = 10;
+        const LIVE_DB_ID: i64 = 9_999;
+
+        let (engine, apply_tx) = new_test_engine_api_v2();
+        let shard = engine.get_shard(1).unwrap();
+        let mut write_batch = WriteBatch::default();
+        write_batch.reset(shard.id);
+        let user_meta = UserMeta::new(READ_TS - 1, READ_TS).to_array();
+        let first_deleted_key = test_db_key(KEYSPACE_ID, 1_000);
+        for db_id in 1_000..1_000 + schema::DEFAULT_SCAN_BATCH_SIZE as i64 {
+            let key = test_db_key(KEYSPACE_ID, db_id);
+            write_batch.put(WRITE_CF, &key, &[], 0, &user_meta, READ_TS);
+        }
+        let live_db = DbInfo {
+            id: LIVE_DB_ID,
+            state: STATE_PUBLIC,
+            ..Default::default()
+        };
+        write_batch.put(
+            WRITE_CF,
+            &test_db_key(KEYSPACE_ID, LIVE_DB_ID),
+            &serde_json::to_vec(&live_db).unwrap(),
+            0,
+            &user_meta,
+            READ_TS,
+        );
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        apply_tx
+            .send(ApplyTask::new_wb(write_batch, result_tx))
+            .unwrap();
+        result_rx.recv().unwrap().unwrap();
+
+        let reader = Arc::new(BackupSchemaReader::new(
+            engine.engine.clone(),
+            [BackupSchemaShard {
+                id: shard.id,
+                version: shard.ver,
+                start_key: shard.range.outer_start.clone(),
+                end_key: shard.range.outer_end.clone(),
+            }]
+            .into_iter(),
+        ));
+        let runtime = Runtime::new().unwrap();
+        let read_ts = TimeStamp::new(READ_TS);
+
+        assert_eq!(
+            runtime
+                .block_on(reader.get(&first_deleted_key, read_ts))
+                .unwrap(),
+            None
+        );
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let dbs = runtime
+            .block_on(schema::load_schema(reader, &keyspace_prefix, read_ts))
+            .unwrap();
+        assert_eq!(dbs.len(), 1);
+        assert_eq!(dbs[0].id, LIVE_DB_ID);
+    }
 
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
@@ -3984,6 +4866,298 @@ mod tests {
         .unwrap();
 
         assert_eq!(cluster.get_master_key().export(), injected.export());
+    }
+
+    #[test]
+    fn test_select_schema_file_uses_largest_file_id() {
+        let mut higher_version = BackupShard::default();
+        higher_version.meta.schema.update_by_restore(10, 21, 0);
+        let mut higher_file_id = BackupShard::default();
+        higher_file_id.meta.schema.update_by_restore(11, 20, 0);
+
+        assert_eq!(
+            BackupCluster::select_schema_file(&[&higher_version, &higher_file_id]),
+            Some((11, 20)),
+        );
+    }
+
+    #[test]
+    fn test_append_restored_schema_file_to_retain() {
+        let schema_data = build_schema_file(1, 20, Vec::new(), 30);
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(
+                SchemaFile::open(Arc::new(InMemFile::new(10, schema_data.into()))).unwrap(),
+            ),
+        };
+        let mut retained_files = Vec::new();
+
+        append_restored_schema_file_to_retain(&restored_schema, &mut retained_files);
+
+        assert_eq!(retained_files.len(), 1);
+        assert_eq!(retained_files[0].id, 10);
+        assert_eq!(retained_files[0].ftype, FileType::Schema);
+    }
+
+    #[test]
+    fn test_derived_file_inventory_and_archive_plan() {
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let mut meta = ShardMeta::default();
+        meta.id = 10;
+        let vector_index = new_vector_index(3, 700, &start, &end);
+        let vector_file = &vector_index.get_files()[0];
+        meta.add_file(
+            vector_file.get_id(),
+            kvengine::FileMeta::from_vector_index_file(vector_file),
+        );
+        meta.vector_indexes.push(vector_index);
+        meta.fts_l0_files
+            .push(new_fts_packed_file(800, &start, &end));
+
+        let files = BackupCluster::get_shard_files(10, &meta);
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| file.ftype == FileType::VectorIndex && file.id == 700)
+                .count(),
+            1
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| { file.ftype == FileType::FtsPackedFile && file.id == 800 })
+        );
+
+        let missing_files = vec![
+            TableFile {
+                id: 1,
+                ftype: FileType::Sst,
+                shard_id: 10,
+                size: 100,
+            },
+            TableFile {
+                id: 800,
+                ftype: FileType::FtsPackedFile,
+                shard_id: 10,
+                size: 100,
+            },
+        ];
+        let (shards_to_reset, files_to_restore) =
+            BackupCluster::plan_archive_file_restore(missing_files);
+        assert_eq!(shards_to_reset, HashSet::from_iter([10]));
+        assert_eq!(files_to_restore.len(), 1);
+        assert_eq!(files_to_restore[0].id, 1);
+        assert_eq!(files_to_restore[0].ftype, FileType::Sst);
+    }
+
+    #[test]
+    fn test_derived_metadata_retention_uses_schema_and_source_file_ids() {
+        const TRUNCATE_TS: u64 = 1_000;
+
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(new_derived_test_schema_file()),
+        };
+        let mut shard = BackupShard::default();
+        shard.region_id = 10;
+        shard.meta.range = ShardRange::new(&start, &end);
+        shard.meta.schema.update_by_restore(100, 20, 0);
+        shard.meta.columnar_table_ids = vec![1];
+        shard.meta.add_file(
+            900,
+            new_columnar_file(900, 10, start.as_slice(), end.as_slice()),
+        );
+
+        install_tracked_fts_index(&mut shard.meta, 1, 7);
+        shard
+            .meta
+            .fts_l0_files
+            .push(new_fts_packed_file(800, &start, &end));
+        shard.meta.vector_indexes.extend([
+            // A file ID equal to truncate_ts is safe because file IDs are
+            // allocated after the data timestamps represented by the file.
+            new_vector_index(3, TRUNCATE_TS, &start, &end),
+            new_vector_index(4, 1_001, &start, &end),
+            new_vector_index(5, 600, &start, &end),
+        ]);
+
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(retention.retain_fts);
+        assert_eq!(
+            retention.retained_vector_indexes,
+            HashSet::from_iter([(1, 3, 2)])
+        );
+
+        let mut target = ShardMeta::default();
+        target.range = ShardRange::new(&start, &end);
+        target.columnar_table_ids = vec![1];
+        assert_eq!(
+            BackupCluster::copy_retained_fts(&shard.meta, &mut target),
+            1
+        );
+        assert_eq!(
+            BackupCluster::copy_retained_vector_indexes(
+                &shard.meta,
+                &mut target,
+                &retention.retained_vector_indexes,
+            ),
+            1
+        );
+        assert_eq!(target.vector_indexes.len(), 1);
+
+        let mut non_overlapping_target = ShardMeta::default();
+        non_overlapping_target.range =
+            ShardRange::new(&key_with_suffix(1, b"_a"), &key_with_suffix(1, b"_b"));
+        non_overlapping_target.columnar_table_ids = vec![1];
+        assert_eq!(
+            BackupCluster::copy_retained_fts(&shard.meta, &mut non_overlapping_target),
+            0
+        );
+        assert!(non_overlapping_target.fts_indexes.is_empty());
+
+        shard.meta.fts_l0_files[0].set_id(TRUNCATE_TS + 1);
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        assert_eq!(
+            retention.retained_vector_indexes,
+            HashSet::from_iter([(1, 3, 2)])
+        );
+
+        shard.meta.add_file(
+            TRUNCATE_TS + 1,
+            new_columnar_file(TRUNCATE_TS + 1, 11, &start, &end),
+        );
+        let retention =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(!retention.retain_columnar);
+        assert!(!retention.retain_fts);
+        assert!(retention.retained_vector_indexes.is_empty());
+    }
+
+    #[test]
+    fn test_derived_metadata_retention_rebuilds_columnar_on_table_id_mismatch() {
+        let start = key_with_suffix(1, b"_r");
+        let end = key_with_suffix(1, b"_s");
+        let restored_schema = RestoredSchema {
+            version: 20,
+            target_file: Some(new_derived_test_schema_file()),
+        };
+        let mut shard = BackupShard::default();
+        shard.meta.range = ShardRange::new(&start, &end);
+        shard.meta.schema.update_by_restore(100, 20, 0);
+        shard.meta.columnar_table_ids.clear();
+        shard.meta.add_file(
+            900,
+            new_columnar_file(900, 10, start.as_slice(), end.as_slice()),
+        );
+
+        let retention = BackupCluster::derive_metadata_retention(&restored_schema, &shard, 1_000);
+
+        assert!(!retention.retain_columnar);
+    }
+
+    fn key_with_suffix(table_id: i64, suffix: &[u8]) -> Vec<u8> {
+        let mut key = kvengine::table_id::encode_table_prefix_key(table_id).to_vec();
+        key.extend_from_slice(suffix);
+        key
+    }
+
+    fn new_derived_test_schema_file() -> SchemaFile {
+        let mut column = kvengine::table::columnar::new_int_handle_column_info();
+        column.set_column_id(2);
+
+        let vector_indexes = [3, 4]
+            .into_iter()
+            .map(|index_id| kvengine::table::columnar::VectorIndexDef {
+                index_id,
+                col_id: 2,
+                dimension: 3,
+                ..Default::default()
+            })
+            .collect();
+        let mut fulltext_index = pb::fts::FullTextIndexDef::new();
+        fulltext_index.set_index_id(7);
+        fulltext_index.set_col_id(2);
+        fulltext_index.set_col_ids(vec![2]);
+
+        let mut builder = kvengine::table::schema_file::SchemaBufBuilder::new(1);
+        builder.columns(
+            kvengine::table::columnar::new_int_handle_column_info(),
+            kvengine::table::columnar::new_version_column_info(),
+            vec![column],
+            Vec::new(),
+            2,
+            vector_indexes,
+            vec![fulltext_index],
+        );
+        let schema = kvengine::table::schema_file::Schema::new(builder.build());
+        let data = build_schema_file(2, 20, vec![schema], 1_000);
+        SchemaFile::open(Arc::new(InMemFile::new(200, data.into()))).unwrap()
+    }
+
+    fn new_columnar_file(
+        id: u64,
+        snap_version: u64,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> kvengine::FileMeta {
+        let mut file = pb::ColumnarCreate::new();
+        file.set_id(id);
+        file.set_level(0);
+        file.set_snap_version(snap_version);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+        kvengine::FileMeta::from_columnar_table(&file)
+    }
+
+    fn new_vector_index(
+        index_id: i64,
+        file_id: u64,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> VectorIndex {
+        let mut file = pb::VectorIndexFile::new();
+        file.set_id(file_id);
+        file.set_snap_version(10);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+
+        let mut index = VectorIndex::new();
+        index.set_table_id(1);
+        index.set_index_id(index_id);
+        index.set_col_id(2);
+        index.set_snap_version(10);
+        index.set_files(vec![file].into());
+        index
+    }
+
+    fn new_fts_packed_file(id: u64, smallest: &[u8], biggest: &[u8]) -> pb::FtsPackedFileInfo {
+        let mut file = pb::FtsPackedFileInfo::new();
+        file.set_id(id);
+        file.set_smallest(smallest.to_vec());
+        file.set_biggest(biggest.to_vec());
+        file
+    }
+
+    fn install_tracked_fts_index(meta: &mut ShardMeta, table_id: i64, index_id: i64) {
+        let tracked_meta = kvengine::table::fts::new_tracked_index_meta(
+            table_id,
+            index_id,
+            vec![2],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+        );
+        meta.fts_indexes.insert((table_id, index_id));
+        meta.fts_index_metas
+            .entry(table_id)
+            .or_default()
+            .insert(index_id, tracked_meta);
     }
 
     #[test]
