@@ -28,8 +28,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    DataFileEncodedEvent, DataFileWrittenEvent, FileStat, ScannedDataBatch,
-    scan::ScannedShardBatch, write::WriteStageEvent,
+    DataFileEncodedEvent, DataFileWrittenEvent, FileStat, scan::ScannedShardBatch,
+    write::WriteStageEvent,
 };
 use crate::{
     ErrorKind, Result, ResultContext,
@@ -399,17 +399,11 @@ impl IcebergParquetWriter {
         sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
         scanned: ScannedShardBatch,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let ScannedShardBatch {
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
-            scanned,
-        } = scanned;
         let data_location = self.table_root.data_location_for_shard_data(
             self.cluster_id,
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
+            scanned.shard_id,
+            scanned.shard_data_sequence,
+            scanned.batch_idx,
         );
         let io = self.io.clone();
         let iceberg_schema = self.iceberg_schema.clone();
@@ -424,8 +418,6 @@ impl IcebergParquetWriter {
                 &table_name,
                 sender,
                 data_location,
-                shard_id,
-                batch_idx,
                 scanned,
             )
             .await
@@ -439,10 +431,14 @@ impl IcebergParquetWriter {
         table_name: &str,
         sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
         data_location: ObjectLocation,
-        shard_id: u64,
-        batch_idx: usize,
-        scanned: ScannedDataBatch,
+        scanned: ScannedShardBatch,
     ) -> Result<()> {
+        let ScannedShardBatch {
+            shard_id,
+            batch_idx,
+            scanned,
+            ..
+        } = scanned;
         let encode_started = Instant::now();
         let record_batch = iceberg_schema.lower_batch(&scanned.record_batch)?;
         let parquet =
@@ -1243,7 +1239,8 @@ mod tests {
         let dfs = Arc::new(MockObjectDfs::new());
         let ctx = test_io_context(dfs.clone());
 
-        let descriptor = ctx.io().describe_data_file(&facts).unwrap();
+        let location = ctx.io().object_location(&facts.object_key).unwrap();
+        let descriptor = facts.describe_at_location(location.location()).unwrap();
 
         assert_eq!(
             descriptor.file_path(),

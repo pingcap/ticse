@@ -96,7 +96,7 @@ fn iceberg_primitive_type(column: &ColumnInfo) -> IcebergSpecPrimitiveType {
             if width == 1 {
                 IcebergSpecPrimitiveType::Boolean
             } else {
-                IcebergSpecPrimitiveType::Fixed(((width + 7) / 8) as u64)
+                IcebergSpecPrimitiveType::Fixed(width.div_ceil(8) as u64)
             }
         }
         FieldTypeTp::NewDecimal => IcebergSpecPrimitiveType::Decimal {

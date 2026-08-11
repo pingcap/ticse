@@ -389,9 +389,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             EXECUTOR_COUNT_METRICS.batch_index_scan.inc();
             exec_types.push(BatchExecType::IndexScan);
 
-            let mut descriptor = first_ed.take_idx_scan();
-            let columns_info = descriptor.take_columns().into();
-            let primary_column_ids_len = descriptor.take_primary_column_ids().len();
+            let descriptor = first_ed.take_idx_scan();
+            let primary_column_ids_len = descriptor.get_primary_column_ids().len();
             // If the table has a common handle and the index scan is under the
             // IndexLookUp, we need to fill extra_common_handle_keys in the
             // BatchExecuteResult which can be used by IndexLookUp.
@@ -408,11 +407,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 BatchIndexScanExecutor::<_, F>::new(
                     storage,
                     config.clone(),
-                    columns_info,
+                    descriptor,
                     ranges,
-                    primary_column_ids_len,
-                    descriptor.get_desc(),
-                    descriptor.get_unique(),
                     fill_extra_common_handles,
                     scan_limiter.clone(),
                 )?

@@ -7,7 +7,7 @@ edition = "2021"
 publish = false
 
 [features]
-testexport = ["kvengine/testexport"]
+testexport = []
 
 [dependencies]
 api_version = { workspace = true }
@@ -23,6 +23,7 @@ collections = { workspace = true }
 engine_traits = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true, features = ["storage-memory"] }
+keys = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
@@ -44,5 +45,6 @@ uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+kvengine = { workspace = true, features = ["testexport"] }
 protobuf = { workspace = true }
 test_util = { workspace = true }

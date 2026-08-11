@@ -1,8 +1,5 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[cfg(test)]
-use std::time::Duration;
-
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use parquet::{
@@ -27,28 +24,6 @@ pub struct IcebergDataFileFacts {
     pub object_key: String,
     pub file_size_bytes: u64,
     pub row_count: usize,
-}
-
-/// Test-only CPU timing buckets for one in-memory Parquet encode probe.
-#[cfg(test)]
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PlaygroundParquetEncodeProfile {
-    pub(crate) row_count: usize,
-    pub(crate) column_count: usize,
-    pub(crate) input_value_count: usize,
-    pub(crate) parquet_bytes: usize,
-    pub(crate) total_elapsed: Duration,
-    pub(crate) schema_elapsed: Duration,
-    pub(crate) writer_open_elapsed: Duration,
-    pub(crate) row_group_open_elapsed: Duration,
-    pub(crate) column_open_elapsed: Duration,
-    pub(crate) datum_conversion_elapsed: Duration,
-    pub(crate) column_write_elapsed: Duration,
-    pub(crate) column_close_elapsed: Duration,
-    pub(crate) row_group_finish_columns_elapsed: Duration,
-    pub(crate) row_group_close_elapsed: Duration,
-    pub(crate) file_finish_elapsed: Duration,
 }
 
 /// Encode one Iceberg write batch into a Parquet data file payload.

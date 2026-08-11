@@ -3,15 +3,16 @@
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
+#[cfg(test)]
 use arrow_array::RecordBatch;
-use kvengine::{ShardMeta, SnapAccess, dfs::FileType, table::columnar::HANDLE_COL_ID};
+use kvengine::{ShardMeta, SnapAccess, dfs::FileType};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
 use tidb_query_common::storage::Storage;
 use tidb_query_datatype::{codec::table::decode_record_key_handle_range, expr::EvalConfig};
 use tidb_query_executors::{
     BatchEnsureDecodedExecutor, BatchProjectionExecutor, BatchTableScanExecutor, ColumnarScanner,
-    build_columnar_scanner, interface::BatchExecutor,
+    build_columnar_scanner, columnar_output_offsets, interface::BatchExecutor,
 };
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use tikv_util::codec::number::NumberEncoder;
@@ -23,8 +24,10 @@ use super::{
     data_file_scan_join_error,
     to_arrow::{ToArrow, ToArrowBatch},
 };
+#[cfg(test)]
+use crate::ResolvedExportTable;
 use crate::{
-    ErrorKind, ResolvedExportTable, Result, ResultContext, Schemas,
+    ErrorKind, Result, ResultContext, Schemas,
     context::PackedExportIo,
     snapshot_reader::PackedSnapshotRange,
     utils::{Range, RangeRef},
@@ -138,20 +141,6 @@ fn build_packed_export_columnar_scanner(
     ))
 }
 
-fn columnar_output_offsets(table_scan: &tipb::TableScan) -> Vec<i32> {
-    let mut output_offsets = Vec::new();
-    let mut col_offset = 0;
-    for col in table_scan.get_columns() {
-        if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
-            output_offsets.push(-1);
-        } else {
-            output_offsets.push(col_offset);
-            col_offset += 1;
-        }
-    }
-    output_offsets
-}
-
 fn build_table_scan(schema: &Schemas) -> tipb::TableScan {
     let mut table_scan = tipb::TableScan::default();
     table_scan.set_table_id(schema.table_id());
@@ -182,6 +171,7 @@ fn build_export_projection_exprs(schema: &Schemas) -> Vec<tipb::Expr> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) async fn scan_table_arrow_batches(
     io: Arc<PackedExportIo>,
     read_ts: TimeStamp,
@@ -189,31 +179,25 @@ pub(crate) async fn scan_table_arrow_batches(
     shard_ranges: Vec<(ShardMeta, Range)>,
 ) -> Result<Vec<RecordBatch>> {
     let schema = Arc::new(Schemas::new(&table)?);
-    let memory_budget = DataFileMemoryBudget::for_standalone_scan();
+    let config = DataFilePipelineConfig {
+        read_ts,
+        cluster_id: 0,
+        memory_budget_bytes: usize::MAX,
+        read_task_spawn_threshold: 1.0,
+        max_arrow_batch_size_bytes: usize::MAX,
+    };
+    let mut scan = DataFileScanStage::new(io, config, schema);
+    scan.set_tasks(
+        shard_ranges
+            .into_iter()
+            .map(|(meta, range)| ShardScanTask { meta, range })
+            .collect(),
+    );
     let mut batches = Vec::new();
-    for (meta, range) in shard_ranges {
-        let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
-        let PackedSnapshotRange { snap, range } = snapshot_range;
-        let range = key_range_from(range.as_range_ref());
-        let range_batches = tikv_util::init_task_local(async {
-            let storage = new_snapshot_tikv_storage(read_ts, snap.clone());
-            let executor =
-                build_packed_export_executor::<ApiV2, _>(&schema, storage, &range, &snap)?;
-            let mut to_arrow = ToArrow::new(
-                executor,
-                schema.clone(),
-                DATA_FILE_DECODE_BATCH_ROWS,
-                usize::MAX,
-                memory_budget.clone(),
-            )?;
-            let mut range_batches = Vec::new();
-            while let Some(output) = to_arrow.next_record_batch().await? {
-                range_batches.push(output.record_batch);
-            }
-            Ok::<_, crate::Error>(range_batches)
-        })
-        .await?;
-        batches.extend(range_batches);
+    while scan.has_pending_work() {
+        if let Some(scanned) = scan.next_event().await? {
+            batches.push(scanned.scanned.record_batch);
+        }
     }
     Ok(batches)
 }

@@ -277,7 +277,11 @@ fn new_lazy_batch_columns(
     columns
 }
 
-fn get_output_offsets(table_scan: &TableScan) -> Vec<i32> {
+/// Return the physical column offsets emitted by a columnar table scan.
+///
+/// Handle columns use `-1`; other columns use their zero-based offset in the
+/// columnar value payload.
+pub fn columnar_output_offsets(table_scan: &TableScan) -> Vec<i32> {
     let mut output_offsets = vec![];
     let mut col_offset = 0;
     for col in table_scan.get_columns() {
@@ -394,7 +398,7 @@ fn build_columnar_scanner_internal(
         )?;
         return Ok(Some(ColumnarScanner::new(
             reader,
-            get_output_offsets(table_scan),
+            columnar_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
@@ -418,7 +422,7 @@ fn build_columnar_scanner_internal(
             .map(|r| {
                 ColumnarScanner::new(
                     Box::new(r),
-                    get_output_offsets(table_scan),
+                    columnar_output_offsets(table_scan),
                     keyspace_id,
                     key_range.start.clone(),
                     (start_handle, end_handle),
@@ -447,7 +451,7 @@ fn build_columnar_scanner_internal(
     )? {
         return Ok(Some(ColumnarScanner::new(
             Box::new(r),
-            get_output_offsets(table_scan),
+            columnar_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
@@ -464,7 +468,7 @@ fn build_columnar_scanner_internal(
     )? {
         Some(r) => Ok(Some(ColumnarScanner::new(
             Box::new(r),
-            get_output_offsets(table_scan),
+            columnar_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),

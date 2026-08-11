@@ -174,13 +174,7 @@ impl Range {
     pub(crate) fn of(keyspace_id: u32, table_id: i64) -> Self {
         let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         start.extend_from_slice(&encode_row_key_prefix(table_id));
-        let end = if let Some(last_non_ff) = start.iter().rposition(|byte| *byte != u8::MAX) {
-            let mut next = start[..last_non_ff].to_vec();
-            next.push(start[last_non_ff] + 1);
-            next
-        } else {
-            Vec::new()
-        };
+        let end = keys::next_key(&start);
         Self { start, end }
     }
 

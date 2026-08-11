@@ -48,14 +48,16 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
     pub fn new(
         storage: S,
         config: Arc<EvalConfig>,
-        columns_info: Vec<ColumnInfo>,
+        mut index_scan: IndexScan,
         key_ranges: Vec<KeyRange>,
-        primary_column_ids_len: usize,
-        is_backward: bool,
-        unique: bool,
         is_fill_extra_common_handle_key: bool,
         scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Result<Self> {
+        let primary_column_ids_len = index_scan.get_primary_column_ids().len();
+        let is_backward = index_scan.get_desc();
+        let unique = index_scan.get_unique();
+        let columns_info: Vec<ColumnInfo> = index_scan.take_columns().into();
+
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
         // In the following scenarios `unique` will be `false`:
@@ -1094,6 +1096,20 @@ mod tests {
 
     use super::*;
 
+    fn index_scan(
+        columns_info: Vec<ColumnInfo>,
+        primary_column_ids_len: usize,
+        is_backward: bool,
+        unique: bool,
+    ) -> IndexScan {
+        let mut index_scan = IndexScan::default();
+        index_scan.set_columns(columns_info.into());
+        index_scan.set_primary_column_ids(vec![0; primary_column_ids_len]);
+        index_scan.set_desc(is_backward);
+        index_scan.set_unique(unique);
+        index_scan
+    }
+
     #[test]
     fn test_basic() {
         const TABLE_ID: i64 = 3;
@@ -1179,11 +1195,13 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store.clone(),
                 Arc::new(EvalConfig::default()),
-                vec![columns_info[0].clone(), columns_info[1].clone()],
+                index_scan(
+                    vec![columns_info[0].clone(), columns_info[1].clone()],
+                    0,
+                    true,
+                    false,
+                ),
                 key_ranges,
-                0,
-                true,
-                false,
                 false,
                 None,
             )
@@ -1233,15 +1251,17 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store.clone(),
                 Arc::new(EvalConfig::default()),
-                vec![
-                    columns_info[0].clone(),
-                    columns_info[1].clone(),
-                    columns_info[3].clone(),
-                ],
+                index_scan(
+                    vec![
+                        columns_info[0].clone(),
+                        columns_info[1].clone(),
+                        columns_info[3].clone(),
+                    ],
+                    0,
+                    true,
+                    false,
+                ),
                 key_ranges,
-                0,
-                true,
-                false,
                 false,
                 None,
             )
@@ -1298,11 +1318,13 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store.clone(),
                 Arc::new(EvalConfig::default()),
-                vec![columns_info[1].clone(), columns_info[0].clone()],
+                index_scan(
+                    vec![columns_info[1].clone(), columns_info[0].clone()],
+                    0,
+                    true,
+                    false,
+                ),
                 key_ranges,
-                0,
-                true,
-                false,
                 false,
                 None,
             )
@@ -1340,15 +1362,17 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store.clone(),
                 Arc::new(EvalConfig::default()),
-                vec![
-                    columns_info[0].clone(),
-                    columns_info[3].clone(),
-                    columns_info[1].clone(),
-                ],
+                index_scan(
+                    vec![
+                        columns_info[0].clone(),
+                        columns_info[3].clone(),
+                        columns_info[1].clone(),
+                    ],
+                    0,
+                    true,
+                    false,
+                ),
                 key_ranges,
-                0,
-                true,
-                false,
                 false,
                 None,
             )
@@ -1393,15 +1417,17 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store,
                 Arc::new(EvalConfig::default()),
-                vec![
-                    columns_info[0].clone(),
-                    columns_info[1].clone(),
-                    columns_info[2].clone(),
-                ],
+                index_scan(
+                    vec![
+                        columns_info[0].clone(),
+                        columns_info[1].clone(),
+                        columns_info[2].clone(),
+                    ],
+                    0,
+                    false,
+                    false,
+                ),
                 key_ranges,
-                0,
-                false,
-                false,
                 false,
                 None,
             )
@@ -1471,15 +1497,17 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store.clone(),
                 Arc::new(EvalConfig::default()),
-                vec![
-                    columns_info[0].clone(),
-                    columns_info[1].clone(),
-                    columns_info[2].clone(),
-                ],
+                index_scan(
+                    vec![
+                        columns_info[0].clone(),
+                        columns_info[1].clone(),
+                        columns_info[2].clone(),
+                    ],
+                    0,
+                    false,
+                    false,
+                ),
                 key_ranges,
-                0,
-                false,
-                false,
                 false,
                 None,
             )
@@ -1529,15 +1557,17 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store,
                 Arc::new(EvalConfig::default()),
-                vec![
-                    columns_info[0].clone(),
-                    columns_info[1].clone(),
-                    columns_info[2].clone(),
-                ],
+                index_scan(
+                    vec![
+                        columns_info[0].clone(),
+                        columns_info[1].clone(),
+                        columns_info[2].clone(),
+                    ],
+                    0,
+                    false,
+                    true,
+                ),
                 key_ranges,
-                0,
-                false,
-                true,
                 false,
                 None,
             )
@@ -1644,11 +1674,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info.clone(),
+            index_scan(columns_info.clone(), 1, false, true),
             key_ranges.clone(),
-            1,
-            false,
-            true,
             true,
             None,
         )
@@ -1690,11 +1717,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 1, false, true),
             key_ranges,
-            1,
-            false,
-            true,
             false,
             None,
         )
@@ -1787,11 +1811,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 2, false, false),
             key_ranges,
-            2,
-            false,
-            false,
             true,
             None,
         )
@@ -1890,11 +1911,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 0, false, true),
             key_ranges,
-            0,
-            false,
-            true,
             false,
             None,
         )
@@ -1985,11 +2003,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 0, false, true),
             key_ranges,
-            0,
-            false,
-            true,
             false,
             None,
         )
@@ -2079,11 +2094,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 1, false, true),
             key_ranges,
-            1,
-            false,
-            true,
             true,
             None,
         )
@@ -2213,11 +2225,8 @@ mod tests {
         let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
             store,
             Arc::new(EvalConfig::default()),
-            columns_info,
+            index_scan(columns_info, 1, false, true),
             key_ranges,
-            1,
-            false,
-            true,
             true,
             None,
         )
@@ -3988,11 +3997,8 @@ mod tests {
                                 let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                                     store,
                                     Arc::new(EvalConfig::default()),
-                                    columns_info,
+                                    index_scan(columns_info, 0, false, false),
                                     key_ranges,
-                                    0,
-                                    false,
-                                    false,
                                     false,
                                     None,
                                 )
@@ -4185,11 +4191,8 @@ mod tests {
             let mut executor = BatchIndexScanExecutor::<_, ApiV1>::new(
                 store,
                 Arc::new(EvalConfig::default()),
-                columns_info,
+                index_scan(columns_info, 0, false, false),
                 key_ranges,
-                0,
-                false,
-                false,
                 false,
                 None,
             )

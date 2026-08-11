@@ -103,7 +103,7 @@ pub(super) fn column(c: ColumnMeta<'_>) -> Result<CompiledColumn> {
             metadata,
             FixedBitKernel {
                 bit_width: u32::try_from(width).expect("BIT width is positive"),
-                byte_width: i32::try_from((width + 7) / 8).expect("BIT width is at most 64"),
+                byte_width: i32::try_from(width.div_ceil(8)).expect("BIT width is at most 64"),
             },
         ))
     }

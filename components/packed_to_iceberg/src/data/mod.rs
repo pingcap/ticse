@@ -28,7 +28,7 @@ pub use iceberg_parquet::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
     PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
 };
-#[cfg(any(test, feature = "testexport"))]
+#[cfg(test)]
 pub(crate) use scan::scan_table_arrow_batches;
 use scan::{DataFileScanStage, ScannedShardBatch, ShardScanTask};
 use write::{DataFileWriteStage, WriteStageEvent};
@@ -156,6 +156,7 @@ pub enum DataFilePipelineEvent {
 
 impl DataFilePipelineEvent {
     /// Return data-file facts for write-completion events.
+    #[cfg(test)]
     pub fn data_file_stat(&self) -> Option<&FileStat> {
         match self {
             Self::DataFileWritten(event) => Some(&event.stat),
@@ -191,6 +192,7 @@ impl DataFileMemoryBudget {
         }
     }
 
+    #[cfg(test)]
     fn for_standalone_scan() -> Self {
         Self {
             inner: Arc::new(DataFileMemoryBudgetInner {
@@ -297,14 +299,13 @@ impl DataFilePipeline {
             &mut export_config.export_progress_observer,
             Box::new(|_| {}),
         );
-        let mut config = DataFilePipelineConfig {
+        let config = DataFilePipelineConfig {
             read_ts: export_config.read_ts,
             cluster_id,
             memory_budget_bytes: export_config.memory_budget_bytes,
             read_task_spawn_threshold: export_config.read_task_spawn_threshold,
             max_arrow_batch_size_bytes: export_config.max_arrow_batch_size_bytes,
         };
-        config.max_arrow_batch_size_bytes = config.max_arrow_batch_size_bytes.max(1);
         let writer = IcebergParquetWriter::new(
             io.clone(),
             config.cluster_id,

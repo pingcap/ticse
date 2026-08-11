@@ -346,7 +346,7 @@ fn decimal_unscaled_i128(
             "unscaled decimal overflows u128",
         )),
     }?;
-    let significant_digits = decimal_digits_u128(unscaled);
+    let significant_digits = unscaled.checked_ilog10().unwrap_or(0) as usize + 1;
     if significant_digits > precision as usize {
         return Err(invalid_decimal_value(
             value,
@@ -405,13 +405,4 @@ fn decimal_unscaled_i256(
     }
     i256::from_string(&digits)
         .ok_or_else(|| invalid_decimal_value(value, "unscaled decimal overflows i256"))
-}
-
-fn decimal_digits_u128(mut value: u128) -> usize {
-    let mut digits = 1;
-    while value >= 10 {
-        value /= 10;
-        digits += 1;
-    }
-    digits
 }

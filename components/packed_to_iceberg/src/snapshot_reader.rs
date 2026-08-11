@@ -39,13 +39,10 @@ fn sorted_snaps(mut snaps: Vec<SnapAccess>) -> Vec<SnapAccess> {
     snaps
 }
 
-/// Reader for packed backup snapshot shards.
-///
-/// The normal data path opens this reader for one shard task. Schema loading
-/// opens a cached-shard variant for the bounded metadata key range only.
+/// Reader over packed backup snapshot shards loaded up front.
 pub(crate) struct PackedSnapshotReader {
     read_ts: TimeStamp,
-    source: PackedSnapshotSource,
+    snaps: Vec<SnapAccess>,
 }
 
 pub(crate) struct PackedSnapshotRange {
@@ -70,33 +67,7 @@ impl PackedSnapshotRange {
     }
 }
 
-enum PackedSnapshotSource {
-    #[allow(dead_code)]
-    ChangeSets {
-        snap_ctx: SnapCtx,
-        metas: Vec<ShardMeta>,
-    },
-    CachedShards {
-        snaps: Vec<SnapAccess>,
-    },
-}
-
 impl PackedSnapshotReader {
-    #[allow(dead_code)]
-    pub(crate) fn from_change_sets(
-        read_ts: TimeStamp,
-        metas: Vec<ShardMeta>,
-        snap_ctx: SnapCtx,
-    ) -> Self {
-        Self {
-            read_ts,
-            source: PackedSnapshotSource::ChangeSets {
-                snap_ctx,
-                metas: sorted_metas(metas),
-            },
-        }
-    }
-
     pub(crate) async fn from_cached_change_sets(
         read_ts: TimeStamp,
         metas: Vec<ShardMeta>,
@@ -117,13 +88,11 @@ impl PackedSnapshotReader {
     pub(crate) fn from_cached_snapshots(read_ts: TimeStamp, snaps: Vec<SnapAccess>) -> Self {
         Self {
             read_ts,
-            source: PackedSnapshotSource::CachedShards {
-                snaps: sorted_snaps(snaps),
-            },
+            snaps: sorted_snaps(snaps),
         }
     }
 
-    async fn snapshot_ranges_in_range(
+    fn snapshot_ranges_in_range(
         &self,
         range: RangeRef<'_>,
     ) -> Result<Vec<PackedSnapshotRange>, String> {
@@ -131,30 +100,10 @@ impl PackedSnapshotReader {
             return Ok(Vec::new());
         }
 
-        let snaps = match &self.source {
-            PackedSnapshotSource::ChangeSets { snap_ctx, metas } => {
-                let mut loaded = Vec::new();
-                for meta in overlapping_metas(metas, range) {
-                    let tag = format!("packed_snapshot_reader_{}", meta.tag());
-                    loaded.push(
-                        SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), true)
-                            .await
-                            .map_err(|e| {
-                                format!("failed to load snapshot for shard {}: {e}", meta.id)
-                            })?,
-                    );
-                }
-                loaded
-            }
-            PackedSnapshotSource::CachedShards { snaps } => {
-                overlapping_snaps(snaps, range).cloned().collect()
-            }
-        };
-
         let mut ranges = Vec::new();
         let mut seek_key = range.start().to_vec();
         let mut covered_until = range.start().to_vec();
-        for snap in snaps {
+        for snap in overlapping_snaps(&self.snaps, range).cloned() {
             let snap_start = snap.get_start_key();
             let snap_end = snap.get_end_key();
             if snap_end <= covered_until.as_slice() {
@@ -191,7 +140,7 @@ impl PackedSnapshotReader {
     where
         F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
     {
-        let snapshot_ranges = self.snapshot_ranges_in_range(range).await?;
+        let snapshot_ranges = self.snapshot_ranges_in_range(range)?;
         let mut key_buf = Vec::new();
         for snapshot_range in snapshot_ranges {
             let range = snapshot_range.range.as_range_ref();
@@ -265,16 +214,6 @@ impl KvScanner for PackedSnapshotReader {
         .await?;
         Ok(pairs)
     }
-}
-
-fn overlapping_metas<'a>(
-    metas: &'a [ShardMeta],
-    range: RangeRef<'a>,
-) -> impl Iterator<Item = &'a ShardMeta> + 'a {
-    let idx = metas.partition_point(|meta| meta.range.outer_end.chunk() <= range.start());
-    metas[idx..]
-        .iter()
-        .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
 
 fn overlapping_snaps<'a>(

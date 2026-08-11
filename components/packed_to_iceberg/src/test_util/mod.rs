@@ -1,49 +1,63 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(test)]
 use std::{
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
 };
 
+#[cfg(test)]
 use ::parquet::file::reader::{FileReader, SerializedFileReader};
 use api_version::ApiV2;
+#[cfg(test)]
 use arrow_array::RecordBatch;
+#[cfg(test)]
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(test)]
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
+#[cfg(test)]
 use iceberg::spec::{
     DataFileFormat as IcebergSpecDataFileFormat, Manifest as IcebergSpecManifest,
-    ManifestList as IcebergSpecManifestList, ManifestStatus as IcebergSpecManifestStatus,
-    TableMetadata as IcebergSpecTableMetadata,
+    ManifestStatus as IcebergSpecManifestStatus,
 };
+use iceberg::spec::{
+    ManifestList as IcebergSpecManifestList, TableMetadata as IcebergSpecTableMetadata,
+};
+use kvengine::dfs::Dfs;
+#[cfg(test)]
 use kvengine::{
     ShardMeta, UserMeta, WRITE_CF, WriteBatch,
-    dfs::{self, Dfs, Options},
+    dfs::{self, Options},
     test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
 };
+#[cfg(test)]
 use kvenginepb::{ChangeSet, PackedBackup};
 use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, TableInfo};
+use tidb_query_datatype::FieldTypeTp;
+#[cfg(test)]
 use tidb_query_datatype::{
-    FieldTypeFlag, FieldTypeTp,
+    FieldTypeFlag,
     codec::{
         Datum,
         table::{append_row_key, encode_row},
     },
     expr::EvalContext,
 };
-use tikv_util::{
-    codec::{bytes::encode_bytes, number::NumberEncoder},
-    mpsc,
-};
+use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
+#[cfg(test)]
+use tikv_util::mpsc;
+#[cfg(test)]
 use txn_types::TimeStamp;
 
+use crate::data::ObjectLocation;
+#[cfg(test)]
 use crate::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedExportContext,
     PackedExportContextConfig, PublishedIcebergTableFacts, ResolvedExportTable,
-    data::{ObjectLocation, scan_table_arrow_batches},
-    utils::Range,
+    data::scan_table_arrow_batches, utils::Range,
 };
 
 mod all_types;
@@ -57,6 +71,7 @@ pub use parquet_assert::assert_exported_parquet_matches_rows;
 /// `packed_to_iceberg` async APIs assume their caller has already entered a
 /// Tokio runtime. Synchronous tests and playgrounds should enter Tokio at this
 /// boundary instead of adding executor fallback branches inside async methods.
+#[cfg(test)]
 pub(crate) fn block_on<F>(future: F) -> F::Output
 where
     F: Future,
@@ -105,6 +120,7 @@ pub(crate) fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn test_packed_shard(shard_id: u64, start: Vec<u8>, end: Vec<u8>) -> ChangeSet {
     let mut shard = ChangeSet::new();
     shard.shard_id = shard_id;
@@ -131,12 +147,14 @@ pub(crate) fn test_named_table(id: i64, name: &str, columns: Vec<ColumnInfo>) ->
     }
 }
 
+#[cfg(test)]
 pub(crate) struct MockObjectDfs {
     runtime: tokio::runtime::Runtime,
     storage_name: String,
     objects: Mutex<HashMap<String, Bytes>>,
 }
 
+#[cfg(test)]
 impl MockObjectDfs {
     pub(crate) fn new() -> Self {
         Self::with_storage_name("mock-bucket")
@@ -158,6 +176,7 @@ impl MockObjectDfs {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
     let mut packed = PackedBackup::new();
     packed.backup_ts = 1;
@@ -174,6 +193,7 @@ pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
     .unwrap()
 }
 
+#[cfg(test)]
 pub(crate) async fn scan_table_arrow_batches_in_range(
     ctx: &PackedExportContext,
     table: &ResolvedExportTable,
@@ -188,6 +208,7 @@ pub(crate) async fn scan_table_arrow_batches_in_range(
     .await
 }
 
+#[cfg(test)]
 #[async_trait]
 impl Dfs for MockObjectDfs {
     async fn exists(&self, _file_id: u64, _opts: Options) -> dfs::Result<bool> {
@@ -257,11 +278,13 @@ impl Dfs for MockObjectDfs {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct SnapshotOrdersFixture {
     pub(crate) ctx: PackedExportContext,
     pub(crate) object_dfs: Arc<MockObjectDfs>,
 }
 
+#[cfg(test)]
 impl SnapshotOrdersFixture {
     pub(crate) fn new(include_other_table: bool) -> Self {
         Self::with_order_rows(&[(7, b"alice".as_ref())], include_other_table)
@@ -369,6 +392,7 @@ impl SnapshotOrdersFixture {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct StoredSnapshotManifests {
     manifest_list_bytes: Bytes,
     manifest_bytes: Bytes,
@@ -426,6 +450,7 @@ impl TestIcebergMetadataExt for IcebergSpecTableMetadata {
     }
 }
 
+#[cfg(test)]
 impl StoredSnapshotManifests {
     pub(crate) fn load(
         dfs: &dyn Dfs,
@@ -521,12 +546,14 @@ impl StoredSnapshotManifests {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct StoredPublishedIcebergTable {
     pub(crate) facts: IcebergMetadataFileFacts,
     pub(crate) manifest_list: IcebergSpecManifestList,
     pub(crate) manifest: IcebergSpecManifest,
 }
 
+#[cfg(test)]
 impl StoredPublishedIcebergTable {
     pub(crate) fn load(dfs: &dyn Dfs, facts: impl Into<IcebergMetadataFileFacts>) -> Self {
         let facts = facts.into();
@@ -640,6 +667,7 @@ impl StoredPublishedIcebergTable {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
     let (result_tx, result_rx) = mpsc::bounded(1);
     applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();

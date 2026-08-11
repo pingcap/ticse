@@ -29,6 +29,8 @@ use schema::{
 use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
+#[cfg(test)]
+use crate::utils::shard_scan_ranges_with_metas as build_shard_scan_ranges;
 use crate::{
     ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
     ResolvedExportTable, Result, ResultContext,
@@ -40,10 +42,7 @@ use crate::{
         PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
         sorted_metas,
     },
-    utils::{
-        Range, RangeRef, overlapping_shard_metas,
-        shard_scan_ranges_with_metas as build_shard_scan_ranges,
-    },
+    utils::{Range, RangeRef, overlapping_shard_metas},
 };
 
 /// The export-facing offline snapshot context built directly from one packed
@@ -172,7 +171,7 @@ pub(crate) struct PackedExportIo {
     master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     txn_chunk_manager: OnceLock<TxnChunkManager>,
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     preloaded_snaps: Option<Vec<SnapAccess>>,
 }
 
@@ -199,12 +198,12 @@ impl PackedExportIo {
             master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             txn_chunk_manager: OnceLock::new(),
-            #[cfg(any(test, feature = "testexport"))]
+            #[cfg(test)]
             preloaded_snaps: None,
         }
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     fn with_snap_accesses(object_dfs: Arc<dyn Dfs>, snaps: Vec<SnapAccess>) -> Self {
         let object_bucket = object_dfs.get_storage_name();
         Self {
@@ -233,14 +232,6 @@ impl PackedExportIo {
         ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
     }
 
-    pub(crate) fn describe_data_file(
-        &self,
-        facts: &IcebergDataFileFacts,
-    ) -> Result<iceberg::spec::DataFile> {
-        let location = self.object_location(&facts.object_key)?;
-        facts.describe_at_location(location.location())
-    }
-
     pub(crate) async fn write_parquet_object(
         &self,
         parquet: &IcebergParquetBytes,
@@ -258,30 +249,12 @@ impl PackedExportIo {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn open_shard_reader(
-        self: &Arc<Self>,
-        read_ts: TimeStamp,
-        meta: ShardMeta,
-    ) -> Result<PackedSnapshotReader> {
-        #[cfg(any(test, feature = "testexport"))]
-        if self.preloaded_snaps.is_some() {
-            return self.open_cached_snap_access_reader(read_ts, vec![meta]);
-        }
-
-        Ok(PackedSnapshotReader::from_change_sets(
-            read_ts,
-            vec![meta],
-            self.snapshot_read_ctx(),
-        ))
-    }
-
     pub(crate) async fn open_shard_snapshot_range(
         self: &Arc<Self>,
         meta: ShardMeta,
         range: &Range,
     ) -> Result<PackedSnapshotRange> {
-        #[cfg(any(test, feature = "testexport"))]
+        #[cfg(test)]
         if self.preloaded_snaps.is_some() {
             let snap = self.preloaded_snap_access(&meta)?;
             return PackedSnapshotRange::from_covered_range(snap, range.as_range_ref())
@@ -316,7 +289,7 @@ impl PackedExportIo {
             .cloned()
             .collect();
 
-        #[cfg(any(test, feature = "testexport"))]
+        #[cfg(test)]
         if self.preloaded_snaps.is_some() {
             return self.open_cached_snap_access_reader(read_ts, metas);
         }
@@ -354,7 +327,7 @@ impl PackedExportIo {
         })
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     fn open_cached_snap_access_reader(
         &self,
         read_ts: TimeStamp,
@@ -367,7 +340,7 @@ impl PackedExportIo {
         Ok(PackedSnapshotReader::from_cached_snapshots(read_ts, cached))
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     fn preloaded_snap_access(&self, meta: &ShardMeta) -> Result<SnapAccess> {
         let snaps = self.preloaded_snaps.as_ref().ok_or_else(|| {
             crate::Error::from(ErrorKind::RawMessage(
@@ -487,7 +460,7 @@ impl PackedExportContext {
         self.io.clone()
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     pub(crate) fn replace_export_progress_observer_for_test(
         &mut self,
         observer: impl FnMut(&DataFilePipelineEvent) + Send + 'static,
@@ -495,12 +468,12 @@ impl PackedExportContext {
         self.config.export_progress_observer = Box::new(observer);
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     pub(crate) fn reset_export_progress_observer_for_test(&mut self) {
         self.config.export_progress_observer = nop_export_progress_observer();
     }
 
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     pub(crate) fn from_snap_accesses(
         keyspace_id: u32,
         object_dfs: Arc<dyn Dfs>,
@@ -567,6 +540,7 @@ impl PackedExportContext {
             .map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_count(&self, range: &Range) -> usize {
         let range = range.as_range_ref();
         if range.is_empty() {
@@ -575,6 +549,7 @@ impl PackedExportContext {
         overlapping_shard_metas(&self.shard_metas, range).count()
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_scan_ranges_with_metas(&self, range: &Range) -> Vec<(ShardMeta, Range)> {
         build_shard_scan_ranges(&self.shard_metas, range)
     }

@@ -7285,6 +7285,7 @@ dependencies = [
  "engine_traits",
  "futures 0.3.28",
  "iceberg",
+ "keys",
  "kvengine",
  "kvenginepb",
  "kvproto",

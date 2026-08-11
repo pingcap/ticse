@@ -54,5 +54,5 @@ pub use self::{
     stream_aggr_executor::BatchStreamAggregationExecutor,
     table_scan_executor::BatchTableScanExecutor,
     top_n_executor::BatchTopNExecutor,
-    util::columnar_scanner::{ColumnarScanner, build_columnar_scanner},
+    util::columnar_scanner::{ColumnarScanner, build_columnar_scanner, columnar_output_offsets},
 };

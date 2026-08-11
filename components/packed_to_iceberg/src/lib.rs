@@ -11,7 +11,7 @@
 //! Arrow types, and derives the Iceberg schema through iceberg-rust.
 
 #![feature(let_chains)]
-#![cfg_attr(not(test), allow(dead_code))]
+#![feature(int_roundings)]
 
 pub(crate) mod context;
 pub(crate) mod data;
