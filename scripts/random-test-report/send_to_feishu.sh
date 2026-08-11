@@ -7,13 +7,25 @@ script_dir="$(dirname "$(realpath "$0")")"
 validator="${script_dir}/validate_feishu_response.py"
 
 cleanup_dir=""
+active_request_pid=""
 cleanup() {
     if [[ -n "${cleanup_dir}" ]]; then
         rm -rf -- "${cleanup_dir}"
     fi
 }
+forward_signal() {
+    local signal_name="$1"
+    trap - HUP INT TERM
+    if [[ -n "${active_request_pid}" ]]; then
+        kill "-${signal_name}" "${active_request_pid}" 2>/dev/null || true
+        wait "${active_request_pid}" 2>/dev/null || true
+    fi
+    exit 130
+}
 trap cleanup EXIT
-trap 'exit 130' HUP INT TERM
+trap 'forward_signal HUP' HUP
+trap 'forward_signal TERM' INT
+trap 'forward_signal TERM' TERM
 
 if [[ $# -ne 1 || ! -d "$1" ]]; then
     printf 'error: payload directory is required\n' >&2
@@ -168,7 +180,7 @@ for payload_index in "${!payloads[@]}"; do
     payload="${payloads[payload_index]}"
     payload_identity="${payload_identities[payload_index]}"
 
-    if ! curl \
+    curl \
         --config "${curl_config}" \
         --header 'Content-Type: application/json' \
         --data-binary "@${payload}" \
@@ -178,7 +190,15 @@ for payload_index in "${!payloads[@]}"; do
         --connect-timeout 10 \
         --max-time 30 \
         --output "${response_file}" \
-        --write-out '%{http_code}' > "${status_file}" 2> "${curl_stderr}"; then
+        --write-out '%{http_code}' > "${status_file}" 2> "${curl_stderr}" &
+    active_request_pid=$!
+    if wait "${active_request_pid}"; then
+        request_status=0
+    else
+        request_status=$?
+    fi
+    active_request_pid=""
+    if [[ ${request_status} -ne 0 ]]; then
         printf 'error: request %d/%d %s transport=failed\n' "${request_index}" "${total}" "${payload_identity}" >&2
         exit 1
     fi

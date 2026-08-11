@@ -101,6 +101,23 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual(10, parsed["location_line"])
         self.assertEqual("crate::one", parsed["frame"])
 
+    def test_collect_candidates_merges_panic_before_structured_view(self) -> None:
+        text = "\n".join(
+            [
+                "thread 't1' panicked at 'panic payload', src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::one",
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] '
+                + '[thread_name=t1] [location=src/a.rs:10] [backtrace="0: crate::one"]',
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual(1, candidates[0]["panic_line"])
+
     def test_collect_candidates_merges_structured_and_panic_views_across_small_gap(self) -> None:
         text = "\n".join(
             [
@@ -198,6 +215,22 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("src/a.rs", second_parsed["location_file"])
         self.assertEqual(20, second_parsed["location_line"])
 
+    def test_collect_candidates_does_not_merge_same_location_conflicting_crashes(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["first"] '
+                + '[thread_name=t1] [location=src/a.rs:10] [backtrace="0: crate::one"]',
+                "thread 't2' panicked at 'second', src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::two",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+
+        self.assertEqual(2, len(candidates))
+        self.assertEqual(["structured", "panic"], [candidate["type"] for candidate in candidates])
+
     def test_collect_candidates_merges_when_panic_payload_is_multiline(self) -> None:
         text = "\n".join(
             [
@@ -219,6 +252,31 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("src/a.rs", parsed["location_file"])
         self.assertEqual(10, parsed["location_line"])
         self.assertEqual("crate::one", parsed["frame"])
+
+    def test_collect_candidates_keeps_panicked_payload_in_one_candidate(self) -> None:
+        text = "\n".join(
+            [
+                "thread 't1' panicked at src/a.rs:10:5:",
+                "worker task panicked while applying request",
+                "stack backtrace:",
+                "   0: crate::one",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+
+        self.assertEqual(1, len(candidates))
+        self.assertIn("worker task panicked while applying request", str(candidates[0]["text"]))
+
+    def test_collect_candidates_ignores_panic_text_inside_info_log(self) -> None:
+        text = (
+            '[2026/03/17 12:00:00.000 +08:00] [INFO] [worker.rs:1] '
+            '["observed thread \'t1\' panicked at src/a.rs:10:5: earlier"]'
+        )
+
+        candidates = report.collect_candidates(text)
+
+        self.assertEqual([], candidates)
 
     def test_collect_candidates_unescapes_structured_payload_for_message_match(self) -> None:
         text = "\n".join(
@@ -427,6 +485,10 @@ class GenerateRandomTestReportTest(unittest.TestCase):
 
             self.assertIn("- Logs path of 7 occurrences:", content)
             self.assertIn("`<omitted 1 occurrences>`", content)
+
+    def test_markdown_code_span_uses_longer_delimiter_for_backticks(self) -> None:
+        self.assertEqual("``case`tick``", report.markdown_code_span("case`tick"))
+        self.assertEqual("`` ` ``", report.markdown_code_span("`"))
 
     def test_summarize_occurrence_paths_uses_total_occurrence_label(self) -> None:
         label, displayed_paths = report.summarize_occurrence_paths(["error.log:1", "error.log:2"])

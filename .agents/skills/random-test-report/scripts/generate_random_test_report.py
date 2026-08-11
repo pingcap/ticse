@@ -11,6 +11,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import quote
 
 
 RUN_RE = re.compile(
@@ -244,16 +245,11 @@ def iter_structured_candidates(text: str):
 def iter_panic_candidates(text: str):
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        lower = line.lower()
-        if "panicked" not in lower:
+        stripped_line = line.lstrip()
+        panic_header = PANIC_THREAD_RE.match(stripped_line)
+        if panic_header is None:
             continue
-        timestamp_pos = line.find("[")
-        if timestamp_pos >= 0 and "panicked" in line[timestamp_pos:].lower():
-            chunk = line[timestamp_pos:].rstrip()
-        else:
-            panic_pos = lower.find("panicked")
-            thread_pos = line.find("thread ")
-            chunk = line[thread_pos:].rstrip() if 0 <= thread_pos < panic_pos else line[panic_pos:].rstrip()
+        chunk = stripped_line.rstrip()
         suffix: list[str] = []
         end_line = index + 1
         next_index = index + 1
@@ -266,9 +262,7 @@ def iter_panic_candidates(text: str):
                     end_line = next_index + 1
                 next_index += 1
                 continue
-            if STRUCTURED_PREFIX_RE.search(next_line) or FATAL_KEYWORD_RE.search(next_line):
-                break
-            if PANIC_THREAD_RE.search(stripped):
+            if STRUCTURED_PREFIX_RE.search(next_line) or PANIC_THREAD_RE.match(stripped):
                 break
             if LOG_PREFIX_RE.match(stripped):
                 break
@@ -295,7 +289,11 @@ def candidate_end_line(candidate: dict[str, object]) -> int:
 def candidate_view_gap_lines(
     structured_candidate: dict[str, object], panic_candidate: dict[str, object]
 ) -> int:
-    return max(0, int(panic_candidate["line"]) - candidate_end_line(structured_candidate) - 1)
+    structured_line = int(structured_candidate["line"])
+    panic_line = int(panic_candidate["line"])
+    if structured_line <= panic_line:
+        return max(0, panic_line - candidate_end_line(structured_candidate) - 1)
+    return max(0, structured_line - candidate_end_line(panic_candidate) - 1)
 
 
 def candidate_has_metadata(fields: dict[str, object]) -> bool:
@@ -357,12 +355,6 @@ def candidates_describe_same_crash(
     structured_candidate: dict[str, object],
     panic_candidate: dict[str, object],
 ) -> bool:
-    structured_line = int(structured_candidate["line"])
-    panic_line = int(panic_candidate["line"])
-    if panic_line < structured_line:
-        return False
-    if panic_line == structured_line:
-        return True
     if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
         return False
 
@@ -378,18 +370,19 @@ def candidates_describe_same_crash(
     panic_frame = normalize_frame(panic_fields["frame"])
     structured_message = candidate_message(structured_candidate)
     panic_message = candidate_message(panic_candidate)
+    structured_thread = candidate_thread_name(structured_candidate)
+    panic_thread = candidate_thread_name(panic_candidate)
+
+    if structured_thread is not None and panic_thread is not None and structured_thread != panic_thread:
+        return False
+    if structured_message is not None and panic_message is not None and structured_message != panic_message:
+        return False
 
     structured_has_metadata = candidate_has_metadata(structured_fields)
     panic_has_metadata = candidate_has_metadata(panic_fields)
     if structured_has_metadata and panic_has_metadata:
         if structured_location[0] and panic_location[0]:
             return structured_location == panic_location
-        if (
-            structured_message is not None
-            and panic_message is not None
-            and structured_message != panic_message
-        ):
-            return False
 
     if structured_location[0] and structured_location == panic_location:
         return True
@@ -400,8 +393,6 @@ def candidates_describe_same_crash(
     if structured_has_metadata and panic_has_metadata:
         return False
 
-    structured_thread = candidate_thread_name(structured_candidate)
-    panic_thread = candidate_thread_name(panic_candidate)
     if structured_thread is None or structured_thread != panic_thread:
         return False
 
@@ -428,16 +419,21 @@ def collect_candidates(text: str) -> list[dict[str, object]]:
     candidates = list(structured_candidates)
     for panic_candidate in iter_panic_candidates(text):
         merged = False
-        for structured_candidate in reversed(structured_candidates):
+        nearby_structured_candidates = sorted(
+            structured_candidates,
+            key=lambda candidate: (
+                candidate_view_gap_lines(candidate, panic_candidate),
+                abs(int(candidate["line"]) - int(panic_candidate["line"])),
+            ),
+        )
+        for structured_candidate in nearby_structured_candidates:
             if not structured_candidate_can_merge_panic(structured_candidate):
                 continue
-            if int(structured_candidate["line"]) > int(panic_candidate["line"]):
-                continue
+            if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
+                break
             if candidates_describe_same_crash(structured_candidate, panic_candidate):
                 merge_candidate_views(structured_candidate, panic_candidate)
                 merged = True
-                break
-            if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
                 break
         if not merged:
             candidates.append(panic_candidate)
@@ -642,6 +638,13 @@ def summarize_occurrence_paths(occ_paths: list[str]) -> tuple[str, list[str]]:
     return label, displayed_paths
 
 
+def markdown_code_span(value: str) -> str:
+    longest_run = max((len(match.group()) for match in re.finditer(r"`+", value)), default=0)
+    delimiter = "`" * (longest_run + 1)
+    padding = " " if value.startswith("`") or value.endswith("`") else ""
+    return f"{delimiter}{padding}{value}{padding}{delimiter}"
+
+
 def render_report(
     logs_root: Path,
     runs: list[dict[str, object]],
@@ -666,7 +669,7 @@ def render_report(
     append("# Random Test Fatal Report")
     append("")
     append(f"- Generated at: `{now.strftime('%Y-%m-%d %H:%M:%S')}`")
-    append(f"- Logs root parsed: `{logs_root}`")
+    append(f"- Logs root parsed: {markdown_code_span(str(logs_root))}")
     if since or until:
         since_text = since.strftime("%Y-%m-%d %H:%M:%S") if since else "beginning"
         until_text = until.strftime("%Y-%m-%d %H:%M:%S") if until else "latest"
@@ -678,7 +681,7 @@ def render_report(
     append("")
     append("## Parsed Log Paths")
     for run in sorted(runs, key=lambda item: item["run_dt"]):
-        append(f"- `{run['path']}`")
+        append(f"- {markdown_code_span(str(run['path']))}")
     append("")
     append("## Test Cases")
 
@@ -690,7 +693,10 @@ def render_report(
             key=lambda group: (-int(group["count"]), group["first_dt"] or run_list[0]["run_dt"]),
         )
         append("")
-        append(f"### Test Case `{case_name}`")
+        if case_name[0].isspace() or case_name[-1].isspace():
+            append(f"### Test Case urlencoded:{quote(case_name, safe='')}")
+        else:
+            append(f"### Test Case {markdown_code_span(case_name)}")
         append(
             f"- Time span of logs: `{run_list[0]['run_dt'].strftime('%Y-%m-%d %H:%M:%S')}` ~ "
             f"`{run_list[-1]['run_dt'].strftime('%Y-%m-%d %H:%M:%S')}`"
@@ -729,7 +735,7 @@ def render_report(
             occurrence_label, displayed_paths = summarize_occurrence_paths(group["occ_paths"])
             append(f"- Logs path of {occurrence_label}:")
             for occurrence_path in displayed_paths:
-                append(f"  - `{occurrence_path}`")
+                append(f"  - {markdown_code_span(occurrence_path)}")
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

@@ -146,10 +146,15 @@ class CronReportTestCase(unittest.TestCase):
             "hostname",
             "#!/usr/bin/env bash\nprintf '%s\\n' \"$HOSTNAME_OUTPUT\"\nprintf 'called\\n' >> \"$HOSTNAME_LOG\"\n",
         )
-        self.write_executable(
-            "date",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$DATE_LOG\"\nprintf '2026-08-09\\n'\n",
-        )
+        date_script = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$DATE_LOG"
+if [[ "${TZ:-}" == 'Asia/Shanghai' ]]; then
+    printf '2026-08-10\n'
+else
+    printf '2026-08-09\n'
+fi
+"""
+        self.write_executable("date", date_script)
         self.write_executable(
             "sleep",
             "#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" >> \"$SLEEP_LOG\"\n",
@@ -196,6 +201,8 @@ class CronReportTestCase(unittest.TestCase):
         variables = os.environ.copy()
         _ = variables.pop("FEISHU_WEBHOOK_URL", None)
         _ = variables.pop("RANDOM_TEST_LOGS_PATH", None)
+        _ = variables.pop("CRON_TZ", None)
+        _ = variables.pop("TZ", None)
         variables.update(
             {
                 "DATE_LOG": str(self.date_log),
@@ -229,6 +236,8 @@ class CronReportTestCase(unittest.TestCase):
 
     def start_exported(self, url: str, *arguments: str) -> subprocess.Popen[str]:
         variables = os.environ.copy()
+        _ = variables.pop("CRON_TZ", None)
+        _ = variables.pop("TZ", None)
         variables.update(
             {
                 "DATE_LOG": str(self.date_log),

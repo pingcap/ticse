@@ -141,7 +141,9 @@ CRON_TZ=Asia/Shanghai
 - Schedule at minute 7, not 0 or 30. Whole and half-hour boundaries are the
   busiest times for shared Feishu infrastructure.
 - Set `CRON_TZ` (or `TZ` on cron implementations without `CRON_TZ`) so the
-  default previous-local-day window means the day you expect.
+  default previous-local-day window means the day you expect. The entrypoint
+  exports `CRON_TZ` as `TZ` when `TZ` is unset; an explicit `TZ` takes
+  precedence.
 - Redirect stdout and stderr to a log file. Progress lines and error
   messages are the only record of each run.
 - Never let schedules overlap. There is no locking and no deduplication, so

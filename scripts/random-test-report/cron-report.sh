@@ -50,6 +50,9 @@ if [[ -z "${RANDOM_TEST_LOGS_PATH:-}" ]]; then
     printf '%s\n' 'error: RANDOM_TEST_LOGS_PATH is required' >&2
     exit 1
 fi
+if [[ -z "${TZ+x}" && -n "${CRON_TZ:-}" ]]; then
+    export TZ="${CRON_TZ}"
+fi
 
 if ! hostname_output="$(
     hostname_status=0
@@ -68,12 +71,32 @@ if [[ -z "${local_hostname}" || "${local_hostname}" == *$'\n'* || "${local_hostn
 fi
 
 payload_dir="$(mktemp -d "${TMPDIR:-/tmp}/random-test-feishu-payloads.XXXXXX")"
+active_child_pid=""
 cleanup() {
     rm -rf -- "${payload_dir}"
 }
+forward_signal() {
+    local signal_name="$1"
+    trap - HUP INT TERM
+    if [[ -n "${active_child_pid}" ]]; then
+        kill "-${signal_name}" "${active_child_pid}" 2>/dev/null || true
+        wait "${active_child_pid}" 2>/dev/null || true
+    fi
+    exit 130
+}
 trap cleanup EXIT
-trap 'exit 130' HUP INT TERM
+trap 'forward_signal HUP' HUP
+trap 'forward_signal TERM' INT
+trap 'forward_signal TERM' TERM
 
 report_path="$("${script_dir}/generate_report.sh" "$@")"
 python3 "${script_dir}/build_feishu_payloads.py" --hostname "${local_hostname}" "${report_path}" "${payload_dir}"
-"${script_dir}/send_to_feishu.sh" "${payload_dir}"
+"${script_dir}/send_to_feishu.sh" "${payload_dir}" &
+active_child_pid=$!
+if wait "${active_child_pid}"; then
+    active_child_pid=""
+else
+    child_status=$?
+    active_child_pid=""
+    exit "${child_status}"
+fi

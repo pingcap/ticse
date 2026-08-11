@@ -14,13 +14,15 @@ import unicodedata
 from collections import deque
 from pathlib import Path
 from typing import Deque, Final, NamedTuple, NewType, TypedDict
+from urllib.parse import quote, unquote
 
 from feishu_card_markdown import format_report_markdown
 
 
 MAX_REQUEST_BYTES: Final = 20_000
 Hostname = NewType("Hostname", str)
-_CASE_HEADING: Final = re.compile(r"^### Test Case `([^`]*)`$")
+_CASE_HEADING: Final = re.compile(r"^### Test Case (?P<delimiter>`+)(?P<name>.*)(?P=delimiter)$")
+_ENCODED_CASE_HEADING: Final = re.compile(r"^### Test Case urlencoded:(.+)$")
 _FENCE_LINE: Final = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)$")
 
 
@@ -145,8 +147,29 @@ def _parse_sections(report: str) -> list[Section]:
         text = line.rstrip("\r\n")
         if active is None:
             heading = _CASE_HEADING.fullmatch(text)
-            if heading:
-                case_name = heading.group(1)
+            encoded_heading = _ENCODED_CASE_HEADING.fullmatch(text)
+            case_name: str | None = None
+            if heading is not None:
+                delimiter = heading.group("delimiter")
+                encoded_name = heading.group("name")
+                if delimiter not in encoded_name:
+                    if (
+                        len(encoded_name) >= 3
+                        and encoded_name.startswith(" ")
+                        and encoded_name.endswith(" ")
+                        and (encoded_name[1] == "`" or encoded_name[-2] == "`")
+                    ):
+                        encoded_name = encoded_name[1:-1]
+                    case_name = encoded_name
+            elif encoded_heading is not None:
+                encoded_name = encoded_heading.group(1)
+                try:
+                    decoded_name = unquote(encoded_name, errors="strict")
+                except UnicodeDecodeError as error:
+                    raise InputError(f"malformed test case heading: {text}") from error
+                if quote(decoded_name, safe="") == encoded_name:
+                    case_name = decoded_name
+            if case_name is not None:
                 if not case_name:
                     raise InputError("test case name is empty")
                 if case_name in seen:

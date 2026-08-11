@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import unittest
 
 from cron_report_card_assertions import CardView, decode_cards, reconstruct_sections, report_sections, scenario_summary
@@ -18,6 +19,44 @@ STRUCTURED_FATAL = (
 
 
 class CronReportStageTest(CronReportTestCase):
+    def _assert_interruption(self, signal_to_send: signal.Signals) -> None:
+        _ = self.create_run("case")
+        with blocked_webhook() as blocked:
+            process = self.start_exported(blocked.url, *BOUNDS)
+            try:
+                self.assertTrue(blocked.request_received.wait(20))
+                self.assertEqual(1, len(blocked.received))
+
+                blocked.events.append("terminate-sent")
+                os.kill(process.pid, signal_to_send)
+                try:
+                    _ = process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"cron-report did not stop after parent-only {signal_to_send.name}")
+                stdout, stderr = process.communicate()
+                blocked.events.append("cron-exited")
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    _ = process.communicate()
+                blocked.events.append("server-release-set")
+                blocked.release_response.set()
+            events = blocked.events
+
+        self.assertEqual(130, process.returncode, (stdout, stderr))
+        self.assertEqual(
+            ["request-recorded", "terminate-sent", "cron-exited", "server-release-set", "response-released"],
+            events,
+        )
+        self.assertFalse((self.bin_dir / "curl").exists())
+        self.assertEqual(1, len(self.reports()))
+        self.assert_runtime_teardown()
+        print(
+            f"INTERRUPTION signal={signal_to_send.name} curl=system request-count=1 sequence="
+            + ">".join(events)
+            + " returncode=130 cleanup=true"
+        )
+
     def test_loads_env_for_missing_or_partial_exports_and_ignores_it_when_both_exist(self) -> None:
         # Given
         _ = self.create_run("case")
@@ -97,41 +136,10 @@ class CronReportStageTest(CronReportTestCase):
         self.assert_no_transients()
 
     def test_interruption_cleans_transients_and_preserves_report(self) -> None:
-        # Given
-        _ = self.create_run("case")
-        with blocked_webhook() as blocked:
-            process = self.start_exported(blocked.url, *BOUNDS)
-            try:
-                self.assertTrue(blocked.request_received.wait(20))
-                self.assertEqual(1, len(blocked.received))
+        self._assert_interruption(signal.SIGTERM)
 
-                # When
-                blocked.events.append("terminate-sent")
-                os.killpg(process.pid, signal.SIGTERM)
-                stdout, stderr = process.communicate()
-                blocked.events.append("cron-exited")
-            finally:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    _ = process.communicate()
-                blocked.events.append("server-release-set")
-                blocked.release_response.set()
-            events = blocked.events
-
-        # Then
-        self.assertEqual(130, process.returncode, (stdout, stderr))
-        self.assertEqual(
-            ["request-recorded", "terminate-sent", "cron-exited", "server-release-set", "response-released"],
-            events,
-        )
-        self.assertFalse((self.bin_dir / "curl").exists())
-        self.assertEqual(1, len(self.reports()))
-        self.assert_runtime_teardown()
-        print(
-            "INTERRUPTION curl=system request-count=1 sequence="
-            + ">".join(events)
-            + " returncode=130 cleanup=true"
-        )
+    def test_sigint_stops_active_delivery(self) -> None:
+        self._assert_interruption(signal.SIGINT)
 
 
 class CronReportEndToEndTest(CronReportTestCase):
@@ -182,6 +190,32 @@ class CronReportEndToEndTest(CronReportTestCase):
             self.assertTrue(all("### Test Case `alpha`" not in card.markdown for card in cards if card.section == "zeta"))
         self.assertEqual(1, self.hostname_lookups())
         self.emit("isolated-cases", cards)
+
+    def test_backtick_case_name_is_delivered(self) -> None:
+        # Given
+        _ = self.create_run("case`tick")
+        with webhook([SUCCESS] * 2) as (url, received):
+            # When
+            result = self.run_exported(url, *BOUNDS)
+
+            # Then
+            cards = decode_cards(received)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["Summary", "case`tick"], [card.section for card in cards])
+        self.assert_no_transients()
+
+    def test_edge_space_backtick_case_name_is_delivered_losslessly(self) -> None:
+        # Given
+        _ = self.create_run(" ` ")
+        with webhook([SUCCESS] * 2) as (url, received):
+            # When
+            result = self.run_exported(url, *BOUNDS)
+
+            # Then
+            cards = decode_cards(received)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["Summary", " ` "], [card.section for card in cards])
+        self.assert_no_transients()
 
     def test_large_fenced_multibyte_case_spans_parts_before_small_case(self) -> None:
         # Given
@@ -241,6 +275,36 @@ class CronReportEndToEndTest(CronReportTestCase):
             self.assertEqual(["-d yesterday +%F"], self.date_log.read_text(encoding="utf-8").splitlines())
         self.assertEqual(1, self.hostname_lookups())
         self.emit("default-yesterday", cards)
+
+    def test_cron_tz_controls_default_window(self) -> None:
+        # Given
+        _ = self.create_run("shanghai-yesterday", "20260810-120000")
+        with webhook([SUCCESS] * 2) as (url, received):
+            # When
+            result = self.run_exported(url, extra={"CRON_TZ": "Asia/Shanghai"})
+
+            # Then
+            cards = decode_cards(received)
+            report = self.reports()[0].read_text(encoding="utf-8") if self.reports() else ""
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["Summary", "shanghai-yesterday"], [card.section for card in cards])
+            self.assertIn("`2026-08-10 00:00:00` ~ `2026-08-10 23:59:59`", report)
+        self.assert_no_transients()
+
+    def test_explicit_empty_tz_takes_precedence_over_cron_tz(self) -> None:
+        # Given
+        _ = self.create_run("utc-yesterday")
+        with webhook([SUCCESS] * 2) as (url, received):
+            # When
+            result = self.run_exported(url, extra={"CRON_TZ": "Asia/Shanghai", "TZ": ""})
+
+            # Then
+            cards = decode_cards(received)
+            report = self.reports()[0].read_text(encoding="utf-8") if self.reports() else ""
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["Summary", "utc-yesterday"], [card.section for card in cards])
+            self.assertIn("`2026-08-09 00:00:00` ~ `2026-08-09 23:59:59`", report)
+        self.assert_no_transients()
 
     def test_no_matching_runs_stops_before_delivery(self) -> None:
         # Given
