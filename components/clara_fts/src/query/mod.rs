@@ -133,6 +133,8 @@ impl Query {
             bail!("missing fts_query.index_id");
         }
         if !info.get_match_expr().is_empty() {
+            let match_expr = parse_match_exprs(info.get_match_expr())?;
+            tantivy_query::validate_scored_match_expr(info, &match_expr)?;
             return Ok(());
         }
         if info.get_columns().len() != 1 {
@@ -555,6 +557,20 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("missing fts_query.index_id"));
+    }
+
+    #[test]
+    fn test_validate_info_rejects_invalid_match_expr() {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(tipb::Expr::new());
+
+        let error = Query::validate_info(&info).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported FTS match_expr type")
+        );
     }
 
     #[test]
