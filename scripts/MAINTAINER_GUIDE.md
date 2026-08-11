@@ -66,7 +66,7 @@ Non-goals:
 
 3. **Random testing**
    - `scripts/docker-random/*` — Docker harness for long-running random tests
-     (all, TiDB, replication, upgrade scenarios).
+     (all, TiDB, replication, CDC, upgrade scenarios).
    - `scripts/random-all.sh`, `scripts/random-tidb.sh` — ad hoc local random loops.
    - `scripts/merge-test.sh`, `scripts/br-test.sh` — legacy focused stress loops.
 
@@ -167,6 +167,7 @@ scripts/
 │   ├── tidb.sh                # Cron entry: TiDB scenario
 │   ├── replication.sh         # Cron entry: replication scenario
 │   ├── upgrade.sh             # Cron entry: upgrade scenario
+│   ├── cdc.sh                 # Cron entry: multi-tenant CDC scenario
 │   ├── docker-run-random.sh   # Container launcher / orchestrator
 │   ├── docker-stop-random.sh  # Stop matching containers
 │   ├── make-bin.sh            # Build / copy random test binary
@@ -235,7 +236,7 @@ See `scripts/docker-random/README.md` for full details.
 Quick start:
 ```bash
 cd scripts/docker-random
-./all.sh    # or tidb.sh, replication.sh, upgrade.sh
+./all.sh    # or tidb.sh, replication.sh, cdc.sh, upgrade.sh
 ```
 
 ### Grafana dashboard regeneration

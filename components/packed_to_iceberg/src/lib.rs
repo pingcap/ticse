@@ -10,7 +10,6 @@
 //! `iceberg_schema` assigns sink-local field IDs, lowers only incompatible
 //! Arrow types, and derives the Iceberg schema through iceberg-rust.
 
-#![feature(let_chains)]
 #![feature(int_roundings)]
 
 pub(crate) mod context;

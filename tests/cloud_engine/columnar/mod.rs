@@ -32,8 +32,8 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            ColumnarFilterReader, ColumnarMetaCache, filter::TableScanCtx,
-            new_int_handle_column_info, new_version_column_info,
+            ColumnarMetaCache, filter::TableScanCtx, new_int_handle_column_info,
+            new_version_column_info,
         },
         fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
@@ -41,14 +41,14 @@ use kvengine::{
     },
 };
 use kvenginepb::ChangeSet;
-use kvproto::coprocessor::DelegateResponse;
+use kvproto::{coprocessor::DelegateResponse, kvrpcpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
     ServerCluster,
-    client::{CommitAction, MutateOptions},
+    client::{CommitAction, MutateOptions, PrewriteExt, TxnMutations},
     keyspace::CreateKeyspaceOptions,
     must_wait,
     oss::prepare_dfs,
@@ -73,6 +73,7 @@ use tipb::ColumnInfo;
 use crate::{
     alloc_node_id, destroy_range, request_dump_snapshot_on_store,
     request_dump_snapshot_on_store_with_options,
+    transaction::helper::{new_lock_mutation, new_put_mutation, new_shared_lock_mutation},
 };
 
 const SEGMENT_SIZE: i64 = 64;
@@ -354,7 +355,13 @@ fn test_covert_row_to_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -500,7 +507,13 @@ fn test_sst_and_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -681,12 +694,14 @@ fn test_get_snapshot_from_leader_by_status_api() {
         fts_delta_cache: FtsDeltaCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
-        ia_ctx: IaCtx::Disabled,
+        ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
         encryption_key_manager: kvengine.get_encryption_key_manager(),
+        strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -830,6 +845,271 @@ fn test_get_snapshot_from_leader_by_status_api() {
 }
 
 #[test]
+fn test_dump_snapshot_skips_shared_lock_wrapper() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_dump_snapshot_skips_shared_lock_wrapper");
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.build_columnar = true;
+        conf.dfs = dfs_config.clone();
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+
+    let primary_table_id = table_ids[0];
+    let locked_table_id = table_ids[1];
+    let schemas = build_schemas(vec![locked_table_id]);
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+    let schema_file_id = 100;
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    let status_addr = cluster.status_addr(node_id);
+
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build schema file".to_string(),
+    );
+
+    let mut client = cluster.new_client();
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..100,
+        |i: usize| gen_row_key(keyspace_id, locked_table_id, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
+    );
+
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_columnar_table_ids().contains(&locked_table_id) {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build columnar file".to_string(),
+    );
+
+    let pd_client = cluster.get_pd_client();
+    let shared_key = gen_row_key(keyspace_id, locked_table_id, 10);
+    let ordinary_write_key = gen_row_key(keyspace_id, locked_table_id, 20);
+    let primary_key = gen_row_key(keyspace_id, primary_table_id, 10);
+    // Keep the shared-lock wrapper before the ordinary write lock in lock-CF
+    // order so the final dump proves it skips shared wrappers before returning
+    // a write lock.
+    assert!(shared_key.as_slice() < ordinary_write_key.as_slice());
+    let shard = pd_client.get_region(&encode_bytes(&shared_key)).unwrap();
+    let shard_ver = shard.region_epoch.as_ref().unwrap().version;
+    let store_id = kvengine.get_engine_id();
+    let store = pd_client.get_store(store_id).unwrap();
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    // Build a two-table transaction:
+    // - the primary key lives in table_ids[0], outside the dumped shard;
+    // - the shared secondary key lives in table_ids[1], inside the dumped shard.
+    // The primary is prewritten as a Lock mutation only to model a real
+    // shared-lock transaction while keeping dump assertions focused on the
+    // shared-lock wrapper in the dumped shard.
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard_ver,
+        client.get_ts().into_inner(),
+    ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(
+        !delegate_resp.has_locked(),
+        "shared pessimistic lock wrappers must not be returned as locked errors: {:?}",
+        delegate_resp
+    );
+
+    // Shared locks are read-compatible for TiFlash/columnar snapshot reads.
+    // The dump snapshot path must not surface a shared-lock wrapper as
+    // DelegateResponse.locked.
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(primary_key),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Prove that the setup really produced a shared-lock wrapper before testing
+    // the snapshot dump path. A write-side lock attempt conflicts with the
+    // shared holder and returns the wrapper; read-compatible snapshot dumping
+    // should still skip the same wrapper below.
+    let conflict_start_ts = client.get_ts();
+    let conflict_for_update_ts = client.get_ts();
+    let (_results, key_errors) = client
+        .kv_pessimistic_lock(
+            shared_key.clone().into(),
+            vec![shared_key.clone().into()],
+            conflict_start_ts,
+            3000,
+            conflict_for_update_ts,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(
+        key_errors.len(),
+        1,
+        "expected one shared-lock conflict on {:?}, got {:?}",
+        shared_key,
+        key_errors
+    );
+    assert!(
+        key_errors[0].has_locked(),
+        "expected shared-lock conflict on {:?}, got {:?}",
+        shared_key,
+        key_errors[0]
+    );
+    let shared_lock = key_errors[0].get_locked();
+    assert_eq!(shared_lock.get_lock_type(), kvrpcpb::Op::SharedLock);
+    assert_eq!(shared_lock.get_shared_lock_infos().len(), 1);
+    assert_eq!(
+        shared_lock.get_shared_lock_infos()[0].get_lock_version(),
+        start_ts.into_inner()
+    );
+
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard_ver,
+        client.get_ts().into_inner(),
+    ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(
+        !delegate_resp.has_locked(),
+        "shared-lock wrappers must not be returned as locked errors: {:?}",
+        delegate_resp
+    );
+
+    // Add an ordinary write lock in the same dumped table. Because it sorts
+    // after shared_key, the snapshot dump must skip the earlier shared-lock
+    // wrapper before returning the write lock.
+    let ordinary_write_start_ts = client.get_ts();
+    let ordinary_write_for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            ordinary_write_key.clone().into(),
+            vec![ordinary_write_key.clone().into()],
+            ordinary_write_start_ts,
+            3000,
+            ordinary_write_for_update_ts,
+            None,
+        )
+        .unwrap();
+    let mut txn = client.begin_transaction(Some(ordinary_write_start_ts));
+    client
+        .kv_prewrite_ext(
+            ordinary_write_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![new_put_mutation(
+                ordinary_write_key.clone(),
+                gen_row_val(&eval_ctx, 20),
+            )]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts: ordinary_write_for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard_ver,
+        client.get_ts().into_inner(),
+    ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(
+        delegate_resp.has_locked(),
+        "ordinary write locks must still be returned after skipping shared-lock wrappers: {:?}",
+        delegate_resp
+    );
+    let write_lock = delegate_resp.get_locked();
+    assert_eq!(write_lock.get_key(), ordinary_write_key.as_slice());
+    assert_eq!(write_lock.get_lock_type(), kvrpcpb::Op::Put);
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
 fn test_region_merge_with_columnar() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
@@ -940,7 +1220,13 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -1081,7 +1367,13 @@ fn test_region_merge_with_unconverted_l0() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(400, Some(600))).unwrap();
@@ -1303,6 +1595,8 @@ fn test_columnar_ia_file() {
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
         encryption_key_manager: kvengine.get_encryption_key_manager(),
+        strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
@@ -1319,7 +1613,13 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1599,7 +1899,13 @@ fn test_l0_to_columnar_schema_refresh_on_nullable_change() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema_nullable.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1771,7 +2077,13 @@ fn test_l0_to_columnar_on_skipped_column_in_row() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema_nullable.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1824,7 +2136,13 @@ fn test_columnar_scan_with_filter() {
         .set_columns(schema.columns.clone().into());
     let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            Some(&scan_ctx),
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();

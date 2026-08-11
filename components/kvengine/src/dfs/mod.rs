@@ -4,6 +4,7 @@
 mod azure;
 mod config;
 mod metrics;
+mod multipart_upload;
 mod remote_cached;
 mod s3;
 mod s3_overlay;
@@ -30,13 +31,16 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
-use metrics::*;
+pub use metrics::*;
+pub use multipart_upload::*;
+use rand::Rng;
 use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{
+    memory::{MemoryQuota, OwnedAllocated},
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
 };
@@ -54,6 +58,28 @@ use crate::{
     },
 };
 
+/// The largest interval between DFS retry attempts.
+pub(crate) const MAX_RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(600);
+
+pub(crate) fn retry_sleep_duration(retry_count: u32, interval: Duration) -> Duration {
+    let multiplier = 1u32.checked_shl(retry_count).unwrap_or(u32::MAX);
+    interval
+        .saturating_mul(multiplier)
+        .min(MAX_RETRY_BACKOFF_DURATION)
+}
+
+/// Metadata for one successfully uploaded multipart upload part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartUploadPart {
+    /// The 1-based part number used by the object storage service.
+    pub part_number: u64,
+    /// The exact ETag returned by the object storage service.
+    pub e_tag: String,
+    /// Optional CRC32 checksum using the same representation as single-object
+    /// uploads.
+    pub checksum_crc32: Option<u32>,
+}
+
 // DFS represents a distributed file system.
 #[async_trait]
 pub trait Dfs: Any + Sync + Send {
@@ -66,6 +92,19 @@ pub trait Dfs: Any + Sync + Send {
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
+
+    /// Like `read_file`, but with a caller-known full file size so impls
+    /// that reserve memory can skip an internal HEAD round-trip before the
+    /// GET. The default just delegates to `read_file`, so impls that don't
+    /// benefit from the size can leave it.
+    async fn read_file_with_size_hint(
+        &self,
+        file_id: u64,
+        _file_size: u64,
+        opts: Options,
+    ) -> Result<Bytes> {
+        self.read_file(file_id, opts).await
+    }
 
     /// Create creates a new File.
     /// The shard_id and shard_ver can be used determine where to write the
@@ -215,6 +254,44 @@ pub trait Dfs: Any + Sync + Send {
         Err("put_objects is unsupported".to_string())
     }
 
+    /// Initiates a multipart upload and returns its upload id.
+    async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Uploads one multipart upload part and returns its metadata.
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<MultipartUploadPart, String> {
+        let _ = (upload_id, part_number, data);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Completes a multipart upload task.
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<MultipartUploadPart>,
+    ) -> std::result::Result<(), String> {
+        let _ = (upload_id, parts);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Aborts a multipart upload task and discards uploaded parts.
+    async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        let _ = upload_id;
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
     fn file_key(&self, file_id: u64, file_type: FileType) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         let prefix = self.get_prefix();
@@ -247,6 +324,66 @@ pub trait Dfs: Any + Sync + Send {
                 format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
             }
         }
+    }
+}
+
+/// `Bytes` paired with the strict-file-memory-quota guard that reserved them.
+/// The guard's `Drop` releases the quota on the last `Bytes::clone` drop.
+pub struct FileWithQuota {
+    pub bytes: Bytes,
+    pub _quota: OwnedAllocated,
+}
+
+impl AsRef<[u8]> for FileWithQuota {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+// Decorrelated exponential backoff for the strict-file-memory-quota wait loop.
+const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
+const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
+
+fn next_quota_backoff(prev: Duration, remaining: Duration) -> Duration {
+    let base_ms = if prev.is_zero() {
+        QUOTA_WAIT_BASE.as_millis() as u64
+    } else {
+        (prev.as_millis() as u64 * 2).min(QUOTA_WAIT_CAP.as_millis() as u64)
+    };
+    let jitter = rand::thread_rng().gen_range(0.8f64..=1.2f64);
+    let sleep_ms = ((base_ms as f64) * jitter) as u64;
+    Duration::from_millis(sleep_ms).min(remaining)
+}
+
+/// Reserve `size` bytes from `quota` with bounded backoff. Returns
+/// `Error::MemoryQuotaWaitTimeout` if `timeout` elapses. Waiters hold no
+/// `Bytes` during the wait — the quota stays a tight cap.
+pub async fn reserve_quota_async(
+    quota: &Arc<MemoryQuota>,
+    size: usize,
+    timeout: Duration,
+) -> Result<OwnedAllocated> {
+    let start = Instant::now_coarse();
+    let mut prev = Duration::ZERO;
+    loop {
+        let mut guard = OwnedAllocated::new(quota.clone());
+        if guard.alloc(size).is_ok() {
+            STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS.observe(start.saturating_elapsed_secs());
+            return Ok(guard);
+        }
+        let elapsed = start.saturating_elapsed();
+        let remaining = timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT.inc();
+            STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+            return Err(Error::MemoryQuotaWaitTimeout {
+                requested_size: size as u64,
+                waited_ms: elapsed.as_millis() as u64,
+            });
+        }
+        let sleep = next_quota_backoff(prev, remaining);
+        tokio::time::sleep(sleep).await;
+        prev = sleep;
     }
 }
 
@@ -740,6 +877,13 @@ pub enum Error {
     Hyper(String),
     #[error("The DFS is read only")]
     ReadOnly,
+    // Display deliberately uses a unique substring so cop-worker's
+    // `is_strict_file_memory_quota_err` matcher in server.rs can detect it
+    // after the typed variant gets erased through `Error::Other`.
+    #[error(
+        "strict file memory quota wait timeout: requested {requested_size} bytes after {waited_ms} ms"
+    )]
+    MemoryQuotaWaitTimeout { requested_size: u64, waited_ms: u64 },
 }
 
 impl From<io::Error> for Error {
@@ -831,10 +975,34 @@ pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::{os::unix::fs::MetadataExt, time::Duration};
 
     use super::*;
     use crate::dfs::LocalFs;
+
+    #[test]
+    fn test_retry_sleep_duration_is_checked_and_bounded() {
+        assert_eq!(
+            retry_sleep_duration(0, Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            retry_sleep_duration(1, Duration::from_millis(500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            retry_sleep_duration(31, Duration::from_nanos(1)),
+            Duration::from_nanos(1 << 31)
+        );
+        assert_eq!(
+            retry_sleep_duration(u32::MAX, Duration::MAX),
+            MAX_RETRY_BACKOFF_DURATION
+        );
+        assert_eq!(
+            retry_sleep_duration(31, Duration::from_secs(600)),
+            MAX_RETRY_BACKOFF_DURATION
+        );
+    }
 
     #[test]
     fn test_local_fs() {

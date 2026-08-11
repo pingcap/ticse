@@ -17,6 +17,7 @@ failpoints = ["tikv/failpoints"]
 cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
+testexport = ["tikv/testexport"]
 
 [dependencies]
 clap = "2.32"
@@ -30,4 +31,4 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
 cc = { workspace = true }
-time = { workspace = true }
+chrono = { workspace = true }

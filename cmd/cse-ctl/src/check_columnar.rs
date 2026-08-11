@@ -448,6 +448,8 @@ async fn request_snapshot_from_shard(
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();
@@ -541,7 +543,13 @@ async fn check_pk_column(
         }
         let schema = snap.new_schema_from_columns(table_id, &columns).unwrap();
         let mut columnar_reader = snap
-            .new_columnar_mvcc_reader(table_id, &columns, None, u64::MAX, None)
+            .new_columnar_mvcc_reader_without_pack_clean_read(
+                table_id,
+                &columns,
+                None,
+                u64::MAX,
+                None,
+            )
             .unwrap()
             .unwrap();
         let mut block = Block::new(&schema);
@@ -804,7 +812,7 @@ async fn read_from_columnar(snap: &SnapAccess, read_ts: u64, table_id: i64) -> R
         i64::MAX
     };
     let mut columnar_reader = snap
-        .new_columnar_mvcc_reader(table_id, &[], None, read_ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(table_id, &[], None, read_ts, None)
         .unwrap()
         .unwrap();
 

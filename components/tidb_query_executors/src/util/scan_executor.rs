@@ -1,8 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
-
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
@@ -58,8 +56,6 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
 
     /// The columnar scanner that scans over column storage.
     columnar_scanner: Option<ColumnarScanner>,
-
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
 }
 
 pub struct ScanExecutorOptions<S, I> {
@@ -69,8 +65,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_backward: bool,
     pub is_key_only: bool,
     pub accept_prefix_next_point: bool,
-    /// Optional limiter applied after each scanned batch.
-    pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
+    pub reschedule_check_keys: usize,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -82,7 +77,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_backward,
             is_key_only,
             accept_prefix_next_point,
-            scan_limiter,
+            reschedule_check_keys,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
@@ -100,10 +95,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
+                reschedule_check_keys,
             }),
             columnar_scanner,
             is_ended: false,
-            scan_limiter,
         })
     }
 
@@ -118,13 +113,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     ) -> Result<bool> {
         assert!(scan_rows > 0);
 
-        let mut batch_bytes = 0usize;
         for i in 0..scan_rows {
             let some_row = self.scanner.next_opt(i == scan_rows - 1).await?;
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
-                batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
-
                 if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
@@ -133,29 +125,16 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     // further cause future executors to panic. So let's truncate these columns to
                     // make they all have N-1 rows in that case.
                     columns.truncate_into_equal_length();
-                    Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                     return Err(e);
                 }
             } else {
                 // Drained
-                Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 return Ok(true);
             }
         }
 
-        Self::apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
         // Not drained
         Ok(false)
-    }
-
-    async fn apply_scan_limiter(
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
-        batch_bytes: usize,
-    ) -> Result<()> {
-        if let Some(limiter) = scan_limiter {
-            limiter.on_batch(batch_bytes).await?;
-        }
-        Ok(())
     }
 }
 
@@ -221,7 +200,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
-                // TODO: columnar scans are not rate-limited yet.
                 columnar_scanner.scan(scan_rows).await
             } else {
                 let mut logical_columns = self.imp.build_column_vec(scan_rows);
@@ -265,14 +243,19 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     }
 
     #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.scanner.peek_scanned_bytes_sum()
+    }
+
+    #[inline]
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
         self.scanner.collect_storage_stats(dest);
     }
 
     #[inline]
     fn take_scanned_range(&mut self) -> IntervalRange {
-        if self.columnar_scanner.is_some() {
-            return self.columnar_scanner.as_mut().unwrap().take_scanned_range();
+        if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
+            return columnar_scanner.take_scanned_range();
         }
         // TODO: check if there is a better way to reuse this method impl.
         self.scanner.take_scanned_range()

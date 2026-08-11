@@ -27,7 +27,7 @@ use tikv_util::info;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    client::{ClusterTxnClient, RefStore, Result},
+    client::{ClusterTxnClient, KvMutateOptions, RefStore, Result},
     table::TableMeta,
     util::{Mutation, TableSchemaOptions, build_schemas},
 };
@@ -125,6 +125,11 @@ impl KeyspaceManagerCore {
 
     pub fn get_all_keyspaces(&self) -> Vec<u32> {
         self.keyspaces.iter().map(|item| *item.key()).collect()
+    }
+
+    /// Returns the keyspace with the smallest ID.
+    pub fn get_first_keyspace(&self) -> Option<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).min()
     }
 
     pub fn ref_stores(&self) -> &KeyspaceRefStores {
@@ -660,8 +665,12 @@ impl ClusterKeyspaceClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
-            .await?;
+        self.kv_mutate(
+            mutations.clone(),
+            Duration::from_secs(30),
+            KvMutateOptions::idempotent(),
+        )
+        .await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -686,8 +695,12 @@ impl ClusterKeyspaceClient {
             m.set_key(make_row_key(keyspace_id, table_id, &gen_user_key(i)));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
-            .await?;
+        self.kv_mutate(
+            mutations.clone(),
+            Duration::from_secs(30),
+            KvMutateOptions::idempotent(),
+        )
+        .await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -889,5 +902,25 @@ impl KeyspaceRefStores {
     pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         ref_store.lock().unwrap().destroy_range(start, end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_first_keyspace_returns_smallest_id() {
+        let keyspace_manager = KeyspaceManager::default();
+        assert_eq!(keyspace_manager.get_first_keyspace(), None);
+
+        keyspace_manager.create_keyspaces(
+            &[3, 1, 2],
+            vec!["ks3".into(), "ks1".into(), "ks2".into()],
+            &CreateKeyspaceOptions::default(),
+            None,
+        );
+
+        assert_eq!(keyspace_manager.get_first_keyspace(), Some(1));
     }
 }

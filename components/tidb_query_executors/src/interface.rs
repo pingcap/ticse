@@ -5,12 +5,15 @@
 
 //! Batch executor common structures.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 pub use tidb_query_common::execute_stats::{ExecSummaryCollector, ExecuteStats};
 use tidb_query_common::{
     Result, execute_stats::ExecSummaryCollectorEnabled, storage::IntervalRange,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+pub(crate) use tikv_util::cooperative_checkpoint;
 use tipb::FieldType;
 
 /// Combines an `ExecSummaryCollector` with another type. This inner type `T`
@@ -30,12 +33,15 @@ impl<C: ExecSummaryCollector, T> WithSummaryCollector<C, T> {
     }
 }
 
-/// Applies rate limiting for scan executors on a per-batch basis.
+/// Reports coprocessor runtime CPU usage at batch boundaries.
 #[async_trait]
-pub trait ScanLimiter: Send + Sync {
-    /// Called after a batch is produced with the batch's raw KV byte size.
-    async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
+pub trait CoprRuntimeBudget: Send + Sync {
+    /// Called after one DAG batch finishes execution.
+    async fn on_batch(&self, cpu_delta_us: u64) -> Result<()>;
 }
+
+/// Shared coprocessor runtime budget handle.
+pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
 
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.
@@ -74,6 +80,10 @@ pub trait BatchExecutor: Send {
     /// invocation. Normally the invocation frequency of this function is
     /// less than `next_batch()`.
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats);
+
+    /// Returns the cumulative bytes scanned by the underlying storage without
+    /// draining execution or storage statistics.
+    fn peek_scanned_bytes_sum(&self) -> usize;
 
     /// Collects underlying storage statistics accumulated during execution and
     /// prepares for next collection.
@@ -125,11 +135,19 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        (**self).next_batch(scan_rows).await
+        let result = (**self).next_batch(scan_rows).await;
+        // Production executor trees connect every parent and child through a
+        // boxed executor, making this the common post-next_batch checkpoint.
+        cooperative_checkpoint().await;
+        result
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         (**self).collect_exec_stats(dest);
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        (**self).peek_scanned_bytes_sum()
     }
 
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
@@ -180,6 +198,10 @@ impl<C: ExecSummaryCollector + Send, T: BatchExecutor> BatchExecutor
         self.summary_collector
             .collect(&mut dest.summary_per_executor);
         self.inner.collect_exec_stats(dest);
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.inner.peek_scanned_bytes_sum()
     }
 
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {

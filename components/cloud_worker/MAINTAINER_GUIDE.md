@@ -6,12 +6,12 @@ It emphasizes complex logic and design rationale rather than restating code.
 
 Scope of this doc:
 - The `components/cloud_worker` crate and its runtime behavior.
-- The interactions with PD, TiKV stores, DFS (S3), and Kubernetes.
+- The interactions with PD, CSE nodes, DFS (S3), and Kubernetes.
 - The major subsystems hosted inside the worker process.
 
 Out of scope:
 - Full API parameter listings that are trivially read from code.
-- Detailed TiKV or kvengine internals not directly exercised by worker logic.
+- Detailed CSE or kvengine internals not directly exercised by worker logic.
 - Detailed Kubernetes manifests outside of what the worker reads or writes.
 
 If you are new to the codebase, skim these first:
@@ -34,7 +34,7 @@ Related feature docs (read for background, not for code truth):
 ## High-Level Responsibilities
 
 The cloud worker is a sidecar-style service that offloads heavy or
-specialized operations from TiKV or other components.
+specialized operations from CSE nodes or other components.
 It is deployed as the `tikv-worker` binary in cloud environments.
 
 It hosts multiple subsystems:
@@ -54,14 +54,14 @@ and several background loops.
 --------------------------------------------------------------------------
 ## System Context and Data Flows
 
-The worker sits between control plane services and storage nodes.
+The worker sits between control plane services and CSE nodes.
 It talks to three main categories of dependencies:
 
 - PD (Placement Driver)
   - cluster id, TSO, global config, store metadata.
 - DFS / S3 (via kvengine::dfs::S3Fs)
   - read/write schema files, compaction IO, txn chunks, backups.
-- TiKV stores
+- CSE nodes
   - REST endpoints for schema update and stats.
   - gRPC delegate coprocessor requests.
 
@@ -88,12 +88,12 @@ Simplified interaction diagram:
             |  schema / compaction      |  stores list
             v                           v
   +------------------+        +-------------------------+
-  |   TiKV stores    |        |         S3/DFS          |
+  |    CSE nodes     |        |         S3/DFS          |
   +------------------+        +-------------------------+
 
 Key idea:
 - The worker is a coordinator and executor for data-plane tasks
-  that would otherwise overload TiKV or require extra dependencies.
+  that would otherwise overload CSE nodes or require extra dependencies.
 
 --------------------------------------------------------------------------
 ## Process Model and Startup Sequence
@@ -129,6 +129,8 @@ Main steps (rough order):
 18. Spawn a background task to record global memory usage and optionally
     auto-dump heap profiles to DFS when memory usage crosses threshold.
 19. Optionally start Prometheus push loop.
+20. Start resource metering recorder, reporter, and the
+    `ResourceMeteringPubSub` service on the worker gRPC endpoint.
 
 Design rationale:
 - `worker-server` runtime is used for CPU and IO-heavy tasks.
@@ -270,11 +272,6 @@ Design rationale:
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
 
-### QuotaLimiter
-
-- Used in remote coprocessor execution paths.
-- Limits per-request resource usage inside coprocessor.
-
 ### Thread pools and runtime separation
 
 - Heavy work is delegated to the `worker-server` runtime.
@@ -286,7 +283,7 @@ Design rationale:
 ## Remote Coprocessor (HTTP Path)
 
 This is the primary offload path for heavy TiDB queries.
-The HTTP path is used when TiKV decides to offload requests
+The HTTP path is used when CSE decides to offload requests
 based on size or policy.
 
 ### Request Flow Summary
@@ -308,7 +305,7 @@ based on size or policy.
 
 ### Why this design
 
-- The request carries snapshot deltas from TiKV to avoid
+- The request carries snapshot deltas from CSE to avoid
   coordinating snapshot materialization in the worker.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
   to avoid repeated network reads.
@@ -320,6 +317,14 @@ based on size or policy.
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
+- TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
+  while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
+  larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
+  rolling-upgrade compatibility override for older TiKV requests carrying the
+  `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
+  the nested DAG. A finite page from a newer TiKV also skips worker parsing.
+  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
+  whichever comes first; the byte cap is checked after a complete batch.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -358,7 +363,9 @@ Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
 - If the client accepted protobuf, error responses are serialized
-  in protobuf format to avoid client-side parsing issues.
+  in protobuf format to avoid client-side parsing issues. This covers
+  both prefetch and processing errors; a prefetch deadline error becomes
+  a `server_is_busy` region error so tidb-server retries it.
 
 ### Observability
 
@@ -375,20 +382,42 @@ Key log context:
 - processing duration
 - response size
 
+### Resource metering
+
+The HTTP `/coprocessor` path attaches the request's
+`resource_group_tag` to the worker-side resource metering context.
+The worker is a TiKV-side `ResourceUsageAgent` producer; it does not
+produce SQL or plan metadata.
+
+The metered scope intentionally starts after HTTP parsing and limiter
+waiting. It includes:
+- snapshot construction.
+- optional IA prefetch.
+- local coprocessor execution.
+
+The scope intentionally excludes:
+- HTTP request parsing.
+- limiter queue waiting.
+- final reporting of resource records.
+
+`ResourceMeteringPubSub` is registered on `cop_addr`, the existing worker
+gRPC endpoint. It is not exposed on the HTTP `addr`; discovery should use
+the worker gRPC address for TopSQL/resource-metering subscription.
+
 --------------------------------------------------------------------------
 ## Remote Coprocessor (gRPC Delegate Path)
 
 The gRPC path is used for a different deployment model.
-In this model, TiKV sends a delegate request to the worker,
-which then proxies a request back to TiKV.
+In this model, CSE sends a delegate request to the worker,
+which then proxies a request back to a CSE node.
 
 ### Request Flow Summary
 
-1. TiKV calls worker gRPC `coprocessor`.
+1. CSE calls worker gRPC `coprocessor`.
 2. Worker builds a `DelegateRequest` with the ranges.
-3. Worker looks up the TiKV store address from PD.
-4. Worker sends delegate request to TiKV via gRPC.
-5. TiKV replies with memtable data and snapshot deltas.
+3. Worker looks up the CSE node address from PD.
+4. Worker sends delegate request to the CSE node via gRPC.
+5. The CSE node replies with memtable data and snapshot deltas.
 6. Worker constructs snapshot using those deltas.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
@@ -396,13 +425,12 @@ which then proxies a request back to TiKV.
 ### Why this path exists
 
 - Some environments prefer gRPC and direct delegate requests.
-- It allows TiKV to retain control of snapshot generation.
+- It allows CSE to retain control of snapshot generation.
 - It avoids large HTTP bodies at the expense of another gRPC hop.
 
 ### Concurrency and memory protection
 
 - MemoryLimiter is applied to snapshot construction.
-- QuotaLimiter is used for coprocessor execution.
 - The gRPC server has explicit channel settings to avoid
   default low limits for message size.
 
@@ -420,9 +448,9 @@ Rationale:
 ## Remote Compaction
 
 Remote compaction is a store-driven operation.
-TiKV stores ask the worker to compact SST data and return a new file.
+CSE nodes ask the worker to compact SST data and return a new file.
 
-### Registration with TiKV stores
+### Registration with CSE nodes
 
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
@@ -583,6 +611,9 @@ Shared pool specifics:
 - The pool uses a dedicated StatefulSet and headless Service.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity.
+- The default minimum replica count is zero, so the pool can scale to zero after
+  all shared pods are idle for `shared_idle_pod_expire_sec`; set
+  `worker_scaler.shared_min_replicas = 1` or higher to keep warm replicas.
 - `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
   If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
   (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
@@ -650,7 +681,7 @@ and store them in DFS for later commit.
 
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / TiKV.
+3. Worker fetches keyspace shard meta from PD / the CSE node.
 4. Worker derives encryption key from shard properties (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
@@ -669,7 +700,7 @@ and store them in DFS for later commit.
 - The derived key is cached per keyspace.
 
 Reasoning:
-- Avoid repeated PD or TiKV lookups.
+- Avoid repeated PD or CSE-node lookups.
 - Keep encryption consistent with store metadata.
 
 ### Integrity checks
@@ -695,6 +726,11 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+
+`GET /api/v1/x/backups?load_details=true` derives keyspace details from
+backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
+records that cannot be parsed are omitted, and each backup's details reports
+their number as `skipped_keyspace_count`.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -791,6 +827,8 @@ Rationale:
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
+- PD metadata watch cache for periodic native BR backup, which is disabled by
+  default and falls back to etcd scans when the cache is not proven current.
 
 Both are configured via `native_br` config.
 They are optional and disabled by default.
@@ -815,7 +853,7 @@ Requests are validated to prevent ambiguous restores:
 ## Schema Manager
 
 The schema manager keeps columnar schema files
-in sync with keyspaces on TiKV stores.
+in sync with keyspaces on CSE nodes.
 It runs as a background loop inside the worker.
 
 This is one of the most complex parts of the worker.
@@ -830,9 +868,9 @@ The complexity comes from:
 
 - Periodically scan keyspace stats from stores.
 - Determine which keyspaces need schema updates.
-- Fetch schema diffs from TiKV schema store.
+- Fetch schema diffs from the schema store.
 - Build and upload schema files to DFS.
-- Broadcast schema file updates to TiKV stores.
+- Broadcast schema file updates to CSE nodes.
 - Persist local metadata for recovery and GC.
 
 ### Key data structures
@@ -1028,7 +1066,7 @@ Shutdown behavior:
 
 Why in the worker:
 - CDC benefits from proximity to DFS and worker cache.
-- It offloads CDC work from TiKV stores.
+- It offloads CDC work from CSE nodes.
 
 --------------------------------------------------------------------------
 ## Background and Maintenance Loops
@@ -1110,6 +1148,9 @@ The worker exposes multiple signals:
 
 Key metric groups:
 - Remote coprocessor durations and sizes.
+- `tikv_worker_remote_cop_topn_paging_rewrite_total` counts compatibility
+  rewrites performed by the worker. New TiKV servers count dispatch-side
+  rewrites in `tikv_coprocessor_remote_topn_paging_rewrite_total`.
 - Remote compaction durations.
 - Native BR durations and counters.
 - Worker scaler query failures.

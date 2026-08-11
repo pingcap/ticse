@@ -16,7 +16,7 @@ use kvproto::{
 use raft::eraftpb::MessageType;
 use rfstore::{
     DiscardReason, Error, Result,
-    router::{LocalReadRouter, RaftStoreRouter},
+    router::{LocalReadRouter, RaftRouterReceiver, RaftStoreRouter},
     store::{
         Callback, CasualMessage, CasualRouter, PeerMsg, ProposalRouter, RaftCommand,
         SignificantMsg, StoreMsg, StoreRouter, Transport,
@@ -247,25 +247,26 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         self.ch.significant_send(region_id, msg)
     }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.ch.broadcast_unreachable(store_id)
+    }
 }
 
-pub fn spawn_recv_filter(
-    recv: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
-    filters: SharedFilters,
-) -> tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)> {
-    let (tx, rx) = tikv_util::mpsc::unbounded();
+pub fn spawn_recv_filter(recv: RaftRouterReceiver, filters: SharedFilters) -> RaftRouterReceiver {
+    let (tx, rx) = tikv_util::mpsc::loose_bounded(0);
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     spawn_anonymous_thread_with!(move || {
         while let Ok((id, msg)) = recv.recv() {
             if let box PeerMsg::RaftMessage(rm) = msg {
                 let _ = filter_send(&filters, rm, |m| {
-                    if let Err(err) = tx.send((id, Box::new(PeerMsg::RaftMessage(m)))) {
+                    if let Err(err) = tx.force_send((id, Box::new(PeerMsg::RaftMessage(m)))) {
                         warn!("server is gone; dropping filtered message"; "m" => ?err.into_inner());
                     }
                     Ok(())
                 });
             } else {
-                let send_res = tx.send((id, msg));
+                let send_res = tx.force_send((id, msg));
                 if let Err(err) = send_res {
                     warn!("server is gone; dropping message"; "m" => ?err.into_inner());
                 }

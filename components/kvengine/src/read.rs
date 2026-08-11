@@ -15,13 +15,14 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -56,15 +57,19 @@ use crate::{
         },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
-            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
+            ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
             FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
+        memtable::{
+            ARENA_MAX_ENCODED_VALUE_SIZE, CfTable, Hint, MemTableImplementation, SkipList,
+            WriteBatch, skl_ext::SkipListExt,
+        },
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -148,6 +153,37 @@ pub struct AccessPath {
     pub ln: u8,
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TsFilterStats {
+    pub candidate_memtables: usize,
+    pub candidate_l0s: usize,
+    pub candidate_stables: usize,
+    pub pruned_memtables_by_max_ts: usize,
+    pub pruned_l0s_by_max_ts: usize,
+    pub pruned_stables_by_max_ts: usize,
+    pub surviving_memtables: usize,
+    pub surviving_l0s: usize,
+    pub surviving_stables: usize,
+}
+
+/// Timestamp-filtered iterators grouped by their I/O behavior.
+///
+/// Memtable and L0 iterators are always synchronous. Keeping them separate
+/// from stable-level iterators allows async consumers to merge all synchronous
+/// sources behind one always-sync child.
+#[derive(Default)]
+struct TsFilteredCfIters {
+    sync_iters: Vec<Box<dyn table::Iterator>>,
+    stable_iters: Vec<Box<dyn table::Iterator>>,
+}
+
+impl TsFilteredCfIters {
+    fn into_iters(mut self) -> Vec<Box<dyn table::Iterator>> {
+        self.sync_iters.append(&mut self.stable_iters);
+        self.sync_iters
+    }
+}
+
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
@@ -170,6 +206,10 @@ impl SnapAccess {
         }
     }
 
+    /// Constructs a snapshot from a prepared change set.
+    ///
+    /// This helper does not perform the key-readiness gate. Callers that will
+    /// access encrypted data should use [`Self::construct_snapshot`] instead.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -210,7 +250,7 @@ impl SnapAccess {
         let snap = change_set.get_snapshot();
 
         let mut tables_size = mem_table_data.len();
-        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+        if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
         let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
@@ -227,7 +267,14 @@ impl SnapAccess {
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
-        );
+            ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+        )
+        .map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data",
+                tag
+            ))
+        })?;
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -236,7 +283,7 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.clone(),
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
@@ -291,6 +338,17 @@ impl SnapAccess {
                 &row.value,
             );
         }
+        // A Crossbeam-enabled CSE can send a large in-memory row to a remote
+        // reader. Select the only backend capable of reconstructing it; small
+        // remote memtables retain the default Arena implementation.
+        if mem_tbl.implementation() == MemTableImplementation::Arena
+            && wb
+                .entries
+                .iter()
+                .any(|entry| entry.encoded_val_size() > ARENA_MAX_ENCODED_VALUE_SIZE)
+        {
+            *mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         Ok(())
     }
@@ -322,11 +380,12 @@ impl SnapAccess {
             let txn_chunk_manager = txn_chunk_manager.clone();
             let txn_files = worker_pool
                 .spawn_blocking(move || {
+                    let encryption_state = encryption_key.to_encryption_state();
                     txn_chunk_manager.load_txn_files_from_refs(
                         shard_id,
                         shard_ver,
                         txn_file_refs.get_txn_file_refs(),
-                        encryption_key,
+                        encryption_state,
                     )
                 })
                 .await
@@ -391,6 +450,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
+    storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -403,6 +463,7 @@ impl SnapAccessCore {
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         let is_sync = data.is_sync();
+        let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -413,8 +474,17 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.get_encryption_key(),
+            // Production callers must enter through `try_new_snap_access`, which
+            // ensures the key is ready before constructing `SnapAccessCore`.
+            encryption_key: shard.try_get_encryption_key().unwrap_or_else(|err| {
+                panic!(
+                    "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                    shard.tag(),
+                    err
+                )
+            }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
+            storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -674,10 +744,9 @@ impl SnapAccessCore {
                 }
             }
         }
-        for i in 0..self.data.mem_tbls.len() {
-            let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = if i == 0 && cf == 0 {
-                // only use hint for the first mem-table and cf 0.
+        for (index, mem_table) in self.data.mem_tbls.iter().enumerate() {
+            let tbl = mem_table.get_cf(cf);
+            let v = if index == 0 && cf == WRITE_CF && tbl.supports_get_hint() {
                 let mut hint = self.get_hint.lock().unwrap();
                 tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
@@ -841,48 +910,150 @@ impl SnapAccessCore {
     #[maybe_async::both]
     pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         self.check_sync(WRITE_CF).await;
-        let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-            for mem_tbl in &self.data.mem_tbls {
-                if mem_tbl.data_max_ts() > since_ts {
-                    iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
+        let mut stats = TsFilterStats::default();
+        let TsFilteredCfIters {
+            sync_iters,
+            stable_iters,
+        } = self.collect_cf_iters_above_ts(
+            WRITE_CF,
+            since_ts,
+            None,
+            true,
+            |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
+            &mut stats,
+        );
+
+        let sync_merge_iter: Box<dyn table::Iterator> =
+            Box::new(AsyncMergeIterator::new(sync_iters, false, true));
+        let mut iters = Vec::with_capacity(stable_iters.len() + 1);
+        iters.push(sync_merge_iter);
+        iters.extend(stable_iters);
+        Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    /// Build a key-bound EXTRA_CF iterator over records whose value version
+    /// may be greater than `threshold`.
+    ///
+    /// `threshold` is an exclusive lower bound in EXTRA_CF value-version space:
+    /// normal records use `commit_ts`; rollback records use `start_ts`.
+    pub fn build_pruned_extra_cf_iter(
+        &self,
+        raw_key: &[u8],
+        threshold: u64,
+        fill_cache: bool,
+        stats: &mut TsFilterStats,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(EXTRA_CF);
+
+        let prefix_bound = ExtraCfPrefixBound::new(raw_key);
+        let data_bound = prefix_bound.as_data_bound();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                threshold,
+                Some(&data_bound),
+                fill_cache,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                stats,
+            )
+            .into_iters();
+        table::new_merge_iterator(iters, false)
+    }
+
+    fn collect_cf_iters_above_ts(
+        &self,
+        cf: usize,
+        ts_threshold: u64,
+        key_bound: Option<&DataBound<'_>>,
+        fill_cache: bool,
+        make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
+        stats: &mut TsFilterStats,
+    ) -> TsFilteredCfIters {
+        let mut iters = TsFilteredCfIters::default();
+
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let cf_skl = mem_tbl.get_cf(cf);
+            if cf_skl.is_empty() {
+                continue;
+            }
+            stats.candidate_memtables += 1;
+            // The writable memtable (index 0) is never pruned: `data_max_ts`
+            // is updated after entries are inserted into the skiplist, so a
+            // concurrent reader could observe a stale upper bound.  Frozen
+            // memtables (index > 0) are immutable and safe to prune.
+            if i > 0 && cf_skl.data_max_ts() <= ts_threshold {
+                stats.pruned_memtables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_memtables += 1;
+            iters.sync_iters.push(make_mem_iter(cf_skl, ts_threshold));
+        }
+
+        for l0 in &self.data.l0_tbls {
+            let Some(tbl) = l0.get_cf(cf) else {
+                continue;
+            };
+            if let Some(bound) = key_bound {
+                let bound =
+                    DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
+                if !tbl.data_bound().overlap_bound(bound) {
+                    continue;
                 }
             }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                    if tbl.max_ts > since_ts {
-                        iters.push(tbl.new_iterator(false, true));
-                    }
-                }
+            stats.candidate_l0s += 1;
+            if tbl.max_ts <= ts_threshold {
+                stats.pruned_l0s_by_max_ts += 1;
+                continue;
             }
-            Box::new(AsyncMergeIterator::new(iters, false, true)) as _
-        };
+            stats.surviving_l0s += 1;
+            iters.sync_iters.push(tbl.new_iterator(false, fill_cache));
+        }
 
-        let mut iters = vec![sync_merge_iter];
-
-        let scf = self.data.get_cf(WRITE_CF);
+        let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.is_empty() || lh.max_ts <= since_ts {
+            if lh.tables.is_empty() {
                 continue;
             }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(false, true));
+            let (left, right) = if let Some(bound) = key_bound {
+                bound.get_overlap_data_sets(&lh.tables)
+            } else {
+                (0, lh.tables.len())
+            };
+            if left == right {
                 continue;
             }
-            let tables = lh
-                .tables
-                .iter()
-                .filter(|x| x.max_ts > since_ts)
-                .cloned()
-                .collect::<Vec<_>>();
-            debug_assert!(!tables.is_empty()); // Should not be empty.
-            if !tables.is_empty() {
-                iters.push(Box::new(ConcatIterator::new_with_tables(
-                    tables, false, true,
-                )));
+            if lh.max_ts <= ts_threshold {
+                let overlap_count = right - left;
+                stats.candidate_stables += overlap_count;
+                stats.pruned_stables_by_max_ts += overlap_count;
+                continue;
+            }
+            let mut level_tables = Vec::with_capacity(right.saturating_sub(left));
+            for tbl in &lh.tables[left..right] {
+                stats.candidate_stables += 1;
+                if tbl.max_ts <= ts_threshold {
+                    stats.pruned_stables_by_max_ts += 1;
+                    continue;
+                }
+                stats.surviving_stables += 1;
+                level_tables.push(tbl.clone());
+            }
+            match level_tables.len() {
+                0 => {}
+                1 => iters
+                    .stable_iters
+                    .push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
+                _ => iters
+                    .stable_iters
+                    .push(Box::new(ConcatIterator::new_with_tables(
+                        level_tables,
+                        false,
+                        fill_cache,
+                    ))),
             }
         }
-        Box::new(AsyncMergeIterator::new(iters, false, false))
+
+        iters
     }
 
     pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
@@ -1027,15 +1198,22 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key
-            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
-        {
-            properties.mut_keys().push(ENCRYPTION_KEY.to_string());
-            properties.mut_values().push(encryption_key.export());
+        if let Some(encryption_key) = &self.encryption_key {
+            if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+                properties.mut_keys().push(ENCRYPTION_KEY.to_string());
+                properties.mut_values().push(encryption_key.export());
+            }
         }
         if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
+        }
+        if self.storage_class_spec.is_specified() {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                &mut properties,
+                self.storage_class_spec.marshal(),
+            );
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -1138,15 +1316,19 @@ impl SnapAccessCore {
         }
         let vector_indexes_count = vector_indexes.iter().map(|v| v.files.len()).sum::<usize>();
 
-        let fts_tracked_indexes = snap.mut_fts_indexes();
-        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
-            for index_id in index_ids {
+        let mut fts_tracked_indexes = Vec::new();
+        let mut fts_index_metas = Vec::new();
+        for (table_id, index_metas) in self.data.fts_levels.iter_tracked_indexes() {
+            for (index_id, meta) in index_metas {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
                 tbl_idx_id.set_table_id(*table_id);
                 tbl_idx_id.set_index_id(*index_id);
                 fts_tracked_indexes.push(tbl_idx_id);
+                fts_index_metas.push(meta.clone());
             }
         }
+        snap.set_fts_indexes(fts_tracked_indexes.into());
+        snap.set_fts_index_metas(fts_index_metas.into());
 
         let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {
@@ -1257,10 +1439,7 @@ impl SnapAccessCore {
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
     ) {
-        let skl_iters = skls
-            .iter()
-            .map(|skl| Box::new(skl.new_iterator(false)) as _)
-            .collect();
+        let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
         let merge_iter = table::new_merge_iterator(skl_iters, false);
 
         let data = self.data.clone();
@@ -1292,7 +1471,7 @@ impl SnapAccessCore {
         let mut mvcc_rows = vec![];
         let mut last_key = vec![];
         for (range_start, range_end) in ranges {
-            mem_iterator.seek(range_start.chunk());
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
             while mem_iterator.valid() {
                 let key = mem_iterator.key().to_vec();
                 if key.as_slice() >= range_end.chunk() {
@@ -1851,7 +2030,35 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
-    ) -> Result<Option<ColumnarMvccReader>> {
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+        self.new_columnar_mvcc_reader_impl(table_id, columns, scan_ctx, read_ts, ann_query, true)
+    }
+
+    /// Construct a columnar MVCC reader without pack clean read.
+    ///
+    /// Use this when the caller depends on the internal handle column in
+    /// returned blocks, because pack clean read intentionally skips handle
+    /// packs and fills internal placeholder handles.
+    pub fn new_columnar_mvcc_reader_without_pack_clean_read(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        ann_query: Option<Arc<AnnQueryInfo>>,
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+        self.new_columnar_mvcc_reader_impl(table_id, columns, scan_ctx, read_ts, ann_query, false)
+    }
+
+    fn new_columnar_mvcc_reader_impl(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        ann_query: Option<Arc<AnnQueryInfo>>,
+        allow_pack_clean_read: bool,
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
         // If vector distance projection is enabled, a virtual distance column is
         // included in the schema (which is what TiDB expects the storage layer to
         // return) and there is no vector column in the schema. In this case, we
@@ -1866,7 +2073,12 @@ impl SnapAccessCore {
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+        let has_filter = scan_ctx_has_filter(scan_ctx);
+        let filter_op = if has_filter {
+            scan_ctx.map(|ctx| ctx.to_filter_operator())
+        } else {
+            None
+        };
 
         let schema_to_read = if has_vector_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
@@ -1874,6 +2086,40 @@ impl SnapAccessCore {
             schema.clone()
         };
         let mut readers = self.collect_column_row_readers(&schema_to_read, read_ts)?;
+        let has_non_l2_columnar = self.data.col_levels.levels.iter().any(|columnar_level| {
+            columnar_level.level != 2
+                && columnar_level
+                    .files
+                    .iter()
+                    .any(|file| file.has_table(schema_to_read.table_id))
+        });
+        // Pack clean read skips real handle/version packs and fills internal
+        // placeholder buffers instead. Only enable it when the projection does
+        // not expose handle, pk_handle or version.
+        if readers.is_empty()
+            && !has_non_l2_columnar
+            && ann_query.is_none()
+            && allow_pack_clean_read
+            && columns_allow_pack_clean_read(columns)
+        {
+            let l2_files = self
+                .data
+                .col_levels
+                .levels
+                .iter()
+                .find(|columnar_level| columnar_level.level == 2)
+                .map(|columnar_level| columnar_level.files.as_slice())
+                .unwrap_or(&[]);
+            if l2_files_allow_pack_clean_read(l2_files, &schema_to_read, read_ts) {
+                return Ok(Some(Box::new(ColumnarPackCleanReader::new(
+                    l2_files,
+                    schema_to_read,
+                    read_ts,
+                    self.encryption_key.clone(),
+                    filter_op.clone(),
+                ))));
+            }
+        }
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1912,7 +2158,7 @@ impl SnapAccessCore {
         }
 
         let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        Ok(Some(Box::new(mvcc_reader)))
     }
 
     fn collect_column_row_readers(
@@ -1953,6 +2199,60 @@ impl SnapAccessCore {
             read_ts,
         )?;
         Ok(vec![Box::new(row_reader)])
+    }
+
+    fn new_fts_delta_index_schema(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+    ) -> Result<Option<Schema>> {
+        let Some(schema_file) = self.data.schema_file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(table_schema) = schema_file.get_table(table_id) else {
+            return Ok(None);
+        };
+        let Some(index_def) = table_schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+        else {
+            return Ok(None);
+        };
+
+        let physical_col_ids = if tracked_index_layout.col_ids.is_empty() {
+            crate::table::fts::tracked_index_col_ids_for_layout(
+                index_def,
+                tracked_index_layout.field_layout,
+            )
+        } else {
+            tracked_index_layout.col_ids.clone()
+        };
+        if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+            return Ok(None);
+        }
+
+        let mut columns = Vec::with_capacity(physical_col_ids.len());
+        for col_id in physical_col_ids {
+            let Some(col) = table_schema.find_column_by_id(col_id) else {
+                return Ok(None);
+            };
+            columns.push(col.clone());
+        }
+
+        Ok(Some(Schema::new(SchemaBuf::new(
+            table_id,
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
+            table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
+            table_schema.get_storage_class_spec().clone(),
+            table_schema.partitions.clone(),
+        ))))
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -2025,7 +2325,43 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
+        let tracked_meta = self
+            .data
+            .fts_levels
+            .tracked_index_meta(table_id, query.info().get_index_id())
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing tracked FTS metadata for table_id {}, index_id {}",
+                        table_id,
+                        query.info().get_index_id()
+                    )
+                    .into(),
+                )
+            })?;
+        let tracked_index_layout =
+            crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
+                .map_err(|e| Error::Other(e.to_string().into()))?;
+        let selected_field_layout = match tracked_index_layout
+            .select_field_layout(query.info().get_columns()[0].get_column_id())
+        {
+            Ok(layout) => layout,
+            Err(_) => return Ok(None),
+        };
+        let query = clara_fts::Query::new_with_single_field_layout(
+            query.info().clone(),
+            &selected_field_layout,
+        )
+        .map_err(|e| Error::Other(e.to_string().into()))?;
+        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+            table_id,
+            query.info().get_index_id(),
+            &tracked_index_layout,
+        )?
+        else {
+            return Ok(None);
+        };
+        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.to_string().into()))?;
 
         // FTS reader chain overview (handles are int/common depending on schema):
         //
@@ -2055,6 +2391,8 @@ impl SnapAccessCore {
             &self.tag,
             table_id,
             &query,
+            tracked_index_layout,
+            delta_index_schema,
             read_row_schema.clone(),
             read_ts,
             Arc::clone(&self.data.fts_levels),
@@ -2199,7 +2537,7 @@ impl SnapAccessCore {
                 .map(|r| {
                     VectorDistanceProjector::new(r, schema.clone(), ann_query.clone())
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                        .map_err(|e| Error::Other(e.into()))
+                        .map_err(|e| Error::Other(e.to_string().into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -2257,6 +2595,12 @@ impl SnapAccessCore {
     #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    /// Returns whether this snapshot is from an IA/Auto-IA region.
+    #[inline]
+    pub fn from_ia_region(&self) -> bool {
+        self.storage_class_spec.can_be_ia()
     }
 
     #[inline]
@@ -2432,6 +2776,33 @@ impl SnapAccessCore {
 
     #[inline]
     async fn check_sync_async(&self, _: usize) {}
+}
+
+struct ExtraCfPrefixBound {
+    lower: OwnedInnerKey,
+    upper: OwnedInnerKey,
+}
+
+impl ExtraCfPrefixBound {
+    // This helper accepts the raw user key, not the full EXTRA_CF key.
+    // EXTRA_CF physical keys are encoded as `raw_key + !start_ts`,
+    // so pruning by key prefix needs the timestamp-free raw key to cover
+    // all status records for the same user key.
+    // `OwnedInnerKey::new` normalizes the raw outer key into the table-layer inner
+    // key before comparing it with table data bounds. This relies on TiDB
+    // mem-comparable keys being prefix-free.
+    fn new(raw_key: &[u8]) -> Self {
+        let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
+        let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
+        upper_buf.extend_from_slice(raw_key);
+        upper_buf.resize(raw_key.len() + U64_SIZE, 0xFF);
+        let upper = OwnedInnerKey::new(Bytes::from(upper_buf));
+        Self { lower, upper }
+    }
+
+    fn as_data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower.as_ref(), self.upper.as_ref(), true)
+    }
 }
 
 pub struct Iterator {
@@ -2783,12 +3154,76 @@ impl Iterator {
     pub fn take_iter_stats(&mut self) -> IterStats {
         std::mem::take(&mut self.iter_stats)
     }
+
+    pub fn iter_stats(&self) -> IterStats {
+        self.iter_stats
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct TableCtx {
     pub table_id: i64,
     pub ranges: Vec<tipb::KeyRange>,
+}
+
+fn columns_allow_pack_clean_read(columns: &[ColumnInfo]) -> bool {
+    columns.iter().all(|col| {
+        !col.get_pk_handle()
+            && col.get_column_id() != HANDLE_COL_ID as i64
+            && col.get_column_id() != VERSION_COL_ID as i64
+    })
+}
+
+fn scan_ctx_has_filter(scan_ctx: Option<&TableScanCtx>) -> bool {
+    scan_ctx.map(|ctx| !ctx.is_empty_filter()).unwrap_or(false)
+}
+
+fn l2_files_allow_pack_clean_read(files: &[ColumnarFile], schema: &Schema, read_ts: u64) -> bool {
+    let mut bounds = vec![];
+    for file in files {
+        if !file.has_table(schema.table_id) {
+            continue;
+        }
+        let Ok(table_meta) = file.try_get_table(schema.table_id) else {
+            return false;
+        };
+        if table_meta.handle_index.buf.length() <= table_meta.handle_column.pack_offsets.num_packs()
+        {
+            return false;
+        }
+        if !table_meta.has_pack_mvcc_stats()
+            || table_meta
+                .max_version
+                .unwrap_or_else(|| file.get_max_version())
+                > read_ts
+        {
+            return false;
+        }
+        let start = table_meta.handle_index.buf.get_not_null_value(0).to_vec();
+        let end = table_meta
+            .handle_index
+            .buf
+            .get_not_null_value(table_meta.handle_index.buf.length() - 1)
+            .to_vec();
+        bounds.push((start, end));
+    }
+    if bounds.is_empty() {
+        return false;
+    }
+    if schema.is_common_handle() {
+        bounds.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+        return bounds.windows(2).all(|pair| pair[0].1 <= pair[1].0);
+    }
+
+    bounds.sort_by_key(|(start, _)| {
+        let mut start = start.as_slice();
+        start.get_i64_le()
+    });
+    bounds.windows(2).all(|pair| {
+        let mut prev_end = pair[0].1.as_slice();
+        let mut next_start = pair[1].0.as_slice();
+        prev_end.get_i64_le() <= next_start.get_i64_le()
+    })
 }
 
 /// CloudColumnarReaders coordinates reading columnar data from multiple tables,
@@ -2809,6 +3244,8 @@ pub struct CloudColumnarReaders {
     current_block: Option<BlockResult>,
     read_limit: Option<usize>,
     finished: bool,
+    runtime_stats: ColumnarRuntimeStats,
+    concurrent_runtime_stats: Option<Arc<Mutex<ColumnarRuntimeStats>>>,
 }
 
 impl CloudColumnarReaders {
@@ -2844,9 +3281,7 @@ impl CloudColumnarReaders {
         let fts_query = fts_query_info
             .map(crate::table::fts::wrap_fts_pb)
             .transpose()
-            .map_err(|e| {
-                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
-            })?;
+            .map_err(|e| crate::Error::Other(format!("wrap_fts_pb failed: {e}").into()))?;
 
         Ok(Self {
             runtime,
@@ -2864,6 +3299,8 @@ impl CloudColumnarReaders {
             current_block: None,
             read_limit: None,
             finished: false,
+            runtime_stats: ColumnarRuntimeStats::default(),
+            concurrent_runtime_stats: None,
         })
     }
 
@@ -2933,6 +3370,19 @@ impl CloudColumnarReaders {
 
     fn need_concurrency(&self) -> bool {
         self.concurrency > 0
+    }
+
+    pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        if let Some(reader) = self.reader.as_ref() {
+            let reader_stats = reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        if let Some(shared_stats) = self.concurrent_runtime_stats.as_ref() {
+            let shared = shared_stats.lock().unwrap();
+            stats.merge(&shared);
+        }
+        stats
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
@@ -3041,6 +3491,8 @@ impl CloudColumnarReaders {
 
         let (tx, rx) = mpsc::bounded(self.concurrency * 2);
         self.read_limit = Some(read_limit);
+        let shared_stats = Arc::new(Mutex::new(ColumnarRuntimeStats::default()));
+        self.concurrent_runtime_stats = Some(Arc::clone(&shared_stats));
 
         let tables = std::mem::take(&mut self.tables);
         if tables.is_empty() {
@@ -3069,6 +3521,7 @@ impl CloudColumnarReaders {
             let scan_ctx = self.scan_ctx.clone();
             let active_workers = Arc::clone(&active_workers);
             let runtime = self.runtime.clone();
+            let shared_stats = Arc::clone(&shared_stats);
 
             self.runtime.spawn_blocking(move || {
                 let send_finished = Self::worker_loop(
@@ -3083,6 +3536,7 @@ impl CloudColumnarReaders {
                     &fts_query,
                     start_ts,
                     read_limit,
+                    &shared_stats,
                 );
 
                 let prev = active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -3108,6 +3562,7 @@ impl CloudColumnarReaders {
         fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
         read_limit: usize,
+        shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
             if !Self::process_table(
@@ -3122,6 +3577,7 @@ impl CloudColumnarReaders {
                 ann_query,
                 fts_query,
                 start_ts,
+                shared_stats,
             ) {
                 return false;
             }
@@ -3146,6 +3602,7 @@ impl CloudColumnarReaders {
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
         fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
+        shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
             runtime.clone(),
@@ -3177,7 +3634,10 @@ impl CloudColumnarReaders {
             }
         };
 
-        Self::stream_table_blocks(&mut reader, read_limit, tx)
+        let keep_running = Self::stream_table_blocks(&mut reader, read_limit, tx);
+        let reader_stats = reader.runtime_stats();
+        shared_stats.lock().unwrap().merge(&reader_stats);
+        keep_running
     }
 
     fn stream_table_blocks(
@@ -3247,6 +3707,10 @@ impl CloudColumnarReaders {
         loop {
             let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
             if read_count == 0 {
+                if let Some(drained_reader) = self.reader.take() {
+                    let reader_stats = drained_reader.runtime_stats();
+                    self.runtime_stats.merge(&reader_stats);
+                }
                 if self.tables.is_empty() {
                     return Ok(0);
                 }
@@ -3302,6 +3766,10 @@ struct BlockResult {
 impl BlockResult {
     fn new(read_count: usize, reader: &mut CloudColumnarReader) -> Self {
         let schema = reader.schema.clone();
+        // The concurrent cloud-columnar path keeps these buffers in the block
+        // result for existing plumbing. When pack clean read is selected they
+        // may contain internal placeholders, which is safe because that path is
+        // only enabled when the projection excludes handle/pk_handle/version.
         let handle_data = reader.ffi_read_handle();
         let version_data = reader.ffi_read_version();
         let mut columns = HashMap::with_capacity(schema.columns.len());
@@ -3361,9 +3829,7 @@ pub struct CloudColumnarReader {
     keyspace_id: u32,
     ia_ctx: IaCtx,
     inited: bool,
-
-    read_block_cost: f64,
-    serialize_cost: f64,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 impl CloudColumnarReader {
@@ -3385,9 +3851,8 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            validate_schema(&schema, &query).map_err(|e| {
-                crate::Error::Other(format!("validate_schema failed: {e}").to_string().into())
-            })?;
+            validate_schema(&schema, &query)
+                .map_err(|e| crate::Error::Other(format!("validate_schema failed: {e}").into()))?;
 
             // Optional bounds for pruning the FTS index search.
             //
@@ -3467,30 +3932,26 @@ impl CloudColumnarReader {
                 Box::new(reader)
             } else {
                 warn!("no vector index reader available, use columnar reader instead");
-                Box::new(
-                    snap_access
-                        .new_columnar_mvcc_reader(
-                            table_id,
-                            columns,
-                            Some(scan_ctx),
-                            start_ts,
-                            Some(Arc::clone(&ann_query)),
-                        )?
-                        .ok_or(crate::Error::Other(
-                            "no vector index reader available after fallback"
-                                .to_string()
-                                .into(),
-                        ))?,
-                )
+                snap_access
+                    .new_columnar_mvcc_reader(
+                        table_id,
+                        columns,
+                        Some(scan_ctx),
+                        start_ts,
+                        Some(Arc::clone(&ann_query)),
+                    )?
+                    .ok_or(crate::Error::Other(
+                        "no vector index reader available after fallback"
+                            .to_string()
+                            .into(),
+                    ))?
             }
         } else {
-            Box::new(
-                snap_access
-                    .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
-                    .ok_or(crate::Error::Other(
-                        "no columnar available".to_string().into(),
-                    ))?,
-            )
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
+                .ok_or(crate::Error::Other(
+                    "no columnar available".to_string().into(),
+                ))?
         };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
@@ -3519,8 +3980,7 @@ impl CloudColumnarReader {
             block,
             schema: schema.clone(),
             keyspace_id: snap_access.get_keyspace_id(),
-            read_block_cost: 0.0,
-            serialize_cost: 0.0,
+            runtime_stats: ColumnarRuntimeStats::default(),
             ia_ctx,
             inited: false,
         };
@@ -3529,6 +3989,16 @@ impl CloudColumnarReader {
     }
 
     fn init(&mut self) -> Result<()> {
+        let init_start = Instant::now_coarse();
+        let (remote_segments, total_segments) = self.reader.get_remote_segment_stats()?;
+        self.runtime_stats.remote_segments = self
+            .runtime_stats
+            .remote_segments
+            .saturating_add(remote_segments as u64);
+        self.runtime_stats.total_segments = self
+            .runtime_stats
+            .total_segments
+            .saturating_add(total_segments as u64);
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
@@ -3545,12 +4015,22 @@ impl CloudColumnarReader {
                         format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
                     )
                 })?;
+            let prefetch_elapsed = start.saturating_elapsed();
+            self.runtime_stats.prefetch_ns = self
+                .runtime_stats
+                .prefetch_ns
+                .saturating_add(prefetch_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;
         self.inited = true;
+        let init_elapsed = init_start.saturating_elapsed();
+        self.runtime_stats.init_reader_ns = self
+            .runtime_stats
+            .init_reader_ns
+            .saturating_add(init_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         Ok(())
     }
 
@@ -3577,9 +4057,8 @@ impl CloudColumnarReader {
         } else {
             let start_handle =
                 decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
-                .map(|h| Some(h))
-                .unwrap_or(None);
+            let end_handle =
+                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
             self.reader
                 .set_int_handle_range(start_handle, end_handle)
                 .await?;
@@ -3597,7 +4076,11 @@ impl CloudColumnarReader {
         let start = Instant::now_coarse();
         let rt = self.runtime.clone();
         let ret = rt.block_on(self.read_block_with_range(read_limit));
-        self.read_block_cost += start.saturating_elapsed_secs();
+        let read_elapsed = start.saturating_elapsed();
+        self.runtime_stats.read_block_ns = self
+            .runtime_stats
+            .read_block_ns
+            .saturating_add(read_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         ret
     }
 
@@ -3626,7 +4109,11 @@ impl CloudColumnarReader {
             Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
@@ -3640,7 +4127,11 @@ impl CloudColumnarReader {
             Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
@@ -3670,12 +4161,23 @@ impl CloudColumnarReader {
                 col_info.get_column_len() as usize,
             );
         }
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
     pub fn physical_table_id(&self) -> i64 {
         self.schema.table_id
+    }
+
+    pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        let reader_stats = self.reader.runtime_stats();
+        stats.merge(&reader_stats);
+        stats
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -3700,9 +4202,13 @@ impl CloudColumnarReader {
 
 impl Drop for CloudColumnarReader {
     fn drop(&mut self) {
+        let stats = self.runtime_stats();
         info!(
             "{} CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
-            self.tag, self.schema.table_id, self.read_block_cost, self.serialize_cost
+            self.tag,
+            self.schema.table_id,
+            stats.read_block_ns as f64 / 1_000_000_000.0,
+            stats.serialize_ns as f64 / 1_000_000_000.0
         );
     }
 }
@@ -3791,29 +4297,31 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, MasterKey};
+    use cloud_encryption::{
+        EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig, ToEncryptionState,
+    };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess, UserMeta,
-        WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, STORAGE_CLASS_KEY, Shard, ShardRange,
+        SnapAccess, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
-        shard::ShardDataBuilder,
+        shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
             TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
-            memtable::CfTable,
+            memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
             sstable::{BlockCache, test_util::build_test_table_with_kvs},
             vector_index::VectorIndexes,
@@ -3823,6 +4331,169 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    #[test]
+    fn test_reconstruct_large_remote_memtable_with_crossbeam() {
+        let value = vec![b'x'; 16 * 1024 * 1024 + 1];
+        let rows = vec![table::Row {
+            key: b"large".to_vec(),
+            user_meta: UserMeta::new(1, 2),
+            value: value.clone(),
+        }];
+        let data = bincode::serialize(&rows).unwrap();
+        let mut memtable = CfTable::new();
+
+        SnapAccess::construct_skip_list(&data, &mut memtable).unwrap();
+
+        assert_eq!(memtable.implementation(), MemTableImplementation::Crossbeam);
+        let mut owner = Vec::new();
+        let stored =
+            memtable
+                .get_cf(WRITE_CF)
+                .get(InnerKey::from_outer_key(b"large"), u64::MAX, &mut owner);
+        assert_eq!(stored.get_value(), value);
+    }
+
+    fn build_encryption_meta_for_test(
+        runtime: &tokio::runtime::Runtime,
+        keyspace_id: u32,
+    ) -> kvenginepb::EncryptionMeta {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) =
+            runtime.block_on(config.generate_new_master_key()).unwrap();
+
+        let data_key_id = cloud_encryption::generate_data_key_id();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(data_key_id)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor;
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        cloud_encryption::set_master_key_encryption_context(&mut mk, &config.encryption_context);
+        meta.set_master_key(mk);
+        meta.mut_current().set_data_key_id(data_key_id);
+
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key_id, dk);
+        meta
+    }
+
+    #[test]
+    fn test_scan_ctx_has_filter_ignores_empty_scan_ctx() {
+        assert!(!super::scan_ctx_has_filter(None));
+
+        let empty_scan_ctx = crate::table::columnar::filter::TableScanCtx::default();
+        assert!(!super::scan_ctx_has_filter(Some(&empty_scan_ctx)));
+
+        let non_empty_scan_ctx = crate::table::columnar::filter::TableScanCtx::new(
+            tipb::Executor::default(),
+            vec![tipb::Expr::default()],
+        );
+        assert!(super::scan_ctx_has_filter(Some(&non_empty_scan_ctx)));
+    }
+
+    #[test]
+    fn test_remote_snapshot_preserves_storage_class_spec() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+        let storage_class_specs = [
+            StorageClassSpec::default(),
+            StorageClass::Standard.into(),
+            StorageClass::Ia.into(),
+            StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: std::time::Duration::from_secs(10),
+                }],
+            },
+        ];
+
+        for (shard_id, storage_class_spec) in storage_class_specs.iter().cloned().enumerate() {
+            let shard_id = shard_id as u64 + 1;
+            let mut properties = kvenginepb::Properties {
+                shard_id,
+                ..Default::default()
+            };
+            if storage_class_spec.is_specified() {
+                set_shard_property(
+                    STORAGE_CLASS_KEY,
+                    &mut properties,
+                    storage_class_spec.marshal(),
+                );
+            }
+            let master_key = MasterKey::new(&[1u8; 32]);
+            let shard = Shard::new(
+                1,
+                &properties,
+                1,
+                ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+                0,
+                Arc::new(crate::options::Options::default()),
+                &master_key,
+                Arc::new(EncryptionKeyManager::new()),
+            );
+            let snap_access = shard.new_snap_access();
+            let (_, snapshot_bytes) = snap_access.marshal(
+                &[(Bytes::new(), Bytes::copy_from_slice(GLOBAL_SHARD_END_KEY))],
+                false,
+                false,
+            );
+
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+            let serialized_spec = get_shard_property(
+                STORAGE_CLASS_KEY,
+                change_set.get_snapshot().get_properties(),
+            );
+            assert_eq!(serialized_spec.is_some(), storage_class_spec.is_specified());
+            assert_eq!(
+                StorageClassSpec::unmarshal(serialized_spec.as_deref()),
+                storage_class_spec
+            );
+
+            let remote_snap = block_on(SnapAccess::from_change_set(
+                "test", &snap_ctx, change_set, false,
+            ))
+            .unwrap();
+            assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
+            assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
+        }
+    }
 
     #[test]
     fn test_vector_index_reader_empty_index_fallback() {
@@ -4051,7 +4722,16 @@ mod tests {
             let txn_chunk_manager = TxnChunkManager::new(vec![], dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
-            let enc_key = enable_enc.then(||master_key.generate_encryption_key());
+            let enc_key_mgr = Arc::new(EncryptionKeyManager::new());
+            let enc_meta = enable_enc.then(|| build_encryption_meta_for_test(&runtime, KEYSPACE_ID));
+            let enc_key = enc_meta.clone().and_then(|m| {
+                cloud_encryption::current_data_key_from_encryption_meta_bytes(
+                    enc_key_mgr.clone(),
+                    &m.write_to_bytes().unwrap(),
+                    Some(KEYSPACE_ID),
+                )
+                .ok()
+            });
 
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
@@ -4074,9 +4754,9 @@ mod tests {
                     shard_id,
                     ..Default::default()
                 };
-                if let Some(enc_key) = &enc_key {
-                    props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                    props.mut_values().push(enc_key.export());
+                if let Some(enc_meta) = &enc_meta {
+                    props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                    props.mut_values().push(enc_meta.write_to_bytes().unwrap());
                 }
                 let shard = Shard::new(
                     engine_id,
@@ -4109,19 +4789,21 @@ mod tests {
                 fts_delta_cache: FtsDeltaCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
-                ia_ctx: IaCtx::Disabled,
+                ia_ctx: IaCtx::disabled(&Default::default()),
                 prepare_type: PrepareType::All,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
                 encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+                strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+                strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
-            if let Some(enc_key) = &enc_key {
-                props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                props.mut_values().push(enc_key.export());
+            if let Some(enc_meta) = &enc_meta {
+                props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                props.mut_values().push(enc_meta.write_to_bytes().unwrap());
             }
             let mut cs = kvenginepb::ChangeSet::default();
             cs.set_shard_id(shard_id);
@@ -4274,8 +4956,9 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
+                        let encryption_state = enc_key.to_encryption_state();
                         let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                            TxnChunk::new(chunk_file, BlockCache::None, encryption_state).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 
@@ -4327,5 +5010,76 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
+    }
+
+    // Regression for shard.rs::from_change_set: when every per-file prefetch
+    // fails with MemoryLimitExceeded, the typed variant must survive so
+    // cop-worker returns HTTP 503 (retryable) instead of 500 (terminal).
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_construct_snapshot_preserves_memory_limit_exceeded() {
+        use tikv_util::defer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+
+        let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key,
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+
+        let mut snap_pb = kvenginepb::Snapshot::default();
+        let mut l0 = kvenginepb::L0Create::default();
+        l0.set_id(1);
+        snap_pb.mut_l0_creates().push(l0);
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_snapshot(snap_pb);
+        let snap_bin = cs.write_to_bytes().unwrap();
+
+        fail::cfg("prepare_file_memory_limit_exceeded", "return").unwrap();
+        defer! { fail::remove("prepare_file_memory_limit_exceeded") }
+        let result = block_on(SnapAccess::construct_snapshot(
+            "test",
+            &snap_ctx,
+            &[],
+            &snap_bin,
+            MemoryLimiter::new(u64::MAX, None),
+        ));
+
+        match result {
+            Ok(_) => panic!("construct_snapshot must fail when prepare_file fails"),
+            Err(crate::Error::MemoryLimitExceeded(_)) => {}
+            Err(err) => panic!(
+                "expected Error::MemoryLimitExceeded so cop-worker returns 503; got {:?}",
+                err,
+            ),
+        }
     }
 }

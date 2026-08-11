@@ -1,7 +1,10 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
@@ -12,13 +15,17 @@ use tikv_util::{config::VersionTrack, info};
 const DEFAULT_DETECT_TIMES: u64 = 10;
 const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
+// Keep sampling work close to the defaults. At both limits, the first ready
+// collection evaluates at most 2 * 64 * 64 * 20 candidate/range pairs.
+const MAX_SAMPLE_NUM: usize = 64;
+const MAX_DETECT_TIMES: u64 = 20;
 const DEFAULT_QPS_THRESHOLD: usize = 3000;
 const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
 
 // We get balance score by
 // abs(sample.left-sample.right)/(sample.right+sample.left). It will be used to
 // measure left and right balance
-const DEFAULT_SPLIT_BALANCE_SCORE: f64 = 0.25;
+const DEFAULT_SPLIT_BALANCE_SCORE: f64 = 0.8;
 // We get contained score by
 // sample.contained/(sample.right+sample.left+sample.contained). It will be used
 // to avoid to split regions requested by range.
@@ -35,34 +42,61 @@ const DEFAULT_SPLIT_CONTAINED_SCORE: f64 = 0.5;
 // `REGION_CPU_OVERLOAD_THRESHOLD_RATIO` are exceeded to prevent from increasing
 // the gRPC poll CPU usage.
 const DEFAULT_GRPC_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.5;
-// When the Unified Read Poll thread CPU usage is higher than Unified Read Poll
+// When the Unified Read Pool thread CPU usage is higher than Unified Read Pool
 // thread count *
 // `DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO`,
 // the CPU-based split will try to check and record the top hot CPU region.
-const DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.8;
-// When the Unified Read Poll is hot and the region's CPU usage reaches
+const DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.4;
+// When the Unified Read Pool is hot and the region's CPU usage reaches
 // `REGION_CPU_OVERLOAD_THRESHOLD_RATIO` as a percentage of the Unified Read
-// Poll, it will be added into the hot region list and may be split later as the
+// Pool, it will be added into the hot region list and may be split later as the
 // top hot CPU region.
-pub(crate) const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.25;
+pub const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.25;
 
 lazy_static! {
     static ref SPLIT_CONFIG: Mutex<Option<Arc<VersionTrack<SplitConfig>>>> = Mutex::new(None);
 }
 
+static LOAD_BASED_SPLIT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether read producers should defer query accounting for load-based
+/// split.
+#[inline]
+pub fn is_load_based_split_enabled() -> bool {
+    LOAD_BASED_SPLIT_ENABLED.load(Ordering::Relaxed)
+}
+
+fn publish_split_config(split_config: &Arc<VersionTrack<SplitConfig>>) {
+    *SPLIT_CONFIG.lock() = Some(split_config.clone());
+    LOAD_BASED_SPLIT_ENABLED.store(
+        split_config.value().enable_load_based_split,
+        Ordering::Relaxed,
+    );
+}
+
 pub fn get_sample_num() -> usize {
-    let sample_num = if let Some(ref config) = *SPLIT_CONFIG.lock() {
-        config.value().sample_num
-    } else {
-        DEFAULT_SAMPLE_NUM
+    let config = SPLIT_CONFIG.lock();
+    let Some(config) = config.as_ref() else {
+        return DEFAULT_SAMPLE_NUM;
     };
-    sample_num
+    let config = config.value();
+    if config.enable_load_based_split {
+        config.sample_num
+    } else {
+        // ReadStats is also used by always-on PD accounting. Dormant load-split
+        // settings must not control its per-Region producer allocation.
+        DEFAULT_SAMPLE_NUM
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SplitConfig {
+    /// Master switch for load-based region split. When false, no load-based
+    /// split is scheduled. Region CPU collection can remain active for PD
+    /// heartbeat observability.
+    pub enable_load_based_split: bool,
     pub qps_threshold: usize,
     pub split_balance_score: f64,
     pub split_contained_score: f64,
@@ -90,6 +124,7 @@ pub struct SplitConfig {
 impl Default for SplitConfig {
     fn default() -> SplitConfig {
         SplitConfig {
+            enable_load_based_split: false,
             qps_threshold: DEFAULT_QPS_THRESHOLD,
             split_balance_score: DEFAULT_SPLIT_BALANCE_SCORE,
             split_contained_score: DEFAULT_SPLIT_CONTAINED_SCORE,
@@ -110,6 +145,20 @@ impl Default for SplitConfig {
 
 impl SplitConfig {
     pub fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !(1..=MAX_SAMPLE_NUM).contains(&self.sample_num) {
+            return Err(format!(
+                "sample_num should be between 1 and {} for load-base-split.",
+                MAX_SAMPLE_NUM
+            )
+            .into());
+        }
+        if !(1..=MAX_DETECT_TIMES).contains(&self.detect_times) {
+            return Err(format!(
+                "detect_times should be between 1 and {} for load-base-split.",
+                MAX_DETECT_TIMES
+            )
+            .into());
+        }
         if self.split_balance_score > 1.0
             || self.split_balance_score < 0.0
             || self.split_contained_score > 1.0
@@ -119,7 +168,7 @@ impl SplitConfig {
                 ("split_balance_score or split_contained_score should be between 0 and 1.").into(),
             );
         }
-        if self.sample_num >= self.qps_threshold {
+        if self.qps_threshold > 0 && self.sample_num >= self.qps_threshold {
             return Err(
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );
@@ -142,7 +191,7 @@ pub struct SplitConfigManager(pub Arc<VersionTrack<SplitConfig>>);
 
 impl SplitConfigManager {
     pub fn new(split_config: Arc<VersionTrack<SplitConfig>>) -> Self {
-        *SPLIT_CONFIG.lock() = Some(split_config.clone());
+        publish_split_config(&split_config);
         Self(split_config)
     }
 }
@@ -150,7 +199,7 @@ impl SplitConfigManager {
 impl Default for SplitConfigManager {
     fn default() -> Self {
         let split_config = Arc::new(VersionTrack::new(SplitConfig::default()));
-        *SPLIT_CONFIG.lock() = Some(split_config.clone());
+        publish_split_config(&split_config);
         Self(split_config)
     }
 }
@@ -165,6 +214,7 @@ impl ConfigManager for SplitConfigManager {
             self.0
                 .update(move |cfg: &mut SplitConfig| cfg.update(change))?;
         }
+        LOAD_BASED_SPLIT_ENABLED.store(self.0.value().enable_load_based_split, Ordering::Relaxed);
         info!(
             "load base split config changed";
             "change" => ?change,
@@ -190,23 +240,75 @@ mod tests {
 
     use crate::store::{
         SplitConfig, SplitConfigManager,
-        worker::split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
+        worker::split_config::{
+            DEFAULT_SAMPLE_NUM, MAX_DETECT_TIMES, MAX_SAMPLE_NUM, get_sample_num,
+            is_load_based_split_enabled,
+        },
     };
 
     #[test]
     fn test_static_var_after_config_change() {
-        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
-
         let mut split_config = SplitConfig::default();
         split_config.sample_num = 30;
         let mut cfg_manager = SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
 
-        assert_eq!(get_sample_num(), 30);
+        assert!(!is_load_based_split_enabled());
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
 
         let mut config_change = ConfigChange::new();
         config_change.insert(String::from("sample_num"), ConfigValue::Usize(50));
         cfg_manager.dispatch(config_change).unwrap();
 
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
+
+        let mut config_change = ConfigChange::new();
+        config_change.insert(
+            String::from("enable_load_based_split"),
+            ConfigValue::Bool(true),
+        );
+        cfg_manager.dispatch(config_change).unwrap();
+        assert!(is_load_based_split_enabled());
         assert_eq!(get_sample_num(), 50);
+
+        let mut config_change = ConfigChange::new();
+        config_change.insert(
+            String::from("enable_load_based_split"),
+            ConfigValue::Bool(false),
+        );
+        cfg_manager.dispatch(config_change).unwrap();
+        assert!(!is_load_based_split_enabled());
+        assert_eq!(get_sample_num(), DEFAULT_SAMPLE_NUM);
+    }
+
+    #[test]
+    fn test_validate_sampling_limits() {
+        let mut config = SplitConfig {
+            qps_threshold: 0,
+            ..Default::default()
+        };
+
+        config.sample_num = 0;
+        assert!(config.validate().is_err());
+
+        config.sample_num = MAX_SAMPLE_NUM + 1;
+        assert!(config.validate().is_err());
+
+        config.sample_num = MAX_SAMPLE_NUM;
+        config.validate().unwrap();
+
+        config.detect_times = 0;
+        assert!(config.validate().is_err());
+
+        config.detect_times = MAX_DETECT_TIMES + 1;
+        assert!(config.validate().is_err());
+
+        config.detect_times = MAX_DETECT_TIMES;
+        config.validate().unwrap();
+
+        // Keep the base behavior: sample_threshold is not a retained-window cap.
+        config.sample_num = DEFAULT_SAMPLE_NUM;
+        config.detect_times = 10;
+        config.sample_threshold = 300;
+        config.validate().unwrap();
     }
 }

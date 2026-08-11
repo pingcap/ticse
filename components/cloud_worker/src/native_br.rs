@@ -98,7 +98,7 @@ pub(crate) async fn handle_backup(
             let last_backup_time = query_pairs.get("last_backup_time").and_then(|s| {
                 NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT)
                     .ok()
-                    .map(|t| DateTime::<Utc>::from_utc(t, Utc))
+                    .map(|t| DateTime::<Utc>::from_naive_utc_and_offset(t, Utc))
             });
             if last_backup_time.is_none() {
                 return Ok(make_response(
@@ -198,7 +198,7 @@ async fn get_backup_from_query(
                 return Err(Error::CheckError("Recover time is empty".to_string()));
             }
             let utc_time = NaiveDateTime::parse_from_str(&ts, JSON_TIME_FORMAT)
-                .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
+                .map(|t| DateTime::<Utc>::from_naive_utc_and_offset(t, Utc))?;
             // To avoid the system time gap between tikv-api and pd nodes.
             if Utc::now().signed_duration_since(utc_time).num_seconds()
                 < MIN_PITR_INTERVAL_GAP_SECONDS
@@ -293,14 +293,15 @@ pub(crate) async fn handle_restore_keyspace(
                     return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
                 }
             };
-            let backup = get_backup_from_query(&manager, &query_pairs, restore_type).await;
-            if backup.is_err() {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("Fail to get backup: {}", backup.unwrap_err()),
-                ));
-            }
-            let backup = backup.unwrap();
+            let backup = match get_backup_from_query(&manager, &query_pairs, restore_type).await {
+                Ok(backup) => backup,
+                Err(err) => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("Fail to get backup: {}", err),
+                    ));
+                }
+            };
             debug!(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
@@ -1270,6 +1271,8 @@ pub struct NativeBrConfig {
     pub backup_delay: ReadableDuration,
     pub backup_ts_wait_timeout: ReadableDuration,
     pub backup_ts_ttl: ReadableDuration,
+    pub backup_pd_meta_watch_cache_enabled: bool,
+    pub backup_pd_meta_watch_cache_progress_timeout: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub backup_skip_keyspace_meta: bool,
 
@@ -1319,6 +1322,8 @@ impl Default for NativeBrConfig {
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
+            backup_pd_meta_watch_cache_enabled: false,
+            backup_pd_meta_watch_cache_progress_timeout: ReadableDuration::secs(2),
             #[cfg(feature = "testexport")]
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
@@ -1650,15 +1655,19 @@ pub mod v1x {
         sync::{Arc, Mutex},
     };
 
-    use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
+    use chrono::{DateTime, DurationRound, NaiveDate, Utc};
     use futures::{TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
     use native_br::{
+        archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
-        common::{get_all_incremental_backups, send_request_to_store},
+        common::{
+            INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
+        },
+        error::Error as NativeBrError,
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
@@ -1702,9 +1711,8 @@ pub mod v1x {
 
     fn ts_to_datetime(ts: impl Into<TimeStamp>) -> DateTime<Utc> {
         let ts: TimeStamp = ts.into();
-        NaiveDateTime::from_timestamp_millis(ts.physical() as _)
+        DateTime::<Utc>::from_timestamp_millis(ts.physical() as _)
             .unwrap_or_else(|| panic!("timestamp too huge to be converted to datetime: {}", ts))
-            .and_utc()
     }
 
     struct AsyncDropDfs(Option<Arc<dyn Dfs>>);
@@ -1970,6 +1978,10 @@ pub mod v1x {
         pub backup_ts: u64,
         pub safe_ts: u64,
         pub keyspaces: Vec<KeyspaceBackupInfo>,
+        /// Number of keyspaces skipped because their metadata could not be
+        /// parsed.
+        #[serde(default)]
+        pub skipped_keyspace_count: usize,
     }
 
     #[derive(Debug, Default, Serialize, Deserialize)]
@@ -2258,7 +2270,7 @@ pub mod v1x {
             let exec = async {
                 let truncate_ts = req
                     .point_in_time
-                    .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
+                    .map(|t| TimeStamp::compose(t.timestamp_millis() as _, 0));
 
                 let mig_env =
                     MigratePackEnv::load_exotic(dfs.clone(), &req.exotic.exotic_backup).await?;
@@ -2346,7 +2358,6 @@ pub mod v1x {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
             let mut pcfg = PackConfig::default();
-            pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
             pcfg.backup_name = req.backup_name;
             pcfg.keyspace_name = req.keyspace;
@@ -2447,6 +2458,20 @@ pub mod v1x {
         s3_override: S3Override,
         #[serde(flatten)]
         query: GetBackupQuery,
+    }
+
+    #[derive(Deserialize)]
+    pub struct BackupStatusRequest {
+        start_date: Option<NaiveDate>,
+        #[serde(flatten)]
+        s3_override: S3Override,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct BackupStatusResponse {
+        pub last_archived_date: Option<NaiveDate>,
+        pub first_auto_backup_time: Option<DateTime<Utc>>,
+        pub last_auto_backup_time: Option<DateTime<Utc>>,
     }
 
     #[derive(Deserialize)]
@@ -3438,6 +3463,15 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
+            [.., "backup", "status"] => match method {
+                Method::GET => {
+                    let res = handle_backup_status(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_get_backup_status")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "exotic_backup"] => match method {
                 Method::GET => {
                     let res = handle_query_exotic_backup(ctx)
@@ -3645,7 +3679,7 @@ pub mod v1x {
         let backup = backups.into_iter().next().unwrap();
         let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
         let details = fetch_backup_details(s3.as_ref(), &backup_name).await?;
-        let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
+        let target_ts = TimeStamp::compose(point_in_time.timestamp_millis() as _, 0);
         if details.safe_ts > target_ts.into_inner() {
             return Err(Error::noted_not_found("backup", format_args!(
                 "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp was GCed(to {})",
@@ -3670,6 +3704,88 @@ pub mod v1x {
             v1_compat_name: Some(backup.created_at().format(BACKUP_NAME_FORMAT).to_string()),
         };
         Ok(actual_backup)
+    }
+
+    fn earliest_backup_date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+    }
+
+    async fn get_first_auto_backup_time(
+        dfs: &dyn Dfs,
+        start_date: NaiveDate,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let (backups, _) = get_all_incremental_backups(dfs, &start_date, None, 1).await?;
+        Ok(backups.first().map(|backup| backup.created_at().to_owned()))
+    }
+
+    async fn get_optional_latest_archive_date(
+        dfs: Arc<dyn Dfs>,
+        start_date: NaiveDate,
+    ) -> Result<Option<NaiveDate>> {
+        spawn_blocking(
+            move || match get_latest_archive_date(dfs.as_ref(), &start_date) {
+                Ok(date) => Ok(Some(date)),
+                Err(NativeBrError::NoArchiveFoundSince(_)) => Ok(None),
+                Err(err) => Err(err.into()),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn get_last_auto_backup_time(
+        dfs: &dyn Dfs,
+        start_date: NaiveDate,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let mut start_key = format!("{}/", start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT));
+        let mut last_backup = None;
+        loop {
+            let (files, more, next_start_after) =
+                dfs.list(&start_key, Some("backup/"), None).await?;
+            if let Some(backup) = files
+                .into_iter()
+                .rev()
+                .filter_map(|file| IncrementalBackupFile::try_from_full_path(&file.key))
+                .next()
+            {
+                last_backup = Some(backup);
+            }
+
+            if !more {
+                break;
+            }
+            start_key = next_start_after.ok_or_else(|| {
+                Error::Other(box_err!(
+                    "dfs list returned has_more without next_start_after"
+                ))
+            })?;
+        }
+        Ok(last_backup.map(|backup| backup.created_at().to_owned()))
+    }
+
+    async fn handle_backup_status(ctx: HttpRequestContext) -> HttpResult<BackupStatusResponse> {
+        let req: BackupStatusRequest = ctx.query_params()?;
+        let dfs = ctx.br.overridden_storage_local(&req.s3_override);
+        let start_date = req.start_date.unwrap_or_else(earliest_backup_date);
+
+        let first_auto_backup_time = get_first_auto_backup_time(dfs.as_ref(), start_date).await?;
+        let last_archived_date =
+            get_optional_latest_archive_date(Arc::clone(&*dfs), start_date).await?;
+        let scan_start_date = last_archived_date.max(
+            first_auto_backup_time
+                .as_ref()
+                .map(|time| time.date_naive()),
+        );
+        let last_auto_backup_time = match scan_start_date {
+            Some(start_date) => get_last_auto_backup_time(dfs.as_ref(), start_date).await?,
+            None => None,
+        };
+
+        Ok(BackupStatusResponse {
+            last_archived_date,
+            first_auto_backup_time,
+            last_auto_backup_time,
+        })
     }
 
     async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
@@ -3805,22 +3921,27 @@ pub mod v1x {
         let mut backup_meta = ClusterBackupMeta::default();
         box_try!(backup_meta.merge_from_bytes(&backup_meta_bytes));
 
+        build_backup_details(backup_meta).await
+    }
+
+    async fn build_backup_details(backup_meta: ClusterBackupMeta) -> Result<BackupDetails> {
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
-        let keyspaces = offline_pd.get_all_keyspaces()?;
+        let (keyspaces, skipped_keyspace_count) = offline_pd.get_all_keyspaces()?;
         let mut keyspace_sizes = HashMap::<u32, KeyspaceBackupInfo>::new();
         for store in backup_meta.stores.iter() {
             for (&keyspace_id, backup_size) in store.get_keyspace_size().iter() {
-                let keyspace_meta = keyspaces.get(&keyspace_id);
+                let Some(keyspace_meta) = keyspaces
+                    .get(&keyspace_id)
+                    .filter(|meta| meta.state == "ENABLED")
+                else {
+                    continue;
+                };
                 let sz = keyspace_sizes
                     .entry(keyspace_id)
                     .or_insert_with(|| KeyspaceBackupInfo {
                         keyspace_id,
-                        keyspace_name: keyspace_meta
-                            .map(|meta| meta.name.to_owned())
-                            .unwrap_or_default(),
-                        keyspace_state: keyspace_meta
-                            .map(|meta| meta.state.to_owned())
-                            .unwrap_or_else(|| "NOT_FOUND".to_owned()),
+                        keyspace_name: keyspace_meta.name.to_owned(),
+                        keyspace_state: keyspace_meta.state.to_owned(),
                         size: 0,
                     });
                 sz.size += backup_size.size;
@@ -3831,6 +3952,7 @@ pub mod v1x {
             backup_ts: backup_meta.backup_ts,
             safe_ts: backup_meta.safe_ts,
             keyspaces: keyspace_sizes.into_values().collect(),
+            skipped_keyspace_count,
         })
     }
 
@@ -3862,6 +3984,60 @@ pub mod v1x {
                 prefix: Some("target-prefix".to_owned()),
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
             }
+        }
+
+        #[tokio::test]
+        async fn test_backup_details_filter_keyspaces_and_count_parse_errors() {
+            let mut backup_meta = ClusterBackupMeta::default();
+            backup_meta.set_cluster_id(42);
+            for (id, state) in [
+                (1, kvproto::keyspacepb::KeyspaceState::Enabled),
+                (2, kvproto::keyspacepb::KeyspaceState::Disabled),
+                (3, kvproto::keyspacepb::KeyspaceState::Archived),
+                (4, kvproto::keyspacepb::KeyspaceState::Tombstone),
+            ] {
+                let mut keyspace = kvproto::keyspacepb::KeyspaceMeta::default();
+                keyspace.set_id(id);
+                keyspace.set_name(format!("ks{id}"));
+                keyspace.set_state(state);
+                backup_meta.mut_keyspace_meta().insert(
+                    format!("/pd/42/keyspaces/meta/{id:08}").into_bytes(),
+                    keyspace.write_to_bytes().unwrap(),
+                );
+            }
+            backup_meta
+                .mut_keyspace_meta()
+                .insert(b"/pd/42/keyspaces/meta/00000006".to_vec(), vec![0xff]);
+            let mut negative_timestamp = kvproto::keyspacepb::KeyspaceMeta::default();
+            negative_timestamp.set_id(7);
+            negative_timestamp.set_name("ks7".to_owned());
+            negative_timestamp.set_created_at(-1);
+            backup_meta.mut_keyspace_meta().insert(
+                b"/pd/42/keyspaces/meta/00000007".to_vec(),
+                negative_timestamp.write_to_bytes().unwrap(),
+            );
+
+            for sizes in [
+                [(1, 10), (2, 20), (5, 50), (6, 60)],
+                [(1, 11), (3, 30), (4, 40), (7, 70)],
+            ] {
+                let mut store = rfenginepb::StoreBackupMeta::default();
+                for (id, size) in sizes {
+                    let mut backup_size = rfenginepb::BackupSize::default();
+                    backup_size.set_size(size);
+                    store.mut_keyspace_size().insert(id, backup_size);
+                }
+                backup_meta.mut_stores().push(store);
+            }
+
+            let details = build_backup_details(backup_meta).await.unwrap();
+            assert_eq!(details.keyspaces.len(), 1);
+            let keyspace = &details.keyspaces[0];
+            assert_eq!(keyspace.keyspace_id, 1);
+            assert_eq!(keyspace.keyspace_name, "ks1");
+            assert_eq!(keyspace.keyspace_state, "ENABLED");
+            assert_eq!(keyspace.size, 21);
+            assert_eq!(details.skipped_keyspace_count, 2);
         }
 
         #[test]
@@ -4206,7 +4382,7 @@ pub mod v1x {
 pub mod test_utils {
     use std::sync::Arc;
 
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, NaiveDate, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
     use tikv_util::box_try;
 
@@ -4526,6 +4702,22 @@ pub mod test_utils {
             let query = ser.finish();
             Ok(box_try!(
                 self.inner.get(format!("api/v1/x/backup?{query}")).await
+            ))
+        }
+
+        pub async fn get_backup_status(
+            &self,
+            start_date: Option<NaiveDate>,
+        ) -> HttpResult<super::v1x::BackupStatusResponse> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(start_date) = start_date {
+                ser.append_pair("start_date", &start_date.to_string());
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .get(format!("api/v1/x/backup/status?{query}"))
+                    .await
             ))
         }
 

@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -154,6 +159,15 @@ Rules of thumb:
   internal ordering.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
+- `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
+  v2 that means the outer key, including the keyspace prefix when one exists.
+  Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
+  known to come from `InnerKey::from_inner_buf` into `Key::from_raw` unless the
+  caller has first reconstructed the correct outer key.
+- Crossing the kvengine boundary must be explicit: either stay in the
+  `InnerKey` domain for LSM/table operations, or convert back to the outer-key
+  domain before using APIs that compare with region/downstream ranges,
+  `ObservedRange`, CDC event keys, or other TiKV-facing `Key` values.
 
 Why:
 
@@ -339,6 +353,39 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
+  original Arena skiplist is the default; every new, split, or switched
+  memtable inherits the selected backend.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -350,6 +397,9 @@ Invariant:
 - Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
+- CMEK/keyspace-aware flush tasks are enqueued before resolving a pending
+  encryption key. If the key is unavailable, the flush worker delays retry
+  instead of failing before the task reaches the retry queue.
 
 Why:
 
@@ -386,7 +436,34 @@ The read order is deterministic:
 
 Ensures the latest visible version is returned.
 
-### 8.4 Blob Reference Resolution
+### 8.4 Timestamp-Pruned EXTRA_CF Scans
+
+- EXTRA_CF conflict scans may prune immutable memtables, L0 tables, and
+  level tables whose max timestamp cannot contain a conflicting write.
+- The writable memtable must always be included even if its current
+  `data_max_ts` is below the pruning threshold, because writers insert entries
+  before publishing the updated max timestamp.
+- Key-bound pruning for EXTRA_CF uses the timestamp-free raw key prefix so all
+  status records for the same user key remain visible.
+- `storage.extra-cf-scan-mode = "legacy"` restores the pre-pruning conflict
+  check: one ordered scan over all sources, with self-rollback detection inline.
+  `pruned` and the test-only `both` mode use the physical-gap strategy heuristic.
+  When a scan is needed, `both` runs full-source and pruned-source scans with
+  identical conflict parameters and compares their results.
+- The runtime scan mode is owned by each Storage scheduler, captured once per
+  command, and passed explicitly to readers that perform EXTRA_CF conflict
+  checks. It must not use process-global state because tests and embedded users
+  can run multiple Storage instances with different modes concurrently.
+
+Why:
+
+- Dataset pruning reduces conflict-check scan cost without changing MVCC
+  visibility.
+- The writable-memtable exception avoids a read/write race where a concurrent
+  reader could observe a stale max timestamp and skip a newly inserted status
+  record.
+
+### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
@@ -397,7 +474,7 @@ Why:
 - Blob separation reduces large-value write amplification;
 - Also allows different storage classes for large values.
 
-### 8.5 Value Cache
+### 8.6 Value Cache
 
 - Optional cache stores latest visible values per (shard, keyspace, key).
 - Cache entries include a valid SnapVersion.
@@ -408,9 +485,11 @@ Why:
 - Avoids repeated L0/L1+ traversals for hot keys;
 - Validation prevents stale reads after memtable or L0 changes.
 
-### 8.6 Snapshot Construction For Remote Reads
+### 8.7 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Remote ChangeSet snapshots carry storage-class properties so worker-side
+  preparation preserves IA/Auto-IA read and throttling policy.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
@@ -445,11 +524,17 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- WRITE_CF delta scans group memtable and L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with stable-level
+  iterators in the outer async merge.
 
 Why:
 
 - Async is needed when reads can block on remote fetches;
 - Dual-mode traits reuse the same logic in both paths.
+- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
+  by the number of stable levels plus one, instead of the number of memtables,
+  L0s, and stable levels combined.
 
 ## 10. LSM Layout And File Types
 
@@ -484,6 +569,9 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- `entries` and `tombs` properties describe only latest-version data-block
+  entries; old-version data is accounted separately through `old_entries` and
+  old data block bytes.
 
 Why:
 
@@ -570,6 +658,14 @@ Why:
 
 - IngestFiles introduces externally built tables (bulk import).
 - An ingest id property deduplicates repeated ingestion.
+- Legacy BR conversion sets the ingest id property and does not run the
+  load-data apply-time overlap check. Its level selector must not place an SST
+  below the topmost existing SST level across all CFs, preserving the original
+  conservative guard against an in-flight compaction creating a same-level
+  conflict before the ingest ChangeSet applies.
+- Load-data omits the ingest id property. Its WRITE_CF level selector ignores
+  L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
+  when the committed ChangeSet is preprocessed.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -629,6 +725,9 @@ Why:
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
 - Flush emits a ChangeSet with L0Create entries and properties.
+- For CMEK/keyspace-aware shards, builders may run only after the task resolves
+  to a Ready key or Disabled state. Pending state must not be treated as
+  Disabled, because that would write plaintext files for encrypted shards.
 
 Property handling during flush:
 
@@ -713,11 +812,17 @@ Fallback behavior:
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
+- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
+  task, regardless of whether that task executes remotely or falls back to local
+  compaction. `Clear` can make a task's result obsolete, but it must not release
+  that task's running slot until the spawned future finishes.
 
 Why:
 
-- Remote compaction reduces compute pressure on TiKV nodes;
+- Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
+- Fallback must preserve progress without bypassing the existing compaction
+  concurrency limit.
 
 ## 16. Row-Store Compaction Details
 
@@ -748,15 +853,25 @@ Why:
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
 
-### 16.4 Tombstone-Based GC
+### 16.4 GC Major Compaction Triggers
 
-- Compaction triggers when tombstone ratio or count exceeds thresholds.
-- Tombstone stats are derived from WRITE_CF level 2+.
-- Safe point determines the cutoff for removal.
+- Major compaction may trigger from tombstones or old-version data.
+- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
+  to be at or below the GC safe point.
+- rfstore skips automatic GC compaction when kvengine available disk space is
+  below 5% of capacity, because compaction can create replacement local files
+  before local file GC removes obsolete ones.
+- Tombstone GC uses tombstone count and tombstone ratio thresholds.
+- Old-version-data GC uses compressed old data block bytes from the SST footer.
+  It requires both `kvengine.compaction-old-data-size` and
+  `kvengine.compaction-old-data-ratio` to pass.
+- `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
 
 Why:
 
-- Tombstone ratio is a better signal for compaction than size alone.
+- Tombstone ratio captures delete-heavy garbage;
+- Old-version data bytes capture MVCC history that no longer has tombstones
+  but still needs a major compaction to reclaim space.
 
 ### 16.5 Trim And Truncate Operations
 
@@ -771,6 +886,8 @@ Why:
 - SchemaFile stores table schemas used for columnar and vector building.
 - Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
+- `schema_from_table_info` is the shared TiDB `TableInfo` conversion path for
+  schema manager updates and restore-time schema reconstruction.
 
 Why:
 
@@ -781,8 +898,27 @@ Why:
 
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
+- Columnar file properties persist `origin_fid`, the file ID used to derive
+  encrypted pack IVs. Readers fall back to the current physical file ID for
+  legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
+- Table metadata can carry pack-level MVCC flags for delete markers and
+  repeated handles. Readers must ignore missing or malformed flags and fall
+  back to the normal handle/version path.
+- Pack clean read is only valid for L2 scans that do not need merge, do not
+  project handle/version, and fully cover clean packs with a visible table/file
+  max version.
+- Pack clean read must materialize segments lazily and release each drained
+  pack segment immediately. Prebuilding the whole scan range can retain one
+  pack buffer per segment and inflate request RSS for large scans.
+- Pack clean read reuses one clean reader and one bounded MVCC reader across
+  segments, rebinding them as the scan moves across packs/files instead of
+  constructing a fresh segment reader every time.
+- Dummy handle/version buffers used by clean read are internal row-count
+  placeholders. They must never be passed into MVCC filtering or returned for
+  projected handle/version columns. Callers that use internal block handles for
+  scan progress must disable pack clean read.
 
 Why:
 
@@ -905,6 +1041,22 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - New tracked indexes choose their field layout when tracked metadata is first
+    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
+    keeps the legacy single-field `"body"` layout for rolling-upgrade
+    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
+    `col_ids`. This switch is online configurable because it only affects
+    future tracked-index metadata.
+  - After tracked metadata is written, that recorded layout becomes the source
+    of truth for both read and write paths. Changing the config later only
+    affects future tracked indexes.
+  - Remote compaction requests from older binaries may omit tracked-layout
+    metadata entirely. In that compatibility path, the worker must reconstruct
+    legacy single-field `"body"` layout from schema definitions so old
+    requests continue to build the same physical index format.
+  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
+    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
+    and Tantivy field ids are the positions in that sorted `col_ids` list.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1076,8 +1228,27 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- Online cap updates require IA to be enabled at startup; they cannot enable a
+  disabled IA manager.
+- A new remote segment larger than the live small queue is rejected before
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
+- Remote-read memory admission starts at the configured small queue cap plus
+  the larger of one full small queue or the fixed concurrent-read buffer. The
+  extra queue-sized headroom guarantees that one largest legal item can finish
+  loading and trigger eviction even when the small queue is full. Admission
+  grows with online memory-cap increases but remains at its high-water mark
+  after decreases; active S3-FIFO trimming enforces the lower live cache cap
+  without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1085,6 +1256,23 @@ Why:
   `kvengine.ia.remote-read-max-throughput` and
   `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
   defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
+  The shared limiter refill period is configured at startup through
+  `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
+  is not online configurable.
+  Set it to `10ms` to keep the old hard-coded burst window.
+- Storage-class transitions have a separate per-process limiter under
+  `kvengine.ia`: `ia-to-standard-transition-max-regions` bounds concurrent
+  regions, and `ia-to-standard-transition-wait-timeout` is a stuck-region guard
+  for each admitted region. Normal completion is reported back to the rfstore
+  schema worker by the apply side after the storage-class change set is applied.
+  IA to Standard materialization additionally uses
+  `ia-to-standard-transition-max-throughput` to cap remote full-file reads.
+  Region admission is owned by the single-threaded rfstore schema worker;
+  kvengine stores the dynamic cap and applies the file-level remote-read
+  limiter. The remote-read limiter is charged at file granularity using DFS file
+  size before the full-file read starts. If the size lookup fails, the
+  transition falls back to unbounded loading for that file instead of failing the
+  whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1109,6 +1297,15 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
+  uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
+  async; the uploader keeps a synchronous buffering API for callers that only
+  feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
+- S3 multipart upload uses the same AWS CRC32 checksum representation as
+  single-object uploads. Uploaded part metadata carries the optional checksum
+  through to the complete request.
 
 ### 24.2 File Naming And Directories
 
@@ -1123,7 +1320,8 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
+  and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
@@ -1146,6 +1344,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:
@@ -1165,18 +1365,31 @@ Why:
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.
+- IA to Standard transition reads use an extra file-level limiter before DFS
+  load memory is acquired, so throttling does not hold DFS load memory while
+  sleeping.
+- The transition limiter returns a remote-read charge. Commit the charge only
+  after the remote load succeeds; dropping an uncommitted charge refunds the
+  consumed limiter bytes.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
 
 - Engine tracks available space and can reject operations
   when below the threshold.
+- Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
+  automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
+  uses the engine's latest available-space snapshot.
 
 ## 26. Observability And Debug Aids
 
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.
+- Block-cache lookup and miss counters cover data blocks, filters, and indexes.
+  Quick-cache probes increment lookup once, backing initialization increments
+  miss once, and disabled caches increment neither, so interval deltas preserve
+  `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
@@ -1209,6 +1422,11 @@ Why:
 - Clearing data on merge is required when keyspace boundaries differ.
 - Loading files without respecting DfsLoadLimiter can trigger OOM.
 - Skipping TXN_FILE_REF persistence can break lock visibility.
+- Mixing inner and outer key domains can make range filters and lock accounting
+  disagree. A common red flag is `Key::from_raw(&key)` where `key` is an
+  `InnerKey` from a kvengine iterator or txn-file path. It compiles because
+  `InnerKey` derefs to `[u8]`, but the result is an outer/raw `Key` built from
+  stripped inner bytes.
 
 ## 28. Maintainer Playbook For Changes
 
@@ -1246,6 +1464,33 @@ Why:
 - Keep StorageClassSpec and pending ops consistent.
 - Ensure transitions are idempotent and safe for concurrent reads.
 - Update stats and metrics to reflect new tiers.
+
+### 28.6 Changing Key Encoding, TxnFile, Or CDC Boundary Logic
+
+- Review every conversion between `InnerKey` and `txn_types::Key`. Treat
+  `Key::from_raw` near `InnerKey`, `OwnedInnerKey`, `Iterator::key()`, txn-file
+  iterators, or keyspace-prefix code as suspicious until proven safe.
+- For CDC and downstream-facing paths, event rows and lock accounting must use
+  TiKV raw outer keys; in API v2, those keys include the keyspace prefix. If an
+  input path starts from `InnerKey`, reconstruct the correct outer key before
+  updating `Delegate.lock_tracker`, building event rows, or comparing with
+  observed ranges.
+- Prefer explicit helper names that state the domain, for example
+  `*_outer_key`, `*_inner_key`, or `build_*_event_key`, over generic local names
+  like `key` when both domains are present in one function.
+- When changing key APIs, prefer semantic newtypes or explicit conversion
+  helpers over generic byte-slice constructors. Avoid adding implicit
+  conversions, such as `Deref<Target = [u8]>`, to invariant-bearing key wrappers
+  unless the wrapper is truly byte-transparent in every caller context.
+- Mechanical review recipe:
+  - `rg -n "Key::from_raw\\(" components src tests`
+  - `rg -n "Key::from_raw\\(&?key\\)|Key::from_raw\\(.*iter\\.key\\(\\)" components src tests`
+  - `rg -n "use .*InnerKey|InnerKey::from_inner_buf|OwnedInnerKey|Iterator::key" <files with Key::from_raw>`
+  - If `ast-grep` is available: `sg -l rust -p 'Key::from_raw(&$KEY)' components src tests`
+- When a suspicious site is intentional, leave a short comment explaining which
+  domain the bytes are in and why `Key::from_raw` is correct there. Otherwise,
+  reconstruct the outer key before calling `Key::from_raw`, or keep the code in
+  the `InnerKey` domain.
 
 ## 29. Glossary
 

@@ -85,13 +85,10 @@ pub fn compression_reader_dispatcher(
             // So here regard Unkown(0) as uncompressed type.
             CompressionType::Unknown => Ok(inner),
             CompressionType::Zstd => Ok(Box::new(ZstdDecoder::new(BufReader::new(inner)))),
-            _ => Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "the compression type is unimplemented, compression type id {:?}",
-                    c
-                ),
-            )),
+            _ => Err(io::Error::other(format!(
+                "the compression type is unimplemented, compression type id {:?}",
+                c
+            ))),
         },
         None => Ok(inner),
     }
@@ -279,12 +276,8 @@ where
     // do the I/O copy from external_storage to the local file.
     let mut buffer = vec![0u8; READ_BUF_SIZE];
     let mut file_length = 0;
-    let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("openssl hasher failed to init: {}", err),
-        )
-    })?;
+    let mut hasher = Hasher::new(MessageDigest::sha256())
+        .map_err(|err| io::Error::other(format!("openssl hasher failed to init: {}", err)))?;
 
     loop {
         // separate the speed limiting from actual reading so it won't
@@ -299,10 +292,7 @@ where
         output.write_all(&buffer[..bytes_read])?;
         if expected_sha256.is_some() {
             hasher.update(&buffer[..bytes_read]).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("openssl hasher udpate failed: {}", err),
-                )
+                io::Error::other(format!("openssl hasher udpate failed: {}", err))
             })?;
         }
         file_length += bytes_read as u64;
@@ -321,10 +311,10 @@ where
     if let Some(expected_s) = expected_sha256 {
         let cal_sha256 = hasher.finish().map_or_else(
             |err| {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("openssl hasher finish failed: {}", err),
-                ))
+                Err(io::Error::other(format!(
+                    "openssl hasher finish failed: {}",
+                    err
+                )))
             },
             |bytes| Ok(bytes.to_vec()),
         )?;
@@ -391,25 +381,18 @@ pub async fn read_external_storage_info_buff(
     }
     // check sha256 of file
     if let Some(sha256) = expected_sha256 {
-        let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("openssl hasher failed to init: {}", err),
-            )
-        })?;
-        hasher.update(&output).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("openssl hasher udpate failed: {}", err),
-            )
-        })?;
+        let mut hasher = Hasher::new(MessageDigest::sha256())
+            .map_err(|err| io::Error::other(format!("openssl hasher failed to init: {}", err)))?;
+        hasher
+            .update(&output)
+            .map_err(|err| io::Error::other(format!("openssl hasher udpate failed: {}", err)))?;
 
         let cal_sha256 = hasher.finish().map_or_else(
             |err| {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("openssl hasher finish failed: {}", err),
-                ))
+                Err(io::Error::other(format!(
+                    "openssl hasher finish failed: {}",
+                    err
+                )))
             },
             |bytes| Ok(bytes.to_vec()),
         )?;

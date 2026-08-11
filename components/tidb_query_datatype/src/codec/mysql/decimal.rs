@@ -208,7 +208,7 @@ fn count_leading_zeroes(i: u8, word: u32) -> u8 {
 /// removed from fraction.
 fn count_trailing_zeroes(i: u8, word: u32) -> u8 {
     let (mut c, mut i) = (0, i as usize);
-    while word % TEN_POW[i] == 0 {
+    while word.is_multiple_of(TEN_POW[i]) {
         i += 1;
         c += 1;
     }
@@ -1700,7 +1700,9 @@ impl Decimal {
                 if !append_unscaled_digits(&mut unscaled, kept_digits, kept) {
                     return Res::Overflow(u128::MAX);
                 }
-                if kept_digits < available_digits && word % TEN_POW[scale_down as usize] != 0 {
+                if kept_digits < available_digits
+                    && !word.is_multiple_of(TEN_POW[scale_down as usize])
+                {
                     truncated = true;
                 }
                 remaining_scale -= kept_digits;

@@ -38,6 +38,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crossbeam = { workspace = true }
 encryption = { workspace = true }
+encryption_conf_change = { workspace = true }
 encryption_export = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
@@ -70,7 +71,6 @@ nom = { version = "7.1.0", default-features = false, features = ["std"] }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
@@ -78,7 +78,6 @@ pin-project = { workspace = true }
 pnet_datalink = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
-promptly = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raftstore = { workspace = true }

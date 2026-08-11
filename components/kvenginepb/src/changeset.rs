@@ -4049,6 +4049,7 @@ pub struct Snapshot {
     pub fts_indexes: ::protobuf::RepeatedField<super::fts::TableIndexId>,
     pub fts_l0_snap_version: u64,
     pub fts_pending_l0_ids: ::std::vec::Vec<u64>,
+    pub fts_index_metas: ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta>,
     pub fts_l0_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub fts_l1_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub fts_l2_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
@@ -4501,6 +4502,31 @@ impl Snapshot {
         ::std::mem::replace(&mut self.fts_pending_l0_ids, ::std::vec::Vec::new())
     }
 
+    // repeated .enginepb.FtsTrackedIndexMeta fts_index_metas = 43;
+
+
+    pub fn get_fts_index_metas(&self) -> &[super::fts::FtsTrackedIndexMeta] {
+        &self.fts_index_metas
+    }
+    pub fn clear_fts_index_metas(&mut self) {
+        self.fts_index_metas.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_fts_index_metas(&mut self, v: ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta>) {
+        self.fts_index_metas = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_fts_index_metas(&mut self) -> &mut ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta> {
+        &mut self.fts_index_metas
+    }
+
+    // Take field
+    pub fn take_fts_index_metas(&mut self) -> ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta> {
+        ::std::mem::replace(&mut self.fts_index_metas, ::protobuf::RepeatedField::new())
+    }
+
     // repeated .enginepb.FtsPackedFileInfo fts_l0_files = 45;
 
 
@@ -4619,6 +4645,11 @@ impl ::protobuf::Message for Snapshot {
                 return false;
             }
         };
+        for v in &self.fts_index_metas {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         for v in &self.fts_l0_files {
             if !v.is_initialized() {
                 return false;
@@ -4722,6 +4753,9 @@ impl ::protobuf::Message for Snapshot {
                 42 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.fts_pending_l0_ids)?;
                 },
+                43 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.fts_index_metas)?;
+                },
                 45 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.fts_l0_files)?;
                 },
@@ -4807,6 +4841,10 @@ impl ::protobuf::Message for Snapshot {
         }
         for value in &self.fts_pending_l0_ids {
             my_size += ::protobuf::rt::value_size(42, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
+        for value in &self.fts_index_metas {
+            let len = value.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
         for value in &self.fts_l0_files {
             let len = value.compute_size();
@@ -4898,6 +4936,11 @@ impl ::protobuf::Message for Snapshot {
         }
         for v in &self.fts_pending_l0_ids {
             os.write_uint64(42, *v)?;
+        };
+        for v in &self.fts_index_metas {
+            os.write_tag(43, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         };
         for v in &self.fts_l0_files {
             os.write_tag(45, ::protobuf::wire_format::WireTypeLengthDelimited)?;
@@ -5051,6 +5094,11 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.fts_pending_l0_ids },
                     |m: &mut Snapshot| { &mut m.fts_pending_l0_ids },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FtsTrackedIndexMeta>>(
+                    "fts_index_metas",
+                    |m: &Snapshot| { &m.fts_index_metas },
+                    |m: &mut Snapshot| { &mut m.fts_index_metas },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FtsPackedFileInfo>>(
                     "fts_l0_files",
                     |m: &Snapshot| { &m.fts_l0_files },
@@ -5107,6 +5155,7 @@ impl ::protobuf::Clear for Snapshot {
         self.fts_indexes.clear();
         self.fts_l0_snap_version = 0;
         self.fts_pending_l0_ids.clear();
+        self.fts_index_metas.clear();
         self.fts_l0_files.clear();
         self.fts_l1_files.clear();
         self.fts_l2_files.clear();
@@ -5138,6 +5187,7 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.fts_indexes, "fts_indexes", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l0_snap_version, "fts_l0_snap_version", buf);
         ::protobuf::PbPrint::fmt(&self.fts_pending_l0_ids, "fts_pending_l0_ids", buf);
+        ::protobuf::PbPrint::fmt(&self.fts_index_metas, "fts_index_metas", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l0_files, "fts_l0_files", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l1_files, "fts_l1_files", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l2_files, "fts_l2_files", buf);
@@ -5170,6 +5220,7 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.fts_indexes, "fts_indexes", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l0_snap_version, "fts_l0_snap_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_pending_l0_ids, "fts_pending_l0_ids", &mut s);
+        ::protobuf::PbPrint::fmt(&self.fts_index_metas, "fts_index_metas", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l0_files, "fts_l0_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l1_files, "fts_l1_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l2_files, "fts_l2_files", &mut s);
@@ -11417,6 +11468,7 @@ pub struct FtsUpdate {
     pub l2_remove_files: ::std::vec::Vec<u64>,
     pub clear_all: bool,
     pub pending_columnar_l0_remove_files: ::std::vec::Vec<u64>,
+    pub add_tracked_index_metas: ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -11687,6 +11739,31 @@ impl FtsUpdate {
     pub fn take_pending_columnar_l0_remove_files(&mut self) -> ::std::vec::Vec<u64> {
         ::std::mem::replace(&mut self.pending_columnar_l0_remove_files, ::std::vec::Vec::new())
     }
+
+    // repeated .enginepb.FtsTrackedIndexMeta add_tracked_index_metas = 12;
+
+
+    pub fn get_add_tracked_index_metas(&self) -> &[super::fts::FtsTrackedIndexMeta] {
+        &self.add_tracked_index_metas
+    }
+    pub fn clear_add_tracked_index_metas(&mut self) {
+        self.add_tracked_index_metas.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_add_tracked_index_metas(&mut self, v: ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta>) {
+        self.add_tracked_index_metas = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_add_tracked_index_metas(&mut self) -> &mut ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta> {
+        &mut self.add_tracked_index_metas
+    }
+
+    // Take field
+    pub fn take_add_tracked_index_metas(&mut self) -> ::protobuf::RepeatedField<super::fts::FtsTrackedIndexMeta> {
+        ::std::mem::replace(&mut self.add_tracked_index_metas, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for FtsUpdate {
@@ -11712,6 +11789,11 @@ impl ::protobuf::Message for FtsUpdate {
             }
         };
         for v in &self.l2_add_files {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.add_tracked_index_metas {
             if !v.is_initialized() {
                 return false;
             }
@@ -11764,6 +11846,9 @@ impl ::protobuf::Message for FtsUpdate {
                 10 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.pending_columnar_l0_remove_files)?;
                 },
+                12 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.add_tracked_index_metas)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -11814,6 +11899,10 @@ impl ::protobuf::Message for FtsUpdate {
         for value in &self.pending_columnar_l0_remove_files {
             my_size += ::protobuf::rt::value_size(10, *value, ::protobuf::wire_format::WireTypeVarint);
         };
+        for value in &self.add_tracked_index_metas {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -11862,6 +11951,11 @@ impl ::protobuf::Message for FtsUpdate {
         }
         for v in &self.pending_columnar_l0_remove_files {
             os.write_uint64(10, *v)?;
+        };
+        for v in &self.add_tracked_index_metas {
+            os.write_tag(12, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -11960,6 +12054,11 @@ impl ::protobuf::Message for FtsUpdate {
                     |m: &FtsUpdate| { &m.pending_columnar_l0_remove_files },
                     |m: &mut FtsUpdate| { &mut m.pending_columnar_l0_remove_files },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FtsTrackedIndexMeta>>(
+                    "add_tracked_index_metas",
+                    |m: &FtsUpdate| { &m.add_tracked_index_metas },
+                    |m: &mut FtsUpdate| { &mut m.add_tracked_index_metas },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<FtsUpdate>(
                     "FtsUpdate",
                     fields,
@@ -11993,6 +12092,7 @@ impl ::protobuf::Clear for FtsUpdate {
         self.l2_remove_files.clear();
         self.clear_all = false;
         self.pending_columnar_l0_remove_files.clear();
+        self.add_tracked_index_metas.clear();
         self.unknown_fields.clear();
     }
 }
@@ -12013,6 +12113,7 @@ impl ::protobuf::PbPrint for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", buf);
         ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", buf);
         ::protobuf::PbPrint::fmt(&self.pending_columnar_l0_remove_files, "pending_columnar_l0_remove_files", buf);
+        ::protobuf::PbPrint::fmt(&self.add_tracked_index_metas, "add_tracked_index_metas", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -12034,6 +12135,7 @@ impl ::std::fmt::Debug for FtsUpdate {
         ::protobuf::PbPrint::fmt(&self.l2_remove_files, "l2_remove_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.clear_all, "clear_all", &mut s);
         ::protobuf::PbPrint::fmt(&self.pending_columnar_l0_remove_files, "pending_columnar_l0_remove_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.add_tracked_index_metas, "add_tracked_index_metas", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -12414,6 +12516,7 @@ pub struct PackedBackup {
     pub content_file_refs: ::protobuf::RepeatedField<FileRef>,
     pub unpacked: bool,
     pub unpacked_from: ::std::string::String,
+    pub keyspace_meta: ::std::vec::Vec<u8>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -12677,6 +12780,32 @@ impl PackedBackup {
     pub fn take_unpacked_from(&mut self) -> ::std::string::String {
         ::std::mem::replace(&mut self.unpacked_from, ::std::string::String::new())
     }
+
+    // bytes keyspace_meta = 14;
+
+
+    pub fn get_keyspace_meta(&self) -> &[u8] {
+        &self.keyspace_meta
+    }
+    pub fn clear_keyspace_meta(&mut self) {
+        self.keyspace_meta.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_keyspace_meta(&mut self, v: ::std::vec::Vec<u8>) {
+        self.keyspace_meta = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_keyspace_meta(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.keyspace_meta
+    }
+
+    // Take field
+    pub fn take_keyspace_meta(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.keyspace_meta, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for PackedBackup {
@@ -12769,6 +12898,9 @@ impl ::protobuf::Message for PackedBackup {
                 13 => {
                     ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.unpacked_from)?;
                 },
+                14 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.keyspace_meta)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -12822,6 +12954,9 @@ impl ::protobuf::Message for PackedBackup {
         if !self.unpacked_from.is_empty() {
             my_size += ::protobuf::rt::string_size(13, &self.unpacked_from);
         }
+        if !self.keyspace_meta.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(14, &self.keyspace_meta);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -12870,6 +13005,9 @@ impl ::protobuf::Message for PackedBackup {
         }
         if !self.unpacked_from.is_empty() {
             os.write_string(13, &self.unpacked_from)?;
+        }
+        if !self.keyspace_meta.is_empty() {
+            os.write_bytes(14, &self.keyspace_meta)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -12978,6 +13116,11 @@ impl ::protobuf::Message for PackedBackup {
                     |m: &PackedBackup| { &m.unpacked_from },
                     |m: &mut PackedBackup| { &mut m.unpacked_from },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "keyspace_meta",
+                    |m: &PackedBackup| { &m.keyspace_meta },
+                    |m: &mut PackedBackup| { &mut m.keyspace_meta },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedBackup>(
                     "PackedBackup",
                     fields,
@@ -13013,6 +13156,7 @@ impl ::protobuf::Clear for PackedBackup {
         self.content_file_refs.clear();
         self.unpacked = false;
         self.unpacked_from.clear();
+        self.keyspace_meta.clear();
         self.unknown_fields.clear();
     }
 }
@@ -13035,6 +13179,7 @@ impl ::protobuf::PbPrint for PackedBackup {
         ::protobuf::PbPrint::fmt(&self.content_file_refs, "content_file_refs", buf);
         ::protobuf::PbPrint::fmt(&self.unpacked, "unpacked", buf);
         ::protobuf::PbPrint::fmt(&self.unpacked_from, "unpacked_from", buf);
+        ::protobuf::PbPrint::fmt(&self.keyspace_meta, "keyspace_meta", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -13058,6 +13203,7 @@ impl ::std::fmt::Debug for PackedBackup {
         ::protobuf::PbPrint::fmt(&self.content_file_refs, "content_file_refs", &mut s);
         ::protobuf::PbPrint::fmt(&self.unpacked, "unpacked", &mut s);
         ::protobuf::PbPrint::fmt(&self.unpacked_from, "unpacked_from", &mut s);
+        ::protobuf::PbPrint::fmt(&self.keyspace_meta, "keyspace_meta", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -13970,6 +14116,7 @@ pub struct MasterKey {
     pub region: ::std::string::String,
     pub endpoint: ::std::string::String,
     pub ciphertext: ::std::vec::Vec<u8>,
+    pub encryption_context: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -14115,6 +14262,31 @@ impl MasterKey {
     pub fn take_ciphertext(&mut self) -> ::std::vec::Vec<u8> {
         ::std::mem::replace(&mut self.ciphertext, ::std::vec::Vec::new())
     }
+
+    // repeated .enginepb.MasterKey.encryption_context_MapEntry encryption_context = 6;
+
+
+    pub fn get_encryption_context(&self) -> &::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        &self.encryption_context
+    }
+    pub fn clear_encryption_context(&mut self) {
+        self.encryption_context.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_encryption_context(&mut self, v: ::std::collections::HashMap<::std::string::String, ::std::string::String>) {
+        self.encryption_context = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_encryption_context(&mut self) -> &mut ::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        &mut self.encryption_context
+    }
+
+    // Take field
+    pub fn take_encryption_context(&mut self) -> ::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        ::std::mem::replace(&mut self.encryption_context, ::std::collections::HashMap::new())
+    }
 }
 
 impl ::protobuf::Message for MasterKey {
@@ -14140,6 +14312,9 @@ impl ::protobuf::Message for MasterKey {
                 },
                 5 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.ciphertext)?;
+                },
+                6 => {
+                    ::protobuf::rt::read_map_into::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(wire_type, is, &mut self.encryption_context)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -14168,6 +14343,7 @@ impl ::protobuf::Message for MasterKey {
         if !self.ciphertext.is_empty() {
             my_size += ::protobuf::rt::bytes_size(5, &self.ciphertext);
         }
+        my_size += ::protobuf::rt::compute_map_size::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(6, &self.encryption_context);
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -14189,6 +14365,7 @@ impl ::protobuf::Message for MasterKey {
         if !self.ciphertext.is_empty() {
             os.write_bytes(5, &self.ciphertext)?;
         }
+        ::protobuf::rt::write_map_with_cached_sizes::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(6, &self.encryption_context, os)?;
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -14256,6 +14433,11 @@ impl ::protobuf::Message for MasterKey {
                     |m: &MasterKey| { &m.ciphertext },
                     |m: &mut MasterKey| { &mut m.ciphertext },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_map_accessor::<_, ::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(
+                    "encryption_context",
+                    |m: &MasterKey| { &m.encryption_context },
+                    |m: &mut MasterKey| { &mut m.encryption_context },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<MasterKey>(
                     "MasterKey",
                     fields,
@@ -14283,6 +14465,7 @@ impl ::protobuf::Clear for MasterKey {
         self.region.clear();
         self.endpoint.clear();
         self.ciphertext.clear();
+        self.encryption_context.clear();
         self.unknown_fields.clear();
     }
 }
@@ -14297,6 +14480,7 @@ impl ::protobuf::PbPrint for MasterKey {
         ::protobuf::PbPrint::fmt(&self.region, "region", buf);
         ::protobuf::PbPrint::fmt(&self.endpoint, "endpoint", buf);
         ::protobuf::PbPrint::fmt(&self.ciphertext, "ciphertext", buf);
+        ::protobuf::PbPrint::fmt(&self.encryption_context, "encryption_context", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -14312,6 +14496,7 @@ impl ::std::fmt::Debug for MasterKey {
         ::protobuf::PbPrint::fmt(&self.region, "region", &mut s);
         ::protobuf::PbPrint::fmt(&self.endpoint, "endpoint", &mut s);
         ::protobuf::PbPrint::fmt(&self.ciphertext, "ciphertext", &mut s);
+        ::protobuf::PbPrint::fmt(&self.encryption_context, "encryption_context", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -14561,7 +14746,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.engine\
     pb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\
     \x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\
-    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xbc\x06\n\x08Snapshot\x12\x15\n\x0bo\
+    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xf6\x06\n\x08Snapshot\x12\x15\n\x0bo\
     uter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\
     \x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Properties\
     B\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12\
@@ -14577,114 +14762,120 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x11\x20\x03(\x03B\0\x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01\
     (\x04B\0\x12-\n\x0bfts_indexes\x18(\x20\x03(\x0b2\x16.enginepb.TableInde\
     xIdB\0\x12\x1d\n\x13fts_l0_snap_version\x18)\x20\x01(\x04B\0\x12\x1c\n\
-    \x12fts_pending_l0_ids\x18*\x20\x03(\x04B\0\x123\n\x0cfts_l0_files\x18-\
-    \x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x123\n\x0cfts_l1_files\
-    \x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x120\n\x0cfts_l2_f\
-    iles\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0:\0\"Q\n\x08L0Crea\
-    te\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\
-    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x0e\n\
-    \x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\x02ID\x18\
-    \x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\
-    \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\
-    \x04\x20\x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\
-    \x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\
-    \x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\
-    \x18\x07\x20\x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\
-    \x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02C\
-    F\x18\x03\x20\x01(\x05B\0:\0\"\x87\x01\n\x0eColumnarCreate\x12\x0c\n\x02\
-    ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\
-    \x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\
-    \x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x05\x20\x01(\rB\0\x12\x16\
-    \n\x0csnap_version\x18\x06\x20\x01(\x04B\0:\0\"1\n\x0eColumnarDelete\x12\
-    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\
-    \rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.engin\
-    epb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xd2\x01\
-    \n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L\
-    0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.Tab\
-    leCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Proper\
-    tiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCre\
-    ateB\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nProperties\
-    \x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\
-    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\xef\x01\
-    \n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.engin\
-    epb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.engi\
-    nepb.TableCreateB\0\x12\x16\n\x0cfile_ids_map\x18\x03\x20\x03(\x04B\0\
-    \x123\n\x0fcolumnarDeletes\x18\x04\x20\x03(\x0b2\x18.enginepb.ColumnarDe\
-    leteB\0\x123\n\x0fcolumnarCreates\x18\x05\x20\x03(\x0b2\x18.enginepb.Col\
-    umnarCreateB\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\
-    \x03(\x0b2\x14.enginepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\x12\x12\
-    \n\x08start_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\
-    \x03(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuse\
-    r_meta\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\
-    \x01(\x0cB\0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11i\
-    nner_lower_bound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\
-    \x18\x08\x20\x01(\x0cB\0:\0\"\x96\x02\n\x06Schema\x12\x12\n\x08table_id\
-    \x18\x01\x20\x01(\x03B\0\x12\x11\n\x07columns\x18\x02\x20\x03(\x0cB\0\
-    \x12\x14\n\npk_col_ids\x18\x03\x20\x03(\x03B\0\x122\n\x0evector_indexes\
-    \x18\x04\x20\x03(\x0b2\x18.enginepb.VectorIndexDefB\0\x126\n\x10fulltext\
-    _indexes\x18\n\x20\x03(\x0b2\x1a.enginepb.FullTextIndexDefB\0\x12\x0e\n\
-    \x04keys\x18\x05\x20\x03(\tB\0\x12\x10\n\x06values\x18\x06\x20\x03(\x0cB\
-    \0\x12)\n\npartitions\x18\x07\x20\x03(\x0b2\x13.enginepb.PartitionB\0\
-    \x12\x14\n\nmax_col_id\x18\x08\x20\x01(\x03B\0:\0\"=\n\tPartition\x12\
-    \x0c\n\x02id\x18\x01\x20\x01(\x03B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\
-    \tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\x8d\x01\n\x0bVect\
-    orIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index\
-    _id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\
-    \x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19.enginepb.VectorIndexFileB\0\
-    \x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0:\0\"w\n\x0fVectorInde\
-    xFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x16\n\x0csnap_version\
-    \x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\
-    \x18\x06\x20\x01(\rB\0:\0\"z\n\x0eVectorIndexDef\x12\x12\n\x08index_id\
-    \x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\
-    \x14\n\nindex_kind\x18\x03\x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\
-    \x20\x03(\tB\0\x12\x15\n\x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0\"y\n\
-    \x11FtsPackedFileInfo\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\
-    \x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\
-    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x16\n\x0cs\
-    nap_version\x18\x05\x20\x01(\x04B\0:\0\"^\n\x0eFtsDedFileInfo\x12\x0c\n\
-    \x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bmeta_offset\x18\x02\x20\x01(\
-    \rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
-    \x18\x04\x20\x01(\x0cB\0:\0\"\xc8\x03\n\tFtsUpdate\x12\x1a\n\x10set_snap\
-    _version\x18\x01\x20\x01(\x04B\0\x125\n\x13add_tracked_indexes\x18\x02\
-    \x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x128\n\x16remove_tracked_ind\
-    exes\x18\x0b\x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x123\n\x0cl0_add\
-    _files\x18\x03\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x12\x19\n\
-    \x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\x123\n\x0cl1_add_files\x18\
-    \x05\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x12\x19\n\x0fl1_rem\
-    ove_files\x18\x06\x20\x03(\x04B\0\x120\n\x0cl2_add_files\x18\x07\x20\x03\
-    (\x0b2\x18.enginepb.FtsDedFileInfoB\0\x12\x19\n\x0fl2_remove_files\x18\
-    \x08\x20\x03(\x04B\0\x12\x13\n\tclear_all\x18\t\x20\x01(\x08B\0\x12*\n\
-    \x20pending_columnar_l0_remove_files\x18\n\x20\x03(\x04B\0:\0\",\n\rClea\
-    rColumnar\x12\x19\n\x0frestore_version\x18\x01\x20\x01(\x04B\0:\0\"%\n\
-    \x0eMetaPackHeader\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0:\0\"\xe3\
-    \x02\n\x0cPackedBackup\x12%\n\x06shards\x18\x01\x20\x03(\x0b2\x13.engine\
-    pb.ChangeSetB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\
-    \tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01\
-    (\x04B\0\x12\x15\n\x0bkeyspace_id\x18\x05\x20\x01(\rB\0\x12\x15\n\x0bres\
-    olved_ts\x18\x08\x20\x01(\x04B\0\x12\x15\n\x0bengine_size\x18\t\x20\x01(\
-    \x04B\0\x12\x18\n\x0econtent_bucket\x18\x07\x20\x01(\tB\0\x12\x17\n\rkey\
-    space_name\x18\x0b\x20\x01(\tB\0\x12\x17\n\rkeyspace_size\x18\n\x20\x01(\
-    \x04B\0\x12.\n\x11content_file_refs\x18\x06\x20\x03(\x0b2\x11.enginepb.F\
-    ileRefB\0\x12\x12\n\x08unpacked\x18\x0c\x20\x01(\x08B\0\x12\x17\n\runpac\
-    ked_from\x18\r\x20\x01(\tB\0:\0\"L\n\x07FileRef\x12\x13\n\tfile_type\x18\
-    \x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\x17\
-    \n\rfile_abs_path\x18\x03\x20\x01(\tB\0:\0\"\xb7\x02\n\x0eEncryptionMeta\
-    \x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12,\n\x07current\x18\
-    \x02\x20\x01(\x0b2\x19.enginepb.EncryptionEpochB\0\x12)\n\nmaster_key\
-    \x18\x03\x20\x01(\x0b2\x13.enginepb.MasterKeyB\0\x12@\n\tdata_keys\x18\
-    \x04\x20\x03(\x0b2+.enginepb.EncryptionMeta.data_keys_MapEntryB\0\x12,\n\
-    \x07history\x18\x05\x20\x03(\x0b2\x19.enginepb.EncryptionEpochB\0\x1aC\n\
-    \x12data_keys_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x1e\n\x05value\x18\
-    \x02(\x0b2\x11.enginepb.DataKey:\x028\x01:\0\"S\n\x0fEncryptionEpoch\x12\
-    \x11\n\x07file_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bdata_key_id\x18\
-    \x02\x20\x01(\rB\0\x12\x14\n\ncreated_at\x18\x03\x20\x01(\x04B\0:\0\"n\n\
-    \tMasterKey\x12\x10\n\x06vendor\x18\x01\x20\x01(\tB\0\x12\x11\n\x07cmek_\
-    id\x18\x02\x20\x01(\tB\0\x12\x10\n\x06region\x18\x03\x20\x01(\tB\0\x12\
-    \x12\n\x08endpoint\x18\x04\x20\x01(\tB\0\x12\x14\n\nciphertext\x18\x05\
-    \x20\x01(\x0cB\0:\0\"!\n\x07DataKey\x12\x14\n\nciphertext\x18\x01\x20\
-    \x01(\x0cB\0:\0B\0b\x06proto3\
+    \x12fts_pending_l0_ids\x18*\x20\x03(\x04B\0\x128\n\x0ffts_index_metas\
+    \x18+\x20\x03(\x0b2\x1d.enginepb.FtsTrackedIndexMetaB\0\x123\n\x0cfts_l0\
+    _files\x18-\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x123\n\x0cft\
+    s_l1_files\x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x120\n\
+    \x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0:\0\"Q\
+    \n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smal\
+    lest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\
+    \0\x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\
+    \x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\
+    \x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_o\
+    ffset\x18\x04\x20\x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\
+    \x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\
+    \x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_o\
+    ffset\x18\x07\x20\x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\
+    \x02CF\x18\x03\x20\x01(\x05B\0:\0\"\x87\x01\n\x0eColumnarCreate\x12\x0c\
+    \n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\
+    \0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
+    \x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x05\x20\x01(\rB\0\
+    \x12\x16\n\x0csnap_version\x18\x06\x20\x01(\x04B\0:\0\"1\n\x0eColumnarDe\
+    lete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\
+    \x20\x01(\rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\
+    \x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\
+    \"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.\
+    enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.en\
+    ginepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.engin\
+    epb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.engine\
+    pb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nPr\
+    operties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\
+    \x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\
+    \xef\x01\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\
+    \x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b\
+    2\x15.enginepb.TableCreateB\0\x12\x16\n\x0cfile_ids_map\x18\x03\x20\x03(\
+    \x04B\0\x123\n\x0fcolumnarDeletes\x18\x04\x20\x03(\x0b2\x18.enginepb.Col\
+    umnarDeleteB\0\x123\n\x0fcolumnarCreates\x18\x05\x20\x03(\x0b2\x18.engin\
+    epb.ColumnarCreateB\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\
+    \x01\x20\x03(\x0b2\x14.enginepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\
+    \x12\x12\n\x08start_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\
+    \x02\x20\x03(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\
+    \x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\
+    \x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\
+    \x12\x1b\n\x11inner_lower_bound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inn\
+    er_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"\x96\x02\n\x06Schema\x12\x12\
+    \n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x11\n\x07columns\x18\x02\x20\
+    \x03(\x0cB\0\x12\x14\n\npk_col_ids\x18\x03\x20\x03(\x03B\0\x122\n\x0evec\
+    tor_indexes\x18\x04\x20\x03(\x0b2\x18.enginepb.VectorIndexDefB\0\x126\n\
+    \x10fulltext_indexes\x18\n\x20\x03(\x0b2\x1a.enginepb.FullTextIndexDefB\
+    \0\x12\x0e\n\x04keys\x18\x05\x20\x03(\tB\0\x12\x10\n\x06values\x18\x06\
+    \x20\x03(\x0cB\0\x12)\n\npartitions\x18\x07\x20\x03(\x0b2\x13.enginepb.P\
+    artitionB\0\x12\x14\n\nmax_col_id\x18\x08\x20\x01(\x03B\0:\0\"=\n\tParti\
+    tion\x12\x0c\n\x02id\x18\x01\x20\x01(\x03B\0\x12\x0e\n\x04keys\x18\x02\
+    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\x8d\x01\
+    \n\x0bVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\
+    \n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x03\x20\
+    \x01(\x03B\0\x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19.enginepb.VectorIn\
+    dexFileB\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0:\0\"w\n\x0f\
+    VectorIndexFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x16\n\x0csna\
+    p_version\x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\
+    \x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_o\
+    ffset\x18\x06\x20\x01(\rB\0:\0\"z\n\x0eVectorIndexDef\x12\x12\n\x08index\
+    _id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
+    \x12\x14\n\nindex_kind\x18\x03\x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\
+    \x04\x20\x03(\tB\0\x12\x15\n\x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0\"\
+    y\n\x11FtsPackedFileInfo\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x15\
+    \n\x0bmeta_offset\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\
+    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x16\n\
+    \x0csnap_version\x18\x05\x20\x01(\x04B\0:\0\"^\n\x0eFtsDedFileInfo\x12\
+    \x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bmeta_offset\x18\x02\
+    \x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\
+    \x07biggest\x18\x04\x20\x01(\x0cB\0:\0\"\x8a\x04\n\tFtsUpdate\x12\x1a\n\
+    \x10set_snap_version\x18\x01\x20\x01(\x04B\0\x125\n\x13add_tracked_index\
+    es\x18\x02\x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x128\n\x16remove_t\
+    racked_indexes\x18\x0b\x20\x03(\x0b2\x16.enginepb.TableIndexIdB\0\x123\n\
+    \x0cl0_add_files\x18\x03\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\
+    \x12\x19\n\x0fl0_remove_files\x18\x04\x20\x03(\x04B\0\x123\n\x0cl1_add_f\
+    iles\x18\x05\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x12\x19\n\
+    \x0fl1_remove_files\x18\x06\x20\x03(\x04B\0\x120\n\x0cl2_add_files\x18\
+    \x07\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0\x12\x19\n\x0fl2_remove\
+    _files\x18\x08\x20\x03(\x04B\0\x12\x13\n\tclear_all\x18\t\x20\x01(\x08B\
+    \0\x12*\n\x20pending_columnar_l0_remove_files\x18\n\x20\x03(\x04B\0\x12@\
+    \n\x17add_tracked_index_metas\x18\x0c\x20\x03(\x0b2\x1d.enginepb.FtsTrac\
+    kedIndexMetaB\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestore_version\x18\
+    \x01\x20\x01(\x04B\0:\0\"%\n\x0eMetaPackHeader\x12\x11\n\x07version\x18\
+    \x01\x20\x01(\rB\0:\0\"\xfc\x02\n\x0cPackedBackup\x12%\n\x06shards\x18\
+    \x01\x20\x03(\x0b2\x13.enginepb.ChangeSetB\0\x12\x14\n\ncluster_id\x18\
+    \x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\
+    \x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0\x12\x15\n\x0bkeyspace_id\x18\
+    \x05\x20\x01(\rB\0\x12\x15\n\x0bresolved_ts\x18\x08\x20\x01(\x04B\0\x12\
+    \x15\n\x0bengine_size\x18\t\x20\x01(\x04B\0\x12\x18\n\x0econtent_bucket\
+    \x18\x07\x20\x01(\tB\0\x12\x17\n\rkeyspace_name\x18\x0b\x20\x01(\tB\0\
+    \x12\x17\n\rkeyspace_size\x18\n\x20\x01(\x04B\0\x12.\n\x11content_file_r\
+    efs\x18\x06\x20\x03(\x0b2\x11.enginepb.FileRefB\0\x12\x12\n\x08unpacked\
+    \x18\x0c\x20\x01(\x08B\0\x12\x17\n\runpacked_from\x18\r\x20\x01(\tB\0\
+    \x12\x17\n\rkeyspace_meta\x18\x0e\x20\x01(\x0cB\0:\0\"L\n\x07FileRef\x12\
+    \x13\n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\
+    \x01(\x04B\0\x12\x17\n\rfile_abs_path\x18\x03\x20\x01(\tB\0:\0\"\xb7\x02\
+    \n\x0eEncryptionMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12,\
+    \n\x07current\x18\x02\x20\x01(\x0b2\x19.enginepb.EncryptionEpochB\0\x12)\
+    \n\nmaster_key\x18\x03\x20\x01(\x0b2\x13.enginepb.MasterKeyB\0\x12@\n\td\
+    ata_keys\x18\x04\x20\x03(\x0b2+.enginepb.EncryptionMeta.data_keys_MapEnt\
+    ryB\0\x12,\n\x07history\x18\x05\x20\x03(\x0b2\x19.enginepb.EncryptionEpo\
+    chB\0\x1aC\n\x12data_keys_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x1e\n\
+    \x05value\x18\x02(\x0b2\x11.enginepb.DataKey:\x028\x01:\0\"S\n\x0fEncryp\
+    tionEpoch\x12\x11\n\x07file_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bdata\
+    _key_id\x18\x02\x20\x01(\rB\0\x12\x14\n\ncreated_at\x18\x03\x20\x01(\x04\
+    B\0:\0\"\xf8\x01\n\tMasterKey\x12\x10\n\x06vendor\x18\x01\x20\x01(\tB\0\
+    \x12\x11\n\x07cmek_id\x18\x02\x20\x01(\tB\0\x12\x10\n\x06region\x18\x03\
+    \x20\x01(\tB\0\x12\x12\n\x08endpoint\x18\x04\x20\x01(\tB\0\x12\x14\n\nci\
+    phertext\x18\x05\x20\x01(\x0cB\0\x12M\n\x12encryption_context\x18\x06\
+    \x20\x03(\x0b2/.enginepb.MasterKey.encryption_context_MapEntryB\0\x1a9\n\
+    \x1bencryption_context_MapEntry\x12\t\n\x03key\x18\x01(\t\x12\x0b\n\x05v\
+    alue\x18\x02(\t:\x028\x01:\0\"!\n\x07DataKey\x12\x14\n\nciphertext\x18\
+    \x01\x20\x01(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

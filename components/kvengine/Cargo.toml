@@ -21,6 +21,7 @@ aligned-vec = { workspace = true }
 aliyun = { workspace = true }
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 arrow-buffer = { workspace = true }
 async-once-cell = { workspace = true }
 async-recursion = { workspace = true }
@@ -46,6 +47,7 @@ crc32c = { workspace = true }
 crc32fast = { workspace = true }
 crossbeam = { workspace = true }
 crossbeam-queue = { workspace = true }
+crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }
 dyn-clone = { workspace = true }
 engine_traits = { workspace = true }
@@ -57,7 +59,6 @@ fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-hexhex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
@@ -92,6 +93,7 @@ rusoto_mock = { workspace = true }
 rusoto_s3 = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
+seize = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
@@ -107,7 +109,6 @@ tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -115,6 +116,7 @@ tracker = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }
 usearch = { workspace = true }
+volcengine = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { workspace = true }
@@ -134,6 +136,12 @@ zipf = { workspace = true }
 name = "free_mem"
 path = "benches/free_mem.rs"
 harness = false
+
+[[bench]]
+name = "memtable"
+path = "benches/memtable.rs"
+harness = false
+required-features = ["testexport"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }

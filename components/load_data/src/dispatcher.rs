@@ -375,7 +375,9 @@ impl Dispatcher {
                 snapshot.get_properties(),
                 self.ctx.encryption_key_manager.clone(),
                 &self.ctx.master_key,
-            );
+                self.task_ctx.keyspace_id,
+            )
+            .map_err(|err| -> Error { box_err!("failed to resolve encryption key: {}", err) })?;
         }
         Ok(())
     }
@@ -615,7 +617,7 @@ impl RangesSplitter {
 
     fn split_ranges_groups(&self) -> Vec<RangesGroup> {
         let mut group_len = self.file_metas.len() / self.group_num;
-        if self.file_metas.len() % self.group_num != 0 {
+        if !self.file_metas.len().is_multiple_of(self.group_num) {
             group_len += 1;
         }
 
@@ -676,27 +678,28 @@ pub async fn get_shard_meta(
         LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER.inc();
 
         let region_res = pd.get_region_async(&encoded_key).await;
-        if region_res.is_err() {
-            error!(
-                "get_shard_meta: get region error: {:?}, key: {:?}",
-                region_res.unwrap_err(),
-                encoded_key
-            );
-            continue;
-        }
-        let shard_id = region_res.unwrap().get_id();
+        let shard_id = match region_res {
+            Ok(region) => region.get_id(),
+            Err(err) => {
+                error!(
+                    "get_shard_meta: get region error: {:?}, key: {:?}",
+                    err, encoded_key
+                );
+                continue;
+            }
+        };
 
         let store_res = get_leader_store(pd.clone() as Arc<dyn PdClient>, shard_id, None).await;
-        if store_res.is_err() {
-            error!(
-                "get_shard_meta: get leader error: {:?}, key: {:?}, shard_id: {}",
-                store_res.unwrap_err(),
-                shard_raw_key,
-                shard_id
-            );
-            continue;
-        }
-        let store = store_res.unwrap();
+        let store = match store_res {
+            Ok(store) => store,
+            Err(err) => {
+                error!(
+                    "get_shard_meta: get leader error: {:?}, key: {:?}, shard_id: {}",
+                    err, shard_raw_key, shard_id
+                );
+                continue;
+            }
+        };
         let uri = security_mgr.build_uri(format!(
             "{}/kvengine/meta/{}",
             &store.status_address, shard_id
@@ -706,11 +709,13 @@ pub async fn get_shard_meta(
             Ok(resp) => {
                 if resp.status().is_success() {
                     let result = hyper::body::to_bytes(resp.into_body()).await;
-                    if result.is_err() {
-                        error!("get_shard_meta failed, error: {:?}", result.unwrap_err());
-                        continue;
-                    }
-                    let body = result.unwrap();
+                    let body = match result {
+                        Ok(body) => body,
+                        Err(err) => {
+                            error!("get_shard_meta failed, error: {:?}", err);
+                            continue;
+                        }
+                    };
                     let mut cs = kvenginepb::ChangeSet::default();
                     cs.merge_from_bytes(&body)?;
                     if cs.shard_id == 0 {

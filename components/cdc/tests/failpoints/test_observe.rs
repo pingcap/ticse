@@ -8,7 +8,7 @@ use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
 
-use crate::{TestSuite, new_event_feed};
+use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
 
 #[test]
 fn test_observe_duplicate_cmd() {
@@ -19,25 +19,18 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     suite.cluster.pd_client().disable_default_operator();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let mut req = suite.new_changedata_request(region.get_id());
 
     req.request_id = 1;
     let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx_1.send((req.clone(), WriteFlags::default()))).unwrap();
-
-    let mut events = receive_event_1(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        Event_oneof_event::Error(e) => panic!("{:?}", e),
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx_1,
+        receive_event_1.as_ref(),
+        &req,
+        "test_observe_duplicate_cmd initial subscribe",
+    );
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
     let (k, v) = ("xkey1".to_owned(), "value".to_owned());

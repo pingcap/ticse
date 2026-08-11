@@ -51,7 +51,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         mut index_scan: IndexScan,
         key_ranges: Vec<KeyRange>,
         is_fill_extra_common_handle_key: bool,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        reschedule_check_keys: usize,
     ) -> Result<Self> {
         let primary_column_ids_len = index_scan.get_primary_column_ids().len();
         let is_backward = index_scan.get_desc();
@@ -161,7 +161,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
-                scan_limiter,
+                reschedule_check_keys,
             },
             None,
         )?;
@@ -199,6 +199,11 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchIndexScanExecutor<S, F> {
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.0.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.0.peek_scanned_bytes_sum()
     }
 
     #[inline]
@@ -1119,14 +1124,14 @@ mod tests {
         // Index schema: (INT, FLOAT)
 
         // the elements in data are: [int index, float index, handle id].
-        let data = vec![
+        let data = [
             [Datum::I64(-5), Datum::F64(0.3), Datum::I64(10)],
             [Datum::I64(5), Datum::F64(5.1), Datum::I64(5)],
             [Datum::I64(5), Datum::F64(10.5), Datum::I64(2)],
         ];
 
         // The column info for each column in `data`. Used to build the executor.
-        let columns_info = vec![
+        let columns_info = [
             {
                 let mut ci = ColumnInfo::default();
                 ci.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
@@ -1152,7 +1157,7 @@ mod tests {
         ];
 
         // The schema of these columns. Used to check executor output.
-        let schema = vec![
+        let schema = [
             FieldTypeTp::LongLong.into(),
             FieldTypeTp::Double.into(),
             FieldTypeTp::LongLong.into(),
@@ -1203,7 +1208,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1263,7 +1268,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1326,7 +1331,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1374,7 +1379,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1429,7 +1434,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1509,7 +1514,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1569,7 +1574,7 @@ mod tests {
                 ),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 
@@ -1677,7 +1682,7 @@ mod tests {
             index_scan(columns_info.clone(), 1, false, true),
             key_ranges.clone(),
             true,
-            None,
+            0,
         )
         .unwrap();
 
@@ -1720,7 +1725,7 @@ mod tests {
             index_scan(columns_info, 1, false, true),
             key_ranges,
             false,
-            None,
+            0,
         )
         .unwrap();
 
@@ -1814,7 +1819,7 @@ mod tests {
             index_scan(columns_info, 2, false, false),
             key_ranges,
             true,
-            None,
+            0,
         )
         .unwrap();
 
@@ -1914,7 +1919,7 @@ mod tests {
             index_scan(columns_info, 0, false, true),
             key_ranges,
             false,
-            None,
+            0,
         )
         .unwrap();
 
@@ -2006,7 +2011,7 @@ mod tests {
             index_scan(columns_info, 0, false, true),
             key_ranges,
             false,
-            None,
+            0,
         )
         .unwrap();
 
@@ -2097,7 +2102,7 @@ mod tests {
             index_scan(columns_info, 1, false, true),
             key_ranges,
             true,
-            None,
+            0,
         )
         .unwrap();
 
@@ -2228,7 +2233,7 @@ mod tests {
             index_scan(columns_info, 1, false, true),
             key_ranges,
             true,
-            None,
+            0,
         )
         .unwrap();
 
@@ -4000,7 +4005,7 @@ mod tests {
                                     index_scan(columns_info, 0, false, false),
                                     key_ranges,
                                     false,
-                                    None,
+                                    0,
                                 )
                                 .unwrap();
 
@@ -4194,7 +4199,7 @@ mod tests {
                 index_scan(columns_info, 0, false, false),
                 key_ranges,
                 false,
-                None,
+                0,
             )
             .unwrap();
 

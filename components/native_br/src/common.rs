@@ -24,7 +24,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs};
+use kvengine::dfs::{self, Dfs, FileType};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -114,7 +114,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpRequestError::Http(uri_str, security::HttpClientError::Hyper(err)).into())
         }
     }
 }
@@ -1343,6 +1343,17 @@ pub struct TableFile {
     pub(crate) size: u64,
 }
 
+/// Returns whether a file can be rebuilt from retained row and schema data.
+pub(crate) fn is_derived_file_type(ftype: FileType) -> bool {
+    matches!(
+        ftype,
+        FileType::Columnar
+            | FileType::VectorIndex
+            | FileType::FtsPackedFile
+            | FileType::FtsDedicatedFile
+    )
+}
+
 pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(
     tag: &str,
     f: F,
@@ -1399,10 +1410,7 @@ impl LocalObject {
                     file.metadata()?.len()
                 );
                 debug_assert!(false);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "file length changed".to_string(),
-                ));
+                return Err(io::Error::other("file length changed".to_string()));
             }
             self.file = Some(Arc::new(file));
         }

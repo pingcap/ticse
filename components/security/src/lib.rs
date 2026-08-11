@@ -3,7 +3,10 @@
 
 mod http;
 mod metrics;
-pub use crate::http::{Error as HttpClientError, HttpClient, RestfulClient, Result as HttpResult};
+pub use crate::http::{
+    Error as HttpClientError, HttpClient, HttpClientOptions, RestfulClient, Result as HttpResult,
+    TlsAcceptor, TlsStream,
+};
 
 #[macro_use]
 extern crate serde_derive;
@@ -153,7 +156,7 @@ impl SecurityConfig {
 
     /// Decrypts and returns the configured master key.
     pub async fn new_master_key(&self) -> Result<MasterKey, EncryptionKeyError> {
-        self.master_key.decrypt().await
+        self.master_key.decrypt(true).await
     }
 
     pub fn override_from_env(&mut self) {
@@ -428,5 +431,17 @@ mod tests {
             err,
             cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
         ));
+    }
+
+    #[test]
+    fn test_new_master_key_preserves_empty_vendor_legacy_sentinel() {
+        let cfg = SecurityConfig::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let master_key = rt.block_on(cfg.new_master_key()).unwrap();
+        assert!(!master_key.is_valid());
     }
 }

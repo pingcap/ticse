@@ -36,6 +36,12 @@ lazy_static! {
         "Total number of encryption key switches",
     )
     .unwrap();
+    pub static ref ENCRYPTION_KEY_UNAVAILABLE_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_encryption_key_unavailable_count",
+        "Total number of times an encryption key is unavailable when needed",
+        &["reason"]
+    )
+    .unwrap();
     pub static ref ENCRYPTION_REGION_COUNT_GAUGE: IntGauge = register_int_gauge!(
         "tikv_encryption_region_count",
         "Total number of regions with encryption enabled",
@@ -51,4 +57,10 @@ lazy_static! {
         "Cumulative number of keyspaces with encryption enabled that have ever registered",
     )
     .unwrap();
+    pub static ref ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE: IntGauge =
+        register_int_gauge!(
+            "tikv_encryption_keyspace_cmek_health_check_failure_count",
+            "Number of active CMEK keyspaces whose current encryption metadata cannot be decrypted",
+        )
+        .unwrap();
 }

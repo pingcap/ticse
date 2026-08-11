@@ -11,13 +11,16 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, ExportParquetResponse, PackedBackupView, S3Override, TaskState},
+    v1x::{
+        Backup, BackupStatusResponse, ExportParquetResponse, PackedBackupView, S3Override,
+        TaskState,
+    },
 };
 use collections::HashMap;
-use fail::cfg_callback;
 use futures::executor::block_on;
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
@@ -26,7 +29,7 @@ use kvproto::{
     metapb::StoreState::{Offline, Tombstone, Up},
 };
 use native_br::{
-    backup,
+    archive, backup,
     packing::CopiedPackedBackup,
     restore::RestoreConfig,
     restore_keyspace,
@@ -46,15 +49,15 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
-use tokio::{
-    runtime::Runtime,
-    sync::oneshot::{Receiver, Sender},
-};
+use tokio::runtime::Runtime;
 use txn_types::Key;
 
-use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
+use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, random_value};
+
+const TEST_CMEK_ID: &str = "random";
+const TEST_CMEK_VENDOR: &str = "test";
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -561,16 +564,19 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false, false)]
-#[case::with_move(false, true, false, false)]
-#[case::with_point_in_time(false, false, true, false)]
-#[case::with_moved_point_in_time(false, true, true, false)]
-#[case::trivial_with_lightweight_backup_api(false, false, false, true)]
+#[case::trivial(false, false, false, false, false)]
+#[case::with_override_pack(true, false, false, false, false)]
+#[case::with_move(false, true, false, false, false)]
+#[case::with_point_in_time(false, false, true, false, false)]
+#[case::with_moved_point_in_time(false, true, true, false, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, false, true, false)]
+#[case::trivial_with_cmek(false, false, false, false, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
     #[case] with_point_in_time: bool,
     #[case] use_lightweight_backup_api: bool,
+    #[case] enable_cmek: bool,
 ) {
     native_br::common::step_to_stdout();
 
@@ -587,10 +593,17 @@ fn test_native_br_service_x(
     let _enter = runtime.enter();
 
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let security_conf = if enable_cmek {
+        new_security_config()
+    } else {
+        SecurityConfig::default()
+    };
+    let pd_wrapper = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.security = security_conf.clone();
     })
     .pd(pd_wrapper)
     .build();
@@ -608,6 +621,21 @@ fn test_native_br_service_x(
     let cluster_id = pd_client.get_cluster_id().unwrap();
 
     let mut client = cluster.new_client();
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        format!("ks{KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        2,
+        "ks2".to_owned(),
+        &Default::default(),
+        false,
+    ));
+    if enable_cmek {
+        enable_test_cmek(pd_client.clone(), KEYSPACE_ID);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(2);
 
@@ -764,6 +792,9 @@ fn test_native_br_service_x(
     client
         .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())
         .unwrap();
+    if enable_cmek {
+        assert_test_cmek(pd_client.as_ref(), 2);
+    }
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
@@ -922,6 +953,165 @@ fn test_native_br_export_parquet_all_types() {
 }
 
 #[test]
+fn test_backup_status_api_reports_auto_and_archived_backups() {
+    const KEYSPACE_ID: u32 = 1;
+    const DATA_LEN: usize = 32;
+    const VALUE_SIZE: usize = 64;
+    const RFENGINE_NOW_FP: &str = "rfengine::now_unix_millis";
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let day0 = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+    let day1 = day0 + chrono::Duration::days(1);
+    fail::cfg(
+        RFENGINE_NOW_FP,
+        &format!("return({})", day0.timestamp_millis()),
+    )
+    .unwrap();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    oss.set_as_if_date(Some(day0));
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    cluster.start_tikv_workers(vec![tikv_worker_id], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let security_mgr = Arc::new(SecurityManager::default());
+    let br_cli =
+        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+
+    let empty_status = block_on(br_cli.get_backup_status(None)).unwrap();
+    assert_eq!(
+        empty_status,
+        BackupStatusResponse {
+            last_archived_date: None,
+            first_auto_backup_time: None,
+            last_auto_backup_time: None,
+        }
+    );
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
+    let keyspace_region_id = client.get_region_by_key(&i_to_key(0)).id;
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+
+    pd_client.set_tso(TimeStamp::compose(day0.timestamp_millis() as u64, 0));
+    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+    // Archive discovers persisted shard files, so flush before backup to avoid
+    // treating an in-memory-only write as an empty backup.
+    cluster.flush_memtable(keyspace_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
+        "memtable not flushed for keyspace region {}",
+        keyspace_region_id
+    );
+    let backup_ts0 = client.get_ts().into_inner();
+    let (backup_key0, backup_meta0) = backup::backup_cluster_with_ts(
+        backup_config.clone(),
+        backup::BackupType::Lightweight,
+        String::default(),
+        pd_client.as_ref(),
+        backup_ts0,
+        None,
+    )
+    .expect("backup day0");
+    assert_eq!(backup_meta0.backup_ts, backup_ts0);
+    for node_id in cluster.get_nodes() {
+        block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
+    }
+
+    fail::cfg(
+        RFENGINE_NOW_FP,
+        &format!("return({})", day1.timestamp_millis()),
+    )
+    .unwrap();
+    pd_client.set_tso(TimeStamp::compose(day1.timestamp_millis() as u64, 0));
+    oss.set_as_if_date(Some(day1));
+    client.put_kv(
+        DATA_LEN..DATA_LEN * 2,
+        &i_to_key,
+        random_value::<VALUE_SIZE>,
+    );
+    client.verify_data_with_ref_store();
+    // Archive discovers persisted shard files, so flush before backup to avoid
+    // treating an in-memory-only write as an empty backup.
+    cluster.flush_memtable(keyspace_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
+        "memtable not flushed for keyspace region {}",
+        keyspace_region_id
+    );
+    let backup_ts1 = client.get_ts().into_inner();
+    let (_, backup_meta1) = backup::backup_cluster_with_ts(
+        backup_config,
+        backup::BackupType::Lightweight,
+        String::default(),
+        pd_client.as_ref(),
+        backup_ts1,
+        None,
+    )
+    .expect("backup day1");
+    assert_eq!(backup_meta1.backup_ts, backup_ts1);
+    for node_id in cluster.get_nodes() {
+        block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
+    }
+
+    let mut archive_config = archive::ArchiveConfig {
+        dfs: dfs_config.clone(),
+        max_archive_file_size: 1024 * 32,
+        dry_run: false,
+        ..Default::default()
+    };
+    archive_config.check_data_dir();
+    archive::archive_cluster_backup(
+        archive_config,
+        cluster.get_pd_client(),
+        s3fs.clone(),
+        day0.date_naive(),
+        day1.date_naive(),
+    )
+    .expect("archive day0 backup");
+    block_on(s3fs.delete_object(backup_key0.clone(), backup_key0.clone()))
+        .expect("delete archived day0 backup meta");
+
+    let backup_file_time = |backup_ts| {
+        backup::IncrementalBackupFile::from_backup_ts(backup_ts)
+            .created_at()
+            .to_owned()
+    };
+    let status = block_on(br_cli.get_backup_status(None)).unwrap();
+    assert_eq!(
+        status.first_auto_backup_time,
+        Some(backup_file_time(backup_ts1))
+    );
+    assert_eq!(status.last_archived_date, Some(day0.date_naive()));
+    assert_eq!(
+        status.last_auto_backup_time,
+        Some(backup_file_time(backup_ts1))
+    );
+
+    fail::remove(RFENGINE_NOW_FP);
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
 fn test_backup_pessimistic_lock() {
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
@@ -1004,8 +1194,8 @@ fn test_backup_pessimistic_lock() {
         let pd_client = pd_client.clone();
         let backup_ts = client.get_ts().into_inner();
 
-        let rx = cfg_notify_once("native_br::backup_store").unwrap();
-        let rx_finish = cfg_notify_once("native_br::backup_store::ret").unwrap();
+        let (rx, _backup_store_guard) = cfg_notify_once("native_br::backup_store");
+        let (rx_finish, _backup_store_ret_guard) = cfg_notify_once("native_br::backup_store::ret");
 
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
@@ -1144,7 +1334,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
     let backup_name_cp = backup_name.clone();
     let ref_store0 = thread::scope(|s| {
         // Txn1 pause at "commit_process_write_finish":
-        let rx1 = cfg_notify_once(process_commit_finish_fp).unwrap();
+        let (rx1, _process_commit_finish_guard) = cfg_notify_once(process_commit_finish_fp);
         let mut cli = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
@@ -1164,7 +1354,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         let tx1 = rx1.blocking_recv().unwrap();
 
         // Txn2, pause at "before_kv_commit":
-        let rx2 = cfg_notify_once(client_before_kv_commit_fp).unwrap();
+        let (rx2, _client_before_kv_commit_guard) = cfg_notify_once(client_before_kv_commit_fp);
         let mut cli = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
@@ -1325,7 +1515,7 @@ fn test_check_backup_ts_with_async_commit() {
         fail::cfg(cm_before_update_max_ts_fp, "return").unwrap();
 
         // Txn1 pause at "prewrite_process_write_finish":
-        let rx1 = cfg_notify_once(process_prewrite_finish_fp).unwrap();
+        let (rx1, _process_prewrite_finish_guard) = cfg_notify_once(process_prewrite_finish_fp);
         let mut cli = cluster.new_client();
         cli.set_async_commit();
         let h1 = s.spawn(move || {
@@ -1344,7 +1534,7 @@ fn test_check_backup_ts_with_async_commit() {
         let tx1 = rx1.blocking_recv().unwrap();
 
         // Txn2, pause at "before_kv_prewrite":
-        let rx2 = cfg_notify_once(client_before_kv_prewrite_fp).unwrap();
+        let (rx2, _client_before_kv_prewrite_guard) = cfg_notify_once(client_before_kv_prewrite_fp);
         let mut cli = cluster.new_client();
         cli.set_async_commit();
         let h2 = s.spawn(move || {
@@ -1505,33 +1695,31 @@ fn set_store_state(
     store_id
 }
 
+fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some(TEST_CMEK_ID.to_owned()),
+                vendor: Some(TEST_CMEK_VENDOR.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
+    let cfg = pd_client.get_keyspace_encryption(keyspace_id).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.cmek_id.as_deref(), Some(TEST_CMEK_ID));
+    assert_eq!(cfg.vendor.as_deref(), Some(TEST_CMEK_VENDOR));
+}
+
 fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
     let mut m = Mutation::default();
     m.set_op(Op::Put);
     m.set_key(k);
     m.set_value(v);
     m
-}
-
-fn cfg_notify_once(name: &str) -> std::result::Result<Receiver<Sender<()>>, String> {
-    let name_clone = name.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let pack = std::sync::Mutex::new(Some(tx));
-    cfg_callback(name, move || {
-        info!("injecting failpoint: {}", name_clone);
-        let mut v = pack.lock().unwrap();
-        if v.is_none() {
-            return;
-        }
-        let tx = v.take().unwrap();
-        drop(v);
-        let (tx2, rx) = tokio::sync::oneshot::channel();
-
-        let _ = tx.send(tx2);
-        tokio::task::block_in_place(|| {
-            let _ = rx.blocking_recv();
-        })
-    })?;
-
-    Ok(rx)
 }

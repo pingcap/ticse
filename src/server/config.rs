@@ -1,12 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{
-    cmp,
-    ops::{Div, Mul},
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp, ops::Mul, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -28,13 +23,16 @@ pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
 const DEFAULT_ADVERTISE_LISTENING_ADDR: &str = "";
 const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
-fn calculate_cpu_quota_base_num() -> usize {
+fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
     const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
+    // For example, a 16-core TiDB X machine reserves one core for sidecars,
+    // leaving a 15-core quota for TiKV.
+    const RESERVED_CPU_CORES: f64 = 1.0;
 
-    SysQuota::cpu_cores_quota()
-        .div(DEFAULT_CPU_QUOTA_UNIT)
-        .floor() as usize
+    // TiDB X reserves one machine core for sidecars. Add it back before applying
+    // the original floor-based tier calculation.
+    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -54,7 +52,7 @@ lazy_static! {
      static ref DEFAULT_GRPC_RAFT_CONN_NUM: usize = {
         // Max count for the default setting of raft connection num is limited
         // to 4.
-        calculate_cpu_quota_base_num().clamp(1, 4)
+        calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4)
     };
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
@@ -76,8 +74,29 @@ const DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS: u64 = 60;
 // Number of rows in each chunk for streaming coprocessor.
 const DEFAULT_ENDPOINT_STREAM_BATCH_ROW_LIMIT: usize = 128;
 
-// At least 4 long coprocessor requests are allowed to run concurrently.
-const MIN_ENDPOINT_MAX_CONCURRENCY: usize = 4;
+// By default, endpoint memory quota will be set to 12.5% of system memory.
+//
+// TPCC check test shows that:
+// * The actual endpoint memory usage is about 3 times to memory quota.
+// * Setting memory quota too low can lead to ServerIsBusy errors, which slow
+//   down performance.
+// * With 1000 warehouses and 1000 threads, the peak memory usage of the TPCC
+//   check is 11.5 GiB, which is too large for common scenario 16GiB memory,
+//   because default block cache takes about 45% memory (7.2GiB).
+//
+// The 12.5% default quota is a balance between efficient memory usage and
+// maintaining performance under load.
+const DEFAULT_ENDPOINT_MEMORY_QUOTA_RATIO: f64 = 0.125;
+
+lazy_static! {
+    static ref DEFAULT_ENDPOINT_MEMORY_QUOTA: ReadableSize = {
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        let quota = (total_mem as f64) * DEFAULT_ENDPOINT_MEMORY_QUOTA_RATIO;
+        // In order to ensure that coprocessor can function properly under low
+        // memory conditions, we use 500MB as the minimum default value.
+        ReadableSize(cmp::max(ReadableSize::mb(500).0, quota as _))
+    };
+}
 
 const DEFAULT_SNAP_MAX_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
@@ -191,10 +210,9 @@ pub struct Config {
     pub end_point_enable_batch_if_possible: bool,
     #[online_config(skip)]
     pub end_point_request_max_handle_duration: ReadableDuration,
-    #[online_config(skip)]
-    pub end_point_max_concurrency: usize,
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
+    pub end_point_memory_quota: ReadableSize,
     // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
@@ -267,6 +285,13 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
+
+    // deprecated. The coprocessor concurrency limiter was removed; this knob is
+    // no longer used and is ignored.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
+    pub end_point_max_concurrency: Option<usize>,
 }
 
 impl Default for Config {
@@ -304,9 +329,10 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
-            end_point_concurrency: None, // deprecated
-            end_point_max_tasks: None,   // deprecated
-            end_point_stack_size: None,  // deprecated
+            end_point_concurrency: None,     // deprecated
+            end_point_max_tasks: None,       // deprecated
+            end_point_stack_size: None,      // deprecated
+            end_point_max_concurrency: None, // deprecated
             end_point_recursion_limit: 1000,
             end_point_stream_channel_size: 8,
             end_point_batch_row_limit: DEFAULT_ENDPOINT_BATCH_ROW_LIMIT,
@@ -315,8 +341,8 @@ impl Default for Config {
             end_point_request_max_handle_duration: ReadableDuration::secs(
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
             ),
-            end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
+            end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             snap_max_total_size: ReadableSize(0),
             stats_concurrency: 1,
             // 75 means a gRPC thread is under heavy load if its total CPU usage
@@ -428,6 +454,11 @@ impl Config {
             ));
         }
 
+        if self.end_point_memory_quota == *DEFAULT_ENDPOINT_MEMORY_QUOTA {
+            info!("using default coprocessor quota";
+                "quota" => ?*DEFAULT_ENDPOINT_MEMORY_QUOTA);
+        }
+
         if self.max_grpc_send_msg_len <= 0 {
             return Err(box_err!(
                 "server.max-grpc-send-msg-len must be bigger than 0."
@@ -487,7 +518,7 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
-    // for handling `cop_max_resp_size`
+    // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
 
@@ -510,21 +541,22 @@ impl ServerConfigManager {
 
 impl ConfigManager for ServerConfigManager {
     fn dispatch(&mut self, c: ConfigChange) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        {
-            let change = c.clone();
-            self.config.update(move |cfg| cfg.update(change))?;
-            if let Some(value) = c.get("grpc_memory_pool_quota") {
-                let mem_quota: ReadableSize = value.clone().into();
-                // the resize is done inplace indeed, but grpc-rs's api need self, so we just
-                // clone it here, but this no extra side effect here.
-                self.grpc_mem_quota
-                    .clone()
-                    .resize_memory(mem_quota.0 as usize);
-            }
-
-            // Dispatch coprocessor config.
-            self.copr_config_manager.dispatch(c.clone())?;
+        let change = c.clone();
+        self.config.update(move |cfg| cfg.update(change))?;
+        if let Some(value) = c.get("grpc_memory_pool_quota") {
+            let mem_quota: ReadableSize = value.clone().into();
+            // the resize is done inplace indeed, but grpc-rs's api need self, so we just
+            // clone it here, but this no extra side effect here.
+            self.grpc_mem_quota
+                .clone()
+                .resize_memory(mem_quota.0 as usize);
         }
+
+        // Dispatch coprocessor config. Propagate errors so a failed online
+        // update surfaces to the operator instead of being silently logged
+        // while the outer dispatch reports success.
+        self.copr_config_manager.dispatch(c.clone())?;
+
         info!("server configuration changed"; "change" => ?c);
         Ok(())
     }
@@ -574,7 +606,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.addr, cfg.advertise_addr);
         assert_eq!(cfg.status_addr, cfg.advertise_status_addr);
-        let base_num = calculate_cpu_quota_base_num().clamp(1, 4);
+        let base_num = calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4);
         assert_eq!(cfg.grpc_raft_conn_num, base_num);
         assert_eq!(cfg.grpc_concurrency, base_num * 3 + 2);
 
@@ -640,6 +672,14 @@ mod tests {
             cfg.grpc_compression_algorithm(true),
             CompressionAlgorithms::GRPC_COMPRESS_GZIP
         );
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_grpc_defaults() {
+        assert_eq!(calculate_cpu_quota_base_num(7.0), 1);
+        assert_eq!(calculate_cpu_quota_base_num(15.0), 2);
+        assert_eq!(calculate_cpu_quota_base_num(31.0), 4);
+        assert_eq!(calculate_cpu_quota_base_num(8.1), 1);
     }
 
     #[test]

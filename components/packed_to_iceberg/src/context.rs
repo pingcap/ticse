@@ -311,12 +311,14 @@ impl PackedExportIo {
             fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager: self.txn_chunk_manager().clone(),
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: self.encryption_key_manager.clone(),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
         }
     }
 

@@ -14,7 +14,7 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -58,7 +58,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     store::find_peer,
-    sys::SysQuota,
+    sys::{SysQuota, thread::GRPC_SERVER_THREAD},
     thd_name,
     thread_group::GroupProperties,
     time::Instant,
@@ -251,7 +251,7 @@ impl ServerCluster {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
+                .name_prefix(thd_name!(format!("{}-{}", GRPC_SERVER_THREAD, node_id)))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
@@ -602,6 +602,40 @@ impl ServerCluster {
         panic!(
             "pd region count {} < min_count({})",
             region_count, min_count
+        );
+    }
+
+    pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..10 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id != r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
+    pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..100 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id == r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
         );
     }
 
@@ -958,12 +992,11 @@ impl ServerCluster {
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
-            let memory_upper_threshold = if worker_count > 1 && idx == last_worker_idx {
-                // Small threshold to cover the process of handling memory limit exceeded.
-                (opts.kv_target_file_size.0 * 32).into()
-            } else {
-                AbsoluteOrPercentSize::Percent(20.0)
-            };
+            let memory_upper_threshold = tikv_worker_memory_upper_threshold(
+                worker_count > 1 && idx == last_worker_idx,
+                opts.kv_target_file_size,
+                opts.cop_block_cache_size,
+            );
 
             // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
             // unhealthy. Reset to normal values for tikv workers.
@@ -1199,7 +1232,7 @@ impl ServerCluster {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|err: hyper::Error| {
+        .unwrap_or_else(|err: security::HttpClientError| {
             panic!("request major compaction failed: {:?}: {:?}", query, err);
         });
     }
@@ -1275,6 +1308,44 @@ impl ServerCluster {
         keyspace_id
     }
 
+    /// Get the current leader of a region.
+    pub fn leader_of_region(&self, region_id: u64) -> Option<Peer> {
+        block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()
+            .map(|(_, leader)| leader)
+    }
+
+    /// Transfer leader to the specified peer.
+    pub fn transfer_leader(&self, region_id: u64, peer: Peer) {
+        self.pd_client
+            .transfer_leader(region_id, peer.clone(), vec![]);
+        self.pd_client.region_leader_must_be(region_id, peer);
+    }
+
+    /// Wait until the specified peer becomes the leader of the region.
+    pub fn wait_leader(&self, region_id: u64, peer: Peer, timeout: Duration) -> bool {
+        try_wait(
+            || {
+                self.leader_of_region(region_id)
+                    .is_some_and(|leader| leader.get_id() == peer.get_id())
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
+    /// Get a peer that is not the current leader.
+    pub fn get_other_peer(&self, region_id: u64) -> Option<Peer> {
+        let (region, leader) = block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()?;
+        region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() != leader.get_id())
+            .cloned()
+    }
+
     pub fn create_object_cache_randomly(&self) -> Option<ObjectCache> {
         use rand::prelude::*;
         let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
@@ -1341,6 +1412,26 @@ impl ServerCluster {
             .values()
             .find(|s| s.get_store_id() == store_id)
             .and_then(|s| s.get_causal_ts_provider())
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl ServerCluster {
+    /// Get TxnExt for a region from the leader node.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<raftstore::store::TxnExt>> {
+        // Find the leader store
+        let leader = self.leader_of_region(region_id)?;
+        let store_id = leader.get_store_id();
+
+        // Find the server for this store
+        let server = self
+            .servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)?;
+
+        // Get TxnExt from the server
+        server.get_txn_ext(region_id)
     }
 }
 
@@ -1536,6 +1627,13 @@ pub fn new_test_config(
     config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
+    if rng.gen_bool(0.5) {
+        // Random tests usually build small snapshots, so lower the threshold to
+        // exercise the multipart snapshot path, multiple parts, and concurrency.
+        config.rfengine.snapshot_rlog_multipart_upload_threshold = ReadableSize(1);
+        config.rfengine.snapshot_rlog_multipart_upload_part_size = ReadableSize::kb(64);
+        config.rfengine.snapshot_rlog_multipart_upload_concurrency = 2;
+    }
     config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
     config.rfengine.delay_compaction_epoches = config.rfengine.epoch_rotate_len - 4;
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
@@ -1665,6 +1763,25 @@ impl TikvWorkerOptions {
     pub fn disable_ia(&mut self) {
         self.ia_mem_cap = 0;
         self.ia_disk_cap = 0;
+    }
+}
+
+fn tikv_worker_memory_upper_threshold(
+    memory_limited: bool,
+    kv_target_file_size: ReadableSize,
+    cop_block_cache_size: ReadableSize,
+) -> AbsoluteOrPercentSize {
+    if memory_limited {
+        // Keep a small dynamic-memory budget to cover memory-limit handling.
+        // `memory_upper_threshold` is the total worker budget, so it must also
+        // reserve the block cache that cloud_worker subtracts at startup.
+        let dynamic_memory_limit = kv_target_file_size.0.saturating_mul(32);
+        cop_block_cache_size
+            .0
+            .saturating_add(dynamic_memory_limit)
+            .into()
+    } else {
+        AbsoluteOrPercentSize::Percent(20.0)
     }
 }
 
@@ -2262,6 +2379,21 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+
+    #[test]
+    fn test_tikv_worker_memory_limit_reserves_block_cache() {
+        let kv_target_file_size = ReadableSize::kb(32);
+        let cop_block_cache_size = ReadableSize::mb(16);
+
+        let total_memory_limit =
+            tikv_worker_memory_upper_threshold(true, kv_target_file_size, cop_block_cache_size)
+                .as_memory_size();
+
+        assert_eq!(
+            total_memory_limit - cop_block_cache_size.0,
+            kv_target_file_size.0 * 32
+        );
     }
 
     #[test]

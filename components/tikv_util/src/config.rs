@@ -141,15 +141,15 @@ impl Serialize for ReadableSize {
         let mut buffer = String::new();
         if size == 0 {
             write!(buffer, "{}KiB", size).unwrap();
-        } else if size % PIB == 0 {
+        } else if size.is_multiple_of(PIB) {
             write!(buffer, "{}PiB", size / PIB).unwrap();
-        } else if size % TIB == 0 {
+        } else if size.is_multiple_of(TIB) {
             write!(buffer, "{}TiB", size / TIB).unwrap();
-        } else if size % GIB == 0 {
+        } else if size.is_multiple_of(GIB) {
             write!(buffer, "{}GiB", size / GIB).unwrap();
-        } else if size % MIB == 0 {
+        } else if size.is_multiple_of(MIB) {
             write!(buffer, "{}MiB", size / MIB).unwrap();
-        } else if size % KIB == 0 {
+        } else if size.is_multiple_of(KIB) {
             write!(buffer, "{}KiB", size / KIB).unwrap();
         } else {
             write!(buffer, "{}B", size).unwrap();
@@ -260,6 +260,28 @@ impl<'de> Deserialize<'de> for ReadableSize {
 pub enum AbsoluteOrPercentSize {
     Abs(ReadableSize),
     Percent(f64),
+}
+
+impl From<AbsoluteOrPercentSize> for ConfigValue {
+    fn from(size: AbsoluteOrPercentSize) -> ConfigValue {
+        let size = match size {
+            AbsoluteOrPercentSize::Abs(size) => format!("{}B", size.0),
+            AbsoluteOrPercentSize::Percent(percent) => format!("{percent}%"),
+        };
+        ConfigValue::String(size)
+    }
+}
+
+impl std::convert::TryFrom<ConfigValue> for AbsoluteOrPercentSize {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: ConfigValue) -> Result<Self, Self::Error> {
+        match value {
+            ConfigValue::String(size) => size.parse().map_err(Into::into),
+            ConfigValue::Size(size) | ConfigValue::U64(size) => Ok(size.into()),
+            value => Err(format!("expect: absolute or percent size, got: {:?}", value).into()),
+        }
+    }
 }
 
 impl Default for AbsoluteOrPercentSize {
@@ -1742,7 +1764,7 @@ pub fn env_or_default<T: FromStr>(name: &str, val: &mut T) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::Write, path::Path};
+    use std::{convert::TryFrom, fs::File, io::Write, path::Path};
 
     use tempfile::Builder;
 
@@ -1892,6 +1914,21 @@ mod tests {
 
             let abs = AbsoluteOrPercentSize::Abs(ReadableSize(10));
             assert_eq!(abs.absolute(1000), 10);
+        }
+
+        {
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("42%".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Percent(42.0)
+            );
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("16MiB".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Abs(ReadableSize::mb(16))
+            );
+            assert_eq!(
+                ConfigValue::from(AbsoluteOrPercentSize::Percent(42.0)),
+                ConfigValue::String("42%".to_owned())
+            );
         }
     }
 

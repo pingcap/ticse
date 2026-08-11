@@ -10,6 +10,7 @@ use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
+use tikv_util::memory::MemoryQuota;
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},
@@ -166,19 +167,6 @@ lazy_static! {
         "Total bytes of response body"
     )
     .unwrap();
-    pub static ref COPR_ACQUIRE_SEMAPHORE_TYPE: CoprAcquireSemaphoreTypeCounterVec =
-        register_static_int_counter_vec!(
-            CoprAcquireSemaphoreTypeCounterVec,
-            "tikv_coprocessor_acquire_semaphore_type",
-            "The acquire type of the coprocessor semaphore",
-            &["type"],
-        )
-        .unwrap();
-    pub static ref COPR_WAITING_FOR_SEMAPHORE: IntGauge = register_int_gauge!(
-        "tikv_coprocessor_waiting_for_semaphore",
-        "The number of tasks waiting for the semaphore"
-    )
-    .unwrap();
     pub static ref COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_coprocessor_remote_dag_estimate_blocks",
         "Bucketed histogram of remote dag estimate blocks",
@@ -192,6 +180,39 @@ lazy_static! {
         "tikv_coprocessor_remote_total_size",
         "Total size of remote coprocessor processed total data",
     ).unwrap();
+    pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_decision_total",
+        "Total number of remote coprocessor offload decisions",
+        &["result", "reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_fallback_total",
+        "Total number of remote coprocessor requests that fall back to local execution",
+        &["reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
+    )
+    .unwrap();
+    pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_db9_string_output_limit_exceeded_total",
+        "Total number of DB9 string output limit errors by evaluation context",
+        &["context"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_coprocessor_remote_total_cpu_ratio",
+        "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
+    )
+    .unwrap();
+    pub static ref COPR_DELEGATE_LEGACY_REQUEST_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_delegate_legacy_request_total",
+        "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
@@ -204,20 +225,10 @@ lazy_static! {
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
 }
 
-make_static_metric! {
-    pub label_enum AcquireSemaphoreType {
-        unacquired,
-        acquired,
-    }
-
-    pub struct CoprAcquireSemaphoreTypeCounterVec: IntCounter {
-        "type" => AcquireSemaphoreType,
-    }
-}
-
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
+    read_stats_window_start: tikv_util::time::Instant,
 }
 
 impl CopLocalMetrics {
@@ -232,6 +243,7 @@ thread_local! {
         CopLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
+            read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -269,6 +281,9 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_COP_METRICS.with(|m| {
         // Flush Prometheus metrics
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        m.read_stats_window_start = now;
 
         for (req_tag, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -284,8 +299,8 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
-            let mut read_stats = ReadStats::default();
-            mem::swap(&mut read_stats, &mut m.local_read_stats);
+            let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
     });
@@ -334,4 +349,38 @@ pub fn tls_collect_query(
         m.local_read_stats
             .add_query_num(region_id, peer, key_range, QueryKind::Coprocessor);
     });
+}
+
+pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
+    struct MemoryQuotaCollector {
+        gauges: IntGaugeVec,
+        source: Arc<MemoryQuota>,
+    }
+    impl prometheus::core::Collector for MemoryQuotaCollector {
+        fn desc(&self) -> Vec<&prometheus::core::Desc> {
+            self.gauges.desc()
+        }
+        fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+            self.gauges
+                .with_label_values(&["capacity"])
+                .set(self.source.capacity() as _);
+            self.gauges
+                .with_label_values(&["in_use"])
+                .set(self.source.in_use() as _);
+            self.gauges.collect()
+        }
+    }
+    let gauges = IntGaugeVec::new(
+        Opts::new(
+            "tikv_coprocessor_memory_quota",
+            "Statistics of in_use and capacity of coprocessor memory quota",
+        ),
+        &["type"],
+    )
+    .unwrap();
+    if let Err(e) =
+        prometheus::default_registry().register(Box::new(MemoryQuotaCollector { gauges, source }))
+    {
+        warn!("register memory quota metrics failed"; "error" => ?e);
+    }
 }

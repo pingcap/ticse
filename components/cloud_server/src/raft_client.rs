@@ -536,10 +536,9 @@ where
                     // local variables without return.
                     let mut transport_on_resolve_fp = || {
                         fail_point!(_ON_RESOLVE_FP, |sid| if let Some(sid) = sid {
-                            use std::mem;
                             let sid: u64 = sid.parse().unwrap();
                             if sid == store_id {
-                                mem::swap(&mut addr, &mut Err(box_err!("injected failure")));
+                                addr = Err(box_err!("injected failure"));
                                 // Sleep some time to avoid race between enqueuing message and
                                 // resolving address.
                                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -732,9 +731,8 @@ async fn start<S, R>(
                     .broadcast_unreachable(back_end.store_id);
             }
             continue;
-        } else {
-            debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
         }
+        debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
 
         let client = TikvClient::new(channel);
         let f = back_end.batch_call(&client, addr.clone());

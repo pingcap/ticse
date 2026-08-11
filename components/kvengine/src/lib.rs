@@ -3,8 +3,6 @@
 
 #![feature(core_intrinsics)]
 #![feature(assert_matches)]
-#![feature(cell_update)]
-#![feature(let_chains)]
 #![feature(async_fn_track_caller)]
 #![feature(debug_closure_helpers)]
 #![feature(unboxed_closures)]
@@ -67,6 +65,7 @@ pub mod debug;
 mod value_cache;
 
 pub use apply::*;
+pub use cloud_encryption::{EncryptionState, ToEncryptionState};
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
 #[cfg(test)]

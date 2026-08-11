@@ -12,11 +12,47 @@ use raft::eraftpb::ConfChangeType;
 use test_raftstore::*;
 use tikv_util::config::*;
 
-use crate::{CloudTestSuiteBuilder, TestSuite, must_get_equal_kvengine, new_event_feed};
+use crate::{
+    CloudTestSuiteBuilder, TestSuite, get_ready_region, must_get_equal_kvengine, new_event_feed,
+    subscribe_until_initialized,
+};
 
 #[test]
 fn test_stale_resolver() {
     test_kv_format_impl!(test_stale_resolver_impl<ApiV2>);
+}
+
+// Assert that both initialized and committed events are received.
+// The order of the events is not guaranteed.
+fn assert_initialized_and_committed(receive_event: &(dyn Fn(bool) -> ChangeDataEvent + Send)) {
+    let mut committed = false;
+    let mut initialized = false;
+    while !committed || !initialized {
+        let events = receive_event(false).events.to_vec();
+        assert!(!events.is_empty());
+        for event in events {
+            match event.event.unwrap() {
+                Event_oneof_event::Entries(es) => {
+                    assert!(!es.entries.is_empty(), "{:?}", es);
+                    for entry in &es.entries {
+                        match entry.get_type() {
+                            EventLogType::Committed => {
+                                assert!(!committed, "duplicate committed event: {:?}", entry);
+                                committed = true;
+                            }
+                            EventLogType::Initialized => {
+                                assert!(!initialized, "duplicate initialized event: {:?}", entry);
+                                initialized = true;
+                            }
+                            other => panic!("unexpected event log type {:?}: {:?}", other, entry),
+                        }
+                    }
+                }
+                Event_oneof_event::Error(e) => panic!("{:?}", e),
+                other => panic!("unknown event {:?}", other),
+            }
+        }
+    }
 }
 
 fn test_stale_resolver_impl<F: KvFormat>() {
@@ -26,7 +62,7 @@ fn test_stale_resolver_impl<F: KvFormat>() {
     fail::cfg(fp, "pause").unwrap();
 
     // Close previous connection and open a new one twice time
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
@@ -76,49 +112,10 @@ fn test_stale_resolver_impl<F: KvFormat>() {
     block_on(commit_resp).unwrap();
     // Unblock all scans
     fail::remove(fp1);
-    // Receive events
-    let mut events = receive_event(false).events.to_vec();
-    while events.len() < 2 {
-        events.extend(receive_event(false).events.into_iter());
-    }
-    assert_eq!(events.len(), 2);
-    let Event_oneof_event::Entries(ref es0) = events[0].event.as_ref().unwrap() else {
-        panic!("{:?}", events)
-    };
-    let Event_oneof_event::Entries(ref es1) = events[1].event.as_ref().unwrap() else {
-        panic!("{:?}", events)
-    };
-    assert_eq!(
-        es0.entries[0].get_type(),
-        EventLogType::Committed,
-        "{:?}",
-        es0
-    );
-    let e = &es1.entries[0];
-    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es1);
+    assert_initialized_and_committed(receive_event.as_ref());
 
     event_feed_wrap.replace(Some(resp_rx1));
-    // Receive events
-    for i in 0..2 {
-        let mut events = receive_event(false).events.to_vec();
-        match events.pop().unwrap().event.unwrap() {
-            Event_oneof_event::Entries(es) => match i {
-                0 => {
-                    let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-                }
-                1 => {
-                    let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-                }
-                _ => {
-                    unreachable!()
-                }
-            },
-            Event_oneof_event::Error(e) => panic!("{:?}", e),
-            other => panic!("unknown event {:?}", other),
-        }
-    }
+    assert_initialized_and_committed(receive_event.as_ref());
 
     event_feed_wrap.replace(None);
     suite.stop();
@@ -138,23 +135,33 @@ fn test_region_error() {
     fail::cfg(deregister_fp, "return").unwrap();
 
     // Split region
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     suite.cluster.must_split(&region, b"k1");
     // Subscribe source region
-    let source = suite.cluster.get_region(b"k0");
+    let source = get_ready_region(&mut suite, b"k0");
     let mut req = suite.new_changedata_request(region.get_id());
     req.region_id = source.get_id();
     req.set_region_epoch(source.get_region_epoch().clone());
-    let (mut source_tx, source_wrap, _source_event) =
+    let (mut source_tx, source_wrap, source_event) =
         new_event_feed(suite.get_region_cdc_client(source.get_id()));
-    block_on(source_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut source_tx,
+        source_event.as_ref(),
+        &req,
+        "test_region_error source subscribe",
+    );
     // Subscribe target region
-    let target = suite.cluster.get_region(b"k2");
+    let target = get_ready_region(&mut suite, b"k2");
     req.region_id = target.get_id();
     req.set_region_epoch(target.get_region_epoch().clone());
     let (mut target_tx, target_wrap, target_event) =
         new_event_feed(suite.get_region_cdc_client(target.get_id()));
-    block_on(target_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut target_tx,
+        target_event.as_ref(),
+        &req,
+        "test_region_error target subscribe",
+    );
     sleep_ms(200);
 
     suite.cluster.must_merge(source.get_id(), target.get_id());
@@ -215,7 +222,7 @@ fn test_joint_confchange() {
     fail::cfg(deregister_fp, "return").unwrap();
 
     suite.cluster.must_put(b"xkeyk1", b"v1");
-    let region = suite.cluster.get_region(b"xkeyk1");
+    let region = get_ready_region(&mut suite, b"xkeyk1");
     region.peers.iter().map(|p| p.store_id).for_each(|i| {
         must_get_equal_kvengine(
             &suite.cluster.get_engine(i).right().unwrap(),
@@ -225,7 +232,7 @@ fn test_joint_confchange() {
         )
     });
 
-    let region = suite.cluster.get_region(b"k1");
+    let region = get_ready_region(&mut suite, b"k1");
     let peers = region.get_peers();
     assert_eq!(peers.len(), 3);
     suite
@@ -235,7 +242,12 @@ fn test_joint_confchange() {
     let req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_joint_confchange initial subscribe",
+    );
     receive_resolved_ts(&receive_event);
 
     suite.cluster.stop_node(peers[1].get_store_id());

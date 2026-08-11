@@ -375,6 +375,10 @@ mod tests {
 
         fn collect_exec_stats(&mut self, _dest: &mut ExecuteStats) {}
 
+        fn peek_scanned_bytes_sum(&self) -> usize {
+            0
+        }
+
         fn collect_storage_stats(&mut self, _dest: &mut Self::StorageStats) {}
 
         fn take_scanned_range(&mut self) -> IntervalRange {

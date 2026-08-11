@@ -5,6 +5,7 @@ use std::{path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 use chrono::NaiveDate;
 use clap::Args;
 use kvengine::{
+    EncryptionState,
     dfs::{DFSConfig, new_dfs_from_config},
     table::{
         blobtable::blobtable::BlobTable,
@@ -62,7 +63,7 @@ pub struct ArchiveArgs {
     /// Concurrency on number of TiKV stores when perform restoration.
     #[clap(long, default_value_t = 3)]
     pub store_concurrency: usize,
-    /// Skip days without cluster backup meta.
+    /// Deprecated and ignored.
     #[clap(long, default_value_t = 0)]
     pub skip_no_meta_days: usize,
     /// Skip abnormal shards, use `,` to separate multiple shard ids
@@ -86,7 +87,8 @@ pub struct ArchiveArgs {
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
-    let config: ArchiveConfig = get_archive_config_from_args(&args);
+    let mut config: ArchiveConfig = get_archive_config_from_args(&args);
+    let _temp_dir = config.check_data_dir();
     info!("Begin archive with config {:?}", config);
     if let Err(e) = archive_with_cfg(config) {
         panic!("failed to archive cluster backup, err {:?}", e)
@@ -138,7 +140,6 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.fetch_wal_timeout = args.fetch_wal_timeout.0;
     config.file_types_blacklist = args.file_types_blacklist.clone();
     config.max_throughput = args.max_throughput;
-    config.check_data_dir();
     config
 }
 
@@ -166,6 +167,7 @@ pub struct ShowArchiveArgs {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
 pub struct ShowArchiveConfig {
     pub dfs: DFSConfig,
 }
@@ -185,7 +187,7 @@ pub fn execute_show_archive(args: ShowArchiveArgs) {
         let file = Arc::new(InMemFile::new(id, data));
         let level = args.file_level.unwrap_or(1);
         if level == 0 {
-            let l0 = L0Table::new(file, BlockCache::None, false, None)
+            let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             print_l0_table(&l0);
@@ -193,7 +195,7 @@ pub fn execute_show_archive(args: ShowArchiveArgs) {
             let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
         } else {
-            let ln = SsTable::new(file, BlockCache::None, None).unwrap();
+            let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             println!("[SST {}, level {}]", ln.id(), level);
             print_sstable(&ln, 2);
         }

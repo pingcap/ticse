@@ -11,6 +11,7 @@ use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
+use txn_types::Key;
 
 use crate::{
     server::metrics::{GcKeysCF as ServerGcKeysCF, GcKeysDetail as ServerGcKeysDetail},
@@ -20,7 +21,7 @@ use crate::{
 struct StorageLocalMetrics {
     local_scan_details: HashMap<CommandKind, Statistics>,
     local_read_stats: ReadStats,
-    last_collect_time: tikv_util::time::Instant,
+    read_stats_window_start: tikv_util::time::Instant,
 }
 
 thread_local! {
@@ -28,14 +29,89 @@ thread_local! {
         StorageLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats:ReadStats::default(),
-            last_collect_time: tikv_util::time::Instant::now_coarse(),
+            read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
+}
+
+/// Defers a query observation until its flow statistics are available.
+/// Dropping the guard still records the attempted query.
+pub(crate) struct ReadQueryGuard<'a> {
+    region_id: u64,
+    peer: metapb::Peer,
+    key_ranges: Option<QueryRanges<'a>>,
+    kind: QueryKind,
+}
+
+enum QueryRanges<'a> {
+    One(KeyRange),
+    Batch(&'a [Key]),
+}
+
+impl<'a> ReadQueryGuard<'a> {
+    pub(crate) fn new(
+        region_id: u64,
+        peer: &metapb::Peer,
+        key_range: KeyRange,
+        kind: QueryKind,
+    ) -> Self {
+        Self {
+            region_id,
+            peer: peer.clone(),
+            key_ranges: Some(QueryRanges::One(key_range)),
+            kind,
+        }
+    }
+
+    pub(crate) fn new_batch(
+        region_id: u64,
+        peer: &metapb::Peer,
+        keys: &'a [Key],
+        kind: QueryKind,
+    ) -> Self {
+        Self {
+            region_id,
+            peer: peer.clone(),
+            key_ranges: Some(QueryRanges::Batch(keys)),
+            kind,
+        }
+    }
+
+    pub(crate) fn record(mut self) {
+        self.record_inner();
+    }
+
+    fn record_inner(&mut self) {
+        let Some(key_ranges) = self.key_ranges.take() else {
+            return;
+        };
+        match key_ranges {
+            QueryRanges::One(key_range) => {
+                tls_collect_query_range(self.region_id, &self.peer, key_range, self.kind)
+            }
+            QueryRanges::Batch(keys) => {
+                let key_ranges = keys
+                    .iter()
+                    .map(|key| build_key_range(key.as_encoded(), key.as_encoded(), false))
+                    .collect();
+                tls_collect_query_batch(self.region_id, &self.peer, key_ranges, self.kind)
+            }
+        }
+    }
+}
+
+impl Drop for ReadQueryGuard<'_> {
+    fn drop(&mut self) {
+        self.record_inner();
+    }
 }
 
 pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        m.read_stats_window_start = now;
 
         for (cmd, stat) in m.local_scan_details.drain() {
             for (cf, cf_details) in stat.details_enum().iter() {
@@ -51,47 +127,38 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
-            let mut read_stats = ReadStats::default();
-            mem::swap(&mut read_stats, &mut m.local_read_stats);
+            let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
     });
 }
 
-const TLS_TAKE_READ_STATS_DURATION: Duration = Duration::from_secs(3);
+// Read-pool metrics and load-based split are both evaluated once per second.
+// Sync point reads execute on caller threads without a metrics ticker, so
+// report their complete query and flow statistics at the same cadence.
+const SYNC_READ_STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
+pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
+        let now = tikv_util::time::Instant::now_coarse();
         if m.local_read_stats.is_empty() {
+            m.read_stats_window_start = now;
             return None;
         }
-        if m.last_collect_time.saturating_elapsed() > TLS_TAKE_READ_STATS_DURATION {
-            m.last_collect_time = tikv_util::time::Instant::now_coarse();
-        } else {
+        let report_interval = now.saturating_duration_since(m.read_stats_window_start);
+        if report_interval < SYNC_READ_STATS_REPORT_INTERVAL {
             return None;
         }
-        Some(mem::take(&mut m.local_read_stats))
-    })
-}
-
-pub(crate) fn tls_merge_read_stats(read_stats: ReadStats) {
-    TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        // We only merge region stats because the bucket stats is less useful and
-        // expensive to merge.
-        for (id, region_info) in read_stats.region_infos {
-            match m.local_read_stats.region_infos.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let old = e.get_mut();
-                    old.flow.read_bytes += region_info.flow.read_bytes;
-                    old.flow.read_keys += region_info.flow.read_keys;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(region_info);
-                }
-            }
-        }
+        m.read_stats_window_start = now;
+        let mut read_stats = mem::take(&mut m.local_read_stats);
+        // Preserve the previous sync-read behavior: bucket aggregation is
+        // intentionally left to ticker-driven read-pool observations because
+        // merging per-gRPC-thread bucket samples is comparatively expensive.
+        read_stats.region_buckets.clear();
+        read_stats.set_report_interval(report_interval);
+        Some(read_stats)
     })
 }
 
@@ -133,10 +200,23 @@ pub fn tls_collect_query(
     reverse_scan: bool,
     kind: QueryKind,
 ) {
+    tls_collect_query_range(
+        region_id,
+        peer,
+        build_key_range(start_key, end_key, reverse_scan),
+        kind,
+    );
+}
+
+fn tls_collect_query_range(
+    region_id: u64,
+    peer: &metapb::Peer,
+    key_range: KeyRange,
+    kind: QueryKind,
+) {
     TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        let key_range = build_key_range(start_key, end_key, reverse_scan);
-        m.local_read_stats
+        m.borrow_mut()
+            .local_read_stats
             .add_query_num(region_id, peer, key_range, kind);
     });
 }
@@ -152,6 +232,95 @@ pub fn tls_collect_query_batch(
         m.local_read_stats
             .add_query_num_batch(region_id, peer, key_ranges, kind);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reset_tls_storage_metrics() {
+        TLS_STORAGE_METRICS.with(|m| {
+            *m.borrow_mut() = StorageLocalMetrics {
+                local_scan_details: HashMap::default(),
+                local_read_stats: ReadStats::default(),
+                read_stats_window_start: tikv_util::time::Instant::now_coarse(),
+            };
+        });
+    }
+
+    #[test]
+    fn test_take_sync_read_stats_preserves_complete_observation() {
+        reset_tls_storage_metrics();
+
+        let mut peer = metapb::Peer::default();
+        peer.set_id(42);
+        peer.set_store_id(7);
+        for _ in 0..4 {
+            tls_collect_query(1, &peer, b"a", b"z", false, QueryKind::Get);
+        }
+        let mut statistics = Statistics::default();
+        statistics.write.flow_stats.read_keys = 3;
+        statistics.write.flow_stats.read_bytes = 128;
+        tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
+
+        TLS_STORAGE_METRICS.with(|m| {
+            m.borrow_mut().read_stats_window_start =
+                tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
+        });
+        let read_stats = tls_maybe_take_sync_read_stats().unwrap();
+        let region_info = &read_stats.region_infos[&1];
+
+        assert_eq!(region_info.query_stats.get_read_query_num(), 4);
+        assert!(region_info.get_read_qps() <= 2);
+        assert_eq!(region_info.peer, peer);
+        assert!(!region_info.key_ranges.is_empty());
+        assert!(
+            region_info
+                .key_ranges
+                .iter()
+                .all(|range| range == &build_key_range(b"a", b"z", false))
+        );
+        assert_eq!(region_info.flow.read_keys, 3);
+        assert_eq!(region_info.flow.read_bytes, 128);
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+
+        reset_tls_storage_metrics();
+    }
+
+    #[test]
+    fn test_read_query_guard_records_once_on_record_or_drop() {
+        reset_tls_storage_metrics();
+
+        let peer = metapb::Peer::default();
+        ReadQueryGuard::new(1, &peer, build_key_range(b"a", b"b", false), QueryKind::Get).record();
+        drop(ReadQueryGuard::new(
+            1,
+            &peer,
+            build_key_range(b"b", b"c", false),
+            QueryKind::Get,
+        ));
+        let batch_keys = vec![
+            Key::from_encoded(b"c".to_vec()),
+            Key::from_encoded(b"d".to_vec()),
+        ];
+        ReadQueryGuard::new_batch(1, &peer, &batch_keys, QueryKind::Get).record();
+        let dropped_batch_keys = vec![Key::from_encoded(b"e".to_vec())];
+        drop(ReadQueryGuard::new_batch(
+            1,
+            &peer,
+            &dropped_batch_keys,
+            QueryKind::Get,
+        ));
+
+        TLS_STORAGE_METRICS.with(|m| {
+            let metrics = m.borrow();
+            let region_info = &metrics.local_read_stats.region_infos[&1];
+            assert_eq!(region_info.query_stats.get_read_query_num(), 5);
+            assert_eq!(region_info.key_ranges.len(), 5);
+        });
+
+        reset_tls_storage_metrics();
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -174,6 +343,8 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         scan_lock,
         resolve_lock,
+        resolve_lock_async,
+        resolve_lock_background,
         resolve_lock_lite,
         delete_range,
         pause,
@@ -259,6 +430,34 @@ make_auto_flush_static_metric! {
         full,
     }
 
+    pub label_enum AsyncResolveLockDispatchResult {
+        ok,
+        err_full,
+        err_closed,
+    }
+
+    pub label_enum AsyncResolveLockDequeueType {
+        reason_txn_count,
+        reason_min_wait,
+        reason_inflight_finished,
+        reason_max_wait,
+    }
+
+    pub label_enum AsyncResolveLockBgScheduleType {
+        task,
+        task_failed,
+        txn,
+        task_dropped,
+        inflight_expired,
+        inflight_missing,
+    }
+
+    pub label_enum AsyncResolveLockInqueueType {
+        dedup,
+        merged,
+        inserted,
+    }
+
     pub struct CommandScanDetails: LocalIntCounter {
         "req" => CommandKind,
         "cf" => GcKeysCF,
@@ -316,12 +515,24 @@ make_auto_flush_static_metric! {
         "result" => CheckMemLockResult,
     }
 
-    pub struct TxnCommandThrottleTimeCounterVec: LocalIntCounter {
-        "type" => CommandKind,
-    }
-
     pub struct InMemoryPessimisticLockingCounter: LocalIntCounter {
         "result" => InMemoryPessimisticLockingResult,
+    }
+
+    pub struct AsyncResolveLockDispatchCounterVec: LocalIntCounter {
+        "result" => AsyncResolveLockDispatchResult,
+    }
+
+    pub struct AsyncResolveLockDequeueCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockDequeueType,
+    }
+
+    pub struct AsyncResolveLockBgScheduleCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockBgScheduleType,
+    }
+
+    pub struct AsyncResolveLockInqueueCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockInqueueType,
     }
 
     pub label_enum TxnFileStage {
@@ -377,6 +588,15 @@ make_static_metric! {
             allocated,
         }
     }
+
+    pub struct AsyncResolveLockQueueSizeGauge: IntGauge {
+        "type" => {
+            pending_batch,
+            pending_txn,
+            inflight_batch,
+            blocked_batch,
+        },
+    }
 }
 
 lazy_static! {
@@ -398,6 +618,57 @@ lazy_static! {
     };
     pub static ref SCHED_STAGE_COUNTER_VEC: SchedStageCounterVec =
         auto_flush_from!(SCHED_STAGE_COUNTER, SchedStageCounterVec);
+    pub static ref ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_dispatch_total",
+            "Total number of async resolve lock task dispatch attempts by result.",
+            &["result"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC: AsyncResolveLockDispatchCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC,
+        AsyncResolveLockDispatchCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_dequeue_total",
+            "Total number of async resolve lock batches dequeued from pending queue by type.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC: AsyncResolveLockDequeueCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC,
+        AsyncResolveLockDequeueCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_bg_schedule_total",
+            "Total number of async resolve lock background scheduled tasks, scheduled txn statuses, dropped tasks, and inflight cleanup events by type.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC: AsyncResolveLockBgScheduleCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC,
+        AsyncResolveLockBgScheduleCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_inqueue_total",
+            "Total number of async resolve lock task inqueue results.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC_STATIC: AsyncResolveLockInqueueCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC,
+        AsyncResolveLockInqueueCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC: AsyncResolveLockQueueSizeGauge = register_static_int_gauge_vec!(
+        AsyncResolveLockQueueSizeGauge,
+        "tikv_scheduler_async_resolve_lock_queue_size",
+        "Current async resolve lock queue size by type.",
+        &["type"]
+    )
+    .unwrap();
     pub static ref SCHED_WRITING_BYTES_GAUGE: IntGauge = register_int_gauge!(
         "tikv_scheduler_writing_bytes",
         "Total number of writing kv."
@@ -608,16 +879,6 @@ lazy_static! {
     pub static ref CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC: CheckMemLockHistogramVec =
         auto_flush_from!(CHECK_MEM_LOCK_DURATION_HISTOGRAM, CheckMemLockHistogramVec);
 
-    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_txn_command_throttle_time_total",
-        "Total throttle time (microsecond) of txn commands.",
-        &["type"]
-    )
-    .unwrap();
-
-    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC: TxnCommandThrottleTimeCounterVec =
-        auto_flush_from!(TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC, TxnCommandThrottleTimeCounterVec);
-
     pub static ref IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_in_memory_pessimistic_locking",
         "Count of different types of in-memory pessimistic locking",
@@ -645,6 +906,11 @@ lazy_static! {
     pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounter = register_int_counter!(
         "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
         "Total count of txn-file prewrites rejected because a region already has too many txn-file locks",
+    ).unwrap();
+
+    pub static ref TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER: IntCounter = register_int_counter!(
+        "tikv_scheduler_txn_file_lock_reject_in_normal_path_total",
+        "Total count of txn-file locks rejected in normal txn command paths",
     ).unwrap();
 
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(

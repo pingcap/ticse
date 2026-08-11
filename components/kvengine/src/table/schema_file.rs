@@ -11,9 +11,15 @@ use bytes::{Buf, BufMut};
 use collections::HashSet;
 use kvenginepb::{SchemaMeta, fts::FullTextIndexDef};
 use protobuf::Message;
-use schema::schema::StorageClassSpec;
-use tidb_query_datatype::codec::table::{
-    INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN, decode_table_id,
+use schema::schema::{
+    ColumnInfo as TiDbColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb,
+};
+use tidb_query_datatype::{
+    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
+    codec::table::{
+        INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN, decode_table_id,
+    },
 };
 use tikv_util::Either;
 use tipb::ColumnInfo;
@@ -21,7 +27,10 @@ use tipb::ColumnInfo;
 use crate::{
     table::{
         self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OwnedInnerKey,
-        columnar::{VectorIndexDef, get_fixed_size, new_version_column_info},
+        columnar::{
+            VectorIndexDef, get_fixed_size, new_common_handle_column_info,
+            new_int_handle_column_info, new_version_column_info,
+        },
         file::File,
     },
     table_id::{encode_table_prefix_key, get_table_id_from_data_bound},
@@ -533,6 +542,147 @@ pub fn build_schema_file(
     footer.checksum = checksum_type.checksum(&data);
     footer.write_to(&mut data);
     data
+}
+
+/// Converts TiDB table metadata into the schema representation stored in a
+/// KVEngine schema file.
+pub fn schema_from_table_info(table_info: &TableInfo) -> schema::schema::Result<Schema> {
+    let mut builder = SchemaBufBuilder::new(table_info.id);
+    builder
+        .storage_class_spec(table_info.storage_class_spec())
+        .partitions(table_info_to_partition_storage_classes(table_info));
+
+    if table_info.with_columnar() {
+        let table_columns = table_info.cols.as_ref().unwrap();
+        let mut primary_key_columns = Vec::new();
+        if let Some(indexes) = table_info.index_info.as_ref() {
+            if let Some(primary_key) = indexes.iter().find(|index| index.is_primary) {
+                for index_column in &primary_key.idx_cols {
+                    primary_key_columns.push(table_columns[index_column.offset as usize].clone());
+                }
+            }
+        }
+        let primary_key_column_ids = primary_key_columns
+            .iter()
+            .map(|column| column.id)
+            .collect::<Vec<_>>();
+        let primary_key_columns =
+            convert_column_infos_to_tipb(&primary_key_columns, table_info.pk_is_handle)?;
+        let mut columns = convert_column_infos_to_tipb(table_columns, table_info.pk_is_handle)?;
+        columns.retain(|column| !primary_key_column_ids.contains(&column.get_column_id()));
+        if !table_info.pk_is_handle {
+            // Common handle columns must keep their primary-key offset order.
+            columns.extend_from_slice(&primary_key_columns);
+        }
+        let handle_column = if table_info.is_common_handle {
+            new_common_handle_column_info()
+        } else if table_info.pk_is_handle {
+            let primary_key_handle = columns
+                .iter()
+                .find(|column| column.get_pk_handle())
+                .unwrap()
+                .clone();
+            columns.retain(|column| !column.get_pk_handle());
+            primary_key_handle
+        } else {
+            new_int_handle_column_info()
+        };
+
+        builder.columns(
+            handle_column,
+            new_version_column_info(),
+            columns,
+            primary_key_column_ids,
+            table_info.max_col_id,
+            vector_indexes_from_table_info(table_columns, table_info.index_info.as_ref()),
+            fulltext_indexes_from_table_info(table_columns, table_info.index_info.as_ref()),
+        );
+    }
+
+    Ok(builder.build().into())
+}
+
+fn table_info_to_partition_storage_classes(
+    table_info: &TableInfo,
+) -> Option<Vec<(i64, StorageClassSpec)>> {
+    table_info.partition.as_ref().map(|partition| {
+        partition
+            .definitions
+            .iter()
+            .map(|definition| (definition.id, definition.storage_class_spec()))
+            .collect()
+    })
+}
+
+fn vector_indexes_from_table_info(
+    columns: &[TiDbColumnInfo],
+    indexes: Option<&Vec<IndexInfo>>,
+) -> Vec<VectorIndexDef> {
+    let mut vector_indexes = Vec::new();
+    for column in columns {
+        if let Some(vector_index) = &column.vector_index {
+            vector_indexes.push(new_vector_index_def(vector_index, 0, column.id));
+        }
+    }
+    if let Some(indexes) = indexes {
+        for index in indexes {
+            if let Some(vector_index) = &index.vector_index {
+                let column_offset = index.idx_cols[0].offset as usize;
+                let column_id = columns[column_offset].id;
+                vector_indexes.push(new_vector_index_def(vector_index, index.id, column_id));
+            }
+        }
+    }
+    vector_indexes
+}
+
+fn fulltext_indexes_from_table_info(
+    columns: &[TiDbColumnInfo],
+    indexes: Option<&Vec<IndexInfo>>,
+) -> Vec<FullTextIndexDef> {
+    let mut fulltext_indexes = Vec::new();
+    if let Some(indexes) = indexes {
+        for index in indexes {
+            if let Some(fulltext_index) = &index.full_text_index {
+                if index.idx_cols.is_empty() {
+                    continue;
+                }
+                let mut column_ids = index
+                    .idx_cols
+                    .iter()
+                    .map(|index_column| columns[index_column.offset as usize].id)
+                    .collect::<Vec<_>>();
+                column_ids.sort_unstable();
+                fulltext_indexes.push(FullTextIndexDef {
+                    index_id: index.id,
+                    col_id: column_ids[0],
+                    col_ids: column_ids,
+                    parser_type: fulltext_index.parser_type.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    fulltext_indexes
+}
+
+fn new_vector_index_def(
+    vector_index: &VectorIndexInfo,
+    index_id: i64,
+    column_id: i64,
+) -> VectorIndexDef {
+    let mut definition = VectorIndexDef {
+        index_id,
+        col_id: column_id,
+        dimension: vector_index.dimension as usize,
+        index_kind: vector_index.kind.clone(),
+        ..Default::default()
+    };
+    definition.specs.insert(
+        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_owned(),
+        vector_index.distance_metric.as_bytes().to_vec(),
+    );
+    definition
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -1550,7 +1700,7 @@ mod tests {
             HashSet::from_iter([20])
         );
 
-        for case in vec![
+        for case in [
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 20, false, b"012"),
                 end_key: encode_table_key(keyspace_id, 20, false, b"123"),

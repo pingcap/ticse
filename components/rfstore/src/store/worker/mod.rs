@@ -8,6 +8,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
 
@@ -16,10 +17,12 @@ pub use self::{
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
     pd::{
-        FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, prepare_and_persist_encryption_metas,
+        FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, build_encryption_meta,
+        prepare_and_persist_encryption_metas,
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_controller::AutoSplitController,
     split_validator::SplitValidator,
     txn_file_lock_resolve::{
         ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,

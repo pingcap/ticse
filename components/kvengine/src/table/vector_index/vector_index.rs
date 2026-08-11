@@ -21,7 +21,7 @@ use crate::{
         InnerKey, Result, SnapVersion,
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarTableReader, get_fixed_size,
+            ColumnarReader, ColumnarRuntimeStats, ColumnarTableReader, get_fixed_size,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -101,7 +101,12 @@ impl VectorIndexes {
                 break;
             }
         }
-        self.indexes.retain(|index| !index.files.is_empty());
+    }
+
+    pub fn remove_index(&mut self, table_id: i64, index_id: i64, col_id: i64) {
+        self.indexes.retain(|index| {
+            index.table_id != table_id || index.index_id != index_id || index.col_id != col_id
+        });
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &VectorIndex> {
@@ -1184,6 +1189,22 @@ impl ColumnarReader for VectorItemsReader {
             self.read_without_distance_proj(block, limit).await
         }
     }
+
+    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        if let Some(inner_reader) = &self.inner_reader {
+            inner_reader.get_remote_segments()
+        } else {
+            Ok((vec![], 0))
+        }
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        if let Some(inner_reader) = &self.inner_reader {
+            inner_reader.runtime_stats()
+        } else {
+            ColumnarRuntimeStats::default()
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -1529,6 +1550,23 @@ mod tests {
         let index = indexes.get(1, 2, 3).unwrap();
         assert!(index.files.is_empty());
         assert_eq!(index.snap_version(), 42.into());
+    }
+
+    #[test]
+    fn test_remove_index_file_keeps_empty_watermarks() {
+        let mut indexes = super::VectorIndexes::default();
+        indexes.update_snap_version(1, 2, 3, 42.into());
+        indexes.update_snap_version(1, 2, 4, 84.into());
+
+        indexes.remove_index_file(1, 2, 3, &[10, 11]);
+
+        let first = indexes.get(1, 2, 3).unwrap();
+        assert!(first.files.is_empty());
+        assert_eq!(first.snap_version(), 42.into());
+
+        let second = indexes.get(1, 2, 4).unwrap();
+        assert!(second.files.is_empty());
+        assert_eq!(second.snap_version(), 84.into());
     }
 
     #[test]

@@ -15,7 +15,8 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    KvScanner, load_schema,
+    KvScanner,
+    load::load_schema_with_required_changes,
     schema::{STATE_PUBLIC, SchemaDiff, TableInfo},
 };
 
@@ -26,7 +27,6 @@ const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
 
 const MAX_DIFF_VERSION: i64 = 256;
-
 /// The result of a schema synchronization for one keyspace at a specific
 /// snapshot.
 ///
@@ -67,6 +67,35 @@ pub async fn get_schema_version(
         .parse::<i64>()
         .unwrap();
     Ok(schema_version)
+}
+
+/// Gets the newest schema version that is fully visible at `start_ts`.
+///
+/// TiDB writes the schema version key before the corresponding schema diff.
+/// When the latest diff is not visible yet, the effective version is therefore
+/// the previous version.
+pub async fn get_effective_schema_version(
+    kv_getter: Arc<dyn KvGetter>,
+    keyspace_id: u32,
+    start_ts: TimeStamp,
+) -> Result<i64, String> {
+    let schema_version = get_schema_version(kv_getter.clone(), keyspace_id, start_ts).await?;
+    effective_schema_version(kv_getter, keyspace_id, schema_version, start_ts).await
+}
+
+async fn effective_schema_version(
+    kv_getter: Arc<dyn KvGetter>,
+    keyspace_id: u32,
+    schema_version: i64,
+    start_ts: TimeStamp,
+) -> Result<i64, String> {
+    if schema_version == 0
+        || schema_diff_key_exists(kv_getter, keyspace_id, schema_version, start_ts).await?
+    {
+        Ok(schema_version)
+    } else {
+        Ok(schema_version - 1)
+    }
 }
 
 // Sync schema for keyspace_id if needed.
@@ -240,19 +269,11 @@ async fn sync_all_schemas(
     start_ts: TimeStamp,
 ) -> Result<SchemaSyncResult, String> {
     let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-    let db_infos = load_schema(kv_scanner, &keyspace_prefix, start_ts).await?;
+    let db_infos =
+        load_schema_with_required_changes(kv_scanner, &keyspace_prefix, start_ts).await?;
 
-    // Check the latest schema diff exists, if not, use the previous schema version.
-    // In TiDB, the schema version key and schema diff key are not persisted in the
-    // same transaction. If we return `schema_version` directly, the last schema
-    // diff key will be missed.
-    let latest_schema_diff_exists =
-        schema_diff_key_exists(kv_getter.clone(), keyspace_id, schema_version, start_ts).await?;
-    let schema_version = if latest_schema_diff_exists {
-        schema_version
-    } else {
-        schema_version - 1
-    };
+    let schema_version =
+        effective_schema_version(kv_getter, keyspace_id, schema_version, start_ts).await?;
     let mut table_infos = db_infos
         .into_iter()
         .flat_map(|db_info| db_info.tables)
@@ -377,11 +398,14 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
-    use crate::schema::{AffectedOption, SchemaDiff, TableInfo};
+    use crate::schema::{AffectedOption, ColumnInfo, DbInfo, FieldType, SchemaDiff, TableInfo};
 
-    #[derive(Default)]
+    const TIDB_DBS: &[u8] = b"DBs";
+
+    #[derive(Clone, Default)]
     struct MockKv {
         data: HashMap<Vec<u8>, Vec<u8>>,
+        scan_batch_size: usize,
     }
 
     #[async_trait]
@@ -403,11 +427,24 @@ mod tests {
     impl KvScanner for MockKv {
         async fn scan(
             &self,
-            _start: &[u8],
-            _end: &[u8],
+            start: &[u8],
+            end: &[u8],
             _start_ts: TimeStamp,
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-            Err("incremental sync tests should not call scan".to_string())
+            let batch_size = if self.scan_batch_size == 0 {
+                usize::MAX
+            } else {
+                self.scan_batch_size
+            };
+            let mut pairs = self
+                .data
+                .iter()
+                .filter(|(key, _)| key.as_slice() >= start && key.as_slice() < end)
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Vec<_>>();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.truncate(batch_size);
+            Ok(pairs)
         }
     }
 
@@ -417,6 +454,77 @@ mod tests {
             state: STATE_PUBLIC,
             ..Default::default()
         }
+    }
+
+    fn public_columnar_table(id: i64) -> TableInfo {
+        TableInfo {
+            id,
+            cols: Some(vec![ColumnInfo {
+                id: 1,
+                offset: 0,
+                state: STATE_PUBLIC,
+                field_type: FieldType {
+                    tp: 3,
+                    charset: "binary".to_string(),
+                    collate: "binary".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]),
+            comment: "columnar_engine".to_string(),
+            state: STATE_PUBLIC,
+            ..Default::default()
+        }
+    }
+
+    fn dbs_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
+        let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let enc_dbs = encode_bytes(TIDB_DBS);
+        let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
+        key.reserve(enc_dbs.len() + enc_db_key.len() + 1 + 8);
+        key.push(TIDB_META_KEY_PREFIX);
+        key.extend_from_slice(&enc_dbs);
+        key.encode_u64(HASH_DATA_TYPE as u64).unwrap();
+        key.extend_from_slice(&enc_db_key);
+        key
+    }
+
+    #[test]
+    fn test_get_effective_schema_version_requires_latest_diff() {
+        let keyspace_id = 41;
+        let mut kv = MockKv::default();
+        kv.data
+            .insert(schema_version_key(keyspace_id), b"10".to_vec());
+        let kv = Arc::new(kv);
+
+        assert_eq!(
+            block_on(get_effective_schema_version(
+                kv.clone(),
+                keyspace_id,
+                TimeStamp::default(),
+            ))
+            .unwrap(),
+            9,
+        );
+
+        let mut kv_with_diff = (*kv).clone();
+        kv_with_diff.data.insert(
+            schema_diff_key(keyspace_id, 10),
+            serde_json::to_vec(&SchemaDiff {
+                version: 10,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            block_on(get_effective_schema_version(
+                Arc::new(kv_with_diff),
+                keyspace_id,
+                TimeStamp::default(),
+            ))
+            .unwrap(),
+            10,
+        );
     }
 
     #[test]
@@ -536,6 +644,59 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec![501, 502, 503]);
         assert_eq!(result.removed_table_ids, vec![500]);
+    }
+
+    #[test]
+    fn test_sync_schema_full_sync_skips_tables_without_required_changes() {
+        let keyspace_id = 44;
+        let schema_id = 163;
+        let mut kv = MockKv {
+            scan_batch_size: 1,
+            ..Default::default()
+        };
+        kv.data
+            .insert(schema_version_key(keyspace_id), b"10".to_vec());
+        kv.data.insert(
+            schema_diff_key(keyspace_id, 10),
+            serde_json::to_vec(&SchemaDiff {
+                version: 10,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            dbs_db_key(keyspace_id, schema_id),
+            serde_json::to_vec(&DbInfo {
+                id: schema_id,
+                state: STATE_PUBLIC,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 501),
+            serde_json::to_vec(&public_table(501)).unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 502),
+            serde_json::to_vec(&public_columnar_table(502)).unwrap(),
+        );
+
+        let kv = Arc::new(kv);
+        let result = block_on(sync_schema(
+            kv.clone(),
+            kv,
+            keyspace_id,
+            None,
+            TimeStamp::default(),
+        ))
+        .unwrap();
+
+        assert_eq!(result.schema_version, 10);
+        assert!(result.is_full_sync);
+        assert_eq!(result.removed_table_ids, Vec::<i64>::new());
+        assert_eq!(result.table_infos.len(), 1);
+        assert_eq!(result.table_infos[0].id, 502);
     }
 }
 

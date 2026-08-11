@@ -2,7 +2,7 @@
 
 ## Scope and assumptions
 - This document explains the non-obvious design and invariants of merged_engine.
-- It assumes familiarity with TiKV Raft log structure and rfengine concepts.
+- It assumes familiarity with the storage-node Raft log structure and rfengine concepts.
 - It focuses on how we merge WAL from multiple stores into one synthetic store.
 - It avoids restating trivial config fields and struct definitions.
 
@@ -156,6 +156,8 @@
   still preprocesses committed `restore_shard` entries while native BR
   keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
+- The replay kvengine always uses the Crossbeam MemTable because it must accept
+  every large entry that an online Crossbeam-enabled source cluster accepted.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
 

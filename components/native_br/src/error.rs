@@ -22,6 +22,26 @@ impl SharedError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PdMetaWatchCacheError {
+    #[error("PD meta watch cache is {0}")]
+    State(&'static str),
+    #[error("PD meta watch cache progress request timed out")]
+    ProgressTimeout,
+    #[error("PD meta watch cache is stopped")]
+    Stopped,
+}
+
+impl PdMetaWatchCacheError {
+    pub fn fallback_label(self) -> &'static str {
+        match self {
+            PdMetaWatchCacheError::State(state) => state,
+            PdMetaWatchCacheError::ProgressTimeout => "timeout",
+            PdMetaWatchCacheError::Stopped => "stopped",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Other error {0}")]
@@ -46,6 +66,8 @@ pub enum Error {
     SpitRegionsError(pd_client::Error),
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
+    #[error("PD meta watch cache error {0}")]
+    PdMetaWatchCache(#[from] PdMetaWatchCacheError),
     #[error("TiKV error {0}")]
     TikvError(tikv_client::Error),
     #[error("KvEngine error {0}")]
@@ -74,6 +96,8 @@ pub enum Error {
     RestoreSnapshot,
     #[error("Backup for keyspace {0} is empty")]
     BackupEmptyForKeyspace(u32 /* keyspace id */),
+    #[error("No archives have been found since {0}")]
+    NoArchiveFoundSince(chrono::NaiveDate),
     #[error("Reach concurrency limit {0}")]
     ReachConcurrencyLimit(usize),
     #[error(transparent)]
@@ -113,7 +137,7 @@ pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]
-    Http(String /* uri */, hyper::Error),
+    Http(String /* uri */, security::HttpClientError),
 }
 
 impl From<dfs::Error> for Error {

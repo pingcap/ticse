@@ -5,7 +5,7 @@ It focuses on design intent, invariants, and failure behavior.
 It intentionally skips routine API details that are easy to read in code.
 When you need exact struct fields, read the source under `components/cloud_server/src`.
 
-This guide assumes you already understand TiKV and Raft at a high level.
+This guide assumes you already understand distributed storage systems and Raft at a high level.
 It explains how cloud_server wires the cloud engine stack together.
 The goal is to make it safe to change, debug, and extend this component.
 
@@ -18,7 +18,7 @@ The goal is to make it safe to change, debug, and extend this component.
 - Startup lifecycle (prepare -> setup -> run)
 - Identity, StoreIdent, and bootstrap
 - Engine initialization and DFS integration
-- Flow control, quotas, and resource control
+- Flow control and resource control
 - RaftKv engine wrapper
 - Custom raft log encoding and txn semantics
 - Async write and snapshot flows
@@ -43,14 +43,14 @@ The goal is to make it safe to change, debug, and extend this component.
 - References
 
 ## Scope and mental model
-cloud_server is the server runtime for the cloud engine variant of TiKV.
+cloud_server is the server runtime for the Cloud Storage Engine stack.
 It is the glue that wires the storage engine, Raft store, and RPC services.
 It owns the startup sequence, gRPC server, status server, and transport.
 It does not own Raft state machines or storage engines themselves.
 
 Think of cloud_server as the process coordinator.
 It configures and starts rfstore (Raft layer) and kvengine (data layer).
-It exposes RPC endpoints used by TiDB, TiKV clients, and internal workers.
+It exposes RPC endpoints used by TiDB, client libraries, and internal workers.
 It also exposes administrative HTTP endpoints via the status server.
 
 What this guide covers.
@@ -167,6 +167,8 @@ These are configured to isolate workloads and avoid starvation.
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
 - Read pools (unified read pool, tokio or yatp based).
+- Scheduler worker pool, which defaults to a dedicated pool and only reuses
+  the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
 - Status server runtime thread pool (HTTP server).
 - Import SST runtime (per importer).
@@ -184,11 +186,14 @@ Worker loops and schedulers.
 - PD worker (for PD tasks from rfstore).
 - Address resolver worker (resolve store address via PD).
 - Resource metering workers (recorder, reporter, single target).
-- Overload protector worker.
 
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
 - The choice is made during init_servers and affects storage reads.
+- `storage.enable-get-in-read-pool` additionally routes the value-read stage of
+  synchronous transactional point gets to that pool. This restart-only option
+  protects gRPC threads when point reads may block on disk or object-store IO;
+  snapshot acquisition remains on the request executor.
 
 Design rationale.
 - Keep admin and debug work off the data plane.
@@ -240,12 +245,15 @@ Key steps.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.
+- For either active cold-region policy, record the lease guard timestamp before
+  engine recovery and wait out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
-- Create quota limiter and resource controller.
-- Start overload protector worker in a background thread.
+- Initialize resource controller.
+- Lock in storage-size metric label schemas via `init_store_size_metric` and
+  `init_keyspace_size_metric` before any emit.
 
 Design rationale.
 - Config validation happens before engine open to prevent wrong path usage.
@@ -285,7 +293,7 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
-- Stop overload protector and resource controller.
+- Stop resource controller.
 - Release lock files (best effort).
 
 Important invariant.
@@ -296,9 +304,7 @@ cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
 
 Registration highlights.
-- Quota limiter config manager is registered for dynamic quota updates.
 - Resource metering config manager updates recorder and reporter behavior.
-- Overload protector config manager updates overload thresholds.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -355,17 +361,30 @@ Key wiring steps.
 - Build unified read pool (tokio or yatp).
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering and overload.
+- Register ConfigController modules for resource metering.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
+- Start CDC after Node. Before requesting a snapshot, each incremental scan
+  records a deadline equal to two thirds of the startup value of
+  `raftstore.local-file-gc-timeout`. The scan checks it before its initial
+  snapshot access and before each delta-scan batch; an expired scan truncates
+  pending events and returns `Congested` instead of reading another batch.
+  Resolver lock scans are covered by the initial check and are expected to be
+  short.
+  Compaction refreshes the mtime of retired local files, so the deadline leaves
+  one third of the configured lifetime for an in-flight batch. CDC does not
+  track online changes to the GC timeout; rfstore preserves the same safety
+  bound by rejecting online decreases below the process startup value.
 
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
 - The coprocessor endpoint needs the read pool and resource control.
+- Install the coprocessor resource controller before building its remote context, because
+  load-aware remote dispatch captures the controller's total CPU monitor at construction.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.
@@ -458,7 +477,7 @@ Design rationale.
 - Escalation to table and keyspace avoids many individual region entries.
 - The logic is data driven and resilient to partial data loss.
 
-## Flow control, quotas, and resource control
+## Flow control and resource control
 Several subsystems regulate workload and resource usage.
 These are initialized in `setup` and registered in config controller.
 
@@ -471,14 +490,6 @@ Key design points.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
 
-### Quota limiter
-`QuotaLimiter` enforces separate budgets for foreground and background.
-Budgets cover CPU time and read and write bandwidth.
-
-Why it exists.
-- Cloud deployments separate OLTP traffic from background tasks.
-- Ensures background tasks do not starve user traffic.
-
 ### Resource controller
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
@@ -486,14 +497,16 @@ It registers subscribers for read and transfer leader tasks.
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
-
-### Overload protector
-`OverloadProtector` is started in a background thread.
-It uses config driven thresholds to protect the server under load.
-It is also configured for the coprocessor endpoint.
-
-Design note.
-- Overload signals are consumed by request scheduling and admission.
+- CPU throttling separates burst capacity (`burst-window`) from refill cadence
+  (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
+  legacy request admission, and runtime token allocation retry at the exact
+  absolute deadline of the bucket that blocked them.
+- The `100ms` burst-window default preserves the effective bucket capacity from
+  before this separation. Raising it to `300ms` or `500ms` would allow three or
+  five times as many cached tokens and therefore requires explicit burst/cap
+  validation instead of being treated as a refill-cadence optimization.
+- `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
+  read-pool keyspace fairness switch.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
@@ -741,11 +754,13 @@ Failure handling.
 - Resolve failure clears pending messages and increments metrics.
 - Tombstone errors remove the connection and mark store as tombstoned.
 - Connection timeouts broadcast unreachable to rfstore.
+- Cold-region store-down recovery does not consume connection reachability;
+  it uses PD Store heartbeat metadata instead.
 - Disconnection triggers backoff and stream rebuild.
 
 Why fallback exists.
 - Mixed version clusters may not support batch_raft.
-- Fallback keeps compatibility with older TiKV nodes.
+- Fallback keeps compatibility with older nodes.
 
 Connection config notes.
 - ChannelBuilder applies keepalive, compression, and window sizes.
@@ -835,7 +850,7 @@ It reports Serving only after the server is fully started.
 This avoids early routing to an unready node.
 
 ## gRPC service patterns
-The `service` module implements the TiKV gRPC services.
+The `service` module implements the TiKV-compatible gRPC services.
 It relies on Storage, coprocessor endpoint, and raft router.
 
 ### Proxy forwarding
@@ -1235,7 +1250,7 @@ For restore.
 - Check for unsafe recovery restrictions.
 
 ## Glossary
-- cloud_server: this crate, process coordinator for cloud engine TiKV.
+- cloud_server: this crate, process coordinator for the Cloud Storage Engine server.
 - rfstore: Raft store implementation for cloud engine.
 - rfengine: Raft log and state persistence engine.
 - kvengine: data engine storing shards and tables.

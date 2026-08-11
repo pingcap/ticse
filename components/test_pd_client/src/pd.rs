@@ -6,7 +6,7 @@ use std::{
     collections::{
         BTreeMap,
         Bound::{Excluded, Unbounded},
-        hash_map,
+        HashMap as StdHashMap, hash_map,
     },
     iter::FromIterator,
     sync::{
@@ -395,6 +395,7 @@ struct PdCluster {
     region_id_keys: HashMap<u64, Key>,
     region_approximate_size: HashMap<u64, u64>,
     region_approximate_keys: HashMap<u64, u64>,
+    region_cpu_stats: HashMap<u64, pdpb::CpuStats>,
     region_last_report_ts: HashMap<u64, UnixSecs>,
     region_last_report_term: HashMap<u64, u64>,
     base_id: AtomicUsize,
@@ -445,6 +446,7 @@ impl PdCluster {
             region_id_keys: HashMap::default(),
             region_approximate_size: HashMap::default(),
             region_approximate_keys: HashMap::default(),
+            region_cpu_stats: HashMap::default(),
             region_last_report_ts: HashMap::default(),
             region_last_report_term: HashMap::default(),
             base_id,
@@ -602,6 +604,10 @@ impl PdCluster {
 
     fn get_region_approximate_keys(&self, region_id: u64) -> Option<u64> {
         self.region_approximate_keys.get(&region_id).cloned()
+    }
+
+    fn get_region_cpu_stats(&self, region_id: u64) -> Option<pdpb::CpuStats> {
+        self.region_cpu_stats.get(&region_id).cloned()
     }
 
     fn get_region_last_report_ts(&self, region_id: u64) -> Option<UnixSecs> {
@@ -881,6 +887,8 @@ impl PdCluster {
             .insert(region.get_id(), region_stat.approximate_size);
         self.region_approximate_keys
             .insert(region.get_id(), region_stat.approximate_keys);
+        self.region_cpu_stats
+            .insert(region.get_id(), region_stat.cpu_stats);
         self.region_last_report_ts
             .insert(region.get_id(), region_stat.last_report_ts);
         self.region_last_report_term.insert(region.get_id(), term);
@@ -1147,6 +1155,7 @@ pub struct TestPdClient {
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
+    keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1172,7 +1181,41 @@ impl TestPdClient {
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
+            keyspace_config: Default::default(),
         }
+    }
+
+    fn keyspace_meta_from_info(
+        &self,
+        info: KeyspaceInfo,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_id(info.id);
+        meta.set_name(info.name);
+
+        let mut config = self
+            .keyspace_config
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(cfg) = self
+            .keyspace_encryption
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+        {
+            let value = serde_json::to_string(&cfg).map_err(|e| {
+                Error::Other(format!("serialize keyspace encryption: {}", e).into())
+            })?;
+            config.insert("encryption".to_owned(), value);
+        }
+
+        meta.set_config(config);
+        Ok(meta)
     }
 
     pub fn get_stores(&self) -> Result<Vec<metapb::Store>> {
@@ -1567,6 +1610,10 @@ impl TestPdClient {
         self.cluster.rl().get_region_approximate_keys(region_id)
     }
 
+    pub fn get_region_cpu_stats(&self, region_id: u64) -> Option<pdpb::CpuStats> {
+        self.cluster.rl().get_region_cpu_stats(region_id)
+    }
+
     pub fn get_region_last_report_ts(&self, region_id: u64) -> Option<UnixSecs> {
         self.cluster.rl().get_region_last_report_ts(region_id)
     }
@@ -1798,6 +1845,14 @@ impl PdClient for TestPdClient {
         let region = self.get_region(key)?;
         let leader = self.cluster.rl().leaders.get(&region.get_id()).cloned();
         Ok(RegionInfo::new(region, leader))
+    }
+
+    fn get_region_info_async<'k>(&'k self, key: &'k [u8]) -> BoxFuture<'k, Result<RegionInfo>> {
+        Box::pin(async move {
+            let region = self.get_region_async(key).await?;
+            let leader = self.cluster.rl().leaders.get(&region.get_id()).cloned();
+            Ok(RegionInfo::new(region, leader))
+        })
     }
 
     fn get_region_by_id(&self, region_id: u64) -> PdFuture<Option<metapb::Region>> {
@@ -2062,6 +2117,15 @@ impl PdClient for TestPdClient {
         // Cache it directly now.
         let store_id = stats.get_store_id();
         let mut cluster = self.cluster.wl();
+        if let Some(store) = cluster.stores.get_mut(&store_id) {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            store
+                .store
+                .set_last_heartbeat(now.min(i64::MAX as u128) as i64);
+        }
         let hot_spots = cluster
             .store_hotspots
             .entry(store_id)
@@ -2079,6 +2143,14 @@ impl PdClient for TestPdClient {
             peer_stat_sum.set_read_keys(read_keys);
             peer_stat_sum.set_read_bytes(read_bytes);
             peer_stat_sum.set_query_stats(read_query_stats.0);
+            let mut cpu_stats = peer_stat_sum.take_cpu_stats();
+            cpu_stats.set_unified_read(
+                cpu_stats.get_unified_read() + peer_stat.get_cpu_stats().get_unified_read(),
+            );
+            cpu_stats.set_scheduler(
+                cpu_stats.get_scheduler() + peer_stat.get_cpu_stats().get_scheduler(),
+            );
+            peer_stat_sum.set_cpu_stats(cpu_stats);
             peer_stat_sum.set_region_id(region_id);
         }
 
@@ -2308,8 +2380,18 @@ impl PdClient for TestPdClient {
         keyspace_id: u32,
         cfg: KeyspaceEncryptionConfig,
     ) -> Result<()> {
-        let mut guard = self.keyspace_encryption.write().unwrap();
-        guard.insert(keyspace_id, cfg);
+        let cfg_json = serde_json::to_string(&cfg)
+            .map_err(|e| Error::Other(format!("serialize keyspace encryption: {}", e).into()))?;
+        self.keyspace_encryption
+            .write()
+            .unwrap()
+            .insert(keyspace_id, cfg);
+        self.keyspace_config
+            .write()
+            .unwrap()
+            .entry(keyspace_id)
+            .or_default()
+            .insert("encryption".to_owned(), cfg_json);
         Ok(())
     }
 
@@ -2318,15 +2400,81 @@ impl PdClient for TestPdClient {
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
 
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let info = self
+            .cluster
+            .rl()
+            .get_keyspace_info(keyspace_id)
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
+        self.keyspace_meta_from_info(info)
+    }
+
     fn get_all_keyspaces(
         &self,
-        _start_id: Option<u32>,
-        _limit: Option<u32>,
+        start_id: Option<u32>,
+        limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
-        let mut keyspace_meta = kvproto::keyspacepb::KeyspaceMeta::default();
-        keyspace_meta.set_id(0);
-        keyspace_meta.set_name("DEFAULT".to_string());
-        Ok(vec![keyspace_meta.clone()])
+        let mut keyspaces = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .filter(|info| info.id != NULL_KEYSPACE_ID)
+            .collect::<Vec<_>>();
+        keyspaces.sort_by_key(|info| info.id);
+
+        let start_id = start_id.unwrap_or(0);
+        let limit = limit.unwrap_or(u32::MAX) as usize;
+        keyspaces
+            .into_iter()
+            .filter(|info| info.id >= start_id)
+            .take(limit)
+            .map(|info| self.keyspace_meta_from_info(info))
+            .collect()
+    }
+
+    fn patch_keyspace_config(
+        &self,
+        keyspace_id: u32,
+        config: StdHashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
+        if !keyspace_exists {
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
+        }
+
+        {
+            let mut guard = self.keyspace_config.write().unwrap();
+            let keyspace_config = guard.entry(keyspace_id).or_default();
+            let mut keyspace_encryption = self.keyspace_encryption.write().unwrap();
+            for (key, value) in config {
+                match value {
+                    Some(value) => {
+                        if key == "encryption" {
+                            let cfg = KeyspaceEncryptionConfig::from_pd_config_value(&value)
+                                .map_err(|e| {
+                                    Error::Other(format!("parse keyspace encryption: {}", e).into())
+                                });
+                            match cfg {
+                                Ok(cfg) => {
+                                    keyspace_encryption.insert(keyspace_id, cfg);
+                                }
+                                Err(e) => return Box::pin(err(e)),
+                            }
+                        }
+                        keyspace_config.insert(key, value);
+                    }
+                    None => {
+                        if key == "encryption" {
+                            keyspace_encryption.remove(&keyspace_id);
+                        }
+                        keyspace_config.remove(&key);
+                    }
+                }
+            }
+        }
+
+        Box::pin(ok(()))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
@@ -2522,7 +2670,8 @@ mod tests {
         cluster.add_region(&region20);
         cluster.add_region(&region30);
 
-        let cases: Vec<(&[u8], &[u8], usize, Vec<u64>)> = vec![
+        type ScanCase = (&'static [u8], &'static [u8], usize, Vec<u64>);
+        let cases: Vec<ScanCase> = vec![
             (b"", b"0", usize::MAX, vec![0]),
             (b"", b"10", usize::MAX, vec![0]),
             (b"", b"11", usize::MAX, vec![0, 10]),

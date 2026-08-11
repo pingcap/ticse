@@ -33,7 +33,10 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
+use schema::{
+    DEFAULT_SCAN_BATCH_SIZE,
+    schema::{DbInfo, STATE_PUBLIC, TableInfo},
+};
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::{
@@ -47,6 +50,7 @@ use tidb_query_datatype::codec::{
 use tikv_util::{
     codec::number::{decode_i64, decode_u64},
     error, info,
+    memory::MemoryLimiter,
 };
 use txn_types::{KvPair, TimeStamp};
 
@@ -509,6 +513,7 @@ pub(crate) struct BackupReader {
     snap_ctx: SnapCtx,
     metas: Arc<Vec<ShardMeta>>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
+    scan_batch_size: usize,
 }
 
 impl BackupReader {
@@ -530,12 +535,14 @@ impl BackupReader {
             fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx: IaCtx::Disabled(kv.transition_limiter()),
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: kv.get_encryption_key_manager(),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
         };
         Self {
             ts,
@@ -543,6 +550,7 @@ impl BackupReader {
             snap_ctx,
             metas: Arc::new(metas),
             snap_cache: Arc::new(Mutex::new(None)),
+            scan_batch_size: DEFAULT_SCAN_BATCH_SIZE as usize,
         }
     }
 
@@ -606,12 +614,14 @@ impl BackupReader {
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("backup_reader_{}", meta.tag());
-        let snap = runtime
-            .block_on(SnapAccess::from_change_set(
+        let snapshot = meta.marshal();
+        let (snap, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
                 &tag,
                 &self.snap_ctx,
-                meta.to_change_set(),
-                true,
+                &[],
+                &snapshot,
+                MemoryLimiter::new(u64::MAX, None),
             ))
             .unwrap();
         let mut guard = self.snap_cache.lock().unwrap();
@@ -697,7 +707,7 @@ impl schema::KvScanner for BackupReader {
         let mut pairs = vec![];
         self.iterate(start, end, |key, _, val| {
             pairs.push((key.to_vec(), val.to_vec()));
-            true
+            self.scan_batch_size == 0 || pairs.len() < self.scan_batch_size
         })?;
         Ok(pairs)
     }

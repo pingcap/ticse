@@ -78,14 +78,13 @@ impl GetObjectOptions {
         // For example:
         // The first 10 bytes: Range: bytes=0-9
         // The last 10 bytes: Range: bytes=-10
-        if self.start_off.is_none() && self.end_off.is_some() {
-            format!("-{}", self.end_off.unwrap())
-        } else {
-            format!(
+        match (self.start_off, self.end_off) {
+            (None, Some(end_off)) => format!("-{}", end_off),
+            (start_off, end_off) => format!(
                 "{}-{}",
-                self.start_off.map_or(String::new(), |s| format!("{}", s)),
-                self.end_off.map_or(String::new(), |e| format!("{}", e - 1))
-            )
+                start_off.map_or(String::new(), |s| format!("{}", s)),
+                end_off.map_or(String::new(), |e| format!("{}", e - 1))
+            ),
         }
     }
 }
