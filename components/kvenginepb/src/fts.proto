@@ -143,8 +143,6 @@ enum FtsFieldLayout {
 message FtsTrackedIndexMeta {
   int64 table_id = 1;
   int64 index_id = 2;
-  // Fields 3 and 4 are the historical wire contract. They must not be reused
-  // with a different wire type because rolling upgrades can mix CSE readers.
   reserved 3;  // Legacy col_ids; current readers hydrate fields from schema.
   FtsFieldLayout field_layout = 4;
   // Physical tracked fields in the exact order used to assign Tantivy field
