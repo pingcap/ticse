@@ -35,10 +35,6 @@ use tikv_util::{
     backoff,
     errors::{Context as _, IoError},
     mpsc::{Receiver, SendError, Sender},
-    sys::{
-        get_global_memory_usage, memory_usage_limit, memory_usage_throttling_level,
-        record_global_memory_usage,
-    },
     time::Instant,
 };
 
@@ -110,7 +106,6 @@ impl SnapshotRlogObjectBuilder {
         dfs: Option<&Arc<dyn Dfs>>,
         key: String,
         estimated_rlog_size: usize,
-        force_multipart: bool,
         multipart_threshold: usize,
         multipart_part_size: usize,
         multipart_concurrency: usize,
@@ -118,9 +113,7 @@ impl SnapshotRlogObjectBuilder {
     ) -> Result<Self> {
         let estimated_object_size =
             estimated_rlog_size.saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
-        if force_multipart
-            || should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold)
-        {
+        if should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold) {
             let dfs = dfs.ok_or_else(|| {
                 Error::Dfs("snapshot rlog multipart upload requires DFS".to_string())
             })?;
@@ -194,49 +187,6 @@ impl SnapshotRlogObjectBuilder {
             ),
         }
     }
-}
-
-fn snapshot_rlog_memory_guard(memory_limit: u64, memory_throttling_level: u64) -> u64 {
-    // An explicitly configured memory limit can make the throttling level
-    // lower than the effective limit. That level is a soft signal, so never
-    // turn it into a stricter snapshot hard guard.
-    match (memory_limit, memory_throttling_level) {
-        (u64::MAX, guard) | (guard, u64::MAX) => guard,
-        (limit, guard) => limit.max(guard),
-    }
-}
-
-fn select_snapshot_rlog_multipart(
-    estimated_object_size: usize,
-    configured_threshold: usize,
-    inline_memory: usize,
-    multipart_memory: usize,
-    memory_usage: u64,
-    memory_limit: u64,
-    memory_throttling_level: u64,
-) -> Result<bool> {
-    let multipart_by_size =
-        should_use_snapshot_rlog_multipart_upload(estimated_object_size, configured_threshold);
-    let multipart_by_memory = configured_threshold > 0
-        && !multipart_by_size
-        && multipart_memory < inline_memory
-        && memory_usage.saturating_add(inline_memory as u64) > memory_limit;
-    let use_multipart = multipart_by_size || multipart_by_memory;
-    let selected_memory = if use_multipart {
-        multipart_memory
-    } else {
-        inline_memory
-    };
-    let memory_guard = snapshot_rlog_memory_guard(memory_limit, memory_throttling_level);
-    if memory_usage.saturating_add(selected_memory as u64) > memory_guard {
-        return Err(Error::MemoryLimitExceed {
-            request: selected_memory,
-            available: memory_guard
-                .saturating_sub(memory_usage)
-                .min(i64::MAX as u64) as i64,
-        });
-    }
-    Ok(use_multipart)
 }
 
 fn build_sub_batches_for_compaction(
@@ -864,8 +814,7 @@ impl CompactWorker {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
         let mut keyspace_map: HashMap<u32, Vec<(u64, &RaftLogFile)>> = HashMap::default();
-        let mut estimated_rlog_size: usize = 0;
-        let mut max_file_scratch: usize = 0;
+        let mut raft_log_size: usize = 0;
         for peer in manifest.get_peers() {
             let peer_id = peer.get_peer_id();
             let keyspace_id = Self::get_keyspace_id_from_peer(store_id, peer);
@@ -899,18 +848,7 @@ impl CompactWorker {
                         })?
                         .len() as usize
                 };
-                let estimated_file_size = match self.rlog_compression_type {
-                    CompressionType::Lz4Compression => lz4_compressed_size_bound(rlog_size)?,
-                    CompressionType::NoCompression => rlog_size,
-                };
-                estimated_rlog_size = estimated_rlog_size.saturating_add(estimated_file_size);
-                let file_scratch = if self.rlog_compression_type == CompressionType::Lz4Compression
-                {
-                    rlog_size.saturating_add(estimated_file_size)
-                } else {
-                    rlog_size
-                };
-                max_file_scratch = max_file_scratch.max(file_scratch);
+                raft_log_size = raft_log_size.saturating_add(rlog_size);
             }
             keyspace_map
                 .entry(keyspace_id)
@@ -920,49 +858,10 @@ impl CompactWorker {
 
         let delayed_to_epoch_id = get_delayed_to_epoch_id(manifest);
         let object_key = snapshot_rlog_key(store_id, delayed_to_epoch_id);
-        let estimated_object_size =
-            estimated_rlog_size.saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
-        let inline_memory = estimated_object_size.saturating_add(max_file_scratch);
-        let multipart_memory = max_file_scratch
-            .saturating_add(
-                self.snapshot_rlog_multipart_upload_part_size
-                    .saturating_mul(self.snapshot_rlog_multipart_upload_concurrency),
-            )
-            .saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
-        record_global_memory_usage();
-        let memory_usage = get_global_memory_usage();
-        let memory_limit = memory_usage_limit();
-        let memory_throttling_level = memory_usage_throttling_level();
-        let use_multipart = select_snapshot_rlog_multipart(
-            estimated_object_size,
-            self.snapshot_rlog_multipart_upload_threshold,
-            inline_memory,
-            multipart_memory,
-            memory_usage,
-            memory_limit,
-            memory_throttling_level,
-        )?;
-        let multipart_by_memory = use_multipart
-            && !should_use_snapshot_rlog_multipart_upload(
-                estimated_object_size,
-                self.snapshot_rlog_multipart_upload_threshold,
-            );
-        if multipart_by_memory {
-            info!(
-                "snapshot rlog inline memory would cross effective limit, use multipart";
-                "memory_usage" => memory_usage,
-                "memory_limit" => memory_limit,
-                "memory_throttling_level" => memory_throttling_level,
-                "inline_memory" => inline_memory,
-                "multipart_memory" => multipart_memory,
-                "estimated_object_size" => estimated_object_size,
-            );
-        }
         let mut object = SnapshotRlogObjectBuilder::new(
             self.snapshot_rlog_multipart_dfs.as_ref(),
             object_key,
-            estimated_rlog_size,
-            use_multipart,
+            raft_log_size,
             self.snapshot_rlog_multipart_upload_threshold,
             self.snapshot_rlog_multipart_upload_part_size,
             self.snapshot_rlog_multipart_upload_concurrency,
@@ -999,7 +898,7 @@ impl CompactWorker {
                 };
                 let compressed_data = match self.rlog_compression_type {
                     CompressionType::Lz4Compression => {
-                        let mut chunk = Vec::with_capacity(lz4_compressed_size_bound(data.len())?);
+                        let mut chunk = Vec::with_capacity(data.len());
                         compress_lz4(&data, &mut chunk)?;
                         Cow::Owned(chunk)
                     }
@@ -1429,90 +1328,12 @@ mod tests {
     #[test]
     fn test_snapshot_rlog_object_builder_reports_oversize() {
         let mut builder =
-            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, false, 0, 1, 1, 3).unwrap();
+            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, 0, 1, 1, 3).unwrap();
 
         builder.put_slice(b"abc").unwrap();
         let err = builder.put_slice(b"d").unwrap_err();
 
         assert!(matches!(err, Error::SnapshotOversize(4)));
-    }
-
-    #[test]
-    fn test_select_snapshot_rlog_multipart_by_memory_savings() {
-        assert!(!select_snapshot_rlog_multipart(100, 200, 80, 120, 100, 200, 300).unwrap());
-        assert!(select_snapshot_rlog_multipart(100, 200, 150, 50, 100, 200, 300).unwrap());
-        assert!(!select_snapshot_rlog_multipart(100, 200, 150, 160, 100, 200, 300).unwrap());
-        assert!(!select_snapshot_rlog_multipart(100, 0, 150, 50, 100, 200, 300).unwrap());
-        assert!(select_snapshot_rlog_multipart(200, 200, 250, 80, 100, 200, 300).unwrap());
-    }
-
-    #[test]
-    fn test_recovery_above_high_water_keeps_small_snapshot_inline() {
-        const MIB: usize = 1024 * 1024;
-        const GIB: usize = 1024 * MIB;
-
-        let memory_limit = 24 * GIB as u64;
-        let memory_guard = 288 * GIB as u64 / 10;
-        assert!(
-            !select_snapshot_rlog_multipart(
-                64 * MIB,
-                4 * GIB,
-                128 * MIB,
-                320 * MIB,
-                22 * GIB as u64,
-                memory_limit,
-                memory_guard,
-            )
-            .unwrap()
-        );
-
-        assert!(
-            select_snapshot_rlog_multipart(
-                327 * GIB / 100,
-                4 * GIB,
-                378 * GIB / 100,
-                768 * MIB,
-                205 * GIB as u64 / 10,
-                memory_limit,
-                memory_guard,
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_select_snapshot_rlog_rejects_selected_mode_over_guard() {
-        let err = select_snapshot_rlog_multipart(100, 200, 150, 50, 260, 200, 300).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::MemoryLimitExceed {
-                request: 50,
-                available: 40,
-            }
-        ));
-
-        assert!(!select_snapshot_rlog_multipart(100, 0, 20, 30, 170, 200, 180).unwrap());
-    }
-
-    #[test]
-    fn test_snapshot_rlog_object_builder_honors_multipart_selection() {
-        let snapshot_dfs: Arc<dyn Dfs> = Arc::new(MultipartSnapshotTestDfs::new());
-        let builder = SnapshotRlogObjectBuilder::new(
-            Some(&snapshot_dfs),
-            "rlog".to_string(),
-            4,
-            true,
-            usize::MAX,
-            2,
-            1,
-            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
-        )
-        .unwrap();
-
-        assert!(matches!(
-            builder,
-            SnapshotRlogObjectBuilder::Multipart { .. }
-        ));
     }
 
     #[rstest::rstest]

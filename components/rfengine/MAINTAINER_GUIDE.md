@@ -930,8 +930,7 @@ durability and retention implications.
 - The default is 128 MiB.
 - `0` disables multipart upload.
 - Snapshot rlog objects at or above a non-zero threshold use DFS multipart
-  upload; below-threshold objects may also use it to reduce projected peak
-  memory. The DFS worker completes the upload after writing snapshot meta.
+  upload. The DFS worker completes the upload after writing snapshot meta.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
 
 ### `snapshot_rlog_multipart_upload_concurrency`

@@ -107,7 +107,7 @@ use tikv_util::{
     memory::MemoryQuota,
     mpsc,
     sys::{
-        SysQuota, register_memory_usage_high_water, register_memory_usage_limit,
+        SysQuota, register_memory_usage_high_water,
         thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
@@ -506,7 +506,6 @@ impl TikvServer {
 
     pub fn run(&mut self) {
         let memory_limit = self.config.memory_usage_limit.unwrap().0;
-        register_memory_usage_limit(memory_limit);
         let high_water = (self.config.memory_usage_high_water * memory_limit as f64) as u64;
         register_memory_usage_high_water(high_water);
 
