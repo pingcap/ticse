@@ -22,8 +22,10 @@ use crate::table::{
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
 /// Wraps a `tipb::FtsQueryInfo` into a `clara_fts::Query`, performing basic
-/// validation on query type, index id and the first column definition so that
-/// later FTS code can assume these invariants hold.
+/// validation shared by both query protocols. Legacy `query_text` requests
+/// additionally require exactly one string-like column, while `match_expr`
+/// requests resolve their source columns later from the tracked index layout
+/// and table schema.
 pub fn wrap_fts_pb(info: tipb::FtsQueryInfo) -> anyhow::Result<Query> {
     match info.get_query_type() {
         tipb::FtsQueryType::FtsQueryTypeWithScore | tipb::FtsQueryType::FtsQueryTypeNoScore => {
@@ -36,27 +38,30 @@ pub fn wrap_fts_pb(info: tipb::FtsQueryInfo) -> anyhow::Result<Query> {
             );
         }
     }
-    if info.get_columns().is_empty() {
-        bail!("unexpected empty fts_query_info.columns");
-    }
-    if info.get_columns().len() != 1 {
-        bail!(
-            "FTS read path only supports exactly 1 query column, got {}",
-            info.get_columns().len()
-        );
-    }
     if !info.has_index_id() {
         bail!("missing fts_query.index_id");
     }
-    let fts_col = &info.get_columns()[0];
-    if !fts_col.has_column_id() {
-        bail!("missing fts_query.column.column_id");
-    }
-    if info.get_match_expr().is_empty() && !fts_col.as_accessor().is_string_like() {
-        bail!(
-            "legacy fts_query.column.tp must be string, but got {}",
-            fts_col.get_tp()
-        );
+
+    if info.get_match_expr().is_empty() {
+        if info.get_columns().is_empty() {
+            bail!("unexpected empty fts_query_info.columns");
+        }
+        if info.get_columns().len() != 1 {
+            bail!(
+                "FTS read path only supports exactly 1 query column, got {}",
+                info.get_columns().len()
+            );
+        }
+        let fts_col = &info.get_columns()[0];
+        if !fts_col.has_column_id() {
+            bail!("missing fts_query.column.column_id");
+        }
+        if !fts_col.as_accessor().is_string_like() {
+            bail!(
+                "legacy fts_query.column.tp must be string, but got {}",
+                fts_col.get_tp()
+            );
+        }
     }
     Query::new(info)
 }
@@ -292,7 +297,7 @@ mod tests {
     use tantivy::{query::DocumentEvaluation, schema::Field};
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::BruteDocumentBuilder;
+    use super::{BruteDocumentBuilder, wrap_fts_pb};
     use crate::table::fts::{
         IntPk,
         test_util::{SchemaBuilder, make_exact_match_expr_query, new_block},
@@ -356,6 +361,90 @@ mod tests {
         expr.set_val(br#"{"version":1}"#.to_vec());
         expr.mut_children().push(child);
         expr
+    }
+
+    fn match_expr_query_info() -> tipb::FtsQueryInfo {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr()
+            .push(match_word(TEXT_COL_ID, "search"));
+        info
+    }
+
+    fn legacy_query_info() -> tipb::FtsQueryInfo {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info
+    }
+
+    #[test]
+    fn wrap_match_expr_accepts_empty_legacy_columns() {
+        let mut info = match_expr_query_info();
+        info.mut_columns().clear();
+
+        let query = wrap_fts_pb(info).unwrap();
+        assert!(query.uses_match_expr());
+    }
+
+    #[test]
+    fn wrap_match_expr_does_not_apply_legacy_column_validation() {
+        let mut info = match_expr_query_info();
+        info.mut_columns().push(tipb::ColumnInfo::new());
+
+        let query = wrap_fts_pb(info).unwrap();
+        assert!(query.uses_match_expr());
+    }
+
+    #[test]
+    fn wrap_match_expr_still_requires_index_id() {
+        let mut info = match_expr_query_info();
+        info.clear_index_id();
+        info.mut_columns().clear();
+
+        assert_eq!(
+            wrap_fts_pb(info).err().unwrap().to_string(),
+            "missing fts_query.index_id"
+        );
+    }
+
+    #[test]
+    fn wrap_legacy_query_keeps_single_string_column_contract() {
+        let query = wrap_fts_pb(legacy_query_info()).unwrap();
+        assert!(!query.uses_match_expr());
+
+        let mut empty = legacy_query_info();
+        empty.mut_columns().clear();
+        assert_eq!(
+            wrap_fts_pb(empty).err().unwrap().to_string(),
+            "unexpected empty fts_query_info.columns"
+        );
+
+        let mut multiple = legacy_query_info();
+        multiple.mut_columns().push(tipb::ColumnInfo::new());
+        assert_eq!(
+            wrap_fts_pb(multiple).err().unwrap().to_string(),
+            "FTS read path only supports exactly 1 query column, got 2"
+        );
+
+        let mut missing_column_id = legacy_query_info();
+        missing_column_id.mut_columns().clear();
+        let mut string_column = tipb::ColumnInfo::new();
+        string_column.set_tp(FieldTypeTp::VarString as i32);
+        missing_column_id.mut_columns().push(string_column);
+        assert_eq!(
+            wrap_fts_pb(missing_column_id).err().unwrap().to_string(),
+            "missing fts_query.column.column_id"
+        );
+
+        let mut non_string = legacy_query_info();
+        non_string.mut_columns()[0].set_tp(FieldTypeTp::LongLong as i32);
+        assert!(
+            wrap_fts_pb(non_string)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("legacy fts_query.column.tp must be string")
+        );
     }
 
     #[test]
