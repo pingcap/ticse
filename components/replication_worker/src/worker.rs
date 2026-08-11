@@ -148,7 +148,10 @@ impl ReplicationWorker {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
         fs::create_dir_all(merged_engine_dir.as_path()).unwrap();
-        let master_key = fs.get_runtime().block_on(security.new_master_key());
+        let master_key = fs
+            .get_runtime()
+            .block_on(security.new_master_key())
+            .map_err(|err| Error::OtherError(format!("failed to decrypt master key: {}", err)))?;
         let ctx = MergedEngineContext {
             pd,
             fs,

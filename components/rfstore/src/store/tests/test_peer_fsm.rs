@@ -18,7 +18,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use raft_proto::eraftpb::{Entry, MessageType};
+use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
     thread_group::{mark_shutdown, set_properties, GroupProperties},
@@ -1500,6 +1500,108 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
+}
+
+#[test]
+fn test_pending_encryption_state_parses_entry_after_restore_meta_replacement() {
+    ::test_util::init_log_for_test();
+
+    let target_keyspace_id = 57u32;
+    let source_keyspace_id = 75u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target_meta = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            target_keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let restored_meta = loop {
+        let meta = rt
+            .block_on(crate::store::worker::build_encryption_meta(
+                source_keyspace_id,
+                11,
+                &cfg,
+                &rt,
+            ))
+            .unwrap();
+        if meta.get_current().get_data_key_id() != target_meta.get_current().get_data_key_id() {
+            break meta;
+        }
+    };
+    let target_meta_bytes = target_meta.write_to_bytes().unwrap();
+    let restored_meta_bytes = restored_meta.write_to_bytes().unwrap();
+
+    let encryption_key = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        &target_meta_bytes,
+        None,
+    )
+    .unwrap();
+
+    let mut req = RaftCmdRequest::default();
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.append_lock(b"issue-5571-key", b"issue-5571-value");
+    req.set_custom_request(custom_builder.build());
+
+    let tag = PeerTag::new(1, RegionIdVer::new(123, 1));
+    let index = 7;
+    let mut plain_text = vec![];
+    req.write_to_vec(&mut plain_text).unwrap();
+    let mut encrypted_data =
+        Vec::with_capacity(4 + plain_text.len() + encryption_key.encryption_block_size());
+    encrypted_data.extend_from_slice(&encryption_key.encryption_header().to_be_bytes());
+    encryption_key.encrypt(
+        &plain_text,
+        tag.id_ver.id(),
+        index as u32,
+        &mut encrypted_data,
+    );
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(1);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+    entry.set_data(encrypted_data.into());
+
+    let key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+    let mut pending_state = cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager.clone(),
+        &target_meta_bytes,
+        None,
+    );
+    cloud_encryption::encryption_state_from_meta_bytes(
+        key_manager,
+        &restored_meta_bytes,
+        Some(target_keyspace_id),
+    );
+
+    let parsed = crate::store::util::try_parse_raft_cmd_with_encryption_state(
+        &tag,
+        &entry,
+        &mut pending_state,
+        &mut vec![],
+    )
+    .expect("pending state should resolve from retained metadata after restore meta replacement");
+    assert_eq!(
+        parsed.write_to_bytes().unwrap(),
+        req.write_to_bytes().unwrap()
+    );
+    assert_eq!(
+        pending_state.data_key_id(),
+        Some(target_meta.get_current().get_data_key_id())
+    );
+    assert!(matches!(
+        pending_state,
+        cloud_encryption::EncryptionState::Ready(_)
+    ));
 }
 
 #[test]

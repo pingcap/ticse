@@ -826,7 +826,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
+                tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
         }
         if !tasks.is_empty() {
@@ -886,7 +886,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )?]));
+        )]));
         Ok(())
     }
 
@@ -963,7 +963,7 @@ impl EngineCore {
                         );
                         prev_file_biggest = Some(res.biggest.clone());
                     }
-                    let level = meta.get_ingest_level(DataBound::new(
+                    let level = meta.get_ingest_level_legacy(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
                         true,

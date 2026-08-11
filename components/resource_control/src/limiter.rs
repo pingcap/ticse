@@ -178,7 +178,7 @@ impl ReadLimiter {
                 )),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
@@ -218,6 +218,17 @@ impl ReadLimiter {
             manager.get_estimated_cpu_per_request_us(keyspace_id)
         } else {
             // Return default value when CPU throttling is not enabled
+            1000 // 1ms default
+        }
+    }
+
+    /// Get the initial estimated CPU time for a low-priority DAG request.
+    /// This additionally accounts for the dedicated low-priority bucket.
+    pub fn get_low_priority_dag_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(keyspace_id)
+        } else {
             1000 // 1ms default
         }
     }

@@ -239,6 +239,33 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+fn is_same_pending_encryption_state(
+    current: &EncryptionState,
+    resolved_from: &EncryptionState,
+) -> bool {
+    match (current, resolved_from) {
+        (
+            EncryptionState::Pending {
+                keyspace_id: current_keyspace_id,
+                data_key_id: current_data_key_id,
+                encryption_meta: current_meta,
+                ..
+            },
+            EncryptionState::Pending {
+                keyspace_id,
+                data_key_id,
+                encryption_meta,
+                ..
+            },
+        ) => {
+            current_keyspace_id == keyspace_id
+                && current_data_key_id == data_key_id
+                && Arc::ptr_eq(current_meta, encryption_meta)
+        }
+        _ => false,
+    }
+}
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -422,6 +449,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -450,15 +480,6 @@ impl Shard {
         } else {
             EncryptionState::Disabled
         };
-        let ready_encryption_state = encryption_state
-            .resolve_ready_key()
-            .map_err(|_| {
-                Error::EncryptionKeyUnavailable(format!(
-                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data",
-                    tag
-                ))
-            })?
-            .to_encryption_state();
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -497,7 +518,7 @@ impl Shard {
                         file,
                         &fm,
                         ctx.block_cache.clone(),
-                        ready_encryption_state.clone(),
+                        encryption_state.clone(),
                     )?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -551,7 +572,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            ready_encryption_state,
+                            encryption_state,
                         )
                     })
                     .await
@@ -2023,23 +2044,37 @@ impl Shard {
         *self.encryption_state.write().unwrap() = encryption_key.to_encryption_state();
     }
 
+    pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        let key_state = self.encryption_state.read().unwrap().clone();
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
+                self.range.keyspace_id,
+                self.tag()
+            ))
+        })?;
+        if matches!(key_state, EncryptionState::Pending { .. }) {
+            let Some(encryption_key) = &encryption_key else {
+                return Ok(None);
+            };
+            let mut guard = self.encryption_state.write().unwrap();
+            if is_same_pending_encryption_state(&guard, &key_state) {
+                *guard = EncryptionState::Ready(encryption_key.clone());
+            }
+        }
+        Ok(encryption_key)
+    }
+
+    /// Returns the shard's ready key or unresolved key state.
+    ///
+    /// This is for replay paths that may need to parse encrypted raft entries
+    /// but should not require KMS until decryption is actually needed.
     pub fn get_encryption_state(&self) -> EncryptionState {
         self.encryption_state.read().unwrap().clone()
     }
 
     pub fn set_encryption_state(&self, encryption_state: EncryptionState) {
         *self.encryption_state.write().unwrap() = encryption_state;
-    }
-
-    pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
-        let mut guard = self.encryption_state.write().unwrap();
-        guard.resolve_ready_key_and_cache().map_err(|_| {
-            Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
-                self.range.keyspace_id,
-                self.tag()
-            ))
-        })
     }
 
     pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {

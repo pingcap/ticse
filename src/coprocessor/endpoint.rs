@@ -64,7 +64,6 @@ use tikv_util::{
     time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
@@ -94,11 +93,7 @@ use crate::{
     },
 };
 
-/// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
-/// light ones, which means they don't need a permit from the semaphore before
-/// execution.
-const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
-
+// Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 
@@ -117,7 +112,6 @@ pub struct CpuThrottleMetricsContext {
 
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
-    semaphore: Option<&Semaphore>,
     cpu_token_handle: Option<Arc<CpuTokenHandle>>,
     resource_debug: bool,
     keyspace_id: u32,
@@ -151,16 +145,7 @@ where
             per_allocation_us,
         );
 
-        let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
-            CpuObserveFuture::new(limit_concurrency(
-                check_future,
-                semaphore,
-                LIGHT_TASK_THRESHOLD,
-            ))
-            .await
-        } else {
-            CpuObserveFuture::new(check_future).await
-        };
+        let (cpu_time, check_result) = CpuObserveFuture::new(check_future).await;
 
         match check_result {
             Ok(inner_result) => (cpu_time, inner_result),
@@ -176,8 +161,6 @@ where
                 ));
             }
         }
-    } else if let Some(semaphore) = &semaphore {
-        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
     } else {
         CpuObserveFuture::new(future).await
     };
@@ -302,9 +285,6 @@ pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
     read_pool: ReadPoolHandle,
 
-    /// The concurrency limiter of the coprocessor.
-    semaphore: Option<Arc<Semaphore>>,
-
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
 
@@ -392,13 +372,17 @@ impl<E: Engine> Endpoint<E> {
             }
         }
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
-        let estimated_cpu_us = read_limiter.get_estimated_cpu_per_request_us(keyspace_id);
+        let estimated_cpu_us = if is_low_priority_dag {
+            cpu_throttle_manager.get_low_priority_dag_estimated_cpu_per_request_us(keyspace_id)
+        } else {
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
+        };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
 
@@ -407,24 +391,31 @@ impl<E: Engine> Endpoint<E> {
 
         const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
         const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        let max_retry_interval = read_limiter
-            .cpu_throttle_refill_interval()
-            .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
-            .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
+        let max_retry_interval =
+            Duration::from_millis(cpu_throttle_manager.refill_interval_ms().max(1))
+                .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
         let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
+                    // A ratio hot update can shrink the low-priority bucket between
+                    // estimate lookup and admission. Use the handle allocation so
+                    // request metrics always reflect the amount actually admitted.
+                    let admitted_estimated_cpu_us = if is_low_priority_dag {
+                        handle.allocated()
+                    } else {
+                        estimated_cpu_us
+                    };
                     let handle = Arc::new(handle);
 
                     let wait_duration = allocation_start.elapsed();
@@ -451,10 +442,10 @@ impl<E: Engine> Endpoint<E> {
                     if resource_debug {
                         info!(
                             "[CPU throttle] Token allocated for keyspace {}, estimated_cpu_us: {}, wait_duration: {:?}, retries: {}",
-                            keyspace_id, estimated_cpu_us, wait_duration, retry_count
+                            keyspace_id, admitted_estimated_cpu_us, wait_duration, retry_count
                         );
                     }
-                    return Ok((Some(handle), Some(estimated_cpu_us)));
+                    return Ok((Some(handle), Some(admitted_estimated_cpu_us)));
                 }
                 Err(err) => {
                     if resource_dry_run {
@@ -569,12 +560,6 @@ impl<E: Engine> Endpoint<E> {
         overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
-        let semaphore = match &read_pool {
-            ReadPoolHandle::Yatp { .. } => {
-                Some(Arc::new(Semaphore::new(cfg.end_point_max_concurrency)))
-            }
-            _ => None,
-        };
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -584,7 +569,6 @@ impl<E: Engine> Endpoint<E> {
         };
         Self {
             read_pool,
-            semaphore,
             memory_quota,
             concurrency_manager,
             perf_level: cfg.end_point_perf_level,
@@ -1107,7 +1091,6 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` to process the request and
     /// produce a result.
     async fn handle_unary_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
@@ -1240,7 +1223,6 @@ impl<E: Engine> Endpoint<E> {
         };
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
-            semaphore.as_deref(),
             cpu_token_handle.as_ref().cloned(),
             resource_debug,
             keyspace_id,
@@ -1385,7 +1367,6 @@ impl<E: Engine> Endpoint<E> {
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let future = Self::handle_unary_request_impl(
-            self.semaphore.clone(),
             tracker,
             handler_builder,
             remote_dispatch_precharge_bytes,
@@ -1636,19 +1617,12 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` multiple times to process the
     /// request and produce multiple results.
     fn handle_stream_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
-            let _permit = if let Some(semaphore) = semaphore.as_ref() {
-                Some(semaphore.acquire().await.expect("the semaphore never be closed"))
-            } else {
-                None
-            };
-
             // When this function is being executed, it may be queued for a long time, so that
             // deadline may exceed.
             tracker.on_scheduled();
@@ -1741,7 +1715,6 @@ impl<E: Engine> Endpoint<E> {
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let future = Self::handle_stream_request_impl(
-            self.semaphore.clone(),
             tracker,
             handler_builder,
             remote_dispatch_precharge_bytes,
@@ -2526,7 +2499,6 @@ mod tests {
         let tracker = Box::new(Tracker::new(req_ctx, copr.slow_log_threshold));
         set_tls_engine(engine);
         let result = block_on(Endpoint::<RocksEngine>::handle_unary_request_impl(
-            copr.semaphore.clone(),
             tracker,
             handler_builder,
             0,

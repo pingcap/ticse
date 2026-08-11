@@ -129,13 +129,17 @@ impl ServiceLimitFetcher {
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32) {
-        if !self.known_keyspaces.contains(&keyspace_id) {
+        // Registration is called from the coprocessor admission path. Avoid a
+        // write lock on every request once the keyspace is known.
+        if self.known_keyspaces.contains(&keyspace_id) {
+            return;
+        }
+        if self.known_keyspaces.insert(keyspace_id) {
             info!(
                 "[ServiceLimitFetcher] register keyspace";
                 "keyspace_id" => keyspace_id,
             );
         }
-        self.known_keyspaces.insert(keyspace_id);
     }
 
     pub fn stop(&self) {
@@ -313,7 +317,7 @@ impl ServiceLimitFetcher {
             self.pd_client.get_security_mgr(),
         )
         .ok()?;
-        client.set_retry_timeout(self.request_timeout);
+        client.set_timeout(self.request_timeout, self.request_timeout);
         Some(client)
     }
 
@@ -372,7 +376,7 @@ impl ServiceLimitFetcher {
                     state,
                 }))
             }
-            Err(err) => Err(err),
+            Err(err) => Err(Box::new(err)),
         }
     }
 

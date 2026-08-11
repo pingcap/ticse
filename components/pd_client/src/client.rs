@@ -1579,7 +1579,7 @@ impl PdClient for RpcClient {
 
         Box::pin(async move {
             let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
-                .map_err(Error::Other)?;
+                .map_err(|e| Error::Other(Box::new(e)))?;
             let body = serde_json::to_vec(&serde_json::json!({ "config": config }))
                 .map_err(|e| Error::Other(Box::new(e)))?;
             let _ = client
@@ -1589,7 +1589,7 @@ impl PdClient for RpcClient {
                     Some(Bytes::from(body)),
                 )
                 .await
-                .map_err(Error::Other)?;
+                .map_err(|e| Error::Other(Box::new(e)))?;
             Ok(())
         })
     }

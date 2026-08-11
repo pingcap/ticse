@@ -25,7 +25,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
@@ -357,7 +357,7 @@ impl RemoteContext {
             return None;
         }
         let client = security_mgr
-            .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             worker_url: cop_worker_url,
@@ -765,7 +765,6 @@ impl RemoteThenLocalFallbackDagHandler {
         };
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
-            None,
             Some(admission.cpu_token_handle.clone()),
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,

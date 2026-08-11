@@ -118,17 +118,17 @@ impl PdControl {
         Ok(rules)
     }
 
-    pub fn set_retry_timeout(&mut self, timeout: Duration) {
-        self.client.set_retry_timeout(timeout);
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.client.set_timeout(timeout / 2, timeout);
     }
 
     pub async fn get_config(&self) -> Result<PdConfigFromApi> {
-        self.client.get(PD_CONFIG_PATH).await
+        self.client.get(PD_CONFIG_PATH).await.map_err(Into::into)
     }
 
     pub async fn get_store_regions(&self, store_id: u64) -> Result<RegionsInfo> {
         let query = format!("{}/{}", PD_REGIONS_STORE_PATH, store_id);
-        self.client.get(query).await
+        self.client.get(query).await.map_err(Into::into)
     }
 
     pub async fn get_keyspace_by_name(&self, keyspace_name: &str) -> Result<KeyspaceMeta> {
@@ -142,18 +142,21 @@ impl PdControl {
         });
 
         let query = format!("{PD_KEYSPACE_PATH}/{}", keyspace_name);
-        self.client.get(query).await
+        self.client.get(query).await.map_err(Into::into)
     }
 
     pub async fn create_keyspace(&self, params: CreateKeyspaceParams) -> Result<KeyspaceMeta> {
-        self.client.post(PD_KEYSPACE_PATH, &params).await
+        self.client
+            .post(PD_KEYSPACE_PATH, &params)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn get_tiflash_placement_rule_group(&self) -> Result<Option<RuleGroup>> {
         fail::fail_point!("pd_ctl::mock_no_tiflash_placement_rule_group", |_| Ok(None));
 
         let path = format!("{PD_PLACEMENT_RULE_GROUP_PATH}/{TIFLASH_GROUP}");
-        self.client.get(path).await
+        self.client.get(path).await.map_err(Into::into)
     }
 
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
@@ -217,7 +220,7 @@ impl PdControl {
         };
         let query = format!("{PD_SCHEDULERS_PATH}?status={status_str}&timestamp=1");
         match status {
-            Some(SchedulerStatus::Paused) => self.client.get(query).await,
+            Some(SchedulerStatus::Paused) => self.client.get(query).await.map_err(Into::into),
             Some(SchedulerStatus::Disabled) | None => {
                 let scheduler_names: Vec<String> = self.client.get(query).await?;
                 Ok(scheduler_names
@@ -250,7 +253,7 @@ impl PdControl {
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
     pub async fn get_operators(&self) -> Result<Vec<Operator>> {
         let query = format!("{PD_OPERATORS_PATH}?object=1");
-        self.client.get(query).await
+        self.client.get(query).await.map_err(Into::into)
     }
 
     pub async fn cancel_operator_by_region(&self, region_id: u64) -> Result<()> {
@@ -275,7 +278,10 @@ impl PdControl {
     }
 
     pub async fn get_store(&self, store_id: u64) -> Result<StoreInfo> {
-        self.client.get(format!("{PD_STORE_PATH}/{store_id}")).await
+        self.client
+            .get(format!("{PD_STORE_PATH}/{store_id}"))
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn find_store_by_status_address(
@@ -333,6 +339,7 @@ impl PdControl {
         self.client
             .get(format!("{PD_KEYSPACE_PATH}?{}", query_params))
             .await
+            .map_err(Into::into)
     }
 }
 

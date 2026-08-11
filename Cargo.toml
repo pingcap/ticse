@@ -106,7 +106,6 @@ health_controller = { workspace = true }
 hex = "0.4"
 http = "0"
 hyper = { version = "0.14", features = ["full"] }
-hyper-rustls = "0.24.2"
 hyper-tls = "0.5"
 into_other = { workspace = true }
 itertools = "0.10"
@@ -456,6 +455,17 @@ kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 moka = { version = "0.9.6", features = ["future"] }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
+http = { version = "0.2.9", default-features = true }
+http-body = { version = "1", default-features = true }
+http-body-util = { version = "0.1", default-features = true }
+http1 = { package = "http", version = "1", default-features = true }
+hyper-rustls = { version = "=0.27.7", features = ["http1", "logging", "ring", "tls12"], default-features = false }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], default-features = false }
+hyper1 = { package = "hyper", version = "1", default-features = false }
+prometheus = { version = "0.13", features = ["nightly", "push"], default-features = true }
+rustls = { version = "0.23", features = ["logging", "ring", "std", "tls12"], default-features = false }
+rustls-pemfile = { version = "2.2.0", default-features = true }
+tokio-rustls = { version = "0.26", features = ["logging", "ring", "tls12"], default-features = false }
 
 [profile.dev.package.grpcio-sys]
 debug = false
