@@ -2976,7 +2976,7 @@ impl FtsTrackedIndexMeta {
         self.index_id = v;
     }
 
-    // .enginepb.FtsFieldLayout field_layout = 3;
+    // .enginepb.FtsFieldLayout field_layout = 4;
 
 
     pub fn get_field_layout(&self) -> FtsFieldLayout {
@@ -2991,7 +2991,7 @@ impl FtsTrackedIndexMeta {
         self.field_layout = v;
     }
 
-    // repeated .enginepb.FullTextIndexFieldDef index_fields = 4;
+    // repeated .enginepb.FullTextIndexFieldDef index_fields = 20;
 
 
     pub fn get_index_fields(&self) -> &[FullTextIndexFieldDef] {
@@ -3045,10 +3045,10 @@ impl ::protobuf::Message for FtsTrackedIndexMeta {
                     let tmp = is.read_int64()?;
                     self.index_id = tmp;
                 },
-                3 => {
-                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.field_layout, 3, &mut self.unknown_fields)?
-                },
                 4 => {
+                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.field_layout, 4, &mut self.unknown_fields)?
+                },
+                20 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.index_fields)?;
                 },
                 _ => {
@@ -3070,11 +3070,11 @@ impl ::protobuf::Message for FtsTrackedIndexMeta {
             my_size += ::protobuf::rt::value_size(2, self.index_id, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.field_layout != FtsFieldLayout::FtsFieldLayoutUnspecified {
-            my_size += ::protobuf::rt::enum_size(3, self.field_layout);
+            my_size += ::protobuf::rt::enum_size(4, self.field_layout);
         }
         for value in &self.index_fields {
             let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -3089,10 +3089,10 @@ impl ::protobuf::Message for FtsTrackedIndexMeta {
             os.write_int64(2, self.index_id)?;
         }
         if self.field_layout != FtsFieldLayout::FtsFieldLayoutUnspecified {
-            os.write_enum(3, self.field_layout.value())?;
+            os.write_enum(4, self.field_layout.value())?;
         }
         for v in &self.index_fields {
-            os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_tag(20, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -5218,8 +5218,8 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     ableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08i\
     ndex_id\x18\x02\x20\x01(\x03B\0:\0\"\xaa\x01\n\x13FtsTrackedIndexMeta\
     \x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\
-    \x02\x20\x01(\x03B\0\x120\n\x0cfield_layout\x18\x03\x20\x01(\x0e2\x18.en\
-    ginepb.FtsFieldLayoutB\0\x127\n\x0cindex_fields\x18\x04\x20\x03(\x0b2\
+    \x02\x20\x01(\x03B\0\x120\n\x0cfield_layout\x18\x04\x20\x01(\x0e2\x18.en\
+    ginepb.FtsFieldLayoutB\0\x127\n\x0cindex_fields\x18\x14\x20\x03(\x0b2\
     \x1f.enginepb.FullTextIndexFieldDefB\0:\0\"0\n\nOffsetSize\x12\x10\n\x06\
     offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0\
     :\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\
