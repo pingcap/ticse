@@ -77,7 +77,7 @@ use txn_types::{Key, LockInfoExt, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
-    read_pool::{ReadPoolError, ReadPoolHandle},
+    read_pool::{HotSwapReadPoolHandle, ReadPoolError},
     server::lock_manager::waiter_manager,
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
@@ -140,7 +140,7 @@ type SVec<T> = SmallVec<[T; 4]>;
 
 #[derive(Clone)]
 pub enum SchedulerPool {
-    Merged(ReadPoolHandle),
+    Merged(HotSwapReadPoolHandle),
     Separated(SchedPool),
 }
 
@@ -156,7 +156,9 @@ impl SchedulerPool {
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
+            SchedulerPool::Merged(handle) => {
+                handle.inuse().spawn(future, priority, keyspace_id, cid)
+            }
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -2670,9 +2672,9 @@ mod tests {
         )
     }
 
-    fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
+    fn new_read_pool_handle<E: Engine>(engine: E) -> HotSwapReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
-        build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+        build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).hot_swap_handle_for_test()
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {

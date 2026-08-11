@@ -16,7 +16,9 @@ use anyhow::{Context, Result, ensure};
 use cpu_time::ThreadTime;
 use kvproto::kvrpcpb::CommandPri;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tikv::read_pool::{FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, YatpPollEventTracker};
+use tikv::read_pool::{
+    FairCpuTaskType, HotSwapReadPoolHandle, ReadPoolTaskOptions, YatpPollEventTracker,
+};
 use tikv_util::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
 
 use crate::{
@@ -88,7 +90,7 @@ impl TaskRuntime {
 
 struct WorkloadRunner<'a> {
     config: &'a SimulatorConfig,
-    handle: &'a ReadPoolHandle,
+    handle: &'a HotSwapReadPoolHandle,
     runtimes: Vec<TaskRuntime>,
     events: BinaryHeap<Reverse<GeneratorEvent>>,
     completion_tx: Sender<TaskCompletion>,
@@ -102,7 +104,7 @@ struct WorkloadRunner<'a> {
 
 pub fn run(
     config: &SimulatorConfig,
-    handle: &ReadPoolHandle,
+    handle: &HotSwapReadPoolHandle,
     metric_store: KeyspaceMetricStore,
     worker_cpu_time: Arc<dyn WorkerCpuTimeSource>,
 ) -> Result<ReportData> {
@@ -112,7 +114,7 @@ pub fn run(
 impl<'a> WorkloadRunner<'a> {
     fn new(
         config: &'a SimulatorConfig,
-        handle: &'a ReadPoolHandle,
+        handle: &'a HotSwapReadPoolHandle,
         metric_store: KeyspaceMetricStore,
         worker_cpu_time: Arc<dyn WorkerCpuTimeSource>,
     ) -> Result<Self> {
@@ -462,7 +464,7 @@ impl<'a> WorkloadRunner<'a> {
             task_options =
                 task_options.with_fair_cpu_admission(FairCpuTaskType::DagSelect, Some(deadline));
         }
-        let spawn_result = self.handle.spawn_with_options(
+        let spawn_result = self.handle.inuse().spawn_with_options(
             async move {
                 let completed = run_task(task_config, identity, cancelled, admit_interval_us).await;
                 result_handle.record(completed);

@@ -85,7 +85,7 @@ use sst_importer::SstImporter;
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
-    read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
+    read_pool::{ReadPoolBackendBuilder, ReadPoolConfigManager},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
         config::{Config as ServerConfig, ServerConfigManager},
@@ -819,29 +819,18 @@ impl TikvServer {
 
         let unified_pool_cfg = &self.config.readpool.unified;
         let read_limiter = self.resource_controller.get_read_limiter();
-        let unified_read_pool = if unified_pool_cfg.use_tokio {
-            build_tokio_pool(
-                &self.config.readpool.unified,
-                flow_reporter,
-                raft_kv.clone(),
-            )
-        } else {
-            build_yatp_read_pool(
-                &self.config.readpool.unified,
-                flow_reporter.clone(),
-                raft_kv.clone(),
-                read_limiter,
-            )
-        };
+        let read_pool_builder =
+            ReadPoolBackendBuilder::new(flow_reporter, raft_kv.clone(), read_limiter);
+        let unified_read_pool = read_pool_builder.build_hot_swap(unified_pool_cfg);
+        let unified_read_pool_handle = unified_read_pool.handle();
         let (unified_read_pool_scale_notifier, unified_read_pool_scale_receiver) = sync_channel(10);
         cfg_controller.register(
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(
-                unified_read_pool.handle(),
+                unified_read_pool.clone(),
                 unified_read_pool_scale_notifier,
                 &self.background_worker,
-                self.config.readpool.unified.max_thread_count,
-                self.config.readpool.unified.auto_adjust_pool_size,
+                self.config.readpool.unified,
             )),
         );
 
@@ -902,7 +891,7 @@ impl TikvServer {
         );
 
         let health_controller = HealthController::new();
-        let storage_read_pool_handle = unified_read_pool.handle();
+        let storage_read_pool_handle = unified_read_pool_handle.clone();
 
         // Build scheduler pool based on configuration
         let mut scheduler_runtime = None;
@@ -930,7 +919,7 @@ impl TikvServer {
             tikv::storage::txn::SchedulerPool::Separated(pool)
         } else {
             // Merged mode: reuse unified read pool
-            tikv::storage::txn::SchedulerPool::Merged(unified_read_pool.handle())
+            tikv::storage::txn::SchedulerPool::Merged(unified_read_pool_handle.clone())
         };
 
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
@@ -966,7 +955,7 @@ impl TikvServer {
         );
 
         // Create coprocessor endpoint.
-        let cop_read_pool_handle = unified_read_pool.handle();
+        let cop_read_pool_handle = unified_read_pool_handle.clone();
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
 

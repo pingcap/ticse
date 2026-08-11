@@ -1421,7 +1421,6 @@ impl Default for MetricConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FairnessConfig {
-    #[online_config(skip)]
     pub enabled: bool,
     /// Virtual time charged before polling one task.
     ///
@@ -1463,7 +1462,6 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
-    #[online_config(skip)]
     pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
     pub keyspace_fairness: FairnessConfig,

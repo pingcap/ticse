@@ -125,7 +125,7 @@ use self::{
 };
 use crate::{
     read_pool::{
-        FairCpuTaskType, ReadPool, ReadPoolHandle, ReadPoolTaskOptions,
+        FairCpuTaskType, HotSwapReadPoolHandle, ReadPool, ReadPoolTaskOptions,
         sync_read_pool_metrics_to_current_tracker,
     },
     storage::{
@@ -182,7 +182,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     sched: TxnScheduler<E, L>,
 
     /// The thread pool used to run most read operations.
-    read_pool: ReadPoolHandle,
+    read_pool: HotSwapReadPoolHandle,
 
     /// Whether synchronous transactional point gets run on `read_pool`.
     enable_get_in_read_pool: bool,
@@ -274,7 +274,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     pub fn from_engine<R: FlowStatsReporter>(
         engine: E,
         config: &Config,
-        read_pool: ReadPoolHandle,
+        read_pool: HotSwapReadPoolHandle,
         scheduler_pool: txn::SchedulerPool,
         lock_mgr: L,
         concurrency_manager: ConcurrencyManager,
@@ -387,11 +387,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     }
 
     pub fn get_readpool_queue_per_worker(&self) -> usize {
-        self.read_pool.get_queue_size_per_worker()
+        self.read_pool.inuse().get_queue_size_per_worker()
     }
 
     pub fn get_normal_pool_size(&self) -> usize {
-        self.read_pool.get_normal_pool_size()
+        self.read_pool.inuse().get_normal_pool_size()
     }
 
     #[inline]
@@ -631,7 +631,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .get(priority_tag)
             .inc();
         let mut engine = self.engine.clone();
-        let read_pool = self.read_pool.clone();
+        let read_pool = self.read_pool.inuse();
         let enable_get_in_read_pool = self.enable_get_in_read_pool;
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
@@ -866,7 +866,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
-        let res = self.read_pool.spawn_handle_with_options(
+        let res = self.read_pool.inuse().spawn_handle_with_options(
             async move {
                 let defer_read_query = is_load_based_split_enabled();
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
@@ -1096,7 +1096,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Keep one request on a stable cadence if an online update arrives
         // while it is running.
         let read_reschedule_options = self.read_reschedule_config.snapshot();
-        let res = self.read_pool.spawn_handle_with_options(
+        let res = self.read_pool.inuse().spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
                 let query_guard = if is_load_based_split_enabled() {
@@ -1324,7 +1324,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // while it is running.
         let read_reschedule_options = self.read_reschedule_config.snapshot();
 
-        let res = self.read_pool.spawn_handle_with_options(
+        let res = self.read_pool.inuse().spawn_handle_with_options(
             async move {
                 let query_end = end_key
                     .as_ref()
@@ -1576,7 +1576,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.inuse().spawn_handle(
             async move {
                 let defer_read_query = is_load_based_split_enabled();
                 let query_guard = start_key.as_ref().and_then(|start_key| {
@@ -2184,7 +2184,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             self.engine.clone(),
         );
 
-        let read_pool_handle = ReadPool::from(read_pool).handle();
+        let read_pool_handle = ReadPool::from(read_pool).hot_swap_handle_for_test();
         Storage::from_engine(
             self.engine,
             &self.config,
@@ -2217,7 +2217,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             engine.clone(),
         );
 
-        let read_pool_handle = ReadPool::from(read_pool).handle();
+        let read_pool_handle = ReadPool::from(read_pool).hot_swap_handle_for_test();
         Storage::from_engine(
             engine,
             &self.config,
@@ -2674,6 +2674,7 @@ mod tests {
     };
     use crate::{
         config::TitanDbConfig,
+        read_pool::{ReadPoolHandle, create_keyspace_metrics_from_tikv_prom},
         server::lock_manager::waiter_manager,
         storage::{
             config::BlockCacheConfig,
@@ -3795,7 +3796,10 @@ mod tests {
             fair_global_cpu_admission_enabled: true,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
-            keyspace_metrics: None,
+            keyspace_metrics: create_keyspace_metrics_from_tikv_prom(
+                "batch-get-fair-cpu-test",
+                false,
+            ),
             running_tasks: IntGauge::new(
                 "batch_get_fair_cpu_test_running_tasks",
                 "BatchGet fair CPU test running tasks",
@@ -3889,7 +3893,7 @@ mod tests {
             fair_global_cpu_admission_enabled: true,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
-            keyspace_metrics: None,
+            keyspace_metrics: create_keyspace_metrics_from_tikv_prom("scan-fair-cpu-test", false),
             running_tasks: IntGauge::new(
                 "scan_fair_cpu_test_running_tasks",
                 "Scan fair CPU test running tasks",

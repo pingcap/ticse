@@ -99,8 +99,8 @@ use crate::{
         *,
     },
     read_pool::{
-        FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
-        sync_read_pool_metrics_to_current_tracker,
+        FairCpuTaskType, HotSwapReadPoolHandle, ReadPoolInuseGuard, ReadPoolTaskOptions,
+        ReadPoolTaskPollCpuRecorder, sync_read_pool_metrics_to_current_tracker,
     },
     server::Config,
     storage::{
@@ -468,7 +468,7 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
-    read_pool: ReadPoolHandle,
+    read_pool: HotSwapReadPoolHandle,
 
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
@@ -514,6 +514,7 @@ pub struct Endpoint<E: Engine> {
 pub struct ParseCopRequestResult<Snap> {
     req_tag: ReqTag,
     req_ctx: ReqContext,
+    read_pool_handle: ReadPoolInuseGuard,
     remote_dispatch_precharge_bytes: usize,
     handler_builder: RequestHandlerBuilder<Snap>,
 }
@@ -522,10 +523,14 @@ type SharedOwnedAllocated = Arc<Mutex<OwnedAllocated>>;
 
 impl<Snap> ParseCopRequestResult<Snap> {
     #[cfg(test)]
-    pub fn default_for_test(handler_builder: RequestHandlerBuilder<Snap>) -> Self {
+    pub fn default_for_test(
+        handler_builder: RequestHandlerBuilder<Snap>,
+        read_pool_handle: ReadPoolInuseGuard,
+    ) -> Self {
         Self {
             req_tag: ReqTag::test,
             req_ctx: ReqContext::default_for_test(),
+            read_pool_handle,
             remote_dispatch_precharge_bytes: 0,
             handler_builder,
         }
@@ -707,7 +712,7 @@ impl<E: Engine> Endpoint<E> {
     }
     pub fn new(
         cfg: &Config,
-        read_pool: ReadPoolHandle,
+        read_pool: HotSwapReadPoolHandle,
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
         resource_tag_factory: ResourceTagFactory,
@@ -892,6 +897,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx: ReqContext;
         let req_tag: ReqTag;
         let builder: RequestHandlerBuilder<E::Snap>;
+        let read_pool_handle = self.read_pool.inuse();
         let mut remote_dispatch_precharge_bytes = 0;
         match req.get_tp() {
             REQ_TYPE_DAG => {
@@ -962,7 +968,7 @@ impl<E: Engine> Endpoint<E> {
                 let fallback_read_limiter = self.read_limiter.clone();
                 let fallback_resource_publisher = self.resource_publisher.clone();
                 let fallback_fair_global_cpu_gate_active =
-                    self.can_use_fair_global_cpu_gate_for_dag();
+                    self.can_use_fair_global_cpu_gate_for_dag(&read_pool_handle);
                 let (fallback_resource_enabled, fallback_resource_dry_run, fallback_resource_debug) =
                     self.resource_controller
                         .as_ref()
@@ -1230,6 +1236,7 @@ impl<E: Engine> Endpoint<E> {
         Ok(ParseCopRequestResult {
             req_tag,
             req_ctx,
+            read_pool_handle,
             remote_dispatch_precharge_bytes,
             handler_builder: builder,
         })
@@ -1324,8 +1331,8 @@ impl<E: Engine> Endpoint<E> {
         }))
     }
 
-    fn can_use_fair_global_cpu_gate_for_dag(&self) -> bool {
-        self.read_pool.uses_fair_global_cpu_gate()
+    fn can_use_fair_global_cpu_gate_for_dag(&self, read_pool: &ReadPoolInuseGuard) -> bool {
+        read_pool.uses_fair_global_cpu_gate()
             && self
                 .resource_controller
                 .as_ref()
@@ -1616,6 +1623,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         r: ParseCopRequestResult<E::Snap>,
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
+        let read_pool_handle = r.read_pool_handle;
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
@@ -1683,7 +1691,7 @@ impl<E: Engine> Endpoint<E> {
             })
         });
         let fair_global_cpu_gate_active =
-            self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
+            read_pool_handle.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
             tracker,
             r.handler_builder,
@@ -1710,6 +1718,7 @@ impl<E: Engine> Endpoint<E> {
             _ => ReadPoolTaskOptions::default(),
         };
         let res = self.read_pool_spawn_with_memory_quota_check(
+            read_pool_handle,
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             future,
@@ -2018,6 +2027,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         r: ParseCopRequestResult<E::Snap>,
     ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
+        let read_pool_handle = r.read_pool_handle;
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
@@ -2052,6 +2062,7 @@ impl<E: Engine> Endpoint<E> {
         });
 
         self.read_pool_spawn_with_memory_quota_check(
+            read_pool_handle,
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             future,
@@ -2131,6 +2142,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let res = self
             .read_pool
+            .inuse()
             .spawn_handle(
                 async move {
                     check_mem_res?;
@@ -2168,6 +2180,7 @@ impl<E: Engine> Endpoint<E> {
 
     fn read_pool_spawn_with_memory_quota_check<F>(
         &self,
+        read_pool_handle: ReadPoolInuseGuard,
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
         future: F,
@@ -2191,7 +2204,7 @@ impl<E: Engine> Endpoint<E> {
             // may already have refunded the remote-dispatch extra portion.
             drop(request_memory_quota_guard);
         });
-        self.read_pool
+        read_pool_handle
             .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
@@ -3038,7 +3051,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let mut copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -3392,7 +3405,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -3403,7 +3416,10 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
         let resp = block_on(
-            copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder)),
+            copr.handle_unary_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            )),
         )
         .unwrap();
         assert!(
@@ -3428,6 +3444,7 @@ mod tests {
         block_on(copr.handle_unary_request(ParseCopRequestResult {
             req_ctx: outdated_req_ctx,
             req_tag: ReqTag::test,
+            read_pool_handle: copr.read_pool.inuse(),
             remote_dispatch_precharge_bytes: 0,
             handler_builder,
         }))
@@ -3444,7 +3461,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let mut copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -3483,7 +3500,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -3507,7 +3524,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -3565,7 +3582,7 @@ mod tests {
         ));
         Endpoint::<E>::new(
             &config,
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             concurrency_manager,
             region_info_accessor,
             ResourceTagFactory::new_for_test(),
@@ -5116,7 +5133,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -5141,7 +5158,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6222,7 +6239,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6242,8 +6259,10 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new_with_duration(Ok(response), 1000).into_boxed())
             });
-            let future =
-                copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder));
+            let future = copr.handle_unary_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ));
             let tx = tx.clone();
             thread::spawn(move || {
                 tx.send(block_on(future)).unwrap();
@@ -6272,7 +6291,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6282,7 +6301,10 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(UnaryFixture::new(Err(box_err!("foo"))).into_boxed()));
         let resp = block_on(
-            copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder)),
+            copr.handle_unary_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            )),
         )
         .unwrap();
         assert_eq!(resp.get_data().len(), 0);
@@ -6299,7 +6321,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6310,8 +6332,11 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(StreamFixture::new(vec![Err(box_err!("foo"))]).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6330,8 +6355,11 @@ mod tests {
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(responses).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6353,7 +6381,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6362,8 +6390,11 @@ mod tests {
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(vec![]).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6382,7 +6413,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6406,8 +6437,11 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6432,8 +6466,11 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6458,8 +6495,11 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
         .unwrap();
@@ -6482,7 +6522,7 @@ mod tests {
                 end_point_stream_channel_size: 3,
                 ..Config::default()
             },
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6500,8 +6540,11 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
+            copr.handle_stream_request(ParseCopRequestResult::default_for_test(
+                handler_builder,
+                copr.read_pool.inuse(),
+            ))
+            .unwrap(),
         )
         .take(7)
         .collect::<Result<Vec<_>>>()
@@ -6552,7 +6595,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &config,
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6580,6 +6623,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
@@ -6598,6 +6642,7 @@ mod tests {
             let resp_future_2 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
@@ -6676,6 +6721,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
@@ -6694,6 +6740,7 @@ mod tests {
             let resp_future_2 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
@@ -6761,6 +6808,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
@@ -6785,6 +6833,7 @@ mod tests {
                 .handle_stream_request(ParseCopRequestResult {
                     req_tag: ReqTag::test,
                     req_ctx: req_with_exec_detail.clone(),
+                    read_pool_handle: copr.read_pool.inuse(),
                     remote_dispatch_precharge_bytes: 0,
                     handler_builder,
                 })
@@ -6903,7 +6952,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -6923,6 +6972,7 @@ mod tests {
             let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: config,
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             }))
@@ -6950,6 +7000,7 @@ mod tests {
             let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: config,
+                read_pool_handle: copr.read_pool.inuse(),
                 remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             }))
@@ -6989,7 +7040,7 @@ mod tests {
         let config = Config::default();
         let copr = Endpoint::<RocksEngine>::new(
             &config,
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -7904,7 +7955,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -7916,7 +7967,8 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let r = ParseCopRequestResult::default_for_test(handler_builder);
+            let r =
+                ParseCopRequestResult::default_for_test(handler_builder, copr.read_pool.inuse());
             let resp = block_on(copr.handle_unary_request(r)).unwrap();
             assert!(!resp.has_region_error(), "{:?}", resp);
         }
@@ -7927,7 +7979,8 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let r = ParseCopRequestResult::default_for_test(handler_builder);
+            let r =
+                ParseCopRequestResult::default_for_test(handler_builder, copr.read_pool.inuse());
             let res = block_on(copr.handle_unary_request(r));
             assert!(res.is_err(), "{:?}", res);
             let resp = make_error_response(res.unwrap_err());
@@ -7963,7 +8016,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -7974,7 +8027,7 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            ParseCopRequestResult::default_for_test(handler_builder)
+            ParseCopRequestResult::default_for_test(handler_builder, copr.read_pool.inuse())
         };
 
         // Default quota admits the request and releases it on completion.
@@ -8043,7 +8096,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -8059,6 +8112,7 @@ mod tests {
         let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
             req_tag: ReqTag::test,
             req_ctx: req_ctx.clone(),
+            read_pool_handle: copr.read_pool.inuse(),
             remote_dispatch_precharge_bytes: 0,
             handler_builder,
         }))
@@ -8075,6 +8129,7 @@ mod tests {
         let res = block_on(copr.handle_unary_request(ParseCopRequestResult {
             req_tag: ReqTag::test,
             req_ctx,
+            read_pool_handle: copr.read_pool.inuse(),
             remote_dispatch_precharge_bytes: ReadableSize::mb(8).0 as usize,
             handler_builder,
         }));
@@ -8105,7 +8160,7 @@ mod tests {
         let cm = ConcurrencyManager::new(1.into());
         let copr = Endpoint::<RocksEngine>::new(
             &Config::default(),
-            read_pool.handle(),
+            read_pool.hot_swap_handle_for_test(),
             cm,
             None,
             ResourceTagFactory::new_for_test(),
@@ -8116,7 +8171,7 @@ mod tests {
         let handler_builder = Box::new(|_, _: &_| {
             Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
         });
-        let r = ParseCopRequestResult::default_for_test(handler_builder);
+        let r = ParseCopRequestResult::default_for_test(handler_builder, copr.read_pool.inuse());
         let res = copr.handle_stream_request(r);
         assert!(
             matches!(res, Err(Error::MemoryQuotaExceeded)),

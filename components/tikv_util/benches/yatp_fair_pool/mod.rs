@@ -24,7 +24,7 @@ use kvproto::kvrpcpb::CommandPri;
 use prometheus::{CounterVec, HistogramVec, IntGauge};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use test::Bencher;
-use tikv::read_pool::{ReadPool, ReadPoolHandle};
+use tikv::read_pool::{HotSwapReadPoolHandle, ReadPool};
 use tikv_util::yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, get_tls_tracker_token,
@@ -71,19 +71,19 @@ impl BenchConfig {
 
 struct BenchPool {
     _pool: ReadPool,
-    handle: ReadPoolHandle,
+    handle: HotSwapReadPoolHandle,
     metrics_counters: Option<MetricCounters>,
     thread_cpu_sampler: ThreadCpuSampler,
 }
 
 impl BenchPool {
     fn new(config: BenchConfig) -> Self {
+        let metrics_counters = MetricCounters::new(config.keyspaces);
+        let keyspace_metrics =
+            metrics_counters.keyspace_metrics(config.enable_yatp_keyspace_metrics);
         let metrics_counters = config
             .enable_yatp_keyspace_metrics
-            .then(|| MetricCounters::new(config.keyspaces));
-        let keyspace_metrics = metrics_counters
-            .as_ref()
-            .map(MetricCounters::keyspace_metrics);
+            .then_some(metrics_counters);
         let thread_cpu_sampler = ThreadCpuSampler::new();
         let register_thread_cpu = thread_cpu_sampler.clone();
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
@@ -120,7 +120,7 @@ impl BenchPool {
             keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
         };
-        let handle = read_pool.handle();
+        let handle = read_pool.hot_swap_handle_for_test();
         thread_cpu_sampler.wait_for_threads(config.workers);
         Self {
             _pool: read_pool,
@@ -538,13 +538,14 @@ impl MetricCounters {
         }
     }
 
-    fn keyspace_metrics(&self) -> Arc<KeyspaceMetrics> {
+    fn keyspace_metrics(&self, enabled: bool) -> Arc<KeyspaceMetrics> {
         let queue_length = self.queue_length.clone();
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
         let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
         let task_cpu_time = self.task_cpu_time.clone();
         let task_wall_time = self.task_wall_time.clone();
         KeyspaceMetrics::new(
+            enabled,
             self.group_count.clone(),
             move |keyspace_id| {
                 let keyspace_id = keyspace_id.to_string();
@@ -589,7 +590,7 @@ struct ReadTask {
 
 async fn run_clients(
     config: BenchConfig,
-    handle: ReadPoolHandle,
+    handle: HotSwapReadPoolHandle,
     stats: Arc<WorkloadStats>,
     task_receiver: async_channel::Receiver<ReadTask>,
     completion_sender: mpsc::Sender<()>,
@@ -608,7 +609,7 @@ async fn run_clients(
 
 async fn run_client(
     config: BenchConfig,
-    handle: ReadPoolHandle,
+    handle: HotSwapReadPoolHandle,
     stats: Arc<WorkloadStats>,
     task_receiver: async_channel::Receiver<ReadTask>,
     completion_sender: mpsc::Sender<()>,
@@ -636,7 +637,7 @@ async fn run_client(
 }
 
 fn spawn_read_pool_task<F>(
-    handle: &ReadPoolHandle,
+    handle: &HotSwapReadPoolHandle,
     f: F,
     priority: CommandPri,
     keyspace_id: u32,
@@ -648,7 +649,9 @@ where
 {
     let previous_tracker = get_tls_tracker_token();
     set_tls_tracker_token(tracker_token);
-    let task = handle.spawn_handle(f, priority, keyspace_id, task_id);
+    let task = handle
+        .inuse()
+        .spawn_handle(f, priority, keyspace_id, task_id);
     set_tls_tracker_token(previous_tracker);
     async move {
         task.await
