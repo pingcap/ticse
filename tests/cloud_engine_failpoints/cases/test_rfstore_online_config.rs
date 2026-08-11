@@ -148,6 +148,19 @@ fn test_rfstore_online_config() {
             .unwrap();
     }
 
+    for policy in ["enable-follower", "enabled", "enable-follower"] {
+        let cold_region_change =
+            [("policy".to_owned(), ConfigValue::String(policy.to_owned()))].into();
+        update_config(
+            &mut rfstore_cfg_mgr,
+            "cold_region",
+            ConfigValue::Module(cold_region_change),
+        );
+        raft_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("raft worker config update was not observed");
+    }
+
     let apply_pool = rfstore_cfg_mgr.apply_pool();
     for size in [1, 2, 1, 2] {
         // `apply_pool_size` is translated into `apply_batch_system.pool_size`

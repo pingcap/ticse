@@ -4,6 +4,7 @@ use std::{
     cmp,
     collections::{HashMap, VecDeque},
     mem,
+    time::Duration,
 };
 
 use kvproto::{
@@ -134,6 +135,23 @@ impl ReadIndexQueue {
         self.ready_cnt != self.reads.len()
     }
 
+    pub fn next_unresolved_timeout_after(
+        &self,
+        now: Timespec,
+        timeout: Duration,
+    ) -> Option<Duration> {
+        let read = self
+            .reads
+            .iter()
+            .skip(self.ready_cnt)
+            .find(|read| read.read_index.is_none())?;
+        if now <= read.propose_time {
+            return Some(timeout);
+        }
+        let elapsed = (now - read.propose_time).to_std().unwrap_or_default();
+        Some(timeout.checked_sub(elapsed).unwrap_or_default())
+    }
+
     /// Clear all commands in the queue. if `notify_removed` contains an
     /// `region_id`, notify the request's callback that the region is
     /// removed.
@@ -155,16 +173,17 @@ impl ReadIndexQueue {
         self.handled_cnt = 0;
     }
 
-    pub fn clear_uncommitted_on_role_change(&mut self, term: u64) {
+    /// Removes all unresolved reads and notifies their callbacks as stale.
+    pub fn clear_uncommitted(&mut self, term: u64, reason: &str) {
         let mut removed = 0;
         for mut read in self.reads.drain(self.ready_cnt..) {
             removed += read.cmds.len();
             for (_, cb, _) in read.cmds.drain(..) {
-                super::notify_stale_req(term, cb, "role change");
+                super::notify_stale_req(term, cb, reason);
             }
         }
         RAFT_READ_INDEX_PENDING_COUNT.sub(removed as i64);
-        // For a follower changes to leader, and then changes to followr again.
+        // Resolved follower reads have already removed their context entries.
         self.contexts.clear();
     }
 
@@ -439,6 +458,32 @@ mod memtrace {
 #[cfg(test)]
 mod read_index_ctx_tests {
     use super::*;
+
+    #[test]
+    fn test_next_unresolved_timeout_after_uses_oldest_pending_read() {
+        let propose_time = Timespec::new(10, 0);
+        let timeout = Duration::from_secs(5);
+        let mut queue = ReadIndexQueue::default();
+        queue.push_back(
+            ReadIndexRequest::with_command(
+                Uuid::new_v4(),
+                RaftCmdRequest::default(),
+                Callback::None,
+                propose_time,
+            ),
+            false,
+        );
+
+        assert_eq!(
+            queue.next_unresolved_timeout_after(Timespec::new(13, 0), timeout),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            queue.next_unresolved_timeout_after(Timespec::new(16, 0), timeout),
+            Some(Duration::default())
+        );
+        queue.clear_all(None);
+    }
 
     // Test backward compatibility
     #[test]
