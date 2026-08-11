@@ -10,7 +10,7 @@ use std::{
 
 use dashmap::{DashMap, DashSet};
 use prometheus::IntGauge;
-use tikv_util::info;
+use tikv_util::{info, warn};
 
 use crate::{
     cpu_config::CpuThrottleConfig,
@@ -1727,7 +1727,7 @@ pub struct CpuThrottleManager {
     /// The two live in one word so that changing the exchange rate and
     /// discarding the remainder that belonged to the old rate is a single
     /// atomic transition. See
-    /// [`CpuThrottleManager::update_fair_charge_scale`].
+    /// [`CpuThrottleManager::update_fair_max_read_cpu_ratio`].
     fair_charge_state: AtomicU64,
     /// Read CPU ratio config is asking for (f64 bits), whether or not the fair
     /// gate can enforce it. Metrics only.
@@ -1736,6 +1736,10 @@ pub struct CpuThrottleManager {
     /// The enforced ratio is derived from this and the charge scale, so it is
     /// the anchor for the effective gauge. Metrics only.
     startup_max_read_cpu_ratio_bits: AtomicU64,
+    /// Serializes the one-time startup anchor initialization with online fair
+    /// ratio updates. These transitions publish several related atomics and
+    /// metrics, while the hot charge path remains lock-free.
+    fair_charge_update_mutex: Mutex<()>,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -2040,6 +2044,7 @@ impl CpuThrottleManager {
             fair_charge_state: AtomicU64::new(pack_fair_charge_state(FAIR_CHARGE_SCALE_ONE, 0)),
             requested_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
             startup_max_read_cpu_ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            fair_charge_update_mutex: Mutex::new(()),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -2438,6 +2443,42 @@ impl CpuThrottleManager {
         self.publish_read_cpu_ratio_metrics();
     }
 
+    /// Initialize the startup ratio used as the fair gate's token-space anchor.
+    ///
+    /// Both the read limiter and the usage subscriber can observe the manager
+    /// during startup. Only the first initialization wins, so a later observer
+    /// cannot reset an already-applied fairness override.
+    pub(crate) fn initialize_fair_max_read_cpu_ratio(&self, startup_ratio: f64) {
+        let _guard = self.fair_charge_update_mutex.lock().unwrap();
+        if self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire) == 0.0f64.to_bits() {
+            self.update_fair_charge_scale(startup_ratio, startup_ratio);
+        }
+    }
+
+    /// Override the fair global CPU gate's effective read CPU ratio.
+    ///
+    /// `0` restores the startup ratio. The caller validates non-zero values;
+    /// this method only translates the configured ratio into the charge scale
+    /// anchored at the startup token-bucket ratio.
+    pub fn update_fair_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        let _guard = self.fair_charge_update_mutex.lock().unwrap();
+        let startup_ratio =
+            f64::from_bits(self.startup_max_read_cpu_ratio_bits.load(Ordering::Acquire));
+        if startup_ratio <= 0.0 {
+            warn!(
+                "[CPU throttle] Fair max read CPU ratio update ignored before startup ratio initialization";
+                "max_read_cpu_ratio" => max_read_cpu_ratio,
+            );
+            return;
+        }
+        let effective_ratio = if max_read_cpu_ratio == 0.0 {
+            startup_ratio
+        } else {
+            max_read_cpu_ratio
+        };
+        self.update_fair_charge_scale(startup_ratio, effective_ratio);
+    }
+
     /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
     ///
     /// TODO(#5480): intermediate fair-gate state. This dispatch-level path
@@ -2449,10 +2490,10 @@ impl CpuThrottleManager {
     /// Returns `true` when the charge creates global debt and the caller should
     /// yield.
     ///
-    /// The charge is scaled by the current fair-gate charge scale, so an
-    /// emergency read-CPU-ratio override takes effect here rather than by
+    /// The charge is scaled by the current fair-gate charge scale, so the
+    /// fairness read-CPU-ratio override takes effect here rather than by
     /// resizing the bucket. See
-    /// [`CpuThrottleManager::update_fair_charge_scale`].
+    /// [`CpuThrottleManager::update_fair_max_read_cpu_ratio`].
     pub fn consume_fair_global_cpu(&self, cpu_delta_us: u64) -> bool {
         self.global_bucket.refill();
         if cpu_delta_us > 0 {
@@ -2492,7 +2533,7 @@ impl CpuThrottleManager {
     /// This only affects the fair gate. The legacy DAG admission path compares
     /// token counts against measured CPU in several places and still requires a
     /// restart to change its ratio.
-    pub fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
+    fn update_fair_charge_scale(&self, base_ratio: f64, effective_ratio: f64) {
         let scale = fair_charge_scale_from_ratios(base_ratio, effective_ratio);
         // One store publishes the new rate and discards the remainder that
         // belonged to the old one. A remainder accumulated under the old scale
@@ -4514,6 +4555,27 @@ mod tests {
         assert_eq!(manager.global_bucket.metric_cpu_us(1_000), 1_000);
     }
 
+    #[test]
+    fn test_fair_max_read_cpu_ratio_override_uses_startup_anchor() {
+        let config = test_cpu_throttle_config();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        manager.initialize_fair_max_read_cpu_ratio(0.6);
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_max_read_cpu_ratio(0.3);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+
+        // A second startup observer must not reset the live override.
+        manager.initialize_fair_max_read_cpu_ratio(0.8);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+
+        manager.update_fair_max_read_cpu_ratio(0.0);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.6).abs() < f64::EPSILON);
+    }
+
     /// A packed charge state at the scale implied by the given ratios, with no
     /// carried remainder.
     fn fair_charge_state_for(base_ratio: f64, effective_ratio: f64) -> AtomicU64 {
@@ -4678,8 +4740,8 @@ mod tests {
         assert!(!manager.consume_fair_global_cpu(100));
         assert_eq!(manager.global_available(), 800);
 
-        // Setting the emergency ratio back to 0 disables the override exactly,
-        // with no accumulated drift.
+        // Restoring the startup ratio disables the override exactly, with no
+        // accumulated drift.
         manager.update_fair_charge_scale(0.6, 0.6);
         assert_eq!(manager.fair_charge_scale(), 1.0);
         assert!(!manager.consume_fair_global_cpu(100));

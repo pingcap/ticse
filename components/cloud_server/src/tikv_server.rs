@@ -1853,8 +1853,8 @@ impl TikvServer {
 
             // Global CPU quota shares one formula with the subscriber so the
             // startup and online paths cannot drift apart. The bucket is always
-            // sized from `max_read_cpu_ratio`; the emergency override changes
-            // the fair-gate charge scale instead of resizing.
+            // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
+            // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
             let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;

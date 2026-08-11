@@ -1423,6 +1423,14 @@ impl Default for MetricConfig {
 pub struct FairnessConfig {
     #[online_config(skip)]
     pub enabled: bool,
+    /// Online override for the fair global CPU gate's read CPU ratio.
+    ///
+    /// `0` inherits the startup-only
+    /// `resource-control.max-read-cpu-ratio`. A positive value affects only
+    /// the keyspace-fair YATP read pool; the legacy admission path continues
+    /// to use the resource-control value. It has no runtime effect unless
+    /// keyspace fairness and its global CPU gate are active.
+    pub max_read_cpu_ratio: f64,
     /// Virtual time charged before polling one task.
     ///
     /// It is recommended to keep this much smaller than the YATP keyspace fair
@@ -1439,6 +1447,7 @@ impl Default for FairnessConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            max_read_cpu_ratio: 0.0,
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
@@ -1448,6 +1457,7 @@ impl Default for FairnessConfig {
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1517,6 +1527,17 @@ impl UnifiedReadPoolConfig {
         if self.use_tokio && self.keyspace_fairness.enabled {
             return Err("enable_keyspace_fairness is not supported when tokio is used".into());
         }
+        let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
+        if fairness_max_read_cpu_ratio != 0.0
+            && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
+                .contains(&fairness_max_read_cpu_ratio)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-read-cpu-ratio must be 0 (inherit) or a float in the range [{}, 1.0)",
+                MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO
+            )
+            .into());
+        }
         if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
             return Err(format!(
                 "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
@@ -1561,6 +1582,22 @@ mod unified_read_pool_tests {
     #[test]
     fn test_default_uses_yatp() {
         assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
+
+    #[test]
+    fn test_fairness_max_read_cpu_ratio_is_online_config() {
+        let config = FairnessConfig::default();
+        assert_eq!(config.max_read_cpu_ratio, 0.0);
+
+        let parsed: FairnessConfig = toml::from_str("max-read-cpu-ratio = 0.3").unwrap();
+        assert_eq!(parsed.max_read_cpu_ratio, 0.3);
+
+        let mut changed = config;
+        changed.max_read_cpu_ratio = 0.3;
+        assert_eq!(
+            config.diff(&changed).get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.3))
+        );
     }
 
     #[test]
@@ -1673,6 +1710,28 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+
+        for max_read_cpu_ratio in [0.0, MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO, 0.999] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_read_cpu_ratio in [-0.1, 0.001, 1.0] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
     }
 }
 
@@ -4488,6 +4547,13 @@ mod tests {
             to_config_change(change).unwrap_err().to_string(),
             "config max_read_cpu_ratio can not be changed"
         );
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.keyspace-fairness.max-read-cpu-ratio".to_owned(),
+            "0.3".to_owned(),
+        );
+        to_config_change(change).unwrap();
     }
 
     #[test]

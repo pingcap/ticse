@@ -120,12 +120,12 @@ lazy_static! {
     .unwrap();
 
     /// Multiplier applied to measured CPU before charging the global bucket on
-    /// the fair gate path. 1.0 means no emergency override. Global bucket
+    /// the fair gate path. 1.0 means no fairness override. Global bucket
     /// gauges with a `_us` suffix are already converted back to CPU
     /// microseconds using this scale.
     pub static ref CPU_THROTTLE_FAIR_CHARGE_SCALE: Gauge = register_gauge!(
         "tikv_cpu_throttle_fair_charge_scale",
-        "Fair-gate CPU charge scale (1.0 means no emergency read CPU ratio override)"
+        "Fair-gate CPU charge scale (1.0 means no fairness read CPU ratio override)"
     )
     .unwrap();
 
@@ -143,7 +143,7 @@ lazy_static! {
     /// gate is disabled.
     pub static ref CPU_THROTTLE_REQUESTED_MAX_READ_CPU_RATIO: Gauge = register_gauge!(
         "tikv_cpu_throttle_requested_max_read_cpu_ratio",
-        "Read CPU ratio requested by config, honoring the emergency override"
+        "Read CPU ratio requested by the keyspace-fair read-pool config"
     )
     .unwrap();
 

@@ -46,20 +46,6 @@ impl ReadSubscriberData {
         subscriber
     }
 
-    /// The ratio the fair gate should enforce for `config`.
-    ///
-    /// The override is honored as given, but with the override off this returns
-    /// the startup ratio rather than the config's current `max_read_cpu_ratio`:
-    /// the bucket was sized from the startup value and is never resized, so
-    /// that is what the gate actually enforces.
-    fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
-        if config.emergency_max_read_cpu_ratio > 0.0 {
-            config.emergency_max_read_cpu_ratio
-        } else {
-            self.startup_max_read_cpu_ratio
-        }
-    }
-
     fn max_cpu_time_for_ratio(&self, config: &Config, ratio: f64) -> f64 {
         let window_secs = config.window_size.as_secs_f64();
         self.cpu_cores * ratio * window_secs
@@ -76,13 +62,7 @@ impl ReadSubscriberData {
     }
 
     pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
-        // The manager is injected after `new`, so publish the current scale
-        // here. This also covers a config that already has the emergency
-        // override set at startup.
-        manager.update_fair_charge_scale(
-            self.startup_max_read_cpu_ratio,
-            self.effective_max_read_cpu_ratio(&self.config),
-        );
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         self.cpu_throttle_manager = Some(manager);
         self.refresh_max_cpu_time();
     }
@@ -105,24 +85,6 @@ impl ReadSubscriberData {
 
             if self.config.debug != new_config.debug {
                 manager.update_debug(new_config.debug);
-            }
-
-            // Emergency read-CPU-ratio override. This changes what each
-            // microsecond of measured CPU costs on the fair gate instead of
-            // resizing the global bucket, so no in-flight state needs
-            // reconciling. `max_read_cpu_ratio` itself still needs a restart:
-            // it defines the bucket's token space, and the legacy admission
-            // path compares those tokens against measured CPU directly.
-            if self.config.emergency_max_read_cpu_ratio != new_config.emergency_max_read_cpu_ratio {
-                // Both arguments come from startup state or the override alone.
-                // An online `max_read_cpu_ratio` edit must not reach here: the
-                // bucket is never resized, so feeding a new base ratio in would
-                // silently retarget the gate to a ratio we documented as
-                // restart-only.
-                manager.update_fair_charge_scale(
-                    self.startup_max_read_cpu_ratio,
-                    self.effective_max_read_cpu_ratio(new_config),
-                );
             }
 
             if old_tenant_cap_enabled && !new_tenant_cap_enabled {
@@ -664,23 +626,17 @@ mod tests {
         config.to_cpu_throttle_config().refill_interval_ms
     }
 
-    fn emergency_ratio_config(emergency_max_read_cpu_ratio: f64) -> Config {
+    fn fair_ratio_test_data() -> (Arc<CpuThrottleManager>, ReadSubscriberData) {
         let cpu_throttle = crate::config::CpuThrottleSettings {
             enabled: true,
             ..Default::default()
         };
-        Config {
+        let config = Config {
             enabled: true,
             max_read_cpu_ratio: 0.6,
-            emergency_max_read_cpu_ratio,
             cpu_throttle,
             ..Config::default()
-        }
-    }
-
-    fn emergency_ratio_test_data() -> (Arc<CpuThrottleManager>, ReadSubscriberData, Config) {
-        let config = emergency_ratio_config(0.0);
-
+        };
         let refill_interval_ms = manager_refill_interval_ms(&config);
         let read_limiter = ReadLimiter::new(config.clone());
         let manager = Arc::new(CpuThrottleManager::new(
@@ -688,78 +644,41 @@ mod tests {
             config.global_cpu_us_per_interval(refill_interval_ms),
             std::collections::HashMap::new(),
         ));
-        manager.register_fair_global_cpu_gate();
+        read_limiter.set_cpu_throttle_manager(manager.clone());
         let mut data = ReadSubscriberData::new(read_limiter, config.clone());
         data.set_cpu_throttle_manager(manager.clone());
-        (manager, data, config)
+        (manager, data)
     }
 
     #[test]
-    fn test_emergency_max_read_cpu_ratio_hot_update_scales_fair_charges() {
-        let (manager, mut data, config) = emergency_ratio_test_data();
-        assert_eq!(manager.fair_charge_scale(), 1.0);
+    fn test_usage_denominator_tracks_fair_max_read_cpu_ratio() {
+        let (manager, mut data) = fair_ratio_test_data();
         let startup_max_cpu_time = data.max_cpu_time;
+        manager.register_fair_global_cpu_gate();
 
-        let mut new_config = config.clone();
-        new_config.emergency_max_read_cpu_ratio = 0.3;
-        data.update_config(&new_config);
+        manager.update_fair_max_read_cpu_ratio(0.3);
+        let start = Instant::now();
+        let usages = build_global_cpu_usages(
+            CpuType::UnifiedReadPool,
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
+        );
+        data.on_usages(&usages);
         assert_eq!(manager.fair_charge_scale(), 2.0);
         assert!((data.max_cpu_time - startup_max_cpu_time / 2.0).abs() < f64::EPSILON);
 
-        // Disabling the override returns exactly to the startup rate.
-        let mut restored = config.clone();
-        restored.emergency_max_read_cpu_ratio = 0.0;
-        data.update_config(&restored);
+        manager.update_fair_max_read_cpu_ratio(0.0);
+        data.on_usages(&usages);
         assert_eq!(manager.fair_charge_scale(), 1.0);
-        assert!((data.max_cpu_time - startup_max_cpu_time).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_emergency_ratio_scale_is_relative_to_startup_ratio() {
-        let (manager, mut data, config) = emergency_ratio_test_data();
-
-        // Raising the emergency ratio above the startup ratio discounts each
-        // charge relative to that startup value.
-        let mut new_config = config;
-        new_config.emergency_max_read_cpu_ratio = 0.9;
-        data.update_config(&new_config);
-
-        assert!((manager.fair_charge_scale() - 2.0 / 3.0).abs() < 0.000_01);
-    }
-
-    #[test]
-    fn test_emergency_ratio_applied_when_set_before_manager_injection() {
-        let config = emergency_ratio_config(0.2);
-
-        let read_limiter = ReadLimiter::new(config.clone());
-        let manager = Arc::new(CpuThrottleManager::new(
-            config.to_cpu_throttle_config(),
-            config.global_cpu_us_per_interval(manager_refill_interval_ms(&config)),
-            std::collections::HashMap::new(),
-        ));
-        let mut data = ReadSubscriberData::new(read_limiter, config);
-        let startup_max_cpu_time = data.max_cpu_time;
-        data.set_cpu_throttle_manager(manager.clone());
-
-        assert_eq!(manager.fair_charge_scale(), 3.0);
-        // Without a registered fair gate the override is inert, so the usage
-        // denominator remains at the startup ratio.
         assert!((data.max_cpu_time - startup_max_cpu_time).abs() < f64::EPSILON);
     }
 
     #[test]
     fn test_usage_denominator_refreshes_after_late_fair_gate_registration() {
-        let config = emergency_ratio_config(0.2);
-        let read_limiter = ReadLimiter::new(config.clone());
-        let manager = Arc::new(CpuThrottleManager::new(
-            config.to_cpu_throttle_config(),
-            config.global_cpu_us_per_interval(manager_refill_interval_ms(&config)),
-            std::collections::HashMap::new(),
-        ));
-        let mut data = ReadSubscriberData::new(read_limiter, config);
+        let (manager, mut data) = fair_ratio_test_data();
         let startup_max_cpu_time = data.max_cpu_time;
-        data.set_cpu_throttle_manager(manager.clone());
 
+        manager.update_fair_max_read_cpu_ratio(0.2);
         manager.register_fair_global_cpu_gate();
         let start = Instant::now();
         data.on_usages(&build_global_cpu_usages(

@@ -116,6 +116,15 @@
 ## Whether to enable keyspace fairness scheduling in the unified read pool.
 # enabled = false
 
+## Optional online override for the fair global CPU gate's read CPU ratio.
+## 0 inherits resource-control.max-read-cpu-ratio, which remains the startup
+## token-bucket ratio and the ratio used by the legacy admission path.
+## A non-zero value affects only the keyspace-fair YATP read pool and scales
+## measured CPU charges without resizing the token bucket. It must be in the
+## range [0.01, 1.0). It has no runtime effect unless keyspace fairness and its
+## global CPU gate are active.
+# max-read-cpu-ratio = 0
+
 ## Virtual time charged before polling a task.
 ## It is recommended to keep this much smaller than the YATP keyspace fair queue's
 ## max virtual-time lag. Multiple read-pool workers can precharge the same
@@ -1306,20 +1315,9 @@
 ## This is a startup-only setting because it sizes the CPU token bucket and is
 ## also the denominator used by the legacy admission path. Online config rejects
 ## changes to it; change the static configuration and restart the process.
-## To change the enforced ratio online, use emergency-max-read-cpu-ratio below.
+## When keyspace fairness is enabled, its max-read-cpu-ratio setting can
+## override this ratio online for the fair read-pool path only.
 # max-read-cpu-ratio = 0.6
-
-## Emergency override for the effective read CPU ratio. 0 disables the override,
-## leaving the ratio the bucket was sized from at startup in force.
-## When set, the keyspace-fair read pool charges measured CPU at a scale of
-## startup max-read-cpu-ratio / emergency-max-read-cpu-ratio, which divides both
-## the sustained rate and the burst depth by that factor without resizing the
-## token bucket. This takes effect online.
-## Only the keyspace-fair read pool path honors this. When
-## readpool.unified.keyspace-fairness.enabled is false, the legacy admission
-## path is unaffected and a restart is still required.
-## Must be 0 or in the range [0.01, 1.0).
-# emergency-max-read-cpu-ratio = 0
 
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"

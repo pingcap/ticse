@@ -148,23 +148,10 @@ pub struct Config {
     ///
     /// This sizes the global CPU token bucket and is therefore excluded from
     /// online updates. Change it in the static configuration and restart the
-    /// process, or use `emergency_max_read_cpu_ratio` for the supported online
-    /// override.
+    /// process. The keyspace-fair read pool can override it online through
+    /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
     #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
-    /// Emergency override for the effective read CPU ratio.
-    ///
-    /// `0` (default) disables the override, leaving the ratio the CPU bucket
-    /// was sized from at startup in force. When set, the fair global CPU
-    /// gate charges measured CPU scaled by
-    /// `startup_max_read_cpu_ratio / emergency_max_read_cpu_ratio`, so the
-    /// effective sustained rate and burst depth both follow this ratio without
-    /// resizing the token bucket.
-    ///
-    /// Only the keyspace-fair read pool path honors this. The legacy DAG
-    /// admission path, and any change to `max_read_cpu_ratio` itself, still
-    /// require a restart.
-    pub emergency_max_read_cpu_ratio: f64,
     #[online_config(skip)]
     #[doc(hidden)]
     #[serde(skip_serializing)]
@@ -209,7 +196,6 @@ impl Default for Config {
             ignore_keyspace_ids: "[]".to_string(),
             read_enabled: false,
             max_read_cpu_ratio: 0.6,
-            emergency_max_read_cpu_ratio: 0.0,
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(50),
@@ -221,30 +207,12 @@ impl Default for Config {
     }
 }
 
-/// Lower bound for `emergency_max_read_cpu_ratio` when the override is active.
-pub const MIN_EMERGENCY_MAX_READ_CPU_RATIO: f64 = 0.01;
-
 impl Config {
-    /// The read CPU ratio requested by this config, honoring the emergency
-    /// override.
-    ///
-    /// This is the *requested* value. What the fair gate enforces when the
-    /// override is off is the ratio the bucket was sized from at startup, which
-    /// only the subscriber knows, so prefer its startup-anchored equivalent for
-    /// anything that drives the gate.
-    pub fn requested_max_read_cpu_ratio(&self) -> f64 {
-        if self.emergency_max_read_cpu_ratio > 0.0 {
-            self.emergency_max_read_cpu_ratio
-        } else {
-            self.max_read_cpu_ratio
-        }
-    }
-
     /// Startup global CPU budget in microseconds per refill interval.
     ///
     /// This is the token-space budget the global bucket is built from. It is
-    /// intentionally derived from `max_read_cpu_ratio` only: the emergency
-    /// override never resizes the bucket, it scales what each charge costs.
+    /// intentionally derived from `max_read_cpu_ratio` only: the keyspace-fair
+    /// read-pool override never resizes the bucket, it scales each charge.
     pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
         Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
     }
@@ -284,18 +252,6 @@ impl Config {
         }
         if self.max_read_cpu_ratio <= 0.0 || self.max_read_cpu_ratio >= 1.0 {
             return Err("max-read-cpu-ratio must be a float in the range (0.0, 1.0).".into());
-        }
-        // A tiny emergency ratio inflates the charge scale without bound, so a
-        // single request could consume the whole bucket. Keep a floor that is
-        // still aggressive enough for emergency throttling.
-        if self.emergency_max_read_cpu_ratio != 0.0
-            && !(MIN_EMERGENCY_MAX_READ_CPU_RATIO..1.0).contains(&self.emergency_max_read_cpu_ratio)
-        {
-            return Err(format!(
-                "emergency-max-read-cpu-ratio must be 0 (disabled) or a float in the range [{}, 1.0).",
-                MIN_EMERGENCY_MAX_READ_CPU_RATIO
-            )
-            .into());
         }
         if self.max_read_bytes_per_core_per_second.0 == 0 {
             return Err("max-read-bytes-per-core-per-second cannot be 0".into());
@@ -536,50 +492,13 @@ mod tests {
         let config = Config::default();
         let mut changed = config.clone();
         changed.max_read_cpu_ratio = 0.9;
-        changed.emergency_max_read_cpu_ratio = 0.3;
 
         let diff = config.diff(&changed);
         assert!(!diff.contains_key("max_read_cpu_ratio"));
         assert_eq!(
-            diff.get("emergency_max_read_cpu_ratio"),
-            Some(&ConfigValue::F64(0.3))
-        );
-        assert_eq!(
             config.typed().get("max_read_cpu_ratio"),
             Some(&ConfigValue::Skip)
         );
-    }
-
-    #[test]
-    fn test_emergency_max_read_cpu_ratio_validation_and_requested_ratio() {
-        let mut config = Config::default();
-        assert_eq!(config.emergency_max_read_cpu_ratio, 0.0);
-        assert_eq!(config.requested_max_read_cpu_ratio(), 0.6);
-        config.validate().unwrap();
-
-        config.emergency_max_read_cpu_ratio = 0.3;
-        assert_eq!(config.requested_max_read_cpu_ratio(), 0.3);
-        config.validate().unwrap();
-
-        // Too small a ratio would inflate the charge scale without bound.
-        config.emergency_max_read_cpu_ratio = 0.001;
-        assert!(config.validate().is_err());
-
-        config.emergency_max_read_cpu_ratio = 1.0;
-        assert!(config.validate().is_err());
-
-        config.emergency_max_read_cpu_ratio = -0.1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_global_cpu_us_ignores_emergency_ratio() {
-        let mut config = Config::default();
-        let baseline = config.global_cpu_us_per_interval(100);
-        // The bucket is sized from max_read_cpu_ratio only; the override never
-        // resizes it.
-        config.emergency_max_read_cpu_ratio = 0.1;
-        assert_eq!(config.global_cpu_us_per_interval(100), baseline);
     }
 
     #[test]
