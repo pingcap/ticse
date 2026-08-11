@@ -272,6 +272,11 @@
 ## the range-scan caller.
 # range-scan-reschedule-check-keys = 32
 
+## Wall time a range-scan coroutine may run between yields on the legacy path. It applies only
+## when keyspace fairness is not installing a poll-scoped slice for the request; see
+## `readpool.unified.keyspace-fairness.max-time-slice-us` for that case.
+# range-scan-max-time-slice-us = 3000
+
 ## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
