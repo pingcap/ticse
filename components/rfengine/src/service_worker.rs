@@ -23,7 +23,6 @@ use tikv_util::{
     mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
-    warn,
 };
 
 use crate::{
@@ -51,9 +50,8 @@ impl ObjectStorageWorkerHandle {
     }
 
     fn try_send(&self, task: ObjectStorageTask) {
-        if let Err(SendError(t)) = self.task_sender.send(task) {
-            warn!("send task failed"; "task" => ?t);
-        }
+        // The DFS worker logs its exit; repeated send errors would cause a log storm.
+        let _ = self.task_sender.send(task);
     }
 }
 

@@ -524,11 +524,9 @@ impl ObjectStorageWorker {
                         continue;
                     }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
-                        error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
-                        // Caveat, TODO?: When there is an in-flight snapshot, and sync failed
-                        // before putting upload state, that snapshot may be
-                        // persisted without necessary WALs.
+                        error!("dfs worker handle_sync failed, exit"; "err" => ?err);
                         self.set_unhealthy(epoch_id);
+                        return;
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
@@ -541,7 +539,7 @@ impl ObjectStorageWorker {
                             "epoch_id" => epoch_id, "file_off" => file_off,
                         );
                         if let Err(err) = self.handle_sync(epoch_id, file_off) {
-                            error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
+                            error!("dfs worker handle_sync failed, exit"; "err" => ?err);
                             self.set_unhealthy(epoch_id);
                             // Always update epoch_id on rotate, so it cannot
                             // fall behind indefinitely after a failed sync.
