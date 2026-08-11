@@ -15,6 +15,7 @@ use usearch::IndexOptions;
 
 use crate::{
     ia::types::FileSegmentIdent,
+    startup_io::StartupReadOperation,
     table::{
         self, BoundedDataSet, DataBound, Error,
         Error::Other,
@@ -544,11 +545,23 @@ impl VectorIndexFile {
         meta_offset: u32,
         vector_index_cache: Option<VectorIndexCache>,
     ) -> Result<Self> {
+        Self::new_with_startup_io(file, meta_offset, vector_index_cache, None)
+    }
+
+    pub(crate) fn new_with_startup_io(
+        file: Arc<dyn File>,
+        meta_offset: u32,
+        vector_index_cache: Option<VectorIndexCache>,
+        startup_read: Option<&StartupReadOperation>,
+    ) -> Result<Self> {
         let file_len = file.size();
         let mut footer = VectorIndexFileFooter::default();
         let footer_len = VectorIndexFileFooter::size();
         let footer_offset = file_len - footer_len as u64;
-        let footer_data = file.read_footer(footer_len)?;
+        let footer_data = match startup_read {
+            Some(operation) => operation.read_footer(file.as_ref(), footer_len)?,
+            None => file.read_footer(footer_len)?,
+        };
         footer.unmarshal(footer_data.chunk());
         if footer.magic_number != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
@@ -561,7 +574,10 @@ impl VectorIndexFile {
         }
         let prop_size = footer.props_size as usize;
         let prop_offset = footer_offset - prop_size as u64;
-        let prop_data = file.read_table_meta(prop_offset, prop_size)?;
+        let prop_data = match startup_read {
+            Some(operation) => operation.read_table_meta(file.as_ref(), prop_offset, prop_size)?,
+            None => file.read_table_meta(prop_offset, prop_size)?,
+        };
         let mut prop_data_buf = prop_data.chunk();
         let mut snap_version = SnapVersion::zero();
         let mut table_id = 0;

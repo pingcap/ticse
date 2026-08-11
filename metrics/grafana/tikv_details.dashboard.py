@@ -6538,6 +6538,113 @@ def KvEngine() -> RowPanel:
     return layout.row_panel
 
 
+def KvEngineStartup() -> RowPanel:
+    layout = Layout(title="Kv Engine - Startup")
+    startup_io_labels = ["instance", "activity", "source", "file_type", "result"]
+    startup_inflight_labels = ["instance", "activity", "source", "file_type"]
+    layout.row(
+        [
+            graph_panel(
+                title="Startup Stage and I/O Inflight",
+                description=(
+                    "Active kvengine startup stages and logical startup file reads. "
+                    "Stage values are active counts; I/O is one table open or DFS download."
+                ),
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_startup_stage_active",
+                            by_labels=["instance", "stage"],
+                        ),
+                        legend_format="stage {{instance}} {{stage}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_startup_io_inflight",
+                            by_labels=startup_inflight_labels,
+                        ),
+                        legend_format=(
+                            "io {{instance}} {{activity}} {{source}} {{file_type}}"
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Startup Read Operations",
+                description=(
+                    "Logical startup read rate. Counters reset on every process restart; "
+                    "use rate/increase rather than interpreting the first scrape as an "
+                    "instantaneous request rate."
+                ),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_startup_read_operations_total",
+                            by_labels=startup_io_labels,
+                        ),
+                        legend_format=(
+                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Startup Read Throughput",
+                description=(
+                    "Actual bytes returned to kvengine by logical startup reads. Local "
+                    "table_open bytes aggregate metadata preads; a DFS file operation "
+                    "aggregates its response payloads."
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_startup_read_bytes_total",
+                            by_labels=startup_io_labels,
+                        ),
+                        legend_format=(
+                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Startup Read Average Service Time",
+                description=(
+                    "Average storage service time per logical startup read. It excludes "
+                    "parsing, local materialization writes, and ChangeSet installation."
+                ),
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_startup_read_duration_seconds_total",
+                                by_labels=startup_io_labels,
+                            ),
+                            "/",
+                            expr_sum_rate(
+                                "kv_engine_startup_read_operations_total",
+                                by_labels=startup_io_labels,
+                            ),
+                        ),
+                        legend_format=(
+                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def KvEngineCompaction() -> RowPanel:
     layout = Layout(title="Kv Engine - Compaction")
     layout.row(
@@ -10456,6 +10563,8 @@ dashboard = Dashboard(
         StatusServer(),
         Encryption(),
         TTL(),
+        # Keep append-only diagnostic rows last so existing generated panel IDs stay stable.
+        KvEngineStartup(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445

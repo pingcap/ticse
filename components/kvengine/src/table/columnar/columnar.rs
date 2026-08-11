@@ -12,6 +12,7 @@ use tipb::ColumnInfo;
 
 use crate::{
     metrics::{ENGINE_COLUMNAR_FILE_CACHE_HIT, ENGINE_COLUMNAR_FILE_CACHE_MISS},
+    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION, SnapVersion,
         columnar::{
@@ -756,6 +757,15 @@ impl ColumnarFile {
         cache: Option<ColumnarFileCache>,
         columnar_meta_cache: ColumnarMetaCache,
     ) -> crate::table::Result<Self> {
+        Self::open_with_startup_io(file, cache, columnar_meta_cache, None)
+    }
+
+    pub(crate) fn open_with_startup_io(
+        file: Arc<dyn File>,
+        cache: Option<ColumnarFileCache>,
+        columnar_meta_cache: ColumnarMetaCache,
+        startup_read: Option<&StartupReadOperation>,
+    ) -> crate::table::Result<Self> {
         if let Some(ref cache) = cache {
             if let Some(columnar_file) = cache.get(&file.id()) {
                 ENGINE_COLUMNAR_FILE_CACHE_HIT.inc();
@@ -767,12 +777,22 @@ impl ColumnarFile {
         let file_len = file.size();
         let footer_len = ColumnarFileFooter::compute_size();
         let footer_offset = file_len - footer_len as u64;
-        let footer_data = file.read_footer(footer_len)?;
+        let footer_data = match startup_read {
+            Some(operation) => operation.read_footer(file.as_ref(), footer_len)?,
+            None => file.read_footer(footer_len)?,
+        };
         let footer = ColumnarFileFooter::parse(&footer_data);
 
         let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
         let table_offsets_offset = footer_offset - table_offsets_size;
-        let buf = file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
+        let buf = match startup_read {
+            Some(operation) => operation.read_table_meta(
+                file.as_ref(),
+                table_offsets_offset,
+                table_offsets_size as usize,
+            )?,
+            None => file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?,
+        };
         let table_offsets = TableOffsets::parse(&buf, footer.number_tables);
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
@@ -782,8 +802,14 @@ impl ColumnarFile {
         let mut origin_fid = None;
         let mut estimated_kv_size = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
-        let property_buf =
-            file.read_table_meta(property_offset, footer.properties_size as usize)?;
+        let property_buf = match startup_read {
+            Some(operation) => operation.read_table_meta(
+                file.as_ref(),
+                property_offset,
+                footer.properties_size as usize,
+            )?,
+            None => file.read_table_meta(property_offset, footer.properties_size as usize)?,
+        };
         let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
             let (key, mut val, remain) = parse_prop_data(prop_remain);

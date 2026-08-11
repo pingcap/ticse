@@ -45,6 +45,7 @@ use crate::{
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    startup_io::{StartupStageGuard, stage},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -162,7 +163,7 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_chunk_mgr = TxnChunkManager::new(
+        let txn_chunk_mgr = TxnChunkManager::new_for_engine_startup(
             opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
             fs.clone(),
             cache.clone(),
@@ -171,8 +172,10 @@ impl Engine {
             TxnChunkManagerConfig::default(),
         );
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
-        let (metas, files_in_blacklist) =
-            tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
+        let mut metadata_stage = StartupStageGuard::new(stage::METADATA_REPLAY);
+        let metadata_result = tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter));
+        metadata_stage.finish(&metadata_result);
+        let (metas, files_in_blacklist) = metadata_result?;
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
@@ -238,7 +241,11 @@ impl Engine {
         };
 
         info!("engine load {} shards", metas.len());
-        tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        let mut recovery_stage = StartupStageGuard::new(stage::SHARD_RECOVERY);
+        let recovery_result =
+            tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None));
+        recovery_stage.finish(&recovery_result);
+        recovery_result?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -307,7 +314,10 @@ impl Engine {
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
                     let normal_shard = self.insert_shard(parent_shard.clone());
-                    recoverer.recover(self, &parent_shard, parent, true)?;
+                    let mut recovery_stage = StartupStageGuard::new(stage::RAFT_LOG_REPLAY);
+                    let result = recoverer.recover(self, &parent_shard, parent, true);
+                    recovery_stage.finish(&result);
+                    result?;
                     parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
                     // Do not keep the parent in the engine as we only use the parent's mem-table
                     // for children.
@@ -350,7 +360,10 @@ impl Engine {
                 if let Some(parent) = parent_shard {
                     shard.add_parent_data(parent)
                 }
-                recoverer.recover(&engine, &shard, &meta, false).unwrap();
+                let mut recovery_stage = StartupStageGuard::new(stage::RAFT_LOG_REPLAY);
+                let result = recoverer.recover(&engine, &shard, &meta, false);
+                recovery_stage.finish(&result);
+                result.unwrap();
                 token_tx.send(true).unwrap();
             });
         }
@@ -599,7 +612,7 @@ impl EngineCore {
         }
         info!("load and ingest shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
+        let change_set = self.prepare_change_set_for_startup(
             meta.to_change_set(),
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
@@ -623,7 +636,7 @@ impl EngineCore {
     ) -> Result<Shard> {
         info!("load parent shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
+        let change_set = self.prepare_change_set_for_startup(
             meta.to_change_set(),
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),

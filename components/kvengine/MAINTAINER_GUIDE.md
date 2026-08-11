@@ -718,6 +718,18 @@ Why:
 - DFS round trips dominate startup with many small files;
 - Tiny metadata keeps recovery fast without loading full table data.
 
+### 13.5 Startup Read Attribution
+
+- Attribution is recovery-only; normal ChangeSet preparation and online reads
+  must not enable it.
+- One operation covers constructing one local table/transaction chunk or
+  materializing one DFS file. Bytes are returned payload bytes and duration is
+  summed storage service time, excluding parsing and local writes.
+- Metadata and Raft-log replay expose stage wall time only because rfengine I/O
+  does not cross the table-file attribution boundary.
+- Labels are fixed enums without object identifiers. Counters reset with the
+  process; volume correlation belongs to the infrastructure layer.
+
 ## 14. Flush Implementation Details
 
 ### 14.1 Normal Flush

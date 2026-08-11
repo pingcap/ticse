@@ -25,6 +25,7 @@ use tikv_util::Either;
 use tipb::ColumnInfo;
 
 use crate::{
+    startup_io::StartupReadOperation,
     table::{
         self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OwnedInnerKey,
         columnar::{
@@ -98,8 +99,18 @@ impl SchemaFileFooter {
 
 impl SchemaFile {
     pub fn open(file: Arc<dyn File>) -> table::Result<Self> {
+        Self::open_with_startup_io(file, None)
+    }
+
+    pub(crate) fn open_with_startup_io(
+        file: Arc<dyn File>,
+        startup_read: Option<&StartupReadOperation>,
+    ) -> table::Result<Self> {
         let file_id = file.id();
-        let file_data = file.read(0, file.size() as usize)?;
+        let file_data = match startup_read {
+            Some(operation) => operation.read(file.as_ref(), 0, file.size() as usize)?,
+            None => file.read(0, file.size() as usize)?,
+        };
         let footer_size = SchemaFileFooter::footer_size();
         if file_data.len() < footer_size {
             return Err(table::Error::InvalidFileSize);

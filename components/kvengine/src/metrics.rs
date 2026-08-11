@@ -778,3 +778,52 @@ lazy_static! {
     )
     .unwrap();
 }
+
+// Keep startup metrics together because their label sets and reset semantics
+// are intentionally shared. All labels are fixed enums chosen by kvengine;
+// object identifiers, paths, shards, and devices must stay in the scrape/infra
+// layer.
+lazy_static! {
+    pub static ref ENGINE_STARTUP_STAGE_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_startup_stage_duration_seconds",
+        "Duration of kvengine startup stages",
+        &["stage", "result"],
+        exponential_buckets(0.001, 2.0, 21).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_STAGE_ACTIVE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_startup_stage_active",
+        "Number of active kvengine startup stages",
+        &["stage"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_READ_OPERATIONS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_startup_read_operations_total",
+        "Logical kvengine startup read operations; one operation is one file open or download",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_startup_read_bytes_total",
+        "Bytes returned by logical kvengine startup read operations",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_READ_DURATION: CounterVec = register_counter_vec!(
+        "kv_engine_startup_read_duration_seconds_total",
+        "Summed storage service time of logical kvengine startup read operations",
+        &["activity", "source", "file_type", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_IO_INFLIGHT: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_startup_io_inflight",
+        "Logical kvengine startup read operations currently in flight",
+        &["activity", "source", "file_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_STARTUP_LAST_IO_TIMESTAMP: Gauge = register_gauge!(
+        "kv_engine_startup_last_io_timestamp_seconds",
+        "Unix timestamp when the latest logical kvengine startup read operation finished"
+    )
+    .unwrap();
+}

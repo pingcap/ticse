@@ -401,7 +401,7 @@ fn prepare_txn_file_ref(
     encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
+    manager.prepare_txn_chunks_for_startup(txn_file_ref.chunk_ids.clone(), encryption_state)
 }
 
 fn recover_change_set(
@@ -420,7 +420,7 @@ fn recover_change_set(
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
             // We don't have a background region worker now, should do it
             // synchronously.
-            let cs1 = ctx.engine.prepare_change_set(
+            let cs1 = ctx.engine.prepare_change_set_for_startup(
                 std::mem::take(&mut cs),
                 PrepareOpts {
                     prepare_type: FilePrepareType::from_shard_meta(meta),
