@@ -146,10 +146,19 @@ export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/
 
 # Get cargo package version.
 PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
-# Set TIKV_BUILD_GIT_TAG to git tag.
+# Set TIKV_BUILD_GIT_TAG.
 HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
+HEAD_SEMVER_TAG := $(shell \
+git tag --points-at HEAD 2> /dev/null | \
+sed 's/^v//' | \
+grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$$' | \
+head -n 1)
 ifeq ($(HAS_GIT_TAG),0)
-# When a git tag exists:
+ifneq ($(HEAD_SEMVER_TAG),)
+# If current commit has a semver tag, prefer it directly.
+export TIKV_BUILD_GIT_TAG ?= $(HEAD_SEMVER_TAG)
+else
+# When no semver tag points at current commit:
 # - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
 # - If the branch does NOT start with 'release', fall back to output the branch name.
 #
@@ -161,6 +170,7 @@ if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 else \
 	echo ${PKG_VERSION}\+branch-`echo ${TIKV_BUILD_GIT_BRANCH} | sed 's/[^0-9A-Za-z.-]/-/g' | sed 's/^-*//; s/-*$$//'`; \
 fi)
+endif
 # If not in a git repository, fall back to the version in Cargo.toml.
 export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
 endif
