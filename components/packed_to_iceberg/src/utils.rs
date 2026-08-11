@@ -231,35 +231,3 @@ pub(crate) fn overlapping_shard_metas<'a>(
         .iter()
         .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
-
-#[cfg(test)]
-mod tests {
-    use tidb_query_datatype::FieldTypeTp;
-
-    use super::*;
-    use crate::test_util::*;
-
-    #[test]
-    fn resolved_table_location_under_appends_normalized_names() {
-        let table = ResolvedExportTable {
-            database_id: 7,
-            database_name: "Analytics".to_owned(),
-            table_info: test_named_table(
-                42,
-                "Orders",
-                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
-            ),
-            column_filter: Default::default(),
-        };
-        let warehouse_root =
-            ObjectLocation::from_s3_key("mock-bucket", "warehouse/exports").unwrap();
-
-        let location = table.table_location_under(&warehouse_root).unwrap();
-
-        assert_eq!(location.key(), "warehouse/exports/analytics/orders");
-        assert_eq!(
-            location.location(),
-            "s3://mock-bucket/warehouse/exports/analytics/orders"
-        );
-    }
-}

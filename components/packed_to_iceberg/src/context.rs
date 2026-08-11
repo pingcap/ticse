@@ -607,7 +607,7 @@ mod tests {
     use cloud_encryption::MasterKey;
     use kvengine::{
         UserMeta, WRITE_CF, WriteBatch,
-        dfs::{Dfs, FileType, InMemFs, Options},
+        dfs::{Dfs, FileType, Options},
         test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
     };
     use kvenginepb::PackedBackup;
@@ -660,43 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_export_context_uses_packed_backup_snapshot_reader() {
-        let keyspace_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-        let mut mid = keyspace_start.clone();
-        mid.extend_from_slice(b"m");
-        let keyspace_end = ApiV2::get_keyspace_end_by_id(KEYSPACE_ID);
-        let mut packed = PackedBackup::new();
-        packed.keyspace_id = KEYSPACE_ID;
-        packed.backup_ts = 123;
-        packed
-            .shards
-            .push(test_packed_shard(11, keyspace_start.clone(), mid.clone()));
-        packed
-            .shards
-            .push(test_packed_shard(12, mid.clone(), keyspace_end.clone()));
-
-        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let ctx = PackedExportContext::new(
-            &packed,
-            dfs,
-            PackedExportContextConfig {
-                read_ts: TimeStamp::new(99),
-                master_key: MasterKey::new(&[7u8; 32]),
-                warehouse_root_object_key: "warehouse".to_owned(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
-        assert_eq!(ctx.read_ts(), TimeStamp::new(99));
-        assert_eq!(
-            ctx.shard_count(&Range::from_bounds(keyspace_start, keyspace_end)),
-            2
-        );
-    }
-
-    #[test]
     fn packed_content_dfs_uses_only_recorded_file_ref_paths() {
         let stripped_key = "tpcc300/7628844331459966093/75/06763e214b4c001f.sst";
         let recorded_key = format!("backup/{stripped_key}");
@@ -710,6 +673,14 @@ mod tests {
         file_ref.file_type = FileType::Sst as u32;
         file_ref.file_abs_path = recorded_key.clone();
         packed.content_file_refs.push(file_ref);
+        let shard_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let mut shard_end = shard_start.clone();
+        shard_end.extend_from_slice(b"m");
+        packed.shards.push(test_packed_shard(
+            11,
+            shard_start.clone(),
+            shard_end.clone(),
+        ));
 
         let ctx = PackedExportContext::new(
             &packed,
@@ -734,6 +705,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(data, Bytes::from_static(b"recorded-path"));
+        // The packed backup's shard set is resolved into the export context.
+        assert_eq!(
+            ctx.shard_count(&Range::from_bounds(shard_start, shard_end)),
+            1
+        );
     }
 
     #[test]

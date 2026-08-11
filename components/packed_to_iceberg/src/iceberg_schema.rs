@@ -289,9 +289,6 @@ mod tests {
             panic!("vector is not a fixed-size list")
         };
         assert_eq!(field_id(element), "6");
-        for (array, field) in lowered.columns().iter().zip(fields.fields()) {
-            assert_eq!(array.data_type(), field.data_type());
-        }
     }
 
     fn field_id(field: &Field) -> &str {

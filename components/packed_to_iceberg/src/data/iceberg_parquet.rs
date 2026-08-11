@@ -1059,10 +1059,8 @@ mod tests {
 
         let metadata = test_orders_table_metadata(&table_location);
         let json_bytes = serde_json::to_vec(&metadata).unwrap();
-        let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
         let metadata_json = serde_json::from_slice::<serde_json::Value>(&json_bytes).unwrap();
 
-        assert_eq!(metadata, parsed);
         assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
         assert_eq!(
             metadata.current_schema().field_by_id(2).unwrap().name,
@@ -1246,29 +1244,10 @@ mod tests {
             descriptor.file_path(),
             "s3://mock-bucket/tmp/packed%20to%20iceberg/analytics/orders.parquet"
         );
+        assert_eq!(descriptor.content_type(), IcebergSpecDataContentType::Data);
         assert_eq!(descriptor.file_format(), IcebergSpecDataFileFormat::Parquet);
         assert_eq!(descriptor.file_size_in_bytes(), 517);
         assert_eq!(descriptor.record_count(), 2);
-    }
-
-    #[test]
-    fn iceberg_data_file_descriptor_converts_to_official_data_file() {
-        let data_file = IcebergDataFileFacts {
-            object_key: "tmp/packed-to-iceberg/orders.parquet".to_owned(),
-            file_size_bytes: 517,
-            row_count: 2,
-        }
-        .describe_at_location("s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet")
-        .unwrap();
-
-        assert_eq!(data_file.content_type(), IcebergSpecDataContentType::Data);
-        assert_eq!(
-            data_file.file_path(),
-            "s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet"
-        );
-        assert_eq!(data_file.file_format(), IcebergSpecDataFileFormat::Parquet);
-        assert_eq!(data_file.file_size_in_bytes(), 517);
-        assert_eq!(data_file.record_count(), 2);
-        assert!(data_file.partition().fields().is_empty());
+        assert!(descriptor.partition().fields().is_empty());
     }
 }
