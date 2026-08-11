@@ -365,10 +365,9 @@ impl CompactWorker {
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
-                    require_snapshot,
-                } => self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot),
-                CompactTask::PrepareSnapshot => {
-                    self.handle_prepare_snapshot_backup();
+                } => self.handle_rotate(epoch_id, cache_wb_for_compact),
+                CompactTask::PrepareSnapshot(request_token) => {
+                    self.handle_prepare_snapshot_backup(request_token);
                 }
                 CompactTask::Close => return,
             }
@@ -434,7 +433,7 @@ impl CompactWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
         try_force_stop!(self);
         if self.current_batch.epoch_id != 0 {
             assert_eq!(self.current_batch.epoch_id, epoch_id);
@@ -470,9 +469,6 @@ impl CompactWorker {
             );
             self.handle_compact_with_backoff(compact_epoch, delay_epoches);
             info!("handle compact {} success after retry", compact_epoch);
-        }
-        if require_snapshot {
-            self.handle_prepare_snapshot_backup();
         }
     }
 
@@ -730,7 +726,7 @@ impl CompactWorker {
         Ok((file, is_cached))
     }
 
-    fn handle_prepare_snapshot_backup(&mut self) {
+    fn handle_prepare_snapshot_backup(&mut self, request_token: SnapshotRequestToken) {
         let engine_id = self.manifest.get_engine_id();
         let timer = Instant::now_coarse();
         let epoch_id = self.manifest.epoch_id;
@@ -746,9 +742,10 @@ impl CompactWorker {
                 "{}: create snapshot rlog file failed {:?}",
                 engine_id, rlog_obj_err
             );
-            let _ = self
-                .snap_tx
-                .send(ObjectStorageTask::Snapshot(Err(rlog_obj_err)));
+            let _ = self.snap_tx.send(ObjectStorageTask::Snapshot {
+                request_token,
+                result: Err(rlog_obj_err),
+            });
             return;
         }
         let rlog_obj = rlog_obj_res.unwrap();
@@ -778,9 +775,10 @@ impl CompactWorker {
             store_meta: backup_meta,
             rlog_obj,
         };
-        let _ = self
-            .snap_tx
-            .send(ObjectStorageTask::Snapshot(Ok(prepared_snap)));
+        let _ = self.snap_tx.send(ObjectStorageTask::Snapshot {
+            request_token,
+            result: Ok(prepared_snap),
+        });
     }
 
     fn get_keyspace_id_from_peer(store_id: u64, peer_meta: &rfenginepb::PeerMeta) -> u32 {
@@ -1040,14 +1038,12 @@ pub(crate) enum CompactTask {
     Rotate {
         epoch_id: u32,
         cache_wb_for_compact: bool,
-        // Force taking and uploading a snapshot immediately.
-        require_snapshot: bool,
     },
     // async write batch used for compaction.
     Write {
         wb: Arc<Vec<PeerBatch>>,
     },
-    PrepareSnapshot,
+    PrepareSnapshot(SnapshotRequestToken),
     Close,
 }
 

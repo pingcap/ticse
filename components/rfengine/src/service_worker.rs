@@ -531,6 +531,7 @@ impl ServiceWorker {
     fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
         let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
         assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
+        let mut dfs_file_off = None;
         if let Some(writer) = self.async_wal_writer.as_mut() {
             assert!(
                 writer.epoch_id >= epoch_id,
@@ -539,19 +540,23 @@ impl ServiceWorker {
                 writer.epoch_id,
             );
             if writer.epoch_id == epoch_id {
-                let file_off = writer.file_off;
+                dfs_file_off = Some(writer.file_off);
                 writer.rotate().unwrap();
-                if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
-                    // Send rotate task to object storage worker.
-                    dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
-                }
             }
         }
+
+        // Queue compaction before the DFS worker can request its snapshot.
         self.compact_worker_handle.try_send(CompactTask::Rotate {
             epoch_id,
             cache_wb_for_compact,
-            require_snapshot,
         });
+        if let (Some(dfs_worker_handle), Some(file_off)) = (&self.dfs_worker_handle, dfs_file_off) {
+            dfs_worker_handle.try_send(ObjectStorageTask::Rotate {
+                epoch_id,
+                file_off,
+                require_snapshot,
+            });
+        }
     }
 
     fn handle_close(&mut self, force: bool) {

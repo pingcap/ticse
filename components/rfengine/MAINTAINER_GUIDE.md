@@ -683,7 +683,7 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 The DFS worker is modeled as a small state machine:
 
 - `Idle`: no snapshot being processed.
-- `Preparing`: waiting for compaction worker to prepare a snapshot.
+- `Preparing(token)`: waiting for the matching compaction-worker snapshot request.
 - `WaitingWal`: snapshot prepared, waiting for WAL uploads to finish.
 - `Persisting`: snapshot upload in progress.
 
