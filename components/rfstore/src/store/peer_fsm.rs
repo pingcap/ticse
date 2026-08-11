@@ -4750,6 +4750,8 @@ mod tests {
             threshold_ms,
             now_physical_ms,
         ));
+    }
+
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
