@@ -1786,6 +1786,10 @@ pub struct CpuThrottleManager {
     config: Arc<CpuThrottleConfig>,
     /// Dynamic adjustment enabled flag
     dynamic_adjustment_enabled: AtomicBool,
+    /// Serializes dynamic refill updates against fair-gate registration and
+    /// online configuration. This runs on periodic usage/config paths, not on
+    /// the per-poll fair CPU charge path.
+    dynamic_adjustment_mutex: Mutex<()>,
     /// High watermark for dynamic adjustment (f64 bits)
     high_watermark_bits: AtomicU64,
     /// Low watermark for dynamic adjustment (f64 bits)
@@ -1853,6 +1857,30 @@ impl CpuThrottleManager {
         CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE.set(clamp_gauge_value(
             self.low_priority_dag_bucket.current_refill_rate(),
         ));
+    }
+
+    /// Remove every refill-rate change made by dynamic adjustment.
+    ///
+    /// The fair gate owns the global bucket directly, so leaving an earlier
+    /// dynamic reduction in place would silently stack two independent CPU
+    /// controls. Keyspace and low-priority rates are restored as well to keep
+    /// manager state and metrics internally consistent.
+    fn restore_dynamic_refill_rates(&self) {
+        self.global_bucket.restore_base_rate();
+        update_global_bucket_limit_metrics(&self.global_bucket);
+
+        self.low_priority_dag_bucket.restore_base_rate();
+        self.update_low_priority_dag_bucket_metrics();
+
+        for entry in self.keyspace_buckets.iter() {
+            let keyspace_id = *entry.key();
+            let bucket = entry.value();
+            bucket.restore_base_rate();
+            let keyspace_label = keyspace_label(keyspace_id);
+            CPU_THROTTLE_KEYSPACE_REFILL_RATE
+                .with_label_values(&[keyspace_label.as_ref()])
+                .set(clamp_gauge_value(bucket.current_refill_rate()));
+        }
     }
 }
 
@@ -2065,6 +2093,7 @@ impl CpuThrottleManager {
             burst_window_ms,
             config: Arc::new(config),
             dynamic_adjustment_enabled,
+            dynamic_adjustment_mutex: Mutex::new(()),
             high_watermark_bits,
             low_watermark_bits,
             fair_allocation_enabled,
@@ -2432,8 +2461,20 @@ impl CpuThrottleManager {
 
     /// Mark this manager as owned by a keyspace-fair global CPU gate.
     pub fn register_fair_global_cpu_gate(&self) {
-        self.fair_global_cpu_gate_registered
-            .store(true, Ordering::Release);
+        {
+            let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
+            self.fair_global_cpu_gate_registered
+                .store(true, Ordering::Release);
+            let dynamic_adjustment_was_enabled = self
+                .dynamic_adjustment_enabled
+                .swap(false, Ordering::AcqRel);
+            self.restore_dynamic_refill_rates();
+            if dynamic_adjustment_was_enabled {
+                warn!(
+                    "[CPU throttle] Dynamic adjustment disabled for fair global CPU gate";
+                );
+            }
+        }
         let (scale, _) = unpack_fair_charge_state(self.fair_charge_state.load(Ordering::Acquire));
         self.global_bucket.set_metric_charge_scale(scale);
         update_global_bucket_metrics(&self.global_bucket);
@@ -3240,7 +3281,10 @@ impl CpuThrottleManager {
 
     /// Adjust refill rates based on CPU usage (for dynamic adjustment feature)
     pub fn adjust_refill_rates(&self) {
-        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire) {
+        let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
+        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire)
+            || self.fair_global_cpu_gate_registered.load(Ordering::Acquire)
+        {
             return;
         }
 
@@ -3389,12 +3433,24 @@ impl CpuThrottleManager {
         high_watermark: f64,
         low_watermark: f64,
     ) {
-        self.dynamic_adjustment_enabled
-            .store(enabled, Ordering::Release);
+        let _guard = self.dynamic_adjustment_mutex.lock().unwrap();
         self.high_watermark_bits
             .store(high_watermark.to_bits(), Ordering::Release);
         self.low_watermark_bits
             .store(low_watermark.to_bits(), Ordering::Release);
+        if self.fair_global_cpu_gate_registered.load(Ordering::Acquire) {
+            self.dynamic_adjustment_enabled
+                .store(false, Ordering::Release);
+            self.restore_dynamic_refill_rates();
+            if enabled {
+                warn!(
+                    "[CPU throttle] Dynamic adjustment ignored for fair global CPU gate";
+                );
+            }
+        } else {
+            self.dynamic_adjustment_enabled
+                .store(enabled, Ordering::Release);
+        }
     }
 
     /// Update low-priority DAG global throttle settings (hot update).
@@ -4968,6 +5024,46 @@ mod tests {
         );
 
         manager.update_usage(0.4, std::collections::HashMap::new());
+        manager.adjust_refill_rates();
+        assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
+        assert_eq!(
+            manager.low_priority_dag_bucket.current_refill_rate(),
+            60_000
+        );
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_disables_dynamic_refill_adjustment() {
+        let mut config = test_cpu_throttle_config();
+        config.enable_dynamic_adjustment = true;
+        config.high_watermark = 0.8;
+        config.low_watermark = 0.5;
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 0.6;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+
+        // Demonstrate the failure mode: a usage ratio evaluated against a
+        // smaller denominator can drive the legacy feedback controller to a
+        // zero refill rate.
+        manager.update_usage(1.4, std::collections::HashMap::new());
+        manager.adjust_refill_rates();
+        assert_eq!(manager.global_bucket.current_refill_rate(), 0);
+        assert_eq!(manager.low_priority_dag_bucket.current_refill_rate(), 0);
+
+        // Registering the fair gate removes the stale reduction and disables
+        // the legacy feedback controller.
+        manager.register_fair_global_cpu_gate();
+        assert!(!manager.is_dynamic_adjustment_enabled());
+        assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
+        assert_eq!(
+            manager.low_priority_dag_bucket.current_refill_rate(),
+            60_000
+        );
+
+        // An accidental online attempt to re-enable it remains inert.
+        manager.update_dynamic_adjustment(true, 0.8, 0.5);
+        assert!(!manager.is_dynamic_adjustment_enabled());
         manager.adjust_refill_rates();
         assert_eq!(manager.global_bucket.current_refill_rate(), 100_000);
         assert_eq!(

@@ -33,6 +33,9 @@ pub struct CpuThrottleSettings {
     /// capacity were decoupled; increasing it permits proportionally larger
     /// bursts.
     pub burst_window: ReadableDuration,
+    /// Enable dynamic refill-rate adjustment for the legacy admission path.
+    /// The keyspace-fair global CPU gate disables this to avoid applying a
+    /// second feedback controller to the same global bucket.
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,

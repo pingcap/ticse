@@ -1424,6 +1424,9 @@
 # burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
+## This applies only to the legacy CPU admission path. It is disabled while the
+## keyspace-fair global CPU gate is active so two feedback controls cannot
+## adjust the same global bucket.
 ## Hot update supported.
 # enable-dynamic-adjustment = false
 
