@@ -194,7 +194,6 @@ fn send_read_index(
     let (tx, rx) = mpsc::channel();
     router.send_command(
         request,
-        Default::default(),
         Callback::read(Box::new(move |response| tx.send(response).unwrap())),
     );
     rx

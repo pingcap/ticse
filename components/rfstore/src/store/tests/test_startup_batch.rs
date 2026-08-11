@@ -264,7 +264,7 @@ fn test_cold_peer_completes_startup_batch_without_leader() {
 
     let mut raft_ctx = new_test_raft_ctx(engines, None);
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
-    let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
+    let (peer_sender, _peer_receiver) = tikv_util::mpsc::unbounded();
     let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
     raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 

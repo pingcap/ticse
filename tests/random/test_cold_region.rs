@@ -655,7 +655,6 @@ impl ColdRegionTest {
         let (tx, rx) = mpsc::sync_channel(1);
         router.send_command(
             request,
-            Default::default(),
             Callback::read(Box::new(move |response| {
                 let _ = tx.send(response.response);
             })),

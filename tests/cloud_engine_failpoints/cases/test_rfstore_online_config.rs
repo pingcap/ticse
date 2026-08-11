@@ -156,7 +156,9 @@ fn test_rfstore_online_config() {
             "cold_region",
             ConfigValue::Module(cold_region_change),
         );
-        recv_config_update(&raft_receiver, "raft worker");
+        raft_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("raft worker config update was not observed");
     }
 
     let apply_pool = rfstore_cfg_mgr.apply_pool();

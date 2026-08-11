@@ -804,12 +804,7 @@ fn test_cold_read_timeout_starts_campaign_and_returns_stale() {
     let (tx, rx) = std::sync::mpsc::channel();
     let callback = Callback::read(Box::new(move |resp| tx.send(resp).unwrap()));
     let req = new_valid_read_request(&fsm, CmdType::ReadIndex);
-    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).propose_raft_command(
-        req,
-        TraceContext::default(),
-        callback,
-        None,
-    );
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).propose_raft_command(req, callback, None);
     thread::sleep(Duration::from_millis(2));
 
     handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdReadIndexTimeout]);

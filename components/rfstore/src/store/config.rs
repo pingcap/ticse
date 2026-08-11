@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::Path, time::Duration};
+use std::{convert::TryFrom, path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;

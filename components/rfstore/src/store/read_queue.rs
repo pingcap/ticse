@@ -4,6 +4,7 @@ use std::{
     cmp,
     collections::{HashMap, VecDeque},
     mem,
+    time::Duration,
 };
 
 use kvproto::{
@@ -147,7 +148,7 @@ impl ReadIndexQueue {
         if now <= read.propose_time {
             return Some(timeout);
         }
-        let elapsed = Duration::try_from(now - read.propose_time).unwrap_or_default();
+        let elapsed = (now - read.propose_time).to_std().unwrap_or_default();
         Some(timeout.checked_sub(elapsed).unwrap_or_default())
     }
 
