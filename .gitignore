@@ -56,3 +56,5 @@ scripts/coverage-site/public/
 
 # Python cache
 __pycache__/
+
+scripts/random-test-report/.env
