@@ -73,7 +73,7 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        AutoSplitController, BlackList, CheckLeaderRunner, Engines, LocalReader,
+        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
         MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
         ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
@@ -332,6 +332,7 @@ impl TikvServer {
             .get_runtime()
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
+        let engine_init_instant = std::time::Instant::now();
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -341,6 +342,15 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
+            let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
+            let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
+            if !delay.is_zero() {
+                info!("wait for pre-restart leader leases before creating peers";
+                    "wait_ms" => delay.as_millis() as u64);
+                std::thread::sleep(delay);
+            }
+        }
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
