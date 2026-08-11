@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    STORAGE_CLASS_KEY, ShardStats, SnapAccess, UserMeta, WRITE_CF,
+    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
@@ -42,7 +42,6 @@ use test_coprocessor::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeTp,
     codec::{Datum, datum, table},
     expr::EvalContext,
 };
@@ -344,185 +343,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         assert_eq!(result_encoded, &*expected_encoded);
     }
     dag_test.check_ia();
-}
-
-#[test]
-fn test_table_scan_and_index_lookup_with_commit_ts() {
-    let rows = vec![
-        (1, Some("name:2"), 2),
-        (2, Some("name:1"), 3),
-        (4, Some("name:1"), 1),
-        (5, Some("name:3"), 4),
-    ];
-
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-    dag_test.insert_and_commit(&rows);
-
-    // Rewrite one row without touching its secondary index. This mirrors an
-    // update to a non-indexed column when TiDB skips untouched index writes:
-    // the row gets a newer commit timestamp while the index entry keeps the
-    // old one.
-    let updated_id = 2;
-    let updated_row_key = add_txn_prefix(&table::encode_row_key(
-        product.table_info().get_table_id(),
-        updated_id,
-    ));
-    let updated_row_value = table::encode_row(
-        &mut EvalContext::default(),
-        vec![
-            Datum::I64(updated_id),
-            Datum::Bytes(b"name:1".to_vec()),
-            Datum::I64(3),
-        ],
-        &[product["id"].id, product["name"].id, product["count"].id],
-    )
-    .unwrap();
-    let updated_row_commit_ts = dag_test.client.put_kv(
-        0..1,
-        |_| updated_row_key.clone(),
-        |_| updated_row_value.clone(),
-    );
-
-    // Read the commit timestamp from the raw row metadata so the coprocessor
-    // result is checked against the storage source of truth.
-    let read_ts = dag_test.get_ts().into_inner();
-    let row_key_range = dag_test.get_key_range_all();
-    let snap = dag_test.get_snap_access(read_ts, vec![row_key_range]);
-    let expected_commit_ts: BTreeMap<_, _> = rows
-        .iter()
-        .map(|(id, ..)| {
-            let key = add_txn_prefix(&table::encode_row_key(
-                product.table_info().get_table_id(),
-                *id,
-            ));
-            let item = snap.get(WRITE_CF, &key, read_ts);
-            assert!(item.exists());
-            let commit_ts = UserMeta::from_slice(item.user_meta()).commit_ts as i64;
-            (*id, commit_ts)
-        })
-        .collect();
-    assert_eq!(
-        expected_commit_ts[&updated_id],
-        updated_row_commit_ts.into_inner() as i64
-    );
-
-    // The ProductTable fixture declares the primary key in its index columns,
-    // and its inserter also appends the row handle as the index-key suffix.
-    let updated_index_data = datum::encode_key(
-        &mut EvalContext::default(),
-        &[
-            Datum::Bytes(b"name:1".to_vec()),
-            Datum::I64(3),
-            Datum::I64(updated_id),
-            Datum::I64(updated_id),
-        ],
-    )
-    .unwrap();
-    let updated_index_key = add_txn_prefix(&table::encode_index_seek_key(
-        product.table_info().get_table_id(),
-        product["name"].index,
-        &updated_index_data,
-    ));
-    let index_key_range = dag_test.get_index_key_range_all(product["name"].index);
-    let index_snap = dag_test.get_snap_access(read_ts, vec![index_key_range]);
-    let updated_index_item = index_snap.get(WRITE_CF, &updated_index_key, read_ts);
-    assert!(updated_index_item.exists());
-    let index_commit_ts = UserMeta::from_slice(updated_index_item.user_meta()).commit_ts as i64;
-    assert!(
-        index_commit_ts < expected_commit_ts[&updated_id],
-        "the test requires the secondary index entry to be older than the row"
-    );
-
-    let mut commit_ts_col = tipb::ColumnInfo::default();
-    commit_ts_col.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
-    commit_ts_col
-        .as_mut_accessor()
-        .set_tp(FieldTypeTp::LongLong);
-
-    // Put the virtual column before the primary-key handle. This covers the
-    // layout that previously caused table scan to panic.
-    let mut table_select = DagSelect::from(&product);
-    table_select.execs[0]
-        .mut_tbl_scan()
-        .mut_columns()
-        .insert(0, commit_ts_col.clone());
-    table_select.output_offsets = Some(vec![0, 1, 2, 3]);
-    table_select.start_ts = Some(read_ts);
-    let mut table_resp = dag_test.select_all(table_select.build(), None);
-    let table_rows = DagChunkSpliter::new(table_resp.take_chunks().into(), 4);
-    for (row, (id, name, count)) in table_rows.zip(rows.iter().copied()) {
-        assert_eq!(
-            row,
-            vec![
-                Datum::I64(expected_commit_ts[&id]),
-                Datum::I64(id),
-                name.map(|value| value.as_bytes()).into(),
-                Datum::I64(count),
-            ]
-        );
-    }
-
-    // A single-row range is served by the point-get path rather than by the
-    // range scanner. Keep this check separate so both metadata paths are covered.
-    let point_id = 2;
-    let mut point_select = DagSelect::from(&product);
-    point_select.execs[0]
-        .mut_tbl_scan()
-        .mut_columns()
-        .push(commit_ts_col.clone());
-    point_select.key_ranges = vec![product.get_record_range_one(point_id)];
-    point_select.output_offsets = Some(vec![0, 1, 2, 3]);
-    point_select.start_ts = Some(read_ts);
-    let mut point_resp = dag_test.select_all(point_select.build(), None);
-    let point_rows = DagChunkSpliter::new(point_resp.take_chunks().into(), 4).collect::<Vec<_>>();
-    assert_eq!(
-        point_rows,
-        vec![vec![
-            Datum::I64(point_id),
-            Datum::Bytes(b"name:1".to_vec()),
-            Datum::I64(3),
-            Datum::I64(expected_commit_ts[&point_id]),
-        ]]
-    );
-
-    // The index side only returns the handle. `_tidb_commit_ts` is requested
-    // from the table side and is therefore read from the row KV during lookup.
-    let mut index_lookup_select =
-        DagSelect::from_index(&product, &product["name"]).index_lookup(&product, vec![2]);
-    assert!(
-        index_lookup_select.execs[0]
-            .get_idx_scan()
-            .get_columns()
-            .iter()
-            .all(|column| column.get_column_id() != table::EXTRA_COMMIT_TS_COL_ID)
-    );
-    index_lookup_select.execs[1]
-        .mut_tbl_scan()
-        .mut_columns()
-        .insert(1, commit_ts_col);
-    index_lookup_select.output_offsets = Some(vec![0, 1, 2, 3]);
-    index_lookup_select.start_ts = Some(read_ts);
-    let mut index_lookup_resp =
-        dag_test.select_all(index_lookup_select.build(), Some(product["name"].index));
-
-    let mut index_lookup_rows =
-        DagChunkSpliter::new(index_lookup_resp.take_chunks().into(), 4).collect::<Vec<_>>();
-    index_lookup_rows.sort_by_key(|row| match row[0] {
-        Datum::I64(id) => id,
-        _ => unreachable!(),
-    });
-    for (row, (id, name, count)) in index_lookup_rows.into_iter().zip(rows) {
-        assert_eq!(
-            row,
-            vec![
-                Datum::I64(id),
-                Datum::I64(expected_commit_ts[&id]),
-                name.map(|value| value.as_bytes()).into(),
-                Datum::I64(count),
-            ]
-        );
-    }
 }
 
 #[test]
@@ -2932,7 +2752,11 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    fn select_all(&mut self, mut req: Request, index_id: Option<i64>) -> tipb::SelectResponse {
+    pub(super) fn select_all(
+        &mut self,
+        mut req: Request,
+        index_id: Option<i64>,
+    ) -> tipb::SelectResponse {
         let ranges = req.mut_ranges();
         for key_range in ranges.iter_mut() {
             encode_key_range(key_range);

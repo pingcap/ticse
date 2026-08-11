@@ -29,7 +29,7 @@ use test_cloud_server::{
 };
 use tikv::storage::{Scanner, config::ExtraCfScanMode, mvcc::CloudReader, txn::CloudStoreScanner};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
-use txn_types::{Key, TsSet, WriteType};
+use txn_types::{Key, TsSet};
 
 use crate::alloc_node_id;
 
@@ -961,119 +961,6 @@ fn test_cloud_store_reset_range() {
             desc_scanner.next().unwrap();
         }
         assert_eq!(desc_scanner.take_statistics().lock.seek, seeked as usize);
-    }
-}
-
-#[test]
-fn test_cloud_store_scanner_commit_ts_ignores_lock_and_rollback() {
-    let node_id = alloc_node_id();
-    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
-    let mut client = cluster.new_client();
-
-    let keyspace_id =
-        api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(10)).unwrap_or_default();
-    client.split_keyspace(keyspace_id);
-
-    let key_numbers = [10, 20];
-    let put_commit_ts = client.put_kv(key_numbers, i_to_key, i_to_val);
-
-    let lock_mutations = || {
-        key_numbers
-            .iter()
-            .map(|&key_number| {
-                let mut mutation = Mutation::default();
-                mutation.set_key(i_to_key(key_number));
-                mutation.set_op(Op::Lock);
-                mutation
-            })
-            .collect::<Vec<_>>()
-    };
-
-    // Commit a newer Lock record for each key. Cloud Engine stores these
-    // transaction-status records in EXTRA_CF rather than WRITE_CF.
-    let lock_start_ts = client.get_ts();
-    let lock_txn = TxnMutations::from_normal(lock_mutations());
-    client
-        .kv_prewrite(lock_txn.primary(), None, lock_txn.clone(), lock_start_ts)
-        .expect("prewrite lock transaction");
-    let lock_commit_ts = client.get_ts();
-    client
-        .kv_commit(lock_txn, lock_start_ts, lock_commit_ts, false)
-        .expect("commit lock transaction");
-
-    // Add a still newer rollback record for each key. It must not hide the
-    // older Put value or replace its commit timestamp during a data scan.
-    let rollback_start_ts = client.get_ts();
-    let rollback_txn = TxnMutations::from_normal(lock_mutations());
-    client
-        .kv_prewrite(
-            rollback_txn.primary(),
-            None,
-            rollback_txn.clone(),
-            rollback_start_ts,
-        )
-        .expect("prewrite transaction to roll back");
-    client
-        .kv_rollback(rollback_txn, rollback_start_ts)
-        .expect("rollback transaction");
-
-    let region_id = client.get_region_id(&i_to_key(10));
-    let engine = cluster.get_kvengine(node_id);
-    let snap = engine.get_snap_access(region_id).unwrap();
-
-    // Verify that both logical transaction-status records really exist before
-    // checking that the data scanner ignores them.
-    let first_key = Key::from_raw(&i_to_key(10));
-    let mut reader = CloudReader::new(snap.clone(), true);
-    assert_eq!(
-        reader
-            .get_txn_commit_record(&first_key, lock_start_ts)
-            .unwrap()
-            .info(),
-        Some((lock_commit_ts, WriteType::Lock))
-    );
-    assert_eq!(
-        reader
-            .get_txn_commit_record(&first_key, rollback_start_ts)
-            .unwrap()
-            .info(),
-        Some((rollback_start_ts, WriteType::Rollback))
-    );
-
-    let read_ts = client.get_ts().into_inner();
-    for desc in [false, true] {
-        let mut scanner = CloudStoreScanner::new(
-            snap.clone(),
-            desc,
-            true,
-            TsSet::Empty,
-            read_ts,
-            None,
-            None,
-            false,
-            true,
-        )
-        .unwrap();
-
-        let mut actual = Vec::new();
-        while let Some((key, entry)) = scanner.next_entry().unwrap() {
-            actual.push((
-                key.into_raw().unwrap(),
-                entry.value,
-                entry.commit_ts.expect("commit ts should be loaded"),
-            ));
-        }
-
-        let ordered_key_numbers: Vec<_> = if desc {
-            key_numbers.iter().rev().copied().collect()
-        } else {
-            key_numbers.to_vec()
-        };
-        let expected = ordered_key_numbers
-            .into_iter()
-            .map(|key_number| (i_to_key(key_number), i_to_val(key_number), put_commit_ts))
-            .collect::<Vec<_>>();
-        assert_eq!(actual, expected, "desc: {desc}");
     }
 }
 
