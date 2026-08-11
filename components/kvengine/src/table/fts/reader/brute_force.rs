@@ -4,32 +4,30 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
+use tantivy::query::DocumentEvaluation;
 
 use super::VIRTUAL_SCORE_COLUMN_ID;
 use crate::table::{
     Error, Result,
     columnar::{Block, ColumnBuffer, ColumnarFilterReader},
-    fts::util::{StringifyFn, build_stringify_fn, empty_stringify_fn},
     schema_file::{Schema, SchemaBuf},
 };
 
 pub struct FtsBruteForceReader<R> {
     output_schema: Schema,
-    // `fts_col_idx` is used to find the fts_col in the schema.
-    // it may be `None` if schema does not contain fts_col.
-    fts_col_idx: Option<usize>,
-    // `inner_reader` is the reader that actually reads fts_col,
-    // it always reads the fts_col column and then score_col is calculated based on the result.
+    // The inner reader always reads every FTS source column.
     inner_reader: R,
-    // `string_fn` is used to convert the fts_col data to string.
-    string_fn: StringifyFn,
+    document_builder: super::BruteDocumentBuilder,
+    // FTS source columns referenced by the match expression but absent from the
+    // TableScan projection. They are appended to each read block so
+    // `document_builder` can assemble the full document, then stripped before
+    // returning rows to the caller.
+    extra_source_columns: Vec<tipb::ColumnInfo>,
     // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
     query: clara_fts::Query,
-    // `score_results` is used to store the score results for each row.
-    score_results: Vec<clara_fts::ScoredResult>,
-    // Temporary buffers reused between reads to avoid extra allocations.
-    score_buffer: Vec<f32>,
+    /// A reusable buffer that records whether each row matches. Match state
+    /// cannot be inferred from the score because Match(0.0) is valid.
     matched_buffer: Vec<bool>,
 }
 
@@ -38,32 +36,54 @@ impl FtsBruteForceReader<()> {
     ///
     /// - In FtsQueryTypeWithScore, last column is score_col, no need to read
     ///   physically, thus it will be removed from inner schema.
-    /// - In both FtsQueryTypeWithScore and FtsQueryTypeWithNoScore, fts column
-    ///   may be not included in the TableScan schema (if user query does not
-    ///   actually need its value). However as we are doing FTS without an index
-    ///   we still need the data of fts column. So fts will be added in inner
-    ///   schema.
+    /// - In both FtsQueryTypeWithScore and FtsQueryTypeWithNoScore, source
+    ///   columns referenced by the FTS expression may be absent from the
+    ///   TableScan schema. Brute-force evaluation still needs their values, so
+    ///   all missing source columns are appended to the inner schema.
     ///
     /// IMPORTANT: schema and query must be first validated before calling this
     /// function.
-    pub fn build_inner_schema(schema: &Schema, query: &clara_fts::Query) -> Result<Schema> {
-        let text_col = &query.info().get_columns()[0];
-        let has_text_col = schema
-            .columns
-            .iter()
-            .any(|c| c.get_column_id() == text_col.get_column_id());
-
+    ///
+    /// `schema` is the TableScan projection and may omit source columns
+    /// referenced by a multi-field match expression. Those field references
+    /// only carry column IDs, while `FtsQueryInfo.columns` is the legacy
+    /// single-column entry. `source_schema` provides the complete table schema
+    /// needed to recover their `ColumnInfo`s for physical reads.
+    pub fn build_inner_schema(
+        schema: &Schema,
+        source_schema: &Schema,
+        query: &clara_fts::Query,
+    ) -> Result<Schema> {
         let mut new_inner = (*schema.inner).clone();
         if query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             // In FtsQueryTypeWithScore, the last column is score_col, need to remove
-            debug_assert_eq!(
-                new_inner.columns.last().unwrap().get_column_id(),
-                VIRTUAL_SCORE_COLUMN_ID
-            );
+            let Some(last_column) = new_inner.columns.last() else {
+                return Err(Error::Other(
+                    "FtsQueryTypeWithScore schema must have at least 1 column".to_string(),
+                ));
+            };
+            if last_column.get_column_id() != VIRTUAL_SCORE_COLUMN_ID {
+                return Err(Error::Other(
+                    "FtsQueryTypeWithScore schema must have score column".to_string(),
+                ));
+            }
             new_inner.columns.pop();
         }
-        if !has_text_col {
-            new_inner.columns.push(text_col.clone());
+        for column_id in super::document_column_ids(query)? {
+            if new_inner
+                .columns
+                .iter()
+                .any(|column| column.get_column_id() == column_id)
+            {
+                continue;
+            }
+            let source_column = source_schema.find_column_by_id(column_id).ok_or_else(|| {
+                Error::Other(format!(
+                    "cannot find FTS source column {} for brute-force fallback",
+                    column_id
+                ))
+            })?;
+            new_inner.columns.push(source_column.clone());
         }
 
         let buf = SchemaBuf {
@@ -87,37 +107,45 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
                 "FtsBruteForceReader inner schema must have at least 1 column".to_string(),
             ));
         }
-        let fts_col_id = query.info().get_columns()[0].get_column_id();
-        let fts_col_idx = schema
-            .columns
-            .iter()
-            .position(|c| c.get_column_id() == fts_col_id);
-        let fts_col_info = if let Some(idx) = fts_col_idx {
-            &schema.columns[idx]
-        } else {
-            let col_info = inner_schema.columns.last().unwrap();
-            if col_info.get_column_id() != fts_col_id {
-                return Err(Error::Other(
-                    "FtsBruteForceReader cannot find fts column in inner schema".to_string(),
-                ));
-            }
-            col_info
-        };
-
-        let string_fn = build_stringify_fn(fts_col_info).unwrap_or_else(|_| empty_stringify_fn());
+        let output_data_columns = schema.columns.len()
+            - usize::from(
+                query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore,
+            );
+        if inner_schema.columns.len() < output_data_columns {
+            return Err(Error::Other(
+                "FtsBruteForceReader inner schema has fewer columns than output schema".to_string(),
+            ));
+        }
+        let extra_source_columns = inner_schema.columns[output_data_columns..].to_vec();
+        let document_builder = super::BruteDocumentBuilder::new(inner_schema, query)
+            .map_err(|error| Error::Other(error.to_string()))?;
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
         Ok(Self {
             output_schema: schema.clone(),
-            fts_col_idx,
             inner_reader,
-            string_fn,
+            document_builder,
+            extra_source_columns,
             brute_searcher,
             query: query.clone(),
-            score_results: Vec::new(),
-            score_buffer: Vec::new(),
             matched_buffer: Vec::new(),
         })
+    }
+
+    fn append_extra_source_columns(&self, block: &mut Block) {
+        for column in &self.extra_source_columns {
+            block.columns.push(ColumnBuffer::new_from_col_info(column));
+        }
+    }
+
+    fn remove_extra_source_columns(&self, block: &mut Block) {
+        debug_assert!(
+            block.columns.len() >= self.extra_source_columns.len(),
+            "extra FTS source columns must be appended before removal",
+        );
+        block
+            .columns
+            .truncate(block.columns.len() - self.extra_source_columns.len());
     }
 
     /// `read_with_score` handles the case where fts_type is
@@ -129,61 +157,37 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
         let mut score_col = block.columns.pop().unwrap();
 
-        // If fts_col_idx is None, it means that there is no fts column in the schema,
-        // so need to add a column in block to read the original data. When adding the
-        // fts column, it will be added to the last column.
-        if self.fts_col_idx.is_none() {
-            let fts_col = ColumnBuffer::new_from_col_info(
-                self.inner_reader.get_schema().columns.last().unwrap(),
-            );
-            block.columns.push(fts_col);
-        }
+        self.append_extra_source_columns(block);
         let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
 
-        let fts_col = if let Some(idx) = self.fts_col_idx {
-            &block.columns[idx]
-        } else {
-            &block.columns[block.columns.len() - 1]
-        };
-
-        self.brute_searcher.clear();
+        self.matched_buffer.clear();
+        self.matched_buffer.resize(rows, false);
         for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
-                    }
-                    _ => self.brute_searcher.add_null(),
+            let document = self
+                .document_builder
+                .build(block, row)
+                .map_err(|error| Error::Other(error.to_string()))?;
+            let score = match self
+                .brute_searcher
+                .evaluate_document(&document)
+                .map_err(|error| Error::Other(error.to_string()))?
+            {
+                DocumentEvaluation::Match(score) => {
+                    self.matched_buffer[row] = true;
+                    score as f64
                 }
-            } else {
-                self.brute_searcher.add_null();
-            }
+                DocumentEvaluation::NoMatch => 0.0,
+            };
+            score_col.push_value(&score.to_le_bytes());
         }
 
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
-
-        self.score_buffer.clear();
-        self.score_buffer.resize(rows, 0.0);
-        for result in &self.score_results {
-            self.score_buffer[result.doc_id as usize] = result.score;
-        }
-        for row in 0..rows {
-            let score_f64 = self.score_buffer[row] as f64;
-            score_col.push_value(&score_f64.to_le_bytes());
-        }
-
-        // When fts_col_idx is None, the last column of block.columns is the fts_col
-        // which we added, and needs to be removed.
-        if self.fts_col_idx.is_none() {
-            block.columns.pop().unwrap();
-        }
+        self.remove_extra_source_columns(block);
         block.columns.push(score_col);
 
-        // Keep only rows that have matching scores
-        block.retain_rows(|row_idx| self.score_buffer[row_idx] > 0.0);
+        // Match state is independent of the score value. In particular,
+        // filter-mode ConstScoreQuery returns Match(0.0).
+        let matched = &self.matched_buffer;
+        block.retain_rows(|row_idx| matched[row_idx]);
 
         Ok((block.length(), drained))
     }
@@ -197,48 +201,26 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        if self.fts_col_idx.is_none() {
-            let fts_col_src = ColumnBuffer::new_from_col_info(
-                self.inner_reader.get_schema().columns.last().unwrap(),
-            );
-            block.columns.push(fts_col_src);
-        }
+        self.append_extra_source_columns(block);
         let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
-
-        let fts_col = if let Some(idx) = self.fts_col_idx {
-            &block.columns[idx]
-        } else {
-            &block.columns[block.columns.len() - 1]
-        };
-
-        self.brute_searcher.clear();
-        for row in 0..rows {
-            if let Some(fts_data) = fts_col.get_value(row) {
-                match (self.string_fn)(fts_data) {
-                    Ok(fts_text) if !fts_text.is_empty() => {
-                        self.brute_searcher.add_document(fts_text.as_ref())
-                    }
-                    _ => self.brute_searcher.add_null(),
-                }
-            } else {
-                self.brute_searcher.add_null();
-            }
-        }
-
-        self.score_results.clear();
-        self.brute_searcher
-            .search(&mut self.score_results)
-            .map_err(|e| Error::Other(e.to_string()))?;
 
         self.matched_buffer.clear();
         self.matched_buffer.resize(rows, false);
-        for result in &self.score_results {
-            self.matched_buffer[result.doc_id as usize] = true;
+        for row in 0..rows {
+            let document = self
+                .document_builder
+                .build(block, row)
+                .map_err(|error| Error::Other(error.to_string()))?;
+            if let DocumentEvaluation::Match(_) =
+                self.brute_searcher
+                    .evaluate_document(&document)
+                    .map_err(|error| Error::Other(error.to_string()))?
+            {
+                self.matched_buffer[row] = true;
+            }
         }
 
-        if self.fts_col_idx.is_none() {
-            block.columns.pop().unwrap();
-        }
+        self.remove_extra_source_columns(block);
 
         // Keep only rows that have matching scores
         let matched = &self.matched_buffer;
@@ -280,9 +262,6 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
 
     #[inline]
     fn reset(&mut self) {
-        self.brute_searcher.clear();
-        self.score_results.clear();
-        self.score_buffer.clear();
         self.matched_buffer.clear();
         self.inner_reader.reset();
     }
@@ -311,6 +290,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        block.reset();
         if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             self.read_with_score(block, limit).await
         } else {
@@ -329,7 +309,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bytes::Buf;
-    use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
+    use clara_fts::{
+        FTS_MATCH_EXPR_METADATA_VERSION, IndexLayout, PhysicalFieldType, Query, SingleFieldLayout,
+        test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query},
+    };
+    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef};
+    use tantivy::schema::Field;
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
@@ -340,12 +325,89 @@ mod tests {
         },
         fts::{
             iter::{CommonPk, IntPk},
-            test_util::{SchemaBuilder, new_block, new_columnar},
+            test_util::{
+                SchemaBuilder, make_standard_filter_match_expr_query, new_block, new_columnar,
+            },
         },
         schema_file::Schema,
     };
 
     static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(10_000);
+
+    fn build_inner_schema(schema: &Schema, query: &clara_fts::Query) -> Schema {
+        FtsBruteForceReader::build_inner_schema(schema, schema, query).unwrap()
+    }
+
+    #[test]
+    fn build_inner_schema_rejects_source_column_missing_from_table_schema() {
+        let table_id = 99;
+        let source_column_id = 7;
+        let schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "rust".to_string(),
+            column_id: source_column_id,
+            index_id: 1,
+            ..Default::default()
+        });
+
+        let error = match FtsBruteForceReader::build_inner_schema(&schema, &schema, &query) {
+            Ok(_) => panic!("missing source column unexpectedly used query metadata"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(&format!(
+            "cannot find FTS source column {} for brute-force fallback",
+            source_column_id
+        )));
+    }
+
+    fn index_field(column_id: i64, analyzer_type: FullTextAnalyzerType) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(column_id);
+        let option = field.mut_index_field_option();
+        option.set_analyzer_type(analyzer_type);
+        option.set_enable_bm25(true);
+        field
+    }
+
+    fn match_word(column_id: i64, index_field: &str, query_text: &str) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+        expr.set_val(
+            serde_json::to_vec(&serde_json::json!({
+                "version": FTS_MATCH_EXPR_METADATA_VERSION,
+                "score_mode": "inherit",
+                "query": query_text,
+                "fields": [{
+                    "col_id": column_id,
+                    "index_field": index_field,
+                }],
+            }))
+            .unwrap(),
+        );
+        expr
+    }
+
+    fn match_exact_i64(column_id: i64, value: i64) -> tipb::Expr {
+        let mut expr = tipb::Expr::new();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+        expr.set_val(
+            serde_json::to_vec(&serde_json::json!({
+                "version": FTS_MATCH_EXPR_METADATA_VERSION,
+                "score_mode": "filter",
+                "query": value,
+                "fields": [{
+                    "col_id": column_id,
+                    "index_field": "EXACT_VALUE_V1",
+                }],
+            }))
+            .unwrap(),
+        );
+        expr
+    }
 
     fn mvcc_reader_from_file(
         file: ColumnarFile,
@@ -376,7 +438,7 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = build_inner_schema(&query_schema, &query);
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -435,6 +497,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_with_score_keeps_zero_score_matches() {
+        let table_id = 150;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(7, FieldTypeTp::String)
+            .fts_score_column(false)
+            .schema();
+        let query = make_standard_filter_match_expr_query("rust", 7, 1).unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("plain text");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.handles.get_int_handle_value(0), 1);
+        assert_eq!(
+            block
+                .columns
+                .last()
+                .unwrap()
+                .get_value(0)
+                .unwrap()
+                .get_f64_le(),
+            0.0
+        );
+    }
+
+    #[tokio::test]
     async fn read_no_score_filters_rows_without_score_column() {
         let table_id = 200;
         let table_schema = SchemaBuilder::<IntPk>::new(table_id)
@@ -451,7 +560,7 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = build_inner_schema(&query_schema, &query);
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -501,6 +610,240 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_column_match_expr_reads_source_columns_missing_from_projection() {
+        let table_id = 225;
+        let index_id = 9;
+        let first_source_column_id = 7;
+        let second_source_column_id = 8;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(first_source_column_id, FieldTypeTp::String)
+            .column(second_source_column_id, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let index_fields = vec![
+            index_field(
+                first_source_column_id,
+                FullTextAnalyzerType::FtsAnalyzerStandardV1,
+            ),
+            index_field(
+                second_source_column_id,
+                FullTextAnalyzerType::FtsAnalyzerStandardV1,
+            ),
+        ];
+        let mut info = PlainFtsQueryInfo {
+            column_id: first_source_column_id,
+            index_id,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr()
+            .push(match_word(first_source_column_id, "STANDARD_V1", "rust"));
+        info.mut_match_expr()
+            .push(match_word(second_source_column_id, "STANDARD_V1", "search"));
+        let query = Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
+            .unwrap();
+
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
+        assert_eq!(
+            inner_schema
+                .columns
+                .iter()
+                .map(|column| column.get_column_id())
+                .collect::<Vec<_>>(),
+            vec![1, first_source_column_id, second_source_column_id]
+        );
+
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust language");
+                    datum("search engine");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("rust language");
+                    datum("database");
+                });
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum("go language");
+                    datum("search engine");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+            });
+        });
+        assert!(block.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn native_exact_match_expr_reads_numeric_source_column() {
+        let table_id = 227;
+        let index_id = 11;
+        let source_column_id = 7;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(source_column_id, FieldTypeTp::LongLong)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let index_fields = vec![index_field(
+            source_column_id,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+        )];
+        let layout = IndexLayout::new(vec![SingleFieldLayout::new_with_field_type_and_bm25(
+            Field::from_field_id(0),
+            "0",
+            PhysicalFieldType::I64,
+            true,
+        )]);
+        let mut info = PlainFtsQueryInfo {
+            column_id: source_column_id,
+            index_id,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr()
+            .push(match_exact_i64(source_column_id, 7));
+        let query = Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &layout)
+            .unwrap();
+
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum(7);
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum(-9);
+                });
+                row(3, 10, false, |datum| {
+                    datum(30);
+                    datum(7);
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+            });
+            row(3, 10, false, |datum| {
+                datum(30);
+            });
+        });
+        assert!(block.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn match_expr_populates_multiple_analyzer_fields_from_one_source_column() {
+        let table_id = 226;
+        let index_id = 10;
+        let source_column_id = 7;
+        let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .column(source_column_id, FieldTypeTp::String)
+            .schema();
+        let query_schema = SchemaBuilder::<IntPk>::new(table_id)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let index_fields = vec![
+            index_field(
+                source_column_id,
+                FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            ),
+            index_field(
+                source_column_id,
+                FullTextAnalyzerType::FtsAnalyzerStandardV1,
+            ),
+        ];
+        let mut info = PlainFtsQueryInfo {
+            column_id: source_column_id,
+            index_id,
+            ..Default::default()
+        }
+        .as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(match_word(
+            source_column_id,
+            "EXACT_VALUE_V1",
+            "rust search",
+        ));
+        info.mut_match_expr()
+            .push(match_word(source_column_id, "STANDARD_V1", "rust"));
+        let query = Query::new(info)
+            .unwrap()
+            .resolve_with_index_layout(&index_fields, &IndexLayout::from_field_names(["0", "1"]))
+            .unwrap();
+        assert_eq!(query.document_fields().unwrap().len(), 2);
+
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
+        assert_eq!(
+            inner_schema
+                .columns
+                .iter()
+                .map(|column| column.get_column_id())
+                .collect::<Vec<_>>(),
+            vec![1, source_column_id]
+        );
+
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let columnar_file = new_columnar(file_id, 50)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum(10);
+                    datum("rust search");
+                });
+                row(2, 10, false, |datum| {
+                    datum(20);
+                    datum("rust engine");
+                });
+            })
+            .finish_as_file();
+        let mvcc_reader = mvcc_reader_from_file(columnar_file, &inner_schema, 50);
+        let mut reader = FtsBruteForceReader::new(mvcc_reader, &query_schema, &query).unwrap();
+        reader.set_unbounded_handle_range().await.unwrap();
+
+        let block = reader.read_all().await;
+        let expected = new_block::<IntPk>(&query_schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+            });
+        });
+        assert!(block.eq(&expected));
+    }
+
+    #[tokio::test]
     async fn read_no_score_filters_when_query_schema_lacks_all_columns() {
         let table_id = 250;
         let table_schema = SchemaBuilder::<IntPk>::new(table_id)
@@ -514,7 +857,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -561,7 +905,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -613,7 +958,8 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema =
+            FtsBruteForceReader::build_inner_schema(&query_schema, &table_schema, &query).unwrap();
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -671,7 +1017,7 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = build_inner_schema(&query_schema, &query);
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -722,7 +1068,7 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = build_inner_schema(&query_schema, &query);
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<IntPk>(&table_schema, |row| {
@@ -780,7 +1126,7 @@ mod tests {
             index_id: 1,
             ..Default::default()
         });
-        let inner_schema = FtsBruteForceReader::build_inner_schema(&query_schema, &query).unwrap();
+        let inner_schema = build_inner_schema(&query_schema, &query);
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let columnar_file = new_columnar(file_id, 50)
             .table::<CommonPk>(&table_schema, |row| {
