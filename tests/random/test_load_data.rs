@@ -48,7 +48,7 @@ pub(crate) fn spawn_load_data(
                 .unwrap(),
         ));
         let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
-        let master_key = runtime.block_on(security_config.new_master_key());
+        let master_key = runtime.block_on(security_config.new_master_key()).unwrap();
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let start_time = Instant::now();
         let mut last_time = start_time;

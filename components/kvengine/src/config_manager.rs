@@ -236,6 +236,7 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = 8;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_topn_max_pushdown_rows = 12_345;
         let change: ConfigChange = cfg.diff(&new_cfg);
         assert!(!change.is_empty(), "diff must include the online fields");
 
@@ -250,6 +251,7 @@ mod tests {
             live.remote_coprocessor_min_process_duration,
             new_cfg.remote_coprocessor_min_process_duration
         );
+        assert_eq!(live.remote_coprocessor_topn_max_pushdown_rows, 12_345);
     }
 
     #[test]

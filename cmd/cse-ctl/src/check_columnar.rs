@@ -201,7 +201,11 @@ async fn check_columnar(
         total_keyspace_count, total_regions
     );
 
-    let master_key = config.security.new_master_key().await;
+    let master_key = config
+        .security
+        .new_master_key()
+        .await
+        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         ctx.dfs.clone(),

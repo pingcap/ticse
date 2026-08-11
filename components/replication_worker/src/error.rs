@@ -22,6 +22,8 @@ pub enum Error {
     PdClientError(#[from] pd_client::Error),
     #[error("hyper error {0}")]
     HyperError(#[from] hyper::Error),
+    #[error("security HTTP client error {0}")]
+    SecurityHttpClientError(#[from] security::HttpClientError),
     #[error("rfengine error {0}")]
     RfEngineError(#[from] rfengine::Error),
     #[error("store timeout {0}")]

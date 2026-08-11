@@ -16,8 +16,8 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
-    current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
+    encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -43,7 +43,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -169,7 +169,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(crate) encryption_state: RwLock<EncryptionState>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -268,6 +268,33 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+fn is_same_pending_encryption_state(
+    current: &EncryptionState,
+    resolved_from: &EncryptionState,
+) -> bool {
+    match (current, resolved_from) {
+        (
+            EncryptionState::Pending {
+                keyspace_id: current_keyspace_id,
+                data_key_id: current_data_key_id,
+                encryption_meta: current_meta,
+                ..
+            },
+            EncryptionState::Pending {
+                keyspace_id,
+                data_key_id,
+                encryption_meta,
+                ..
+            },
+        ) => {
+            current_keyspace_id == keyspace_id
+                && current_data_key_id == data_key_id
+                && Arc::ptr_eq(current_meta, encryption_meta)
+        }
+        _ => false,
+    }
+}
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -287,20 +314,20 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_state = encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
             Some(range.keyspace_id),
         );
-        if let Some(encryption_key) = &encryption_key {
-            let _ = encryption_key_manager
-                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
-        }
+        let _ = encryption_key_manager
+            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
+        let memtable_implementation =
+            MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -309,7 +336,12 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty(range, inner_key_off, limiter)),
+            data: RwLock::new(ShardData::new_empty(
+                range,
+                inner_key_off,
+                limiter,
+                memtable_implementation,
+            )),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -337,7 +369,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key: encryption_key.into(),
+            encryption_state: RwLock::new(encryption_state),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -453,6 +485,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -466,20 +501,20 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
-        let encryption_key = if cs.has_snapshot() {
+        let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_from_shard_properties(
+            encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
-            None
+            EncryptionState::Disabled
         };
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
@@ -508,7 +543,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -574,7 +609,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -619,6 +654,7 @@ impl Shard {
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
             let txn_chunk_manager = ctx.txn_chunk_manager.clone();
+            let encryption_state = encryption_state.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -626,7 +662,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            encryption_key,
+                            encryption_state,
                         )
                     })
                     .await
@@ -1138,7 +1174,7 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
-        let mut new_mem_tbls = vec![CfTable::new()];
+        let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -1463,6 +1499,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
@@ -2620,8 +2661,28 @@ impl Shard {
         *guard = data
     }
 
+    /// Returns a snapshot after requiring its encryption key to be ready.
+    ///
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::try_new_snap_access`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
+        self.ensure_encryption_key_ready().unwrap_or_else(|err| {
+            panic!(
+                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                self.tag(),
+                err
+            )
+        });
         SnapAccess::new(self)
+    }
+
+    /// Returns a snapshot, reporting encryption-key readiness failures.
+    ///
+    /// This is the fallible counterpart of [`Self::new_snap_access`].
+    pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
+        self.ensure_encryption_key_ready()?;
+        Ok(SnapAccess::new(self))
     }
 
     pub fn get_writable_mem_table_state(
@@ -2781,16 +2842,46 @@ impl Shard {
         data.vector_indexes.get(table_id, index_id, col_id).cloned()
     }
 
-    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.read().unwrap().clone()
+    pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        let key_state = self.encryption_state.read().unwrap().clone();
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
+                self.range.keyspace_id,
+                self.tag()
+            ))
+        })?;
+        if matches!(key_state, EncryptionState::Pending { .. }) {
+            let Some(encryption_key) = &encryption_key else {
+                return Ok(None);
+            };
+            let mut guard = self.encryption_state.write().unwrap();
+            if is_same_pending_encryption_state(&guard, &key_state) {
+                *guard = EncryptionState::Ready(encryption_key.clone());
+            }
+        }
+        Ok(encryption_key)
     }
 
-    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_key.write().unwrap() = encryption_key;
+    /// Returns the shard's ready key or unresolved key state.
+    ///
+    /// This is for replay paths that may need to parse encrypted raft entries
+    /// but should not require KMS until decryption is actually needed.
+    pub fn get_encryption_state(&self) -> EncryptionState {
+        self.encryption_state.read().unwrap().clone()
+    }
+
+    pub fn set_encryption_state(&self, key_state: EncryptionState) {
+        *self.encryption_state.write().unwrap() = key_state;
+    }
+
+    /// Ensures the shard-held encryption key can decrypt data.
+    pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
+        self.try_get_encryption_key().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key.read().unwrap().is_some()
+        self.encryption_state.read().unwrap().is_encrypted()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -2930,20 +3021,39 @@ impl Shard {
     }
 }
 
-/// Returns the encryption key for a shard from its properties.
+/// Returns a ready encryption key from shard properties.
 /// - `ENCRYPTION_META_KEY` is the additive CMEK format.
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
 ///
+/// Unlike `encryption_state_from_shard_properties`, this contacts KMS
+/// for CMEK metadata and returns an error if the key cannot be resolved.
 /// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
-/// warn so the shard can keep running while operators investigate. This path
-/// does not treat the process latch as authoritative; it just prefers metadata
-/// first and otherwise falls back to the legacy key.
+/// warn so the shard can keep running while operators investigate.
 pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
-) -> Option<EncryptionKey> {
+) -> cloud_encryption::Result<Option<EncryptionKey>> {
+    encryption_state_from_shard_properties(
+        props,
+        encryption_key_manager,
+        legacy_master_key,
+        keyspace_id,
+    )
+    .resolve_ready_key()
+}
+
+/// Loads shard encryption properties without requiring KMS availability.
+///
+/// Legacy exported keys are returned as ready keys. CMEK metadata is only
+/// registered and returned as a pending `EncryptionState`.
+pub fn encryption_state_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
+) -> EncryptionState {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2956,20 +3066,23 @@ pub fn encryption_key_from_shard_properties(
         );
     }
 
-    let (mode, value) = encryption_meta
+    let Some((mode, value)) = encryption_meta
         .map(|value| (EncryptionMethod::Metadata, value))
-        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))?;
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
+    else {
+        return EncryptionState::Disabled;
+    };
     encryption_key_manager.set_mode_if_unset(mode);
 
-    Some(match mode {
+    match mode {
         EncryptionMethod::Metadata => {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
-                .expect("failed to get key from ENCRYPTION_META_KEY")
+            encryption_state_from_meta_bytes(encryption_key_manager, &value, keyspace_id)
         }
         EncryptionMethod::Legacy => legacy_master_key
             .decrypt_encryption_key(&value)
-            .expect("failed to get key from ENCRYPTION_KEY"),
-    })
+            .map(EncryptionState::Ready)
+            .unwrap_or_else(|err| EncryptionState::from_error(keyspace_id, err)),
+    }
 }
 
 impl BoundedDataSet for Shard {
@@ -3210,11 +3323,12 @@ impl ShardData {
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
+        memtable_implementation: MemTableImplementation,
     ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::new()],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -3539,6 +3653,10 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
+    fn get_mem_table_memory_usage(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
+    }
+
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
     }
@@ -3742,11 +3860,11 @@ impl ShardDataCore {
     }
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
-        let mem_table_size = self.get_mem_table_size();
+        let mem_table_memory_usage = self.get_mem_table_memory_usage();
         let l0_table_size = self.get_l0_total_size();
         self.limiter.update_usage(
             tag,
-            mem_table_size,
+            mem_table_memory_usage,
             l0_table_size,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
@@ -4594,6 +4712,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -4809,7 +4938,8 @@ mod tests {
             &master_key,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("metadata encryption property should resolve to a ready key");
         assert_eq!(
             encryption_key.get_type(),
             cloud_encryption::KEY_TYPE_AES_256_CTR
@@ -4958,8 +5088,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

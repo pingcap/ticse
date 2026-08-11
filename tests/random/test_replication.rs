@@ -34,7 +34,6 @@ const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_COUNT: usize = 1;
-const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
 const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
@@ -64,7 +63,7 @@ fn test_random_replication() {
 
     let mut rng = thread_rng();
 
-    let mut switches = Switches::from_env();
+    let mut switches = normalized_switches();
     // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
     // if the snapshot is earlier than GC safe point.
     switches.tidb_gc_lifetime = "600s".into();
@@ -72,22 +71,6 @@ fn test_random_replication() {
     switches.rfengine_target_file_size =
         ReadableSize(*[8 << 20, 2 << 20].choose(&mut rng).unwrap());
     info!("switches: {:?}", switches);
-
-    // Start local provider in advance.
-    let rep_dir_copy = rep_dir.clone();
-    let rep_log_level = switches.rep_log_level.clone();
-    let rep_cdc_newarch = switches.rep_cdc_newarch;
-    let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(
-            KEYSPACE_ID,
-            rep_dir_copy,
-            6000,
-            rep_log_level,
-            rep_cdc_newarch,
-        );
-        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
-        local_provider
-    });
 
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
@@ -101,6 +84,25 @@ fn test_random_replication() {
         &tc,
     );
     let keyspace_manager = cluster.keyspace_manager().clone();
+    let workload_keyspace_id = keyspace_manager
+        .get_first_keyspace()
+        .expect("no workload keyspace");
+
+    // Start local provider after PD's workload keyspace ID is known.
+    let rep_dir_copy = rep_dir.clone();
+    let rep_log_level = switches.rep_log_level.clone();
+    let rep_cdc_newarch = switches.rep_cdc_newarch;
+    let local_provider_task = runtime.spawn_blocking(move || {
+        let mut local_provider = LocalProvider::new(
+            workload_keyspace_id,
+            rep_dir_copy,
+            6000,
+            rep_log_level,
+            rep_cdc_newarch,
+        );
+        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
+        local_provider
+    });
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(
@@ -129,7 +131,7 @@ fn test_random_replication() {
     let pool = runtime.block_on(connect_tidb_opts(
         &tc,
         &keyspace_manager,
-        KEYSPACE_ID,
+        workload_keyspace_id,
         ConnectTidbOptions::log_statements(),
     ));
     let table_name = "rep_table";
@@ -227,7 +229,7 @@ fn test_random_replication() {
     let worker_base_url = format!("http://{}/cdc", worker_addr);
     let cdc_addr = local_provider.cdc_server_addr();
     // add keyspace before add task.
-    let add_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+    let add_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={workload_keyspace_id}");
     let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
     dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
 
@@ -235,7 +237,7 @@ fn test_random_replication() {
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
-    assert_eq!(keyspaces.keyspace_ids, vec![KEYSPACE_ID]);
+    assert_eq!(keyspaces.keyspace_ids, vec![workload_keyspace_id]);
 
     // Prepare downstream TiDB.
     let opts_downstream = sqlx::mysql::MySqlConnectOptions::new()
@@ -262,7 +264,8 @@ fn test_random_replication() {
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
     let start_ts = backup_ts;
     let changefeed_id = "rep-task";
-    let add_task_url = format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
+    let add_task_url =
+        format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={workload_keyspace_id}");
     let task_params = ChangefeedParams {
         changefeed_id: changefeed_id.into(),
         sink_uri,
@@ -305,7 +308,7 @@ fn test_random_replication() {
 
     // Get task list has rep-task.
     let get_task_list_url =
-        format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
+        format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={workload_keyspace_id}");
     let resp = dispatch_http(
         &worker_client,
         get_task_list_url.clone(),
@@ -317,7 +320,7 @@ fn test_random_replication() {
     assert!(resp.contains(changefeed_id));
 
     // Start sync_diff_worker.
-    let upstream = get_tidb_conn_params(&tc, &keyspace_manager, KEYSPACE_ID);
+    let upstream = get_tidb_conn_params(&tc, &keyspace_manager, workload_keyspace_id);
     let downstream = ConnParams {
         host: "127.0.0.1".into(),
         port: 9001,
@@ -399,20 +402,20 @@ fn test_random_replication() {
         // Pause the changefeed.
         info!("pause changefeed");
         let pause_task_url = format!(
-            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id={KEYSPACE_ID}"
+            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id={workload_keyspace_id}"
         );
         dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
     } else {
         info!("remove task");
         let remove_task_url = format!(
-            "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id={KEYSPACE_ID}",
-            worker_base_url
+            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}?keyspace_id={workload_keyspace_id}"
         );
         dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
 
         // Remove keyspace.
         info!("remove keyspace");
-        let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+        let remove_keyspace_url =
+            format!("{worker_base_url}/keyspace?keyspace_id={workload_keyspace_id}");
         dispatch_http(
             &worker_client,
             remove_keyspace_url,
@@ -451,7 +454,7 @@ fn test_random_replication() {
         // Resume the changefeed.
         info!("resume changefeed");
         let resume_task_url = format!(
-            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id={KEYSPACE_ID}"
+            "{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id={workload_keyspace_id}"
         );
         must_wait_result(
             || {
@@ -469,7 +472,8 @@ fn test_random_replication() {
         );
     } else {
         info!("add keyspace");
-        let add_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+        let add_keyspace_url =
+            format!("{worker_base_url}/keyspace?keyspace_id={workload_keyspace_id}");
         let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
         dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
 
@@ -477,7 +481,7 @@ fn test_random_replication() {
         let get_keyspace_url = format!("{worker_base_url}/keyspace");
         let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
         let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
-        assert_eq!(keyspaces.keyspace_ids, vec![KEYSPACE_ID]);
+        assert_eq!(keyspaces.keyspace_ids, vec![workload_keyspace_id]);
 
         info!("add task");
         let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
@@ -490,10 +494,10 @@ fn test_random_replication() {
 
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
-    let row_key_5 = encode_pd_table_key(table_id, 5);
+    let row_key_5 = encode_pd_table_key(workload_keyspace_id, table_id, 5);
     block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
         .unwrap();
-    let row_key_1 = encode_pd_table_key(table_id, 1);
+    let row_key_1 = encode_pd_table_key(workload_keyspace_id, table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
@@ -587,19 +591,20 @@ fn test_random_replication() {
     // Remove task.
     info!("remove task");
     let remove_task_url = format!(
-        "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id={KEYSPACE_ID}",
-        worker_base_url
+        "{worker_base_url}/api/v2/changefeeds/{changefeed_id}?keyspace_id={workload_keyspace_id}"
     );
     dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
 
     // Get task list doesn't have rep-task.
-    let get_task_list_rul = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}",);
+    let get_task_list_rul =
+        format!("{worker_base_url}/keyspace?keyspace_id={workload_keyspace_id}");
     let resp = dispatch_http(&worker_client, get_task_list_rul, "GET", "".to_string()).unwrap();
     assert!(!resp.contains(changefeed_id));
 
     // Remove keyspace.
     info!("remove keyspace");
-    let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id={KEYSPACE_ID}");
+    let remove_keyspace_url =
+        format!("{worker_base_url}/keyspace?keyspace_id={workload_keyspace_id}");
     dispatch_http(
         &worker_client,
         remove_keyspace_url,
@@ -674,8 +679,8 @@ fn dispatch_http<S: AsRef<str>>(
     Ok(body_str)
 }
 
-fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
-    let mut raw_split_key = ApiV2::get_keyspace_prefix_by_id(1);
+fn encode_pd_table_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {
+    let mut raw_split_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let table_row_key = encode_row_key(table_id, handle);
     raw_split_key.extend_from_slice(&table_row_key);
     encode_bytes(&raw_split_key)

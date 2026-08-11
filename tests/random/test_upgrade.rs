@@ -60,7 +60,7 @@ fn test_random_upgrade() {
         .unwrap();
     let _guard = runtime.enter();
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     let upgrade_switches = UpgradeTestSwitches::from_env();
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 
@@ -125,7 +125,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _conf| {},
+        apply_current_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -147,7 +147,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
-        |_, _conf| {},
+        apply_old_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -169,7 +169,7 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _conf| {},
+        apply_current_version_config_overrides,
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -257,6 +257,17 @@ fn prepare_tikv_workers(
     )
 }
 
+fn apply_old_version_config_overrides(_: u16, conf: &mut TikvConfig) {
+    // The old release defaults to Tokio and its DFS reads are incompatible with
+    // YATP.
+    // See #5791.
+    conf.readpool.unified.use_tokio = true;
+}
+
+fn apply_current_version_config_overrides(_: u16, conf: &mut TikvConfig) {
+    conf.readpool.unified.use_tokio = false;
+}
+
 fn prepare_cluster(
     dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
@@ -282,6 +293,8 @@ fn prepare_cluster(
 
         // Old version (release build) will check the config value (see #3494).
         conf.rfengine.rlog_file_size = ReadableSize(rfengine::engine::MIN_RLOG_FILE_SIZE);
+
+        apply_old_version_config_overrides(node_id, conf);
     };
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
@@ -324,7 +337,7 @@ fn prepare_cluster(
     tikv_workers.start_all(cluster.tikv_worker_configs());
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);

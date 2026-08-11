@@ -125,6 +125,8 @@
   still preprocesses committed `restore_shard` entries while native BR
   keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
+- The replay kvengine always uses the Crossbeam MemTable because it must accept
+  every large entry that an online Crossbeam-enabled source cluster accepted.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
 

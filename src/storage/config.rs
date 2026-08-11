@@ -160,6 +160,28 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        let limit = std::cmp::max(SCHED_MIN_WORKER_POOL_SIZE, cpu_cores_quota as usize);
+        if self.scheduler_worker_pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-worker-pool-size",
+                "configured" => self.scheduler_worker_pool_size,
+                "limit" => limit,
+            );
+            self.scheduler_worker_pool_size = limit;
+        }
+        if self.scheduler_background_worker_pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-background-worker-pool-size",
+                "configured" => self.scheduler_background_worker_pool_size,
+                "limit" => limit,
+            );
+            self.scheduler_background_worker_pool_size = limit;
+        }
+    }
+
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         if self.data_dir != DEFAULT_DATA_DIR {
             self.data_dir = config::canonicalize_path(&self.data_dir)?
@@ -586,15 +608,37 @@ mod tests {
         let mut cfg = Config::default();
         cfg.validate().unwrap();
 
-        let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let max_pool_size = std::cmp::max(4, cpu_cores_quota as usize);
         cfg.scheduler_worker_pool_size = max_pool_size;
         cfg.validate().unwrap();
 
         cfg.scheduler_worker_pool_size = 0;
         cfg.validate().unwrap_err();
 
-        cfg.scheduler_worker_pool_size = max_pool_size + 1;
+        let mut cfg = Config {
+            scheduler_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
         cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_worker_pool_size, max_pool_size);
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: 0,
+            ..Default::default()
+        };
+        cfg.validate().unwrap_err();
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
+        cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_background_worker_pool_size, max_pool_size);
     }
 
     #[test]

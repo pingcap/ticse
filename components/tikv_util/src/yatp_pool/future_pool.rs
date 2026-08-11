@@ -172,7 +172,7 @@ impl PoolInner {
         metrics_running_task_count.inc();
 
         self.pool.spawn(async move {
-            let _ = future.await;
+            let _ = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
         });
@@ -183,7 +183,7 @@ impl PoolInner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.pool.spawn(future);
+        self.pool.spawn(crate::init_task_local(future));
         Ok(())
     }
 
@@ -203,7 +203,7 @@ impl PoolInner {
         let (tx, rx) = oneshot::channel();
         metrics_running_task_count.inc();
         self.pool.spawn(async move {
-            let res = future.await;
+            let res = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
             let _ = tx.send(res);
@@ -286,6 +286,31 @@ mod tests {
         fn on_tick(&mut self) {
             (self.tick)();
         }
+    }
+
+    #[test]
+    fn test_tasks_have_isolated_current_regions() {
+        let pool = Builder::new(DefaultTicker)
+            .thread_count(1, 1, 1)
+            .build_future_pool();
+
+        let first_region = block_on(
+            pool.spawn_handle(async {
+                assert_eq!(crate::get_current_region(), 0);
+                crate::set_current_region(42);
+                crate::get_current_region()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_region, 42);
+
+        let second_region = block_on(
+            pool.spawn_handle(async { crate::get_current_region() })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second_region, 0);
     }
 
     #[test]

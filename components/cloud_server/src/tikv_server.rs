@@ -72,9 +72,9 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
-        PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
-        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
+        BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader, MetaChangeListener,
+        PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta,
+        StoreMsg, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -329,7 +329,11 @@ impl TikvServer {
         ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+        let master_key = dfs
+            .get_runtime()
+            .block_on(config.security.new_master_key())
+            .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
+        let engine_init_instant = std::time::Instant::now();
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -339,6 +343,15 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
+            let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
+            let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
+            if !delay.is_zero() {
+                info!("wait for pre-restart leader leases before creating peers";
+                    "wait_ms" => delay.as_millis() as u64);
+                std::thread::sleep(delay);
+            }
+        }
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -892,7 +905,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -1134,6 +1147,7 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1155,6 +1169,7 @@ impl TikvServer {
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
                 self.causal_ts_provider.clone(),
+                self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
             if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
@@ -1518,6 +1533,7 @@ impl TikvServer {
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
             fatal!(
                 "max_mem_table_size {} is too large, should be no more than {}",

@@ -658,6 +658,13 @@ impl TidbClusterCore {
     ) {
         let start_time = Instant::now_coarse();
         let pd_endpoints = self.pd.endpoints();
+        if self.tidb.next_gen {
+            // Next-gen TiDB requires a SYSTEM-keyspace instance to bootstrap
+            // shared metadata before per-keyspace workloads start.
+            self.tidb
+                .start(0, &pd_endpoints, log_level, options.clone());
+            self.tidb.must_healthy(0, timeout).await;
+        }
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
             self.tidb
@@ -1054,11 +1061,14 @@ impl TidbControl {
     async fn query_status(&self) -> Result<()> {
         let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
         match resp {
-            Ok(status) if status.status.init_stats_percentage >= 90.0 => {
+            // TODO: If TiDB starts with lite-init-stats (default), the init_stats_percentage keeps
+            // 0.0 unchanged. Just sleep for a few seconds for simplicity.
+            // https://github.com/pingcap/tidb/blob/d6e91f7689a753ef0a82453418f76fe843ce0293/pkg/statistics/handle/initstats/load_stats_page.go#L29
+            Ok(status) => {
                 info!("tidb-ctl: status: {:?}", status);
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(())
             }
-            Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
             Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
         }
     }
@@ -1068,14 +1078,25 @@ impl TidbControl {
 /// So we need the conversion between keyspace id & name, to locate TiDB in
 /// TidbCluster.
 const KEYSPACE_NAME_PREFIX: &str = "ks";
+const SYSTEM_KEYSPACE_NAME: &str = "SYSTEM";
 
 fn keyspace_name_by_idx(idx: u16) -> String {
-    format!("{KEYSPACE_NAME_PREFIX}{idx}")
+    if idx == 0 {
+        SYSTEM_KEYSPACE_NAME.to_string()
+    } else {
+        format!("{KEYSPACE_NAME_PREFIX}{idx}")
+    }
 }
 
 fn get_idx_from_keyspace_name(name: &str) -> u16 {
-    assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
-    name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
+    if name == SYSTEM_KEYSPACE_NAME {
+        0
+    } else {
+        name.strip_prefix(KEYSPACE_NAME_PREFIX)
+            .unwrap_or_else(|| panic!("invalid keyspace name: {}", name))
+            .parse()
+            .unwrap()
+    }
 }
 
 /// Check binaries by running with "-V".
@@ -1107,4 +1128,17 @@ pub(crate) fn send_signal_to_child(child: &Child, signal: Signal) -> nix::Result
 
     let pid = Pid::from_raw(child.id() as pid_t);
     kill(pid, signal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SYSTEM_KEYSPACE_NAME, get_idx_from_keyspace_name, keyspace_name_by_idx};
+
+    #[test]
+    fn test_keyspace_name_mapping() {
+        assert_eq!(keyspace_name_by_idx(0), SYSTEM_KEYSPACE_NAME);
+        assert_eq!(keyspace_name_by_idx(1), "ks1");
+        assert_eq!(get_idx_from_keyspace_name(SYSTEM_KEYSPACE_NAME), 0);
+        assert_eq!(get_idx_from_keyspace_name("ks42"), 42);
+    }
 }
