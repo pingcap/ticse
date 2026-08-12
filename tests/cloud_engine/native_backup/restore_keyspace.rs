@@ -18,7 +18,6 @@ use kvproto::{kvrpcpb, metapb};
 use native_br::{
     backup::{self, BackupType},
     common::now,
-    error::Error,
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
