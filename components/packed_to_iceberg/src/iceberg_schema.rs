@@ -11,7 +11,8 @@ use iceberg::{
     TableCreation,
     arrow::arrow_schema_to_schema,
     spec::{
-        Schema as IcebergSpecSchema, TableMetadata as IcebergSpecTableMetadata,
+        FormatVersion as IcebergSpecFormatVersion, Schema as IcebergSpecSchema,
+        TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder,
     },
 };
@@ -99,6 +100,7 @@ impl IcebergSinkSchema {
             .name(table_name.to_owned())
             .location(table_location)
             .schema(self.iceberg_schema.clone())
+            .format_version(IcebergSpecFormatVersion::V2)
             .build();
         IcebergSpecTableMetadataBuilder::from_table_creation(creation)
             .with_context(format_args!(
@@ -155,8 +157,8 @@ fn iceberg_schema_view(schema: &Schema) -> Schema {
         .fields()
         .iter()
         .map(|field| match field.data_type() {
-            // parquet-arrow writes dictionaries as their value type, but
-            // iceberg-rust 0.4 cannot derive a schema from Dictionary.
+            // parquet-arrow writes dictionaries as their value type. Keep the
+            // derived Iceberg schema aligned with that physical representation.
             DataType::Dictionary(_, value) => Arc::new(
                 field
                     .as_ref()

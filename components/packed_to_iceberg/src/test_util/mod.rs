@@ -430,23 +430,8 @@ trait TestIcebergMetadataExt {
 
 impl TestIcebergMetadataExt for IcebergSpecTableMetadata {
     fn parse_manifest_list_bytes(&self, manifest_list_bytes: &Bytes) -> IcebergSpecManifestList {
-        let default_spec_id = self.default_partition_spec_id();
-        let partition_type = self
-            .default_partition_spec()
-            .partition_type(self.current_schema())
-            .unwrap();
-        IcebergSpecManifestList::parse_with_version(
-            manifest_list_bytes,
-            self.format_version(),
-            move |spec_id| {
-                if spec_id == default_spec_id {
-                    Ok(Some(partition_type.clone()))
-                } else {
-                    Ok(None)
-                }
-            },
-        )
-        .unwrap()
+        IcebergSpecManifestList::parse_with_version(manifest_list_bytes, self.format_version())
+            .unwrap()
     }
 }
 

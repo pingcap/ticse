@@ -10,17 +10,15 @@ use std::{
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use iceberg::{
-    io::FileIOBuilder as IcebergFileIOBuilder,
+    io::FileIO as IcebergFileIO,
     spec::{
         DataFile as IcebergSpecDataFile, FormatVersion as IcebergSpecFormatVersion,
-        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Manifest as IcebergSpecManifest,
-        ManifestContentType as IcebergSpecManifestContentType,
-        ManifestEntry as IcebergSpecManifestEntry, ManifestFile as IcebergSpecManifestFile,
+        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, ManifestFile as IcebergSpecManifestFile,
         ManifestListWriter as IcebergSpecManifestListWriter,
-        ManifestMetadata as IcebergSpecManifestMetadata,
-        ManifestStatus as IcebergSpecManifestStatus, ManifestWriter as IcebergSpecManifestWriter,
+        ManifestWriterBuilder as IcebergSpecManifestWriterBuilder,
         Operation as IcebergSpecOperation, Snapshot as IcebergSpecSnapshot,
         Summary as IcebergSpecSummary, TableMetadata as IcebergSpecTableMetadata,
+        UNASSIGNED_SEQUENCE_NUMBER as ICEBERG_UNASSIGNED_SEQUENCE_NUMBER,
     },
 };
 use tokio::sync::mpsc;
@@ -128,12 +126,6 @@ pub trait IcebergTableMetadataExt {
         &self,
         added_data_files: &[IcebergSpecDataFile],
     ) -> Result<IcebergSpecSnapshot>;
-
-    fn manifest_for_snapshot_added_files(
-        &self,
-        snapshot: &IcebergSpecSnapshot,
-        added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecManifest>;
 }
 
 impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
@@ -179,24 +171,6 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
             .with_summary(summary)
             .with_schema_id(self.current_schema_id())
             .build())
-    }
-
-    fn manifest_for_snapshot_added_files(
-        &self,
-        snapshot: &IcebergSpecSnapshot,
-        added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecManifest> {
-        require_data_files(
-            added_data_files,
-            "build iceberg manifest",
-            format_args!("for snapshot {}", snapshot.snapshot_id()).to_string(),
-        )?;
-
-        let entries = added_data_files
-            .iter()
-            .map(|added_data_file| added_manifest_entry(self, snapshot, added_data_file))
-            .collect();
-        Ok(IcebergSpecManifest::new(manifest_metadata(self), entries))
     }
 }
 
@@ -294,31 +268,6 @@ fn checked_data_file_sum(
             .into()
         })
     })
-}
-
-fn manifest_metadata(metadata: &IcebergSpecTableMetadata) -> IcebergSpecManifestMetadata {
-    IcebergSpecManifestMetadata::builder()
-        .schema(metadata.current_schema().clone())
-        .schema_id(metadata.current_schema_id())
-        .format_version(metadata.format_version())
-        .partition_spec(metadata.default_partition_spec().as_ref().clone())
-        .content(IcebergSpecManifestContentType::Data)
-        .build()
-}
-
-fn added_manifest_entry(
-    metadata: &IcebergSpecTableMetadata,
-    snapshot: &IcebergSpecSnapshot,
-    added_data_file: &IcebergSpecDataFile,
-) -> IcebergSpecManifestEntry {
-    let entry_builder = IcebergSpecManifestEntry::builder()
-        .status(IcebergSpecManifestStatus::Added)
-        .data_file(added_data_file.clone());
-
-    match metadata.format_version() {
-        IcebergSpecFormatVersion::V1 => entry_builder.snapshot_id(snapshot.snapshot_id()).build(),
-        IcebergSpecFormatVersion::V2 => entry_builder.build(),
-    }
 }
 
 fn send_write_event(
@@ -606,9 +555,13 @@ impl IcebergParquetWriter {
             IcebergTableLocation::new(self.io.object_location_from_location(metadata.location())?)
                 .manifest_location();
         let manifest_location_string = manifest_location.location();
-        let manifest = metadata.manifest_for_snapshot_added_files(snapshot, added_data_files)?;
         let (manifest_bytes, manifest_file) = self
-            .stage_manifest_avro(manifest, snapshot.snapshot_id(), &manifest_location_string)
+            .stage_manifest_avro(
+                metadata,
+                snapshot.snapshot_id(),
+                added_data_files,
+                &manifest_location_string,
+            )
             .await?;
         let object = self
             .write_iceberg_object(manifest_location, manifest_bytes, "manifest")
@@ -658,22 +611,54 @@ impl IcebergParquetWriter {
 
     async fn stage_manifest_avro(
         &self,
-        manifest: IcebergSpecManifest,
+        metadata: &IcebergSpecTableMetadata,
         snapshot_id: i64,
+        added_data_files: &[IcebergSpecDataFile],
         manifest_location: &str,
     ) -> Result<(Bytes, IcebergSpecManifestFile)> {
+        require_data_files(
+            added_data_files,
+            "build iceberg manifest",
+            format_args!("for snapshot {snapshot_id}").to_string(),
+        )?;
+
         let staged_location = format!(
             "memory:///packed-to-iceberg/{}/manifest.avro",
             Uuid::new_v4()
         );
-        let file_io = self.iceberg_memory_file_io()?;
+        let file_io = self.iceberg_memory_file_io();
         let output = file_io
             .new_output(&staged_location)
             .with_context(format_args!(
                 "failed to open iceberg staging output {staged_location}"
             ))?;
-        let mut manifest_file = IcebergSpecManifestWriter::new(output, snapshot_id, vec![])
-            .write(manifest)
+        let writer = IcebergSpecManifestWriterBuilder::new(
+            output,
+            Some(snapshot_id),
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().as_ref().clone(),
+        );
+        let mut writer = match metadata.format_version() {
+            IcebergSpecFormatVersion::V1 => writer.build_v1(),
+            IcebergSpecFormatVersion::V2 => writer.build_v2_data(),
+            IcebergSpecFormatVersion::V3 => {
+                return Err(ErrorKind::InvalidIcebergOperation {
+                    operation: "build iceberg manifest",
+                    reason: "packed export does not support Iceberg format V3".to_owned(),
+                }
+                .into());
+            }
+        };
+        for data_file in added_data_files {
+            writer
+                .add_file(data_file.clone(), ICEBERG_UNASSIGNED_SEQUENCE_NUMBER)
+                .with_context(format_args!(
+                    "failed to add data file {} to iceberg manifest",
+                    data_file.file_path()
+                ))?;
+        }
+        let mut manifest_file = writer
+            .write_manifest_file()
             .await
             .with_context(format_args!(
                 "failed to stage iceberg manifest for snapshot {snapshot_id} at {manifest_location}"
@@ -693,24 +678,34 @@ impl IcebergParquetWriter {
             "memory:///packed-to-iceberg/{}/manifest-list.avro",
             Uuid::new_v4()
         );
-        let file_io = self.iceberg_memory_file_io()?;
+        let file_io = self.iceberg_memory_file_io();
         let output = file_io
             .new_output(&staged_location)
             .with_context(format_args!(
                 "failed to open iceberg staging output {staged_location}"
             ))?;
+        let file_writer = output.writer().await.with_context(format_args!(
+            "failed to create iceberg staging writer {staged_location}"
+        ))?;
         let mut writer = match metadata.format_version() {
             IcebergSpecFormatVersion::V1 => IcebergSpecManifestListWriter::v1(
-                output,
+                file_writer,
                 snapshot.snapshot_id(),
                 snapshot.parent_snapshot_id(),
             ),
             IcebergSpecFormatVersion::V2 => IcebergSpecManifestListWriter::v2(
-                output,
+                file_writer,
                 snapshot.snapshot_id(),
                 snapshot.parent_snapshot_id(),
                 snapshot.sequence_number(),
             ),
+            IcebergSpecFormatVersion::V3 => {
+                return Err(ErrorKind::InvalidIcebergOperation {
+                    operation: "build iceberg manifest list",
+                    reason: "packed export does not support Iceberg format V3".to_owned(),
+                }
+                .into());
+            }
         };
         writer
             .add_manifests(std::iter::once(manifest_file))
@@ -727,10 +722,8 @@ impl IcebergParquetWriter {
         read_staged_iceberg_bytes(&file_io, &staged_location).await
     }
 
-    fn iceberg_memory_file_io(&self) -> Result<iceberg::io::FileIO> {
-        IcebergFileIOBuilder::new("memory")
-            .build()
-            .with_context("failed to build in-memory iceberg file io for avro staging")
+    fn iceberg_memory_file_io(&self) -> IcebergFileIO {
+        IcebergFileIO::new_with_memory()
     }
 }
 

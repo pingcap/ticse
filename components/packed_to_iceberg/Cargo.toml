@@ -22,7 +22,7 @@ cloud_encryption = { workspace = true }
 collections = { workspace = true }
 engine_traits = { workspace = true }
 futures = { workspace = true }
-iceberg = { workspace = true, features = ["storage-memory"] }
+iceberg = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
