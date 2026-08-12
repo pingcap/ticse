@@ -17,7 +17,7 @@ use kvengine::{
 };
 use kvenginepb::TxnFileRef;
 use kvproto::{
-    metapb,
+    errorpb, metapb,
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
@@ -1330,16 +1330,32 @@ fn test_pre_propose_raft_command() {
     {
         let mut req = base_req.clone();
         req.mut_header().mut_peer().set_id(99999); // mismatch peer_id
+        let local_peer_id = fsm.peer.peer_id();
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let err_str = handler
-            .pre_propose_raft_command(&req)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err_str.contains("mismatch peer id"),
-            "unexpected error: {:?}",
-            err_str
+        let err = handler.pre_propose_raft_command(&req).unwrap_err();
+        let Error::MismatchPeerId {
+            request_peer_id,
+            store_peer_id,
+        } = err
+        else {
+            panic!("unexpected error: {:?}", err);
+        };
+        assert_eq!(request_peer_id, 99999);
+        assert_eq!(store_peer_id, local_peer_id);
+        let region_err: errorpb::Error = Error::MismatchPeerId {
+            request_peer_id,
+            store_peer_id,
+        }
+        .into();
+        assert!(region_err.has_mismatch_peer_id());
+        assert_eq!(
+            region_err.get_mismatch_peer_id().get_request_peer_id(),
+            99999
+        );
+        assert_eq!(
+            region_err.get_mismatch_peer_id().get_store_peer_id(),
+            local_peer_id
         );
         // Validate metric
         assert_eq!(
