@@ -1490,3 +1490,64 @@ fn test_columnar_not_nullable_to_nullable() {
     let mut block = Block::new(&schema);
     block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
 }
+
+#[test]
+fn test_store_usage_stats_excludes_columnar_from_total_data_size() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 40;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = new_schema(table_id, true);
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (col_file, _) = build_table(allocate_id(), &schema, 0, 100, 50);
+    let columnar_size = col_file.size();
+    engine
+        .fs
+        .get_runtime()
+        .block_on(engine.fs.create(
+            col_file.id(),
+            col_file.read(0, col_file.size() as usize).unwrap(),
+            opts,
+        ))
+        .unwrap();
+
+    let before = engine.collect_store_usage_stats();
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(
+        0,
+        ColumnarFile::open(col_file, None, ColumnarMetaCache::default()).unwrap(),
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
+
+    let after = engine.collect_store_usage_stats();
+    assert_eq!(
+        after.total_data_size, before.total_data_size,
+        "total_data_size must stay row-only when columnar files are added"
+    );
+    assert_eq!(after.columnar_size, before.columnar_size + columnar_size);
+    assert_eq!(after.fts_size, before.fts_size);
+    assert_eq!(after.vector_size, before.vector_size);
+
+    let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
+    assert_eq!(after.total_data_size, engine_stats.total_data_size);
+    assert_eq!(
+        after.columnar_size,
+        engine_stats
+            .columnar_levels
+            .iter()
+            .map(|l| l.data_size)
+            .sum::<u64>()
+    );
+    assert!(
+        after.total_data_size + after.columnar_size
+            == before.total_data_size + before.columnar_size + columnar_size
+    );
+}

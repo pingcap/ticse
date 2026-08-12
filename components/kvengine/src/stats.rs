@@ -56,8 +56,10 @@ pub struct EngineStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
-    /// Total size of all data, including SST files, blobs, columnar files,
-    /// vector indexes, and FTS files.
+    /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
+    /// vector, which are S3-backed with local cache (`PrepareType::Ia`) and
+    /// reported separately via `columnar_levels` / `fts_levels` /
+    /// `vector_indexes`.
     pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
@@ -144,7 +146,12 @@ pub struct ObsoleteFileBuckets {
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
+    /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
+    /// vector, which are S3-backed with local cache (`PrepareType::Ia`).
     pub total_data_size: u64,
+    pub columnar_size: u64,
+    pub fts_size: u64,
+    pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -155,7 +162,12 @@ pub struct StoreUsageStats {
     pub mem_tables_size: u64,
     /// Estimated bytes charged to memtable memory limiters.
     pub mem_tables_memory_usage: u64,
+    /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
+    /// vector, which are S3-backed with local cache (`PrepareType::Ia`).
     pub total_data_size: u64,
+    pub columnar_size: u64,
+    pub fts_size: u64,
+    pub vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -293,7 +305,6 @@ impl super::Engine {
                 engine_col_level.num_files += col_level.num_files;
                 engine_col_level.data_size += col_level.data_size;
                 engine_col_level.data_kv_size += col_level.data_kv_size;
-                engine_stats.total_data_size += col_level.data_size;
             }
             for (i, fts_level) in shard.fts_levels.iter().enumerate() {
                 let engine_fts_level = &mut engine_stats.fts_levels[i];
@@ -301,12 +312,10 @@ impl super::Engine {
                 engine_fts_level.num_files += fts_level.num_files;
                 engine_fts_level.data_size += fts_level.data_size;
                 engine_fts_level.pk_total += fts_level.pk_total;
-                engine_stats.total_data_size += fts_level.data_size;
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
             shard_file_count += shard.vector_indexes.num_files;
-            engine_stats.total_data_size += shard.vector_indexes.data_size;
             engine_stats.tops.collect(shard, shard_file_count);
             engine_stats.ia.merge(&shard.ia);
         }
@@ -349,6 +358,9 @@ impl super::Engine {
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.total_data_size += cached_stats.total_data_size;
+            store_stats.columnar_size += cached_stats.columnar_size;
+            store_stats.fts_size += cached_stats.fts_size;
+            store_stats.vector_size += cached_stats.vector_size;
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
