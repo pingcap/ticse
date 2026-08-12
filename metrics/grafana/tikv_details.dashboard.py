@@ -9,6 +9,7 @@ from common import (
     OPTIONAL_QUANTILE,
     OPTIONAL_QUANTILE_INPUT,
     Layout,
+    expr_aggr_func,
     expr_avg,
     expr_count_rate,
     expr_histogram_avg,
@@ -6541,67 +6542,105 @@ def KvEngine() -> RowPanel:
 def KvEngineStartup() -> RowPanel:
     layout = Layout(title="Kv Engine - Startup")
     instance_selector = ['instance=~"${instance:regex}"']
-    process_selector = (
-        'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",'
-        'instance=~"${instance:regex}"'
-    )
-    logical_labels = ["instance", "source", "file_type", "result"]
 
-    # A range can span multiple process lifetimes with identical metric labels. Keep
-    # only samples from the TiKV process active at the panel range end, so stale DFS
-    # series from an earlier lifetime cannot look like current startup work.
-    current_process = (
-        f"max by(instance) (process_start_time_seconds{{{process_selector}}} "
-        f"and on(instance) tikv_engine_size_bytes{{{process_selector}}}) "
-        "== on(instance) "
-        f"max by(instance) (process_start_time_seconds{{{process_selector}}} @ end() "
-        f"and on(instance) tikv_engine_size_bytes{{{process_selector}}} @ end())"
+    # Keep each process lifetime as a separate counter segment. If a restart occurs
+    # between scrapes, suppress the transition window so Grafana does not connect the
+    # old and new counter values into a misleading line.
+    process_labels = [
+        *instance_selector,
+        'job=~".*(tikv|copr|schema-manager).*"',
+    ]
+    process_restart_count = expr_aggr_func(
+        "process_start_time_seconds",
+        aggr_op="max",
+        func="changes",
+        label_selectors=process_labels,
+        range_selector="$__rate_interval",
+        by_labels=["instance"],
+        skip_default_instance=True,
+    )
+    tikv_engine = expr_simple(
+        "tikv_engine_size_bytes",
+        label_selectors=instance_selector,
+        skip_default_instance=True,
+    )
+    stable_process = f"({process_restart_count} == 0) and on(instance) ({tikv_engine})"
+    startup_disk_reads = expr_sum(
+        "tikv_io_bytes",
+        label_selectors=[
+            *instance_selector,
+            'type="kv_engine_startup"',
+            'op="read"',
+        ],
+        by_labels=["instance"],
+        skip_default_instance=True,
+    )
+    io_collector_available = expr_simple(
+        "tikv_io_stats_collector_available",
+        label_selectors=instance_selector,
+        skip_default_instance=True,
     )
 
-    def current_process_only(expr):
-        return f"({expr}) and on(instance) ({current_process})"
+    def separate_process_lifetimes(expr):
+        return f"({expr}) and on(instance) ({stable_process})"
 
     def logical_targets(metric: str):
-        return [
-            target(
-                expr=current_process_only(
-                    expr_sum(
-                        metric,
-                        label_selectors=[*instance_selector, 'activity="table_open"'],
-                        by_labels=logical_labels,
-                        skip_default_instance=True,
-                    )
-                ),
-                legend_format="{{instance}} {{source}} {{file_type}} ({{result}})",
+        targets = []
+        for activity, file_type, by_labels, legend in [
+            (
+                "table_open",
+                None,
+                ["instance", "source", "file_type"],
+                "{{instance}} {{source}} {{file_type}} table",
             ),
-            target(
-                expr=current_process_only(
-                    expr_sum(
-                        metric,
-                        label_selectors=[
-                            *instance_selector,
-                            'activity="txn_chunk_open"',
-                            'file_type="txn_chunk"',
-                        ],
-                        by_labels=["instance", "source", "result"],
-                        skip_default_instance=True,
-                    )
-                ),
-                legend_format="{{instance}} {{source}} txn chunk ({{result}})",
+            (
+                "txn_chunk_open",
+                "txn_chunk",
+                ["instance", "source"],
+                "{{instance}} {{source}} txn chunk",
             ),
-        ]
+        ]:
+            selectors = [*instance_selector, f'activity="{activity}"']
+            if file_type is not None:
+                selectors.append(f'file_type="{file_type}"')
+            for result, legend_suffix in [
+                ('result="success"', ""),
+                ('result=~"error|cancelled"', " ({{result}})"),
+            ]:
+                targets.append(
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                metric,
+                                label_selectors=[*selectors, result],
+                                by_labels=(
+                                    by_labels
+                                    if not legend_suffix
+                                    else [*by_labels, "result"]
+                                ),
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format=f"{legend}{legend_suffix}",
+                    )
+                )
+        return targets
 
     load_phase_description = (
-        "Each series is one startup load phase from Engine::open: instance, source, file type, "
-        "and result are attributes, not separate operations. A DFS fetch followed by a local "
-        "open for the same file appears once under each source, so do not sum sources as a "
-        "unique-file count. The panel keeps only the process active at the selected time range's "
-        "end; raw counters preserve work completed before its first scrape."
+        "Each series is one table or transaction-chunk startup load path from Engine::open. "
+        "The legend shows instance, source, and file type; error or cancellation is shown only "
+        "when it occurs. A DFS fetch followed by a local open for the same file appears once "
+        "under each source, so do not sum sources as a unique-file count. A short gap separates "
+        "TiKV process lifetimes after a restart; counters from different lifetimes are not added."
+    )
+    process_gap_description = (
+        "A short gap separates TiKV process lifetimes after a restart; counters from different "
+        "lifetimes are not added."
     )
     layout.row(
         [
             graph_panel(
-                title="Startup File Loads",
+                title="Table / Txn Chunk Load Count",
                 description=load_phase_description,
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 legend=graph_legend(max=False),
@@ -6609,7 +6648,7 @@ def KvEngineStartup() -> RowPanel:
                 null_point_mode=NULL_AS_NULL,
             ),
             graph_panel(
-                title="Startup Logical File Bytes",
+                title="Table / Txn Chunk Logical Bytes",
                 description=(
                     f"{load_phase_description} Local values are full file lengths; DFS values "
                     "are returned payload bytes. They are logical attribution, not device bytes."
@@ -6624,11 +6663,11 @@ def KvEngineStartup() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Startup Load Call Time (Cumulative)",
+                title="Table / Txn Chunk Load Time (Cumulative)",
                 description=(
                     "Sum of the individual local add_file and DFS read call wall times recorded "
                     "by Engine::open. Calls run concurrently, so this can exceed elapsed startup "
-                    "time; it is not the process startup duration."
+                    f"time; it is not the process startup duration. {process_gap_description}"
                 ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 legend=graph_legend(max=False),
@@ -6644,16 +6683,15 @@ def KvEngineStartup() -> RowPanel:
                     "work, summed per TiKV instance. This cannot be split by activity, file type, "
                     "RFEngine component, or device, and is not EBS volume bytes. Do not divide it "
                     "by logical file bytes as a cache-hit ratio. A missing series means the "
-                    "collector is unavailable, not zero I/O."
+                    f"collector is unavailable, not zero I/O. {process_gap_description}"
                 ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 legend=graph_legend(max=False),
                 targets=[
                     target(
-                        expr=current_process_only(
-                            f"{expr_sum('tikv_io_bytes', label_selectors=[*instance_selector, 'type=\"kv_engine_startup\"', 'op=\"read\"'], by_labels=['instance'], skip_default_instance=True)} "
-                            "and on(instance) "
-                            f"({expr_simple('tikv_io_stats_collector_available', label_selectors=instance_selector, skip_default_instance=True)} == 1)"
+                        expr=separate_process_lifetimes(
+                            f"{startup_disk_reads} and on(instance) "
+                            f"({io_collector_available} == 1)"
                         ),
                         legend_format="{{instance}}",
                     ),
