@@ -64,6 +64,7 @@ use crate::{
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
+            FtsMergeMvccReader, FtsQueryStatsReader, FtsRuntimeStats, FtsUnindexedReader,
             validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
@@ -2472,7 +2473,7 @@ impl SnapAccessCore {
         query: &clara_fts::Query,
         output_schema: Schema,
         read_ts: u64,
-    ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
+    ) -> Result<FtsBruteForceReader<FtsMergeMvccReader<ColumnarMvccReader>>> {
         let table_schema = self
             .data
             .schema_file
@@ -2514,8 +2515,13 @@ impl SnapAccessCore {
                 }
             }
         }
+        let r_row = r_row
+            .into_iter()
+            .map(|reader| Box::new(FtsUnindexedReader::new(reader)) as Box<dyn ColumnarReader>)
+            .collect();
         let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
         let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
+        let r_mvcc = FtsMergeMvccReader::new(r_mvcc);
         Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
     }
 
@@ -2594,6 +2600,7 @@ impl SnapAccessCore {
         // Merge + MVCC filtering.
         let merged = ColumnarMergeReader::new(read_row_schema.clone(), readers);
         let mvcc = ColumnarMvccReader::new(Box::new(merged), &read_row_schema, read_ts);
+        let mvcc = FtsMergeMvccReader::new(mvcc);
 
         // Do conditional brute force after MVCC. It consumes query source
         // columns and returns only handle/version plus an optional non-null
@@ -2659,7 +2666,7 @@ impl SnapAccessCore {
         validate_schema(&schema, &query).map_err(|e| {
             Error::Other(format!("fts query: output schema validation failed: {e}").into())
         })?;
-        if let Some(fts_reader) = self.new_fts_reader_inner(
+        let (fts_reader, is_full_fallback) = if let Some(fts_reader) = self.new_fts_reader_inner(
             runtime,
             table_id,
             query.clone(),
@@ -2669,16 +2676,22 @@ impl SnapAccessCore {
             start_handle,
             end_handle,
         )? {
-            Ok(fts_reader)
+            (fts_reader, false)
         } else {
             warn!(
                 "{} fallback to brute-force FTS reader for table_id {}",
                 self.tag, table_id
             );
-            Ok(Box::new(
-                self.new_fts_reader_fallback(&query, schema, read_ts)?,
-            ))
-        }
+            (
+                Box::new(self.new_fts_reader_fallback(&query, schema, read_ts)?)
+                    as Box<dyn ColumnarFilterReader>,
+                true,
+            )
+        };
+        Ok(Box::new(FtsQueryStatsReader::new(
+            fts_reader,
+            is_full_fallback,
+        )))
     }
 
     pub fn new_vector_index_reader(
@@ -3472,6 +3485,8 @@ pub struct CloudColumnarReaders {
     finished: bool,
     runtime_stats: ColumnarRuntimeStats,
     concurrent_runtime_stats: Option<Arc<Mutex<ColumnarRuntimeStats>>>,
+    fts_runtime_stats: FtsRuntimeStats,
+    concurrent_fts_runtime_stats: Option<Arc<Mutex<FtsRuntimeStats>>>,
 }
 
 impl CloudColumnarReaders {
@@ -3529,6 +3544,8 @@ impl CloudColumnarReaders {
             finished: false,
             runtime_stats: ColumnarRuntimeStats::default(),
             concurrent_runtime_stats: None,
+            fts_runtime_stats: FtsRuntimeStats::default(),
+            concurrent_fts_runtime_stats: None,
         })
     }
 
@@ -3611,6 +3628,17 @@ impl CloudColumnarReaders {
         if let Some(shared_stats) = self.concurrent_runtime_stats.as_ref() {
             let shared = shared_stats.lock().unwrap();
             stats.merge(&shared);
+        }
+        stats
+    }
+
+    pub fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        let mut stats = self.fts_runtime_stats;
+        if let Some(reader) = self.reader.as_ref() {
+            stats.merge(&reader.fts_runtime_stats());
+        }
+        if let Some(shared_stats) = self.concurrent_fts_runtime_stats.as_ref() {
+            stats.merge(&shared_stats.lock().unwrap());
         }
         stats
     }
@@ -3723,6 +3751,8 @@ impl CloudColumnarReaders {
         self.read_limit = Some(read_limit);
         let shared_stats = Arc::new(Mutex::new(ColumnarRuntimeStats::default()));
         self.concurrent_runtime_stats = Some(Arc::clone(&shared_stats));
+        let shared_fts_stats = Arc::new(Mutex::new(FtsRuntimeStats::default()));
+        self.concurrent_fts_runtime_stats = Some(Arc::clone(&shared_fts_stats));
 
         let tables = std::mem::take(&mut self.tables);
         if tables.is_empty() {
@@ -3753,6 +3783,7 @@ impl CloudColumnarReaders {
             let active_workers = Arc::clone(&active_workers);
             let runtime = self.runtime.clone();
             let shared_stats = Arc::clone(&shared_stats);
+            let shared_fts_stats = Arc::clone(&shared_fts_stats);
 
             self.runtime.spawn_blocking(move || {
                 let send_finished = Self::worker_loop(
@@ -3768,6 +3799,7 @@ impl CloudColumnarReaders {
                     start_ts,
                     read_limit,
                     &shared_stats,
+                    &shared_fts_stats,
                 );
 
                 let prev = active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -3794,6 +3826,7 @@ impl CloudColumnarReaders {
         start_ts: u64,
         read_limit: usize,
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
+        shared_fts_stats: &Arc<Mutex<FtsRuntimeStats>>,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
             if !Self::process_table(
@@ -3809,6 +3842,7 @@ impl CloudColumnarReaders {
                 fts_query_info,
                 start_ts,
                 shared_stats,
+                shared_fts_stats,
             ) {
                 return false;
             }
@@ -3834,6 +3868,7 @@ impl CloudColumnarReaders {
         fts_query_info: &Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
         shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
+        shared_fts_stats: &Arc<Mutex<FtsRuntimeStats>>,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
             runtime.clone(),
@@ -3868,6 +3903,8 @@ impl CloudColumnarReaders {
         let keep_running = Self::stream_table_blocks(&mut reader, read_limit, tx);
         let reader_stats = reader.runtime_stats();
         shared_stats.lock().unwrap().merge(&reader_stats);
+        let reader_fts_stats = reader.fts_runtime_stats();
+        shared_fts_stats.lock().unwrap().merge(&reader_fts_stats);
         keep_running
     }
 
@@ -3941,6 +3978,8 @@ impl CloudColumnarReaders {
                 if let Some(drained_reader) = self.reader.take() {
                     let reader_stats = drained_reader.runtime_stats();
                     self.runtime_stats.merge(&reader_stats);
+                    let reader_fts_stats = drained_reader.fts_runtime_stats();
+                    self.fts_runtime_stats.merge(&reader_fts_stats);
                 }
                 if self.tables.is_empty() {
                     return Ok(0);
@@ -4407,6 +4446,10 @@ impl CloudColumnarReader {
         let reader_stats = self.reader.runtime_stats();
         stats.merge(&reader_stats);
         stats
+    }
+
+    pub fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        self.reader.fts_runtime_stats()
     }
 
     #[cfg(any(test, feature = "testexport"))]

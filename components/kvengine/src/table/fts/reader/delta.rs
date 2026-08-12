@@ -162,6 +162,8 @@ pub fn build_fts_delta_readers(
 
     let mut readers: Vec<Box<dyn ColumnarReader>> = Vec::with_capacity(1 + fallback_readers.len());
     readers.push(Box::new(index_reader));
-    readers.extend(fallback_readers);
+    readers.extend(fallback_readers.into_iter().map(|reader| {
+        Box::new(crate::table::fts::FtsUnindexedReader::new(reader)) as Box<dyn ColumnarReader>
+    }));
     Ok(readers)
 }

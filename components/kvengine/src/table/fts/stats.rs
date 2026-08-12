@@ -1,0 +1,528 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::time::Instant;
+
+use async_trait::async_trait;
+
+use crate::table::{
+    Result,
+    columnar::{Block, ColumnarFilterReader, ColumnarReader, ColumnarRuntimeStats},
+    schema_file::Schema,
+};
+
+/// Runtime statistics collected by one or more FTS shard readers.
+///
+/// All counters use ordinary arithmetic when merged. Time fields are cumulative
+/// active CPU/wait time measured at the reader boundary named by the field;
+/// they are not statement wall-clock latency.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FtsRuntimeStats {
+    /// Cumulative time spent preparing and querying Tantivy indexes.
+    pub index_query_time_sum_ns: u64,
+    /// Number of FTS shard readers represented by this summary.
+    pub shard_count: u64,
+    /// Cumulative active time in the outermost FTS shard reader.
+    pub shard_query_time_sum_ns: u64,
+    /// Number of shards that used the full fallback path.
+    pub full_fallback_shard_count: u64,
+    /// Cumulative outermost-reader active time for full fallback shards.
+    pub full_fallback_query_time_sum_ns: u64,
+    /// Number of Tantivy index instances for which `search_new` was invoked.
+    pub tantivy_index_count: u64,
+    /// Inclusive cumulative time spent in the merge and MVCC stage.
+    pub merge_mvcc_time_sum_ns: u64,
+    /// Number of visible rows emitted by the merge and MVCC stage.
+    pub merge_mvcc_output_count: u64,
+    /// Number of indexed rows actually consumed by the merge reader.
+    pub index_hit_count: u64,
+    /// Number of unindexed rows actually consumed by the merge reader.
+    pub unindexed_read_count: u64,
+    /// Number of rows evaluated by a fallback evaluator.
+    pub fallback_eval_count: u64,
+    /// Cumulative fallback reader self time, excluding inner-reader reads.
+    pub fallback_processing_time_sum_ns: u64,
+    /// Number of fallback evaluations that matched before result trimming.
+    pub fallback_match_count: u64,
+    /// Number of rows emitted by the FTS filter stage.
+    pub output_count: u64,
+    /// Cumulative time spent in exact row lookup calls.
+    pub row_lookup_time_sum_ns: u64,
+    /// Whether at least one exact row lookup call was made.
+    pub used_row_lookup: bool,
+}
+
+impl FtsRuntimeStats {
+    /// Adds another independent statistics snapshot into this one.
+    pub fn merge(&mut self, other: &Self) {
+        self.index_query_time_sum_ns += other.index_query_time_sum_ns;
+        self.shard_count += other.shard_count;
+        self.shard_query_time_sum_ns += other.shard_query_time_sum_ns;
+        self.full_fallback_shard_count += other.full_fallback_shard_count;
+        self.full_fallback_query_time_sum_ns += other.full_fallback_query_time_sum_ns;
+        self.tantivy_index_count += other.tantivy_index_count;
+        self.merge_mvcc_time_sum_ns += other.merge_mvcc_time_sum_ns;
+        self.merge_mvcc_output_count += other.merge_mvcc_output_count;
+        self.index_hit_count += other.index_hit_count;
+        self.unindexed_read_count += other.unindexed_read_count;
+        self.fallback_eval_count += other.fallback_eval_count;
+        self.fallback_processing_time_sum_ns += other.fallback_processing_time_sum_ns;
+        self.fallback_match_count += other.fallback_match_count;
+        self.output_count += other.output_count;
+        self.row_lookup_time_sum_ns += other.row_lookup_time_sum_ns;
+        self.used_row_lookup |= other.used_row_lookup;
+    }
+}
+
+#[inline]
+pub(crate) fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+/// Identifies which FTS input path supplied rows to the merge reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FtsMergeInputKind {
+    /// Rows materialized from Tantivy index hits.
+    Indexed,
+    /// Rows read from storage that still require fallback evaluation.
+    Unindexed,
+}
+
+/// Marks an ordinary columnar source as unindexed FTS merge input.
+pub(crate) struct FtsUnindexedReader {
+    inner: Box<dyn ColumnarReader>,
+}
+
+impl FtsUnindexedReader {
+    pub(crate) fn new(inner: Box<dyn ColumnarReader>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl ColumnarReader for FtsUnindexedReader {
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> Result<()> {
+        self.inner.seek(handle).await
+    }
+
+    async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+        self.inner.read(block, limit).await
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()
+    }
+
+    fn get_remote_segments(&self) -> Result<(Vec<crate::ia::types::FileSegmentIdent>, usize)> {
+        self.inner.get_remote_segments()
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        self.inner.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        self.inner.fts_runtime_stats()
+    }
+
+    fn fts_merge_input_kind(&self) -> Option<FtsMergeInputKind> {
+        Some(FtsMergeInputKind::Unindexed)
+    }
+}
+
+/// Measures the inclusive merge and MVCC stage around a filter reader.
+///
+/// `ColumnarMergeReader::seek` eagerly loads the first block from every child.
+/// This wrapper stores the requested range and applies it inside the next
+/// `try_read_block`, so that preload work is covered by both this stage timer
+/// and the outer shard timer.
+pub(crate) struct FtsMergeMvccReader<R> {
+    inner: R,
+    runtime_stats: FtsRuntimeStats,
+    pending_range: Option<FtsPendingRange>,
+}
+
+enum FtsPendingRange {
+    Common {
+        start_handle: Vec<u8>,
+        end_handle: Vec<u8>,
+    },
+    Int {
+        start_handle: i64,
+        end_handle: Option<i64>,
+    },
+}
+
+impl<R> FtsMergeMvccReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            runtime_stats: FtsRuntimeStats::default(),
+            pending_range: None,
+        }
+    }
+}
+
+#[async_trait]
+impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsMergeMvccReader<R> {
+    async fn set_handle_range(&mut self, start_handle: &[u8], end_handle: &[u8]) -> Result<()> {
+        self.pending_range = Some(FtsPendingRange::Common {
+            start_handle: start_handle.to_vec(),
+            end_handle: end_handle.to_vec(),
+        });
+        Ok(())
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> Result<()> {
+        self.pending_range = Some(FtsPendingRange::Int {
+            start_handle,
+            end_handle,
+        });
+        Ok(())
+    }
+
+    fn get_schema(&self) -> &Schema {
+        self.inner.get_schema()
+    }
+
+    fn reset(&mut self) {
+        self.pending_range = None;
+        self.inner.reset();
+    }
+
+    fn get_remote_segment_stats(&self) -> Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &crate::ia::manager::IaManager,
+        keyspace_id: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<f64>> {
+        self.inner
+            .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
+    async fn try_read_block(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
+        let start = Instant::now();
+        let range_result = match self.pending_range.take() {
+            Some(FtsPendingRange::Common {
+                start_handle,
+                end_handle,
+            }) => {
+                self.inner
+                    .set_handle_range(&start_handle, &end_handle)
+                    .await
+            }
+            Some(FtsPendingRange::Int {
+                start_handle,
+                end_handle,
+            }) => {
+                self.inner
+                    .set_int_handle_range(start_handle, end_handle)
+                    .await
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = range_result {
+            self.runtime_stats.merge_mvcc_time_sum_ns += elapsed_ns(start);
+            return Err(error);
+        }
+        let result = self.inner.try_read_block(block, limit).await;
+        self.runtime_stats.merge_mvcc_time_sum_ns += elapsed_ns(start);
+        if let Ok((rows, _)) = result {
+            self.runtime_stats.merge_mvcc_output_count += rows as u64;
+        }
+        result
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        self.inner.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner.fts_runtime_stats());
+        stats
+    }
+}
+
+/// Measures the active time of the outermost reader for one FTS shard.
+pub(crate) struct FtsQueryStatsReader {
+    inner: Box<dyn ColumnarFilterReader>,
+    is_full_fallback: bool,
+    runtime_stats: FtsRuntimeStats,
+}
+
+impl FtsQueryStatsReader {
+    pub(crate) fn new(inner: Box<dyn ColumnarFilterReader>, is_full_fallback: bool) -> Self {
+        let runtime_stats = FtsRuntimeStats {
+            shard_count: 1,
+            full_fallback_shard_count: u64::from(is_full_fallback),
+            ..FtsRuntimeStats::default()
+        };
+        Self {
+            inner,
+            is_full_fallback,
+            runtime_stats,
+        }
+    }
+}
+
+#[async_trait]
+impl ColumnarFilterReader for FtsQueryStatsReader {
+    async fn set_handle_range(&mut self, start_handle: &[u8], end_handle: &[u8]) -> Result<()> {
+        self.inner.set_handle_range(start_handle, end_handle).await
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> Result<()> {
+        self.inner
+            .set_int_handle_range(start_handle, end_handle)
+            .await
+    }
+
+    fn get_schema(&self) -> &Schema {
+        self.inner.get_schema()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    fn get_remote_segment_stats(&self) -> Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &crate::ia::manager::IaManager,
+        keyspace_id: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<f64>> {
+        self.inner
+            .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
+            .await
+    }
+
+    async fn try_read_block(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
+        let start = Instant::now();
+        let result = self.inner.try_read_block(block, limit).await;
+        let elapsed = elapsed_ns(start);
+        self.runtime_stats.shard_query_time_sum_ns += elapsed;
+        if self.is_full_fallback {
+            self.runtime_stats.full_fallback_query_time_sum_ns += elapsed;
+        }
+        result
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        self.inner.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner.fts_runtime_stats());
+        stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tidb_query_datatype::FieldTypeTp;
+
+    use super::{FtsMergeMvccReader, FtsQueryStatsReader, FtsRuntimeStats};
+    use crate::table::{
+        Error,
+        columnar::{Block, ColumnarFilterReader, MockColumnarFilterReader},
+        fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_block},
+        },
+        schema_file::Schema,
+    };
+
+    struct ErrorFilterReader {
+        schema: Schema,
+    }
+
+    #[async_trait]
+    impl ColumnarFilterReader for ErrorFilterReader {
+        async fn set_handle_range(
+            &mut self,
+            _start_handle: &[u8],
+            _end_handle: &[u8],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn set_int_handle_range(
+            &mut self,
+            _start_handle: i64,
+            _end_handle: Option<i64>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn get_schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        async fn try_read_block(
+            &mut self,
+            _block: &mut Block,
+            _limit: usize,
+        ) -> Result<(usize, bool), Error> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Err(Error::Other("injected read error".to_string()))
+        }
+    }
+
+    #[test]
+    fn runtime_stats_merge_uses_sum_and_boolean_or() {
+        let mut lhs = FtsRuntimeStats {
+            index_query_time_sum_ns: 1,
+            shard_count: 2,
+            shard_query_time_sum_ns: 3,
+            full_fallback_shard_count: 4,
+            full_fallback_query_time_sum_ns: 5,
+            tantivy_index_count: 6,
+            merge_mvcc_time_sum_ns: 7,
+            merge_mvcc_output_count: 8,
+            index_hit_count: 9,
+            unindexed_read_count: 10,
+            fallback_eval_count: 11,
+            fallback_processing_time_sum_ns: 12,
+            fallback_match_count: 13,
+            output_count: 14,
+            row_lookup_time_sum_ns: 15,
+            used_row_lookup: false,
+        };
+        lhs.merge(&FtsRuntimeStats {
+            index_query_time_sum_ns: 2,
+            shard_count: 3,
+            shard_query_time_sum_ns: 4,
+            full_fallback_shard_count: 5,
+            full_fallback_query_time_sum_ns: 6,
+            tantivy_index_count: 7,
+            merge_mvcc_time_sum_ns: 8,
+            merge_mvcc_output_count: 9,
+            index_hit_count: 10,
+            unindexed_read_count: 11,
+            fallback_eval_count: 12,
+            fallback_processing_time_sum_ns: 13,
+            fallback_match_count: 14,
+            output_count: 15,
+            row_lookup_time_sum_ns: 16,
+            used_row_lookup: true,
+        });
+
+        assert_eq!(
+            lhs,
+            FtsRuntimeStats {
+                index_query_time_sum_ns: 3,
+                shard_count: 5,
+                shard_query_time_sum_ns: 7,
+                full_fallback_shard_count: 9,
+                full_fallback_query_time_sum_ns: 11,
+                tantivy_index_count: 13,
+                merge_mvcc_time_sum_ns: 15,
+                merge_mvcc_output_count: 17,
+                index_hit_count: 19,
+                unindexed_read_count: 21,
+                fallback_eval_count: 23,
+                fallback_processing_time_sum_ns: 25,
+                fallback_match_count: 27,
+                output_count: 29,
+                row_lookup_time_sum_ns: 31,
+                used_row_lookup: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn query_stats_count_one_full_fallback_shard_and_stable_snapshots() {
+        let schema = SchemaBuilder::<IntPk>::new(1)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let source = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| datum(1));
+        });
+        let inner = MockColumnarFilterReader::new(schema.clone(), source);
+        let mut reader = FtsQueryStatsReader::new(Box::new(inner), true);
+        let mut output = Block::new(&schema);
+
+        assert_eq!(
+            reader.try_read_block(&mut output, 32).await.unwrap(),
+            (1, true)
+        );
+        let first_snapshot = reader.fts_runtime_stats();
+        assert_eq!(first_snapshot.shard_count, 1);
+        assert_eq!(first_snapshot.full_fallback_shard_count, 1);
+        assert_eq!(
+            first_snapshot.shard_query_time_sum_ns,
+            first_snapshot.full_fallback_query_time_sum_ns
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(reader.fts_runtime_stats(), first_snapshot);
+    }
+
+    #[tokio::test]
+    async fn merge_mvcc_stats_count_successful_output() {
+        let schema = SchemaBuilder::<IntPk>::new(1)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let source = new_block::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| datum(1));
+            row(2, 10, false, |datum| datum(2));
+        });
+        let inner = MockColumnarFilterReader::new(schema.clone(), source);
+        let mut reader = FtsMergeMvccReader::new(inner);
+        let mut output = Block::new(&schema);
+
+        assert_eq!(
+            reader.try_read_block(&mut output, 32).await.unwrap(),
+            (2, true)
+        );
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.merge_mvcc_output_count, 2);
+    }
+
+    #[tokio::test]
+    async fn query_and_merge_timers_include_error_calls() {
+        let schema = SchemaBuilder::<IntPk>::new(1).schema();
+        let merge = FtsMergeMvccReader::new(ErrorFilterReader {
+            schema: schema.clone(),
+        });
+        let mut reader = FtsQueryStatsReader::new(Box::new(merge), true);
+        let mut output = Block::new(&schema);
+
+        reader.try_read_block(&mut output, 32).await.unwrap_err();
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.shard_count, 1);
+        assert_eq!(stats.full_fallback_shard_count, 1);
+        assert_eq!(
+            stats.shard_query_time_sum_ns,
+            stats.full_fallback_query_time_sum_ns
+        );
+        assert!(stats.merge_mvcc_time_sum_ns > 0);
+        assert_eq!(stats.merge_mvcc_output_count, 0);
+    }
+}

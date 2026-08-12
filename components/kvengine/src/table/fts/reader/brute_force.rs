@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
@@ -29,6 +29,7 @@ pub struct FtsBruteForceReader<R> {
     /// A reusable buffer that records whether each row matches. Match state
     /// cannot be inferred from the score because Match(0.0) is valid.
     matched_buffer: Vec<bool>,
+    runtime_stats: crate::table::fts::FtsRuntimeStats,
 }
 
 impl FtsBruteForceReader<()> {
@@ -129,6 +130,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             brute_searcher,
             query: query.clone(),
             matched_buffer: Vec::new(),
+            runtime_stats: crate::table::fts::FtsRuntimeStats::default(),
         })
     }
 
@@ -155,14 +157,30 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        let mut score_col = block.columns.pop().unwrap();
-
+        let prepare_start = Instant::now();
+        let score_col = block.columns.pop().unwrap();
         self.append_extra_source_columns(block);
+        self.runtime_stats.fallback_processing_time_sum_ns +=
+            crate::table::fts::elapsed_ns(prepare_start);
         let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
 
+        let processing_start = Instant::now();
+        let result = self.process_with_score(block, rows, score_col);
+        self.runtime_stats.fallback_processing_time_sum_ns +=
+            crate::table::fts::elapsed_ns(processing_start);
+        Ok((result?, drained))
+    }
+
+    fn process_with_score(
+        &mut self,
+        block: &mut Block,
+        rows: usize,
+        mut score_col: ColumnBuffer,
+    ) -> Result<usize> {
         self.matched_buffer.clear();
         self.matched_buffer.resize(rows, false);
         for row in 0..rows {
+            self.runtime_stats.fallback_eval_count += 1;
             let document = self
                 .document_builder
                 .build(block, row)
@@ -173,6 +191,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
                 .map_err(|error| Error::Other(error.to_string()))?
             {
                 DocumentEvaluation::Match(score) => {
+                    self.runtime_stats.fallback_match_count += 1;
                     self.matched_buffer[row] = true;
                     score as f64
                 }
@@ -189,7 +208,9 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         let matched = &self.matched_buffer;
         block.retain_rows(|row_idx| matched[row_idx]);
 
-        Ok((block.length(), drained))
+        let output_rows = block.length();
+        self.runtime_stats.output_count += output_rows as u64;
+        Ok(output_rows)
     }
 
     /// `read_no_score` handles the case where fts_type is
@@ -201,12 +222,24 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        let prepare_start = Instant::now();
         self.append_extra_source_columns(block);
+        self.runtime_stats.fallback_processing_time_sum_ns +=
+            crate::table::fts::elapsed_ns(prepare_start);
         let (rows, drained) = self.inner_reader.try_read_block(block, limit).await?;
 
+        let processing_start = Instant::now();
+        let result = self.process_no_score(block, rows);
+        self.runtime_stats.fallback_processing_time_sum_ns +=
+            crate::table::fts::elapsed_ns(processing_start);
+        Ok((result?, drained))
+    }
+
+    fn process_no_score(&mut self, block: &mut Block, rows: usize) -> Result<usize> {
         self.matched_buffer.clear();
         self.matched_buffer.resize(rows, false);
         for row in 0..rows {
+            self.runtime_stats.fallback_eval_count += 1;
             let document = self
                 .document_builder
                 .build(block, row)
@@ -216,6 +249,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
                     .evaluate_document(&document)
                     .map_err(|error| Error::Other(error.to_string()))?
             {
+                self.runtime_stats.fallback_match_count += 1;
                 self.matched_buffer[row] = true;
             }
         }
@@ -226,7 +260,9 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         let matched = &self.matched_buffer;
         block.retain_rows(|row_idx| matched[row_idx]);
 
-        Ok((block.length(), drained))
+        let output_rows = block.length();
+        self.runtime_stats.output_count += output_rows as u64;
+        Ok(output_rows)
     }
 }
 
@@ -290,7 +326,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        let processing_start = Instant::now();
         block.reset();
+        self.runtime_stats.fallback_processing_time_sum_ns +=
+            crate::table::fts::elapsed_ns(processing_start);
         if self.query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             self.read_with_score(block, limit).await
         } else {
@@ -301,6 +340,12 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
     #[inline]
     fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
         self.inner_reader.runtime_stats()
+    }
+
+    fn fts_runtime_stats(&self) -> crate::table::fts::FtsRuntimeStats {
+        let mut stats = self.runtime_stats;
+        stats.merge(&self.inner_reader.fts_runtime_stats());
+        stats
     }
 }
 
@@ -324,6 +369,7 @@ mod tests {
             ColumnarTableReader,
         },
         fts::{
+            FtsMergeMvccReader, FtsUnindexedReader,
             iter::{CommonPk, IntPk},
             test_util::{
                 SchemaBuilder, make_standard_filter_match_expr_query, new_block, new_columnar,
@@ -413,11 +459,16 @@ mod tests {
         file: ColumnarFile,
         schema: &Schema,
         read_ts: u64,
-    ) -> ColumnarMvccReader {
+    ) -> FtsMergeMvccReader<ColumnarMvccReader> {
         let table_reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
-        let readers: Vec<Box<dyn ColumnarReader>> = vec![Box::new(table_reader)];
+        let readers: Vec<Box<dyn ColumnarReader>> =
+            vec![Box::new(FtsUnindexedReader::new(Box::new(table_reader)))];
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
+        FtsMergeMvccReader::new(ColumnarMvccReader::new(
+            Box::new(merge_reader),
+            schema,
+            read_ts,
+        ))
     }
 
     #[tokio::test]
@@ -494,6 +545,13 @@ mod tests {
         for idx in 0..score_col.length() {
             assert!(score_col.get_value(idx).unwrap().get_f64_le() > 0.0);
         }
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.fallback_eval_count, 5);
+        assert_eq!(stats.fallback_match_count, 3);
+        assert_eq!(stats.output_count, 3);
+        assert_eq!(stats.unindexed_read_count, 5);
+        assert_eq!(stats.merge_mvcc_output_count, 5);
+        assert!(stats.fallback_processing_time_sum_ns > 0);
     }
 
     #[tokio::test]

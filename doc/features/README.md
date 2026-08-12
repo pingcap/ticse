@@ -13,3 +13,12 @@ Finally, code reviewers should ensure to update these documents so the index rem
 ## Feature Notes
 
 - [Coprocessor Cache In Cloud Storage Engine](coprocessor_cache.md)
+
+## 全文搜索
+
+- [`fts_multi_column_index.md`](fts_multi_column_index.md)：多列 FTS 索引的物理字段
+  布局与兼容性设计。
+- [`fts_observability_contract.md`](fts_observability_contract.md)：O0 阶段必须遵循的
+  统计语义、聚合、兼容性、隐私和性能契约。
+- [`fts_observability_tasks.md`](fts_observability_tasks.md)：按阶段拆分、可直接实施的
+  FTS 可观测性任务清单。

@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -13,7 +13,7 @@ use crate::table::{
     blobtable::blobtable::BlobTable,
     columnar::{Block, ColumnarReader},
     fts::{
-        CommonPk, FtsDeltaCache, FtsIndexReader, IntPk, PkType,
+        CommonPk, FtsDeltaCache, FtsIndexReader, FtsRuntimeStats, IntPk, PkType,
         delta_cache::{FtsDeltaBuildSpec, FtsDeltaSource},
         level::FtsLevels,
     },
@@ -62,6 +62,7 @@ pub struct FtsIndexColumnarReader {
     loaded: bool,
     block: Block,
     idx: usize,
+    runtime_stats: FtsRuntimeStats,
 }
 
 impl FtsIndexColumnarReader {
@@ -142,6 +143,7 @@ impl FtsIndexColumnarReader {
             end_handle,
             loaded: false,
             idx: 0,
+            runtime_stats: FtsRuntimeStats::default(),
         })
     }
 
@@ -150,6 +152,13 @@ impl FtsIndexColumnarReader {
             return Ok(());
         }
 
+        let start = Instant::now();
+        let result = self.load().await;
+        self.runtime_stats.index_query_time_sum_ns += crate::table::fts::elapsed_ns(start);
+        result
+    }
+
+    async fn load(&mut self) -> Result<()> {
         // Lazily build delta indexes for immutable unindexed sources so the
         // first query pays the build cost only once (singleflight).
         if !self.delta_build_specs.is_empty() {
@@ -202,7 +211,7 @@ impl FtsIndexColumnarReader {
                 self.query.clone(),
                 self.tracked_index_layout.index_layout.clone(),
             )
-            .search(&self.delta_sources)
+            .search_with_runtime_stats(&self.delta_sources, &mut self.runtime_stats)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         } else {
@@ -215,7 +224,7 @@ impl FtsIndexColumnarReader {
                 self.query.clone(),
                 self.tracked_index_layout.index_layout.clone(),
             )
-            .search(&self.delta_sources)
+            .search_with_runtime_stats(&self.delta_sources, &mut self.runtime_stats)
             .await
             .map_err(|e| Error::Other(e.to_string()))?
         };
@@ -305,6 +314,14 @@ impl ColumnarReader for FtsIndexColumnarReader {
     fn reset(&mut self) -> table::Result<()> {
         self.idx = 0;
         Ok(())
+    }
+
+    fn fts_runtime_stats(&self) -> FtsRuntimeStats {
+        self.runtime_stats
+    }
+
+    fn fts_merge_input_kind(&self) -> Option<crate::table::fts::FtsMergeInputKind> {
+        Some(crate::table::fts::FtsMergeInputKind::Indexed)
     }
 }
 
@@ -431,6 +448,13 @@ mod tests {
             });
         });
         assert!(block.eq(&expected));
+        let stats = reader.fts_runtime_stats();
+        assert_eq!(stats.tantivy_index_count, 1);
+        assert!(stats.index_query_time_sum_ns > 0);
+        assert_eq!(
+            reader.fts_merge_input_kind(),
+            Some(crate::table::fts::FtsMergeInputKind::Indexed)
+        );
     }
     #[test]
     fn accepts_exact_i64_source_column_and_uses_resolved_layout() {

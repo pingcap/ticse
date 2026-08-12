@@ -11,6 +11,7 @@ use tidb_query_datatype::codec::table::{
 };
 
 use crate::table::fts::{
+    FtsRuntimeStats,
     compact::lp_key,
     dedicated_file::{DedicatedFile, EDedicatedFile},
     delta_cache::FtsDeltaSource,
@@ -84,6 +85,16 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     /// conflict resolution semantics as packed/dedicated files (via
     /// `has_newer_version` on their packed LP metadata).
     pub async fn search(&self, delta_sources: &[FtsDeltaSource]) -> Result<Vec<Hit>> {
+        let mut runtime_stats = FtsRuntimeStats::default();
+        self.search_with_runtime_stats(delta_sources, &mut runtime_stats)
+            .await
+    }
+
+    pub(crate) async fn search_with_runtime_stats(
+        &self,
+        delta_sources: &[FtsDeltaSource],
+        runtime_stats: &mut FtsRuntimeStats,
+    ) -> Result<Vec<Hit>> {
         let mut sources = self.collect_stable_sources().await?;
         for delta in delta_sources {
             delta
@@ -117,7 +128,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             let _ = self.query.prepare_bm25_once(stats)?;
         }
 
-        self.collect_hits(&sources).await
+        self.collect_hits(&sources, runtime_stats).await
     }
 
     /// Collect all Logical Partitions to be read.
@@ -290,7 +301,11 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
     /// Collects Top K (or all, if TopK not specified) hits from all sources.
     /// The returned hits are not sorted.
-    async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
+    async fn collect_hits(
+        &self,
+        sources: &[SearchSource<Pk>],
+        runtime_stats: &mut FtsRuntimeStats,
+    ) -> Result<Vec<Hit>> {
         let top_k = super::effective_top_k(&self.query);
         let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
             // We perform cross-source visibility check (`has_newer_versions`) after
@@ -321,6 +336,7 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
 
         let mut hits = Vec::new();
         for (idx, src) in sources.iter().enumerate() {
+            runtime_stats.tantivy_index_count += 1;
             let results_iter = src.reader.search_new(&self.query)?;
             hits.reserve(results_iter.size_hint().0);
             for (doc_id, score) in results_iter {
@@ -563,9 +579,54 @@ mod tests {
         reader.start_pk = Some(Bytes::copy_from_slice(&IntPk::encode(10)));
         reader.end_pk = Some(Bytes::copy_from_slice(&IntPk::encode(35)));
 
-        let hits = reader.collect_hits(&sources).await.unwrap();
+        let mut runtime_stats = FtsRuntimeStats::default();
+        let hits = reader
+            .collect_hits(&sources, &mut runtime_stats)
+            .await
+            .unwrap();
+        assert_eq!(runtime_stats.tantivy_index_count, 1);
         assert_eq!(hits.len(), 2);
         assert_hits(&hits, &[(10, 9), (30, 6)]);
+    }
+
+    #[tokio::test]
+    async fn tantivy_index_count_excludes_sources_pruned_by_handle_range() {
+        let low = new_packed(12, 100)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 10, false, "alpha");
+            })
+            .finish_as_file();
+        let high = new_packed(13, 90)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(100, 10, false, "alpha");
+            })
+            .finish_as_file();
+        let mut levels = build_levels();
+        levels.mut_l0(|files| {
+            files.push(low);
+            files.push(high);
+        });
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            20,
+            Some(Bytes::copy_from_slice(&IntPk::encode(50))),
+            Some(Bytes::copy_from_slice(&IntPk::encode(150))),
+            make_unscored_query(&PlainFtsQueryInfo {
+                query: "alpha".into(),
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
+        );
+
+        let mut runtime_stats = FtsRuntimeStats::default();
+        let hits = reader
+            .search_with_runtime_stats(&[], &mut runtime_stats)
+            .await
+            .unwrap();
+
+        assert_eq!(runtime_stats.tantivy_index_count, 1);
+        assert_hits(&hits, &[(100, 10)]);
     }
 
     #[tokio::test]
@@ -596,11 +657,21 @@ mod tests {
         });
         let fresh_reader =
             FtsIndexReader::<IntPk>::new(levels.clone(), TABLE_ID, 100, None, None, query.clone());
-        let fresh_hits = fresh_reader.search(&[]).await.unwrap();
+        let mut fresh_stats = FtsRuntimeStats::default();
+        let fresh_hits = fresh_reader
+            .search_with_runtime_stats(&[], &mut fresh_stats)
+            .await
+            .unwrap();
+        assert_eq!(fresh_stats.tantivy_index_count, 2);
         assert_hits(&fresh_hits, &[(1, 50), (2, 40), (3, 35)]);
 
         let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
-        let stale_hits = stale_reader.search(&[]).await.unwrap();
+        let mut stale_stats = FtsRuntimeStats::default();
+        let stale_hits = stale_reader
+            .search_with_runtime_stats(&[], &mut stale_stats)
+            .await
+            .unwrap();
+        assert_eq!(stale_stats.tantivy_index_count, 2);
         assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
     }
 
@@ -688,7 +759,12 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let hits = reader.search(&[]).await.unwrap();
+        let mut runtime_stats = FtsRuntimeStats::default();
+        let hits = reader
+            .search_with_runtime_stats(&[], &mut runtime_stats)
+            .await
+            .unwrap();
+        assert_eq!(runtime_stats.tantivy_index_count, 2);
 
         assert_hits(&hits, &[(10, 8), (11, 5), (20, 6), (25, 3)]);
         assert!(
