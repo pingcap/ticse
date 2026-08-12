@@ -350,7 +350,7 @@ fn test_archive_retries_after_reject_replay_restore() {
     wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup A");
     let backup_a_name = archive_backup_name(0);
     let backup_a_ts = client.get_ts().into_inner();
-    backup::backup_cluster_with_ts(
+    let (_, backup_a_meta) = backup::backup_cluster_with_ts(
         backup_config.clone(),
         BackupType::Lightweight,
         backup_a_name.clone(),
@@ -455,6 +455,11 @@ fn test_archive_retries_after_reject_replay_restore() {
         archived_meta.backup_ts, backup_a_ts,
         "backup A should be archived after retrying with backup C"
     );
+    assert_eq!(
+        archived_meta, backup_a_meta,
+        "archived backup A data differs"
+    );
+
     assert!(
         reject_replay_restore.get() > 0,
         "archive should encounter RejectReplayRestore while evaluating backup B"
