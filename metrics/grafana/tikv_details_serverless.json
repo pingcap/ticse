@@ -39409,7 +39409,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Current-process cumulative logical load bytes and load-call wall time. Physical read bytes come from the existing process I/O collector and include all work executed on startup-attributed threads, including RFEngine recovery. A missing physical series means the collector is unavailable, not zero I/O. Per-device/EBS telemetry remains in the infrastructure metrics.",
+          "description": "Current-process cumulative logical load bytes and load-call wall time. Physical read bytes are an aggregate for explicitly tagged startup sections, not a per-activity, per-file-type, RFEngine, or device attribution. A missing physical series means the collector is unavailable, not zero I/O. Per-device/EBS telemetry remains in the infrastructure metrics.",
           "editable": true,
           "error": false,
           "fieldConfig": {

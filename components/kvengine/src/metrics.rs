@@ -962,7 +962,7 @@ impl StartupStageGuard {
         }
     }
 
-    pub(crate) fn complete<T, E>(&mut self, result: &std::result::Result<T, E>) {
+    pub(crate) fn finish<T, E>(mut self, result: &std::result::Result<T, E>) {
         self.failed = result.is_err();
         self.completed = true;
     }
@@ -1081,7 +1081,7 @@ mod startup_tests {
     }
 
     #[test]
-    fn test_startup_stage_guard_records_error_cancel_and_active() {
+    fn test_startup_stage_guard_finishes_immediately_and_records_cancel() {
         let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
         let stage = startup_stage::META;
         let active = ENGINE_STARTUP_STAGE_ACTIVE.with_label_values(&[stage]);
@@ -1089,18 +1089,39 @@ mod startup_tests {
 
         let error = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "error"]);
         let before_error = error.get_sample_count();
-        {
-            let mut guard = StartupStageGuard::new(stage);
-            assert_eq!(active.get(), before_active + 1);
-            let result: std::result::Result<(), ()> = Err(());
-            guard.complete(&result);
-        }
+        let guard = StartupStageGuard::new(stage);
+        assert_eq!(active.get(), before_active + 1);
+        let result: std::result::Result<(), ()> = Err(());
+        guard.finish(&result);
         assert_eq!(error.get_sample_count(), before_error + 1);
+        assert_eq!(active.get(), before_active);
 
         let cancelled = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "cancelled"]);
         let before_cancelled = cancelled.get_sample_count();
         drop(StartupStageGuard::new(stage));
         assert_eq!(cancelled.get_sample_count(), before_cancelled + 1);
         assert_eq!(active.get(), before_active);
+    }
+
+    #[test]
+    fn test_startup_stage_finish_excludes_following_work_from_duration() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let stage = startup_stage::SHARD_RECOVERY;
+        let active = ENGINE_STARTUP_STAGE_ACTIVE.with_label_values(&[stage]);
+        let before_active = active.get();
+        let success = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "success"]);
+        let before_count = success.get_sample_count();
+        let before_sum = success.get_sample_sum();
+
+        let guard = StartupStageGuard::new(stage);
+        let result: std::result::Result<(), ()> = Ok(());
+        guard.finish(&result);
+        assert_eq!(active.get(), before_active);
+        let after_finish_sum = success.get_sample_sum();
+        std::thread::sleep(Duration::from_millis(100));
+
+        assert_eq!(success.get_sample_count(), before_count + 1);
+        assert_eq!(success.get_sample_sum(), after_finish_sum);
+        assert!(after_finish_sum >= before_sum);
     }
 }

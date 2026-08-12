@@ -567,7 +567,6 @@ impl EngineCore {
                 }
             };
             if let Some(file) = file {
-                let logical_bytes = file.size();
                 let mut startup_load = track_startup.then(|| {
                     StartupLoadGuard::new(
                         startup_activity::TABLE_OPEN,
@@ -575,7 +574,9 @@ impl EngineCore {
                         fm.file_type,
                     )
                 });
-                let started_at = StdInstant::now();
+                let startup_call = startup_load
+                    .as_ref()
+                    .map(|_| (StdInstant::now(), file.size()));
                 let add_result = cs.add_file(
                     id,
                     file,
@@ -589,7 +590,9 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 );
-                if let Some(load) = startup_load.as_mut() {
+                if let (Some(load), Some((started_at, logical_bytes))) =
+                    (startup_load.as_mut(), startup_call)
+                {
                     load.record_call(started_at, &add_result, logical_bytes);
                     load.complete(&add_result);
                 }
@@ -825,7 +828,6 @@ impl EngineCore {
             let schema_file = SchemaFile::open(file.clone())?;
             self.schema_files.insert(id, schema_file);
         }
-        let logical_bytes = file.size();
         let mut startup_load = track_startup.then(|| {
             StartupLoadGuard::new(
                 startup_activity::TABLE_OPEN,
@@ -833,7 +835,9 @@ impl EngineCore {
                 fm.file_type,
             )
         });
-        let started_at = StdInstant::now();
+        let startup_call = startup_load
+            .as_ref()
+            .map(|_| (StdInstant::now(), file.size()));
         let result = cs.add_file(
             file.id(),
             file,
@@ -847,7 +851,9 @@ impl EngineCore {
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         );
-        if let Some(load) = startup_load.as_mut() {
+        if let (Some(load), Some((started_at, logical_bytes))) =
+            (startup_load.as_mut(), startup_call)
+        {
             load.record_call(started_at, &result, logical_bytes);
             load.complete(&result);
         }
@@ -1193,12 +1199,12 @@ impl EngineCore {
         fs: &dyn dfs::Dfs,
         startup_load: Option<&mut StartupLoadGuard>,
     ) -> Result<Bytes> {
-        let started_at = StdInstant::now();
+        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let result = fs
             .read_file(id, opts.with_type(ftype))
             .await
             .map_err(Into::into);
-        if let Some(load) = startup_load {
+        if let (Some(load), Some(started_at)) = (startup_load, started_at) {
             let bytes = result.as_ref().map_or(0, |data| data.len() as u64);
             load.record_call(started_at, &result, bytes);
         }
@@ -1236,9 +1242,9 @@ impl EngineCore {
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        let started_at = StdInstant::now();
+        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let read_result = fs.read_file(id, opts).await.map_err(Into::into);
-        if let Some(load) = startup_load {
+        if let (Some(load), Some(started_at)) = (startup_load, started_at) {
             let bytes = read_result.as_ref().map_or(0, |data| data.len() as u64);
             load.record_call(started_at, &read_result, bytes);
         }

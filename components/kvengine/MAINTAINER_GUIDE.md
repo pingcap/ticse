@@ -730,9 +730,10 @@ Why:
 - Metadata and Raft-log replay expose stage wall time only. Logical load
   counters cover kvengine table and txn-chunk reads, not rfengine manifest/WAL
   physical I/O or infrastructure device I/O.
-- Startup threads use the existing process I/O collector for aggregate physical
-  bytes. Device/EBS attribution remains an infrastructure-metric correlation;
-  labels here stay fixed and counters reset with the process.
+- Only txn-chunk scan, metadata replay, and shard recovery execution is tagged
+  for aggregate physical bytes; unrelated engine initialization stays untagged.
+  This aggregate cannot be split by logical activity, file type, or device;
+  device/EBS attribution remains an infrastructure-metric correlation.
 
 ## 14. Flush Implementation Details
 

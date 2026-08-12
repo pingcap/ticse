@@ -358,9 +358,9 @@ impl TxnChunkManagerCore {
                         FileType::TxnChunk,
                     )
                 });
-                let started_at = StdInstant::now();
+                let started_at = startup_load.as_ref().map(|_| StdInstant::now());
                 let file_data = dfs.read_file(chunk_id, opts).await;
-                if let Some(load) = startup_load.as_mut() {
+                if let (Some(load), Some(started_at)) = (startup_load.as_mut(), started_at) {
                     let bytes = file_data.as_ref().map_or(0, |data| data.len() as u64);
                     load.record_call(started_at, &file_data, bytes);
                     load.complete(&file_data);
@@ -441,9 +441,9 @@ impl TxnChunkManagerCore {
                 FileType::TxnChunk,
             )
         });
-        let started_at = StdInstant::now();
+        let started_at = startup_load.as_ref().map(|_| StdInstant::now());
         let result = self.load_txn_chunk(txn_chunk_id, path, encryption_state);
-        if let Some(load) = startup_load.as_mut() {
+        if let (Some(load), Some(started_at)) = (startup_load.as_mut(), started_at) {
             let bytes = result.as_ref().map_or(0, |chunk| chunk.size() as u64);
             load.record_call(started_at, &result, bytes);
             load.complete(&result);

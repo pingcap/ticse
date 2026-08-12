@@ -165,25 +165,31 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let startup_io_type = WithIoType::new(IoType::KvEngineStartup);
         let startup = Arc::new(StartupRecovery::new());
-        let mut txn_scan = StartupStageGuard::new(startup_stage::TXN_CHUNK_SCAN);
-        let txn_chunk_mgr = TxnChunkManager::new_for_engine_startup(
-            opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
-            fs.clone(),
-            cache.clone(),
-            Some(fd_cache.clone()),
-            with_pool_size(opts.txn_file_worker_pool_size),
-            TxnChunkManagerConfig::default(),
-            startup.as_ref(),
-        );
-        let txn_scan_result: Result<()> = Ok(());
-        txn_scan.complete(&txn_scan_result);
+        let txn_chunk_mgr = {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let txn_scan = StartupStageGuard::new(startup_stage::TXN_CHUNK_SCAN);
+            let manager = TxnChunkManager::new_for_engine_startup(
+                opts.local_dirs.iter().map(|dir| dir.join("txn")).collect(),
+                fs.clone(),
+                cache.clone(),
+                Some(fd_cache.clone()),
+                with_pool_size(opts.txn_file_worker_pool_size),
+                TxnChunkManagerConfig::default(),
+                startup.as_ref(),
+            );
+            let result: Result<()> = Ok(());
+            txn_scan.finish(&result);
+            manager
+        };
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
-        let mut meta_stage = StartupStageGuard::new(startup_stage::META);
-        let meta_result = tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter));
-        meta_stage.complete(&meta_result);
-        let (metas, files_in_blacklist) = meta_result?;
+        let (metas, files_in_blacklist) = {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let meta_stage = StartupStageGuard::new(startup_stage::META);
+            let result = tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter));
+            meta_stage.finish(&result);
+            result?
+        };
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
@@ -249,13 +255,15 @@ impl Engine {
         };
 
         info!("engine load {} shards", metas.len());
-        let mut recovery_stage = StartupStageGuard::new(startup_stage::SHARD_RECOVERY);
-        let recovery_result = tikv_util::init_task_local_sync(|| {
-            en.load_shards_for_engine_startup(metas, recoverer, startup)
-        });
-        recovery_stage.complete(&recovery_result);
-        recovery_result?;
-        drop(startup_io_type);
+        {
+            let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+            let recovery_stage = StartupStageGuard::new(startup_stage::SHARD_RECOVERY);
+            let result = tikv_util::init_task_local_sync(|| {
+                en.load_shards_for_engine_startup(metas, recoverer, startup)
+            });
+            recovery_stage.finish(&result);
+            result?;
+        }
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -345,10 +353,10 @@ impl Engine {
                     // existing in kvengine.
                     let normal_shard = self.insert_shard(parent_shard.clone());
                     if let Some(startup) = startup.as_deref() {
-                        let mut replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
+                        let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
                         let result =
                             recoverer.recover_startup(self, &parent_shard, parent, true, startup);
-                        replay.complete(&result);
+                        replay.finish(&result);
                         result?;
                     } else {
                         recoverer.recover(self, &parent_shard, parent, true)?;
@@ -405,9 +413,9 @@ impl Engine {
                     shard.add_parent_data(parent)
                 }
                 if let Some(startup) = startup.as_deref() {
-                    let mut replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
+                    let replay = StartupStageGuard::new(startup_stage::RAFT_LOG_REPLAY);
                     let result = recoverer.recover_startup(&engine, &shard, &meta, false, startup);
-                    replay.complete(&result);
+                    replay.finish(&result);
                     result.unwrap();
                 } else {
                     recoverer.recover(&engine, &shard, &meta, false).unwrap();
@@ -1894,7 +1902,21 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use file_system::{IoType, get_io_type};
+
     use super::*;
+
+    fn with_startup_io_type<T>(f: impl FnOnce() -> T) -> T {
+        let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
+        f()
+    }
+
+    #[test]
+    fn test_startup_io_type_is_scoped_and_restored() {
+        assert_eq!(get_io_type(), IoType::Other);
+        with_startup_io_type(|| assert_eq!(get_io_type(), IoType::KvEngineStartup));
+        assert_eq!(get_io_type(), IoType::Other);
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {
