@@ -731,20 +731,14 @@ made while a client temporarily enables DFS workers.
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
-- `GET /api/v1/x/cluster/dfs_worker`: aggregate runtime DFS worker state for
-  all non-tombstone TiKV stores.
-- `POST /api/v1/x/cluster/dfs_worker` with `{"enabled": bool}`: idempotently
-  change runtime lightweight-backup state on those stores through each store's
-  `POST /config`, then read each store's DFS-worker status. The response is
-  `200` when every store reaches the requested enable value and `503` for a
-  partial result. Per-store errors are retained, and no rollback is attempted.
 - `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
   backup and flush every store's WAL before returning its backup name.
 - `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
 
-There is no dedicated on-demand-backup task API. A caller that needs temporary
-remote durability composes the DFS-worker config/status API with the ordinary
-instant-backup API and restores the initial disabled state afterwards.
+There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
+caller that needs temporary remote durability updates each TiKV through
+`POST /config`, polls each TiKV's `GET /rfengine/dfs_worker`, calls the ordinary
+instant-backup API, and restores the initial configuration afterwards.
 
 `GET /api/v1/x/backups?load_details=true` derives keyspace details from
 backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
@@ -824,8 +818,8 @@ Why persistence is needed:
 Main steps (simplified):
 1. Resolve source and target keyspace names through the injected `PdClient` and
    register rfengine cache if enabled.
-2. Read the cluster DFS-worker state and run instant backup unless every worker
-   is disabled.
+2. Query each TiKV's DFS-worker status and run instant backup unless every
+   worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
    - `BrContext` injects the startup-resolved master key into the restore

@@ -7,20 +7,23 @@ use std::{
     time::Duration,
 };
 
-use cloud_worker::native_br::{test_utils::NativeBrSvcClient, v1x::ClusterDfsWorkerState};
+use cloud_worker::native_br::test_utils::NativeBrSvcClient;
 use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
     backup::BackupConfig,
     backup_worker::BackupWorker,
+    common::send_request_to_store,
     error::Error,
     limiter::ThroughputLimiter,
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     rfengine_cache::RfEngineCache,
 };
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use rand::Rng;
+use rfengine::service_worker::DfsWorkerStatus;
+use security::{GetSecurityManager, HttpClient};
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
@@ -98,6 +101,8 @@ pub(crate) struct BackupWorkload {
     backup_config: BackupConfig,
     backup_worker: BackupWorker,
     dfs: Arc<dyn Dfs>,
+    security_mgr: Arc<security::SecurityManager>,
+    http_client: HttpClient,
     config: BackupWorkloadConfig,
 }
 
@@ -117,6 +122,8 @@ impl BackupWorkload {
             config.periodic_interval,
             config.batch_interval,
         );
+        let security_mgr = pd_client.get_security_mgr();
+        let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
         Self {
             client,
             pd_client,
@@ -125,6 +132,8 @@ impl BackupWorkload {
             backup_config,
             backup_worker,
             dfs,
+            security_mgr,
+            http_client,
             config,
         }
     }
@@ -273,17 +282,27 @@ impl BackupWorkload {
         let mut last_error = None;
         for attempt in 0..ON_DEMAND_BACKUP_RETRY_TIMES {
             if attempt > 0 {
-                // A failed task normally restores its initial disabled state. Set it
-                // explicitly before retrying to also cover partial cleanup failures.
+                // Reset the initial state before retrying after a partial failure.
                 self.set_dfs_worker_enabled(false).await?;
                 tokio::time::sleep(BACKUP_NAME_BOUNDARY).await;
             }
 
-            match self
-                .br_client
-                .create_on_demand_backup(self.config.operation_timeout)
-                .await
-            {
+            let backup = async {
+                self.set_dfs_worker_enabled(true).await?;
+                self.wait_dfs_workers_ready().await?;
+                self.br_client
+                    .create_lightweight_backup_async()
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+            .await;
+            let cleanup = self.set_dfs_worker_enabled(false).await;
+            let backup = match (backup, cleanup) {
+                (Ok(response), Ok(())) => Ok(response),
+                (Ok(_), Err(err)) | (Err(err), _) => Err(err),
+            };
+
+            match backup {
                 Ok(response) => {
                     return self
                         .record_on_demand_backup(keyspace_id, response.backup_name)
@@ -337,21 +356,47 @@ impl BackupWorkload {
         let start_time = Instant::now();
         let mut last_error = None;
         while let Some(remaining) = remaining_timeout(start_time, self.config.operation_timeout) {
-            match self.br_client.set_dfs_worker_enabled(enabled).await {
-                Ok(status)
-                    if status.state
-                        == if enabled {
-                            ClusterDfsWorkerState::Enabled
-                        } else {
-                            ClusterDfsWorkerState::Disabled
-                        } =>
+            let stores =
+                match get_all_stores_except_tiflash_async(self.pd_client.as_ref(), true).await {
+                    Ok(stores) if !stores.is_empty() => stores,
+                    Ok(_) => {
+                        last_error = Some("no TiKV stores found".to_owned());
+                        tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        last_error = Some(err.to_string());
+                        tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+                        continue;
+                    }
+                };
+            let mut error = None;
+            for store in stores {
+                let uri = self
+                    .security_mgr
+                    .build_uri(format!("{}/config", store.status_address))
+                    .map_err(|err| err.to_string())?;
+                let change =
+                    std::collections::HashMap::from([("rfengine.lightweight-backup", enabled)]);
+                let request = hyper::Request::post(uri)
+                    .body(hyper::Body::from(serde_json::to_vec(&change).unwrap()))
+                    .map_err(|err| err.to_string())?;
+                if let Err(err) = send_request_to_store(
+                    request,
+                    &store,
+                    &self.http_client,
+                    self.config.operation_timeout,
+                )
+                .await
                 {
-                    info!("set DFS worker state"; "enabled" => enabled, "status" => ?status);
-                    return Ok(());
+                    error = Some(format!("store {}: {err}", store.id));
                 }
-                Ok(status) => last_error = Some(format!("unexpected status: {status:?}")),
-                Err(err) => last_error = Some(err.to_string()),
             }
+            if error.is_none() {
+                info!("set DFS worker state"; "enabled" => enabled);
+                return Ok(());
+            }
+            last_error = error;
             tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
         }
 
@@ -365,14 +410,58 @@ impl BackupWorkload {
         let start_time = Instant::now();
         let mut last_status = None;
         while let Some(remaining) = remaining_timeout(start_time, self.config.operation_timeout) {
-            match self.br_client.get_dfs_worker_status().await {
-                Ok(status) if status.ready => {
-                    info!("DFS workers are ready"; "status" => ?status);
-                    return Ok(());
+            let stores =
+                match get_all_stores_except_tiflash_async(self.pd_client.as_ref(), true).await {
+                    Ok(stores) if !stores.is_empty() => stores,
+                    Ok(_) => {
+                        last_status = Some("no TiKV stores found".to_owned());
+                        tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        last_status = Some(err.to_string());
+                        tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
+                        continue;
+                    }
+                };
+            let mut ready = true;
+            let mut statuses = Vec::with_capacity(stores.len());
+            for store in stores {
+                let status = async {
+                    let uri = self
+                        .security_mgr
+                        .build_uri(format!("{}/rfengine/dfs_worker", store.status_address))
+                        .map_err(|err| err.to_string())?;
+                    let request = hyper::Request::get(uri)
+                        .body(hyper::Body::empty())
+                        .map_err(|err| err.to_string())?;
+                    let (_, body) = send_request_to_store(
+                        request,
+                        &store,
+                        &self.http_client,
+                        self.config.operation_timeout,
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                    serde_json::from_slice::<DfsWorkerStatus>(&body).map_err(|err| err.to_string())
                 }
-                Ok(status) => last_status = Some(format!("{status:?}")),
-                Err(err) => last_status = Some(err.to_string()),
+                .await;
+                match status {
+                    Ok(status) => {
+                        ready &= status.enabled && status.running && status.healthy;
+                        statuses.push(format!("{}: {status:?}", store.id));
+                    }
+                    Err(err) => {
+                        ready = false;
+                        statuses.push(format!("{}: {err}", store.id));
+                    }
+                }
             }
+            if ready {
+                info!("DFS workers are ready"; "statuses" => ?statuses);
+                return Ok(());
+            }
+            last_status = Some(format!("{statuses:?}"));
             tokio::time::sleep(DFS_WORKER_POLL_INTERVAL.min(remaining)).await;
         }
 

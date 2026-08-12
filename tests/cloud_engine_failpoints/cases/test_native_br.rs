@@ -15,10 +15,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{
-        Backup, BackupStatusResponse, ClusterDfsWorkerState, PackedBackupView, S3Override,
-        TaskState,
-    },
+    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
 };
 use collections::HashMap;
 use futures::executor::block_on;
@@ -30,14 +27,16 @@ use kvproto::{
 };
 use native_br::{
     archive, backup,
+    common::send_request_to_store,
     packing::CopiedPackedBackup,
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::PdClient;
+use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rand::Rng;
-use security::{SecurityConfig, SecurityManager};
+use rfengine::service_worker::DfsWorkerStatus;
+use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, TryWaiter, alloc_node_id,
     alloc_node_id_vec,
@@ -58,6 +57,60 @@ use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, rand
 
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
+
+async fn set_lightweight_backup(cluster: &ServerCluster, enabled: bool) {
+    let pd_client = cluster.get_pd_client();
+    let security_mgr = pd_client.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+    let change = serde_json::json!({"rfengine.lightweight-backup": enabled});
+    for store in get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
+        .await
+        .unwrap()
+    {
+        let uri = security_mgr
+            .build_uri(format!("{}/config", store.status_address))
+            .unwrap();
+        let request = hyper::Request::post(uri)
+            .body(hyper::Body::from(serde_json::to_vec(&change).unwrap()))
+            .unwrap();
+        send_request_to_store(request, &store, &http_client, Duration::from_secs(30))
+            .await
+            .unwrap();
+    }
+}
+
+async fn all_dfs_workers_match(
+    cluster: &ServerCluster,
+    expected: impl Fn(DfsWorkerStatus) -> bool,
+) -> bool {
+    let pd_client = cluster.get_pd_client();
+    let security_mgr = pd_client.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+    let stores = get_all_stores_except_tiflash_async(pd_client.as_ref(), true)
+        .await
+        .unwrap();
+    if stores.is_empty() {
+        return false;
+    }
+    for store in stores {
+        let uri = security_mgr
+            .build_uri(format!("{}/rfengine/dfs_worker", store.status_address))
+            .unwrap();
+        let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
+        let Ok((_, body)) =
+            send_request_to_store(request, &store, &http_client, Duration::from_secs(30)).await
+        else {
+            return false;
+        };
+        let Ok(status) = serde_json::from_slice(&body) else {
+            return false;
+        };
+        if !expected(status) {
+            return false;
+        }
+    }
+    true
+}
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -855,13 +908,11 @@ fn test_on_demand_backup_restores_disabled_period_writes() {
     )
     .unwrap();
     br_client.set_timeout(Duration::from_secs(30), Duration::from_secs(30));
-    assert_eq!(
-        block_on(br_client.get_dfs_worker_status()).unwrap().state,
-        ClusterDfsWorkerState::Disabled
-    );
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
 
-    // Write the only copy of the test data while WAL upload is disabled, then
-    // let the client compose enable, backup, flush, and cleanup.
+    // Write the only copy of the test data while WAL upload is disabled.
     let mut client = cluster.new_client();
     client.split_keyspace(SOURCE_KEYSPACE_ID);
     client.split_keyspace(RESTORE_KEYSPACE_ID);
@@ -871,7 +922,22 @@ fn test_on_demand_backup_restores_disabled_period_writes() {
     let mut expected = client.dump_ref_store();
     expected.rewrite_keyspace_prefix(RESTORE_KEYSPACE_ID);
 
-    let backup = block_on(br_client.create_on_demand_backup(Duration::from_secs(30))).unwrap();
+    // Compose the on-demand operation through each store's config/status API
+    // and the ordinary instant-backup endpoint.
+    block_on(set_lightweight_backup(&cluster, true));
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            block_on(all_dfs_workers_match(&cluster, |status| {
+                status.enabled && status.running && status.healthy
+            }))
+        },
+        || "DFS workers did not become ready".to_string(),
+    );
+    let backup = block_on(br_client.create_lightweight_backup_async()).unwrap();
+    block_on(set_lightweight_backup(&cluster, false));
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
     let backup_file = backup::IncrementalBackupFile::try_from_full_path(&format!(
         "/backup/{}",
         backup.backup_name
@@ -909,10 +975,9 @@ fn test_on_demand_backup_restores_disabled_period_writes() {
         .unwrap();
     assert_eq!(existed, DATA_LEN);
     assert_eq!(deleted, 0);
-    assert_eq!(
-        block_on(br_client.get_dfs_worker_status()).unwrap().state,
-        ClusterDfsWorkerState::Disabled
-    );
+    assert!(block_on(all_dfs_workers_match(&cluster, |status| {
+        !status.enabled && !status.running
+    })));
 
     cluster.stop();
     oss.shutdown();

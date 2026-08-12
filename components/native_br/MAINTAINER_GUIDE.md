@@ -106,6 +106,8 @@ The interfaces and failure modes shape many design choices.
   - `/config`: enable or disable lightweight backup with the
     `rfengine.lightweight-backup` field.
   - `GET /rfengine/dfs_worker`: poll the normal DFS worker.
+  - There is no cloud-worker cluster proxy for these two store APIs; external
+    control planes fan out and aggregate them directly.
   - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
   - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
     cluster metadata publication.

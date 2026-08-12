@@ -255,9 +255,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         )
         .unwrap();
         br_client.set_timeout(BACKUP_OPERATION_TIMEOUT, BACKUP_OPERATION_TIMEOUT);
-        // The workload controls its own one-second retry cadence. In particular,
-        // do not let a 503 status response spin inside the generic REST client.
-        br_client.set_retry_on_server_error(false);
         async_handles.push(BackupWorkload::spawn(
             cluster.new_client(),
             pd_client.clone(),
