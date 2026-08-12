@@ -452,6 +452,14 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Transactional point gets normally execute synchronous value reads on the
+request executor after snapshot acquisition. Operators whose point gets can
+block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
+route that value-read stage through the storage read pool, matching the
+isolation used by batched gets. Snapshot acquisition remains on the request
+executor, and asynchronous snapshots continue to use the read pool regardless
+of this option.
+
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.
