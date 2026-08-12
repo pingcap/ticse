@@ -374,7 +374,7 @@ fn test_archive_retries_after_reject_replay_restore() {
         &runtime,
         None,
         None,
-        reporter,
+        reporter.clone(),
         cluster.create_object_cache_randomly(),
         cluster.create_restore_limiter_randomly(runtime.handle().clone()),
         None,
@@ -459,15 +459,42 @@ fn test_archive_retries_after_reject_replay_restore() {
         archived_meta, backup_a_meta,
         "archived backup A data differs"
     );
-
     assert!(
         reject_replay_restore.get() > 0,
         "archive should encounter RejectReplayRestore while evaluating backup B"
     );
     assert!(
-        archive::ArchiveReader::new(s3fs, &backup_b_date).is_err(),
+        archive::ArchiveReader::new(s3fs.clone(), &backup_b_date).is_err(),
         "rejected backup B should not produce an archive"
     );
+
+    let regular_backup_a_meta_key =
+        backup::backup_file_full_path(s3fs.get_prefix(), backup_a_name.clone(), None);
+    runtime
+        .block_on(s3fs.delete_object(regular_backup_a_meta_key.clone(), regular_backup_a_meta_key))
+        .unwrap();
+    restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &backup_a_name,
+        None,
+        s3fs.clone(),
+        RestoreConfig::default_for_test(),
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter,
+        cluster.create_object_cache_randomly(),
+        cluster.create_restore_limiter_randomly(runtime.handle().clone()),
+        None,
+    )
+    .unwrap();
+    let verified_count = client
+        .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(verified_count, (2, 0));
 
     cluster.stop();
     oss.shutdown();
