@@ -1,0 +1,175 @@
+{
+  "format_version": 1,
+  "entries": [
+    {
+      "name": "TiKV",
+      "license": "Apache-2.0",
+      "url": "https://github.com/tikv/tikv",
+      "sources": [
+        "Original TiKV source tree and later ported code",
+        "components/tikv_util/src/rolling_retriever.rs"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "TiDB",
+      "license": "Apache-2.0",
+      "url": "https://github.com/pingcap/tidb",
+      "sources": [
+        "components/tidb_query_datatype/src/codec/convert.rs",
+        "src/coprocessor/statistics/fmsketch.rs"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "aHash",
+      "version": "4b73276f6b670bed9a7c9b5683eb9680df35183a",
+      "license": "Apache-2.0",
+      "url": "https://github.com/tkaitchuck/aHash",
+      "sources": [
+        "components/collections/src/lib.rs: HashMapExt implementation"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "hashbrown",
+      "license": "Apache-2.0",
+      "url": "https://github.com/rust-lang/hashbrown",
+      "sources": [
+        "components/tikv_util/src/branch_hint.rs"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "Rust Cargo",
+      "version": "426fae51f39ebf6c545a2c12f78bc09fbfdb7aa9",
+      "license": "Apache-2.0",
+      "url": "https://github.com/rust-lang/cargo",
+      "sources": [
+        "components/tikv_util/src/sys/cpu_time.rs"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "Prometheus client_golang",
+      "version": "24172847e35ba46025c49d90b8846b59eb5d9ead",
+      "license": "Apache-2.0",
+      "url": "https://github.com/prometheus/client_golang",
+      "sources": [
+        "components/cloud_server/src/status_server/mod.rs: Accept-Encoding gzip detection",
+        "components/cloud_worker/src/server.rs: Accept-Encoding gzip detection"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ],
+      "notice_files": [
+        {
+          "path": "third_party/notices/prometheus-client-golang.txt",
+          "sha256": "5ff7ccec357cd44bb3fcf1b3b53a4eddee322eb383d487847d1cf1ccfbd94f46"
+        }
+      ]
+    },
+    {
+      "name": "etcd",
+      "version": "e7b3bb6ccac840770f108ef9a0f013fa51b83256",
+      "license": "Apache-2.0",
+      "url": "https://github.com/etcd-io/etcd",
+      "sources": [
+        "components/native_br/src/pd_meta.rs: prefix range-end calculation"
+      ],
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "Tantivy",
+      "license": "MIT",
+      "url": "https://github.com/quickwit-oss/tantivy",
+      "sources": [
+        "components/clara_fts/src/tantivy_compat/fieldnorm_code.rs: fieldnorm encoding",
+        "components/kvengine/src/table/fts/compact/merge_utils.rs: meta-file writing"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/tantivy-MIT.txt",
+          "sha256": "dc79fee952fe89f3471439cac9f20360c60954488154f9a70c988e3cc6122b6d"
+        }
+      ]
+    },
+    {
+      "name": "lz4-rs",
+      "version": "v1.25",
+      "license": "MIT",
+      "url": "https://github.com/10XGenomics/lz4-rs",
+      "sources": [
+        "components/rfengine/src/utils.rs: LZ4 size-prefix decoding"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/lz4-rs-MIT.txt",
+          "sha256": "74bf777fc8931a99fc299d8955fe24f868b88f18279bebd29b919bab9c040829"
+        }
+      ]
+    },
+    {
+      "name": "Go standard library",
+      "version": "go1.21.3",
+      "license": "BSD-3-Clause",
+      "url": "https://github.com/golang/go",
+      "sources": [
+        "components/tidb_query_datatype/src/codec/collation/encoding/unicode_letter.rs: Unicode CASE_TABLE and unicode_to_upper/lower/title"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/go-BSD-3-Clause.txt",
+          "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067"
+        }
+      ]
+    },
+    {
+      "name": "pgvector",
+      "license": "PostgreSQL",
+      "url": "https://github.com/pgvector/pgvector",
+      "sources": [
+        "components/tidb_query_expr/src/impl_vec.rs: vector function test cases"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/pgvector-PostgreSQL.txt",
+          "sha256": "6bba9ebeb73e27477463b05e5ef1bf303bccbddb3db9bbc95905d351604d6a87"
+        }
+      ]
+    }
+  ]
+}
