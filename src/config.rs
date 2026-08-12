@@ -51,6 +51,7 @@ use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::SysQuota,
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -1433,6 +1434,14 @@ pub struct FairnessConfig {
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
     pub max_tasks_per_keyspace: usize,
+    /// Wall-time slice a read-pool task may poll before it cooperatively
+    /// reschedules.
+    ///
+    /// A shorter slice lets a keyspace that is behind on virtual time reach the
+    /// worker sooner, which bounds the latency a bursting keyspace can add to
+    /// the others. It also reschedules long tasks more often, so the scheduling
+    /// overhead a task pays grows as the slice shrinks.
+    pub max_time_slice_us: u64,
 }
 
 impl Default for FairnessConfig {
@@ -1442,12 +1451,15 @@ impl Default for FairnessConfig {
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
         }
     }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1528,6 +1540,15 @@ impl UnifiedReadPoolConfig {
             return Err(
                 "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
             );
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.keyspace_fairness.max_time_slice_us)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1673,6 +1694,35 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+
+        for max_time_slice_us in [
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+        ] {
+            let cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            cfg.validate().unwrap();
+        }
+
+        for max_time_slice_us in [
+            0,
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US - 1,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US + 1,
+        ] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
     }
 }
 
@@ -4109,7 +4159,7 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{convert::TryInto, sync::Arc};
 
     use api_version::KvFormat;
     use case_macros::*;
@@ -4403,6 +4453,14 @@ mod tests {
             to_change_value("10000", &ConfigValue::U64(0)).unwrap(),
             ConfigValue::from(10000u64)
         );
+        assert_eq!(
+            to_change_value(
+                "42%",
+                &ConfigValue::from(config::AbsoluteOrPercentSize::Percent(70.0))
+            )
+            .unwrap(),
+            ConfigValue::from(config::AbsoluteOrPercentSize::Percent(42.0))
+        );
 
         let old = TikvConfig::default();
         let mut incoming = TikvConfig::default();
@@ -4427,6 +4485,20 @@ mod tests {
         );
         let res = to_config_change(change).unwrap();
         assert_eq!(diff, res);
+
+        let mut change = HashMap::new();
+        change.insert("kvengine.ia.mem-cap".to_owned(), "256MB".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
+        let mut updated = TikvConfig::default();
+        updated.update(to_config_change(change).unwrap()).unwrap();
+        assert_eq!(
+            updated.kvengine.ia.mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(256))
+        );
+        assert_eq!(
+            updated.kvengine.ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(42.0)
+        );
 
         // illegal cases
         let cases = vec![
@@ -4476,6 +4548,7 @@ mod tests {
         );
         change.insert("raftstore.apply_pool_size".to_owned(), "7".to_owned());
         change.insert("raftstore.store-pool-size".to_owned(), "17".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
         let res = to_toml_encode(change).unwrap();
         assert_eq!(
             res.get("raftstore.pd-heartbeat-tick-interval"),
@@ -4495,6 +4568,7 @@ mod tests {
         );
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
+        assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
     }
 
     #[allow(clippy::type_complexity, dead_code)]
@@ -4648,7 +4722,38 @@ mod tests {
 
         cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
-            .unwrap_err();
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let mem_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("mem_cap")
+            .expect("expect mem_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::gb(1))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.disk-cap", "42%")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let disk_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("disk_cap")
+            .expect("expect disk_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
     }
 
     #[test]
