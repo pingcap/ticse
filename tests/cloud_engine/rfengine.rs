@@ -1,12 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{
-    convert::TryFrom,
-    fs,
-    path::Path,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use kvproto::{metapb::Region, raft_serverpb::RegionLocalState};
@@ -117,80 +111,6 @@ fn test_rfengine_dfs_worker() {
     oss.shutdown();
 }
 
-#[test]
-fn test_runtime_dfs_worker_catches_up_and_flushes_backup_boundary() {
-    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("runtime_dfs_worker");
-    let mut rf_cfg = rfengine::RfEngineConfig::default();
-    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
-    rf_cfg.target_file_size = ReadableSize::kb(512);
-    rf_cfg.lightweight_backup = false;
-    rf_cfg.rlog_cache_size_threshold = ReadableSize(0);
-    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
-    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
-
-    let dfs = new_dfs_from_config(dfs_conf);
-    let raft = open_engine(&temp_dir.path().join("raftdb"), &rf_cfg, dfs.clone());
-    init_raft_data(&raft);
-    let mut entry_index = 1;
-    append_logs(&raft, &mut entry_index, 64 * 1024, 1);
-    assert_eq!(
-        futures::executor::block_on(raft.get_dfs_worker_status()).unwrap(),
-        rfengine::service_worker::DfsWorkerStatus {
-            enabled: false,
-            running: false,
-            healthy: false,
-        }
-    );
-    assert!(list_rfengine_objects(dfs.as_ref()).is_empty());
-
-    // Runtime enable uses the ordinary unhealthy-to-healthy initialization,
-    // then a normal Sync catches the open WAL up without forcing a snapshot.
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true)).unwrap();
-    wait_health(&raft, true, "runtime enable");
-    let first_boundary = request_backup(&raft);
-    futures::executor::block_on(raft.upload_wal_chunk());
-    assert_remote_wal_covers(dfs.as_ref(), &first_boundary);
-    assert!(
-        list_rfengine_objects(dfs.as_ref())
-            .iter()
-            .all(|key| !key.contains("/snapshots/"))
-    );
-
-    // Disabled writes stay local. Re-enable may resend the open epoch from
-    // offset zero; overlapping chunks are valid, and backup-then-flush still
-    // covers the new boundary.
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(false)).unwrap();
-    let objects_before_disabled_write = list_rfengine_objects(dfs.as_ref());
-    append_logs(&raft, &mut entry_index, 64 * 1024, 1);
-    futures::executor::block_on(raft.upload_wal_chunk());
-    assert_eq!(
-        objects_before_disabled_write,
-        list_rfengine_objects(dfs.as_ref())
-    );
-
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(true)).unwrap();
-    wait_health(&raft, true, "runtime re-enable");
-    let second_boundary = request_backup(&raft);
-    futures::executor::block_on(raft.upload_wal_chunk());
-    assert_remote_wal_covers(dfs.as_ref(), &second_boundary);
-    assert!(
-        (second_boundary.epoch, second_boundary.offset)
-            > (first_boundary.epoch, first_boundary.offset)
-    );
-
-    futures::executor::block_on(raft.set_lightweight_backup_enabled(false)).unwrap();
-    assert_eq!(
-        futures::executor::block_on(raft.get_dfs_worker_status()).unwrap(),
-        rfengine::service_worker::DfsWorkerStatus {
-            enabled: false,
-            running: false,
-            healthy: false,
-        }
-    );
-    raft.stop_worker(false);
-    oss.shutdown();
-}
-
 fn init_raft_data(raft: &rfengine::RfEngine) {
     let mut wb = WriteBatch::new();
     let key = region_state_key(1);
@@ -236,47 +156,6 @@ fn wait_health(raft: &rfengine::RfEngine, healthy: bool, label: &str) {
         || raft.is_dfs_worker_healthy() == healthy,
         15,
         || label.to_string(),
-    );
-}
-
-fn request_backup(raft: &rfengine::RfEngine) -> rfenginepb::StoreBackupMeta {
-    let (tx, rx) = mpsc::channel();
-    raft.backup(rfengine::BackupTask::new(
-        Box::new(move |result| tx.send(result).unwrap()),
-        rfengine::BackupConfig {
-            lightweight: true,
-            ..Default::default()
-        },
-    ));
-    rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()
-}
-
-fn list_rfengine_objects(dfs: &dyn Dfs) -> Vec<String> {
-    let (objects, has_more) = dfs.list_objects("", Some("store_backup/"), None).unwrap();
-    assert_eq!(has_more, None);
-    let mut keys = objects
-        .into_iter()
-        .map(|object| object.key)
-        .collect::<Vec<_>>();
-    keys.sort();
-    keys
-}
-
-fn assert_remote_wal_covers(dfs: &dyn Dfs, backup: &rfenginepb::StoreBackupMeta) {
-    let mut chunks = list_rfengine_objects(dfs)
-        .into_iter()
-        .filter(|key| key.contains("/wal_chunks/"))
-        .filter_map(|key| rfengine::WalChunkMeta::try_from(key).ok())
-        .filter(|chunk| chunk.epoch == backup.epoch)
-        .collect::<Vec<_>>();
-    chunks.sort_by_key(|chunk| (chunk.start_off, chunk.end_off, chunk.last));
-    let (_, durable_offset, _) = rfengine::get_integral_wal_chunks(&chunks, backup.epoch);
-    assert!(
-        durable_offset >= backup.offset,
-        "backup boundary ({}, {}) exceeds durable WAL offset {}",
-        backup.epoch,
-        backup.offset,
-        durable_offset,
     );
 }
 

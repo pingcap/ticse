@@ -15,7 +15,10 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
+    v1x::{
+        Backup, BackupStatusResponse, ClusterDfsWorkerState, PackedBackupView, S3Override,
+        TaskState,
+    },
 };
 use collections::HashMap;
 use futures::executor::block_on;
@@ -804,6 +807,115 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_on_demand_backup_restores_disabled_period_writes() {
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const RESTORE_KEYSPACE_ID: u32 = 2;
+    const RESTORE_TASK_ID: u64 = 1;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("on_demand_backup_");
+    let nodes = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(nodes, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(vec![alloc_node_id()], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let source_keyspace = format!("ks{SOURCE_KEYSPACE_ID}");
+    let restore_keyspace = format!("ks{RESTORE_KEYSPACE_ID}");
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        SOURCE_KEYSPACE_ID,
+        source_keyspace.clone(),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        RESTORE_KEYSPACE_ID,
+        restore_keyspace.clone(),
+        &Default::default(),
+        false,
+    ));
+
+    let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();
+    let mut br_client = NativeBrSvcClient::new(
+        cluster_id,
+        cluster.tikv_worker_endpoints(),
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    br_client.set_timeout(Duration::from_secs(30), Duration::from_secs(30));
+    assert_eq!(
+        block_on(br_client.get_dfs_worker_status()).unwrap().state,
+        ClusterDfsWorkerState::Disabled
+    );
+
+    // Write the only copy of the test data while WAL upload is disabled, then
+    // let the client compose enable, backup, flush, and cleanup.
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(RESTORE_KEYSPACE_ID);
+    let source_key = i_to_keyspace_key(SOURCE_KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+    let mut expected = client.dump_ref_store();
+    expected.rewrite_keyspace_prefix(RESTORE_KEYSPACE_ID);
+
+    let backup = block_on(br_client.create_on_demand_backup(Duration::from_secs(30))).unwrap();
+    let backup_file = backup::IncrementalBackupFile::try_from_full_path(&format!(
+        "/backup/{}",
+        backup.backup_name
+    ))
+    .unwrap();
+    let backup_item = BackupItem::from(backup_file);
+
+    // Restore into a separate keyspace so the result must come from the backup
+    // rather than the still-running source cluster.
+    block_on(br_client.restore_keyspace_to_backup(
+        RESTORE_TASK_ID,
+        restore_keyspace.clone(),
+        Some(source_keyspace),
+        &backup_item,
+    ))
+    .unwrap();
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let progress =
+                block_on(br_client.get_restore_progress(RESTORE_TASK_ID, restore_keyspace.clone()))
+                    .unwrap();
+            assert_ne!(
+                progress.status,
+                RestoreState::Error,
+                "restore from on-demand backup failed: {:?}",
+                progress
+            );
+            progress.status == RestoreState::Succeed
+        },
+        || "restore from on-demand backup did not finish".to_string(),
+    );
+
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&expected, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        block_on(br_client.get_dfs_worker_status()).unwrap().state,
+        ClusterDfsWorkerState::Disabled
+    );
+
+    cluster.stop();
+    oss.shutdown();
 }
 
 #[test]
