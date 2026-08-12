@@ -11,11 +11,39 @@ use super::{OwnedKvPair, Storage, range::*, ranges_iter::*};
 use crate::error::StorageError;
 
 const KEY_BUFFER_CAPACITY: usize = 64;
-/// Batch executors are run in coroutines. `MAX_TIME_SLICE` is the maximum time
-/// a coroutine can run without being yielded.
-const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
+/// Batch executors are run in coroutines. This is the maximum time a coroutine
+/// can run without being yielded when the legacy checker is in use.
+pub const DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 3_000;
 /// the number of scanned keys that should trigger a reschedule.
 const CHECK_KEYS: usize = 32;
+
+/// Caller-owned rescheduling policy for one range scan.
+///
+/// A request snapshots this once when it starts, so an online update does not
+/// change the cadence partway through that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanRescheduleOptions {
+    /// Number of completed point-get or scan-next operations between
+    /// cooperative checkpoints. Zero disables these caller-owned checks.
+    pub check_keys: usize,
+    /// Wall time a coroutine may run between yields in the legacy checker.
+    ///
+    /// This bounds only the legacy path. When a cooperative safe-point context
+    /// is active the read pool owns the slice instead, and this value is
+    /// unused.
+    pub max_time_slice: Duration,
+}
+
+impl Default for ScanRescheduleOptions {
+    /// Disables the caller-owned key checks and keeps the legacy wall-time
+    /// slice. Production callers set both fields from configuration.
+    fn default() -> Self {
+        Self {
+            check_keys: 0,
+            max_time_slice: Duration::from_micros(DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US),
+        }
+    }
+}
 
 /// A scanner that scans over multiple ranges. Each range can be a point range
 /// containing only one row, or an interval range containing multiple rows.
@@ -36,7 +64,7 @@ pub struct RangesScanner<T, F> {
     working_range_end_key: Vec<u8>,
 
     _phantom: PhantomData<F>,
-    reschedule_check_keys: usize,
+    reschedule: ScanRescheduleOptions,
     keys_since_reschedule_check: usize,
     rescheduler: RescheduleChecker,
 }
@@ -46,13 +74,15 @@ pub struct RangesScanner<T, F> {
 struct RescheduleChecker {
     prev_start: Instant,
     prev_key_count: usize,
+    max_time_slice: Duration,
 }
 
 impl RescheduleChecker {
-    fn new() -> Self {
+    fn new(max_time_slice: Duration) -> Self {
         Self {
             prev_start: Instant::now_coarse(),
             prev_key_count: 0,
+            max_time_slice,
         }
     }
 
@@ -60,7 +90,7 @@ impl RescheduleChecker {
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
         if (force_check || self.prev_key_count % CHECK_KEYS == 0)
-            && self.prev_start.saturating_elapsed() > MAX_TIME_SLICE
+            && self.prev_start.saturating_elapsed() > self.max_time_slice
         {
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::yield_now().await;
@@ -78,9 +108,8 @@ pub struct RangesScannerOptions<T> {
     pub ranges: Vec<Range>,
     pub scan_backward_in_range: bool, // TODO: This can be const generics
     pub is_key_only: bool,            // TODO: This can be const generics
-    /// Number of completed point-get or scan-next operations between
-    /// cooperative checkpoints. Zero disables these caller-owned checks.
-    pub reschedule_check_keys: usize,
+    /// Rescheduling policy this scan uses, snapshotted by the caller.
+    pub reschedule: ScanRescheduleOptions,
 }
 
 pub struct IndexedKvPair {
@@ -202,7 +231,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             ranges,
             scan_backward_in_range,
             is_key_only,
-            reschedule_check_keys,
+            reschedule,
         }: RangesScannerOptions<T>,
     ) -> RangesScanner<T, F> {
         let ranges_len = ranges.len();
@@ -220,21 +249,21 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             working_range_begin_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             working_range_end_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             _phantom: PhantomData,
-            reschedule_check_keys,
+            reschedule,
             keys_since_reschedule_check: 0,
-            rescheduler: RescheduleChecker::new(),
+            rescheduler: RescheduleChecker::new(reschedule.max_time_slice),
         }
     }
 
     async fn check_read_budget_after_storage_op(&mut self) {
-        if self.reschedule_check_keys == 0 {
+        if self.reschedule.check_keys == 0 {
             return;
         }
         self.keys_since_reschedule_check = self.keys_since_reschedule_check.saturating_add(1);
-        if self.keys_since_reschedule_check < self.reschedule_check_keys {
+        if self.keys_since_reschedule_check < self.reschedule.check_keys {
             return;
         }
-        self.keys_since_reschedule_check %= self.reschedule_check_keys;
+        self.keys_since_reschedule_check %= self.reschedule.check_keys;
 
         cooperative_checkpoint().await;
     }
@@ -436,7 +465,7 @@ mod tests {
 
     use api_version::ApiV1;
     use futures::executor::block_on;
-    use tikv_util::task_reschedule::PollRescheduleContextGuard;
+    use tikv_util::task_reschedule::{DEFAULT_MAX_TIME_SLICE_US, PollRescheduleContextGuard};
 
     use super::*;
     use crate::storage::{IntervalRange, PointRange, Range, test_fixture::FixtureStorage};
@@ -460,11 +489,17 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 2,
+            reschedule: ScanRescheduleOptions {
+                check_keys: 2,
+                ..Default::default()
+            },
         });
 
         {
-            let _guard = PollRescheduleContextGuard::new(StdInstant::now());
+            let _guard = PollRescheduleContextGuard::new(
+                StdInstant::now(),
+                Duration::from_micros(DEFAULT_MAX_TIME_SLICE_US),
+            );
             block_on(scanner.next()).unwrap().unwrap();
             assert_eq!(scanner.keys_since_reschedule_check, 1);
             block_on(scanner.next()).unwrap().unwrap();
@@ -473,6 +508,36 @@ mod tests {
         }
         block_on(scanner.next()).unwrap().unwrap();
         assert_eq!(scanner.rescheduler.prev_key_count, 1);
+    }
+
+    #[test]
+    fn test_legacy_checker_uses_the_configured_slice() {
+        let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
+        let scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage: create_storage(),
+            ranges,
+            scan_backward_in_range: false,
+            is_key_only: false,
+            reschedule: ScanRescheduleOptions {
+                max_time_slice: Duration::from_micros(1_500),
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            scanner.rescheduler.max_time_slice,
+            Duration::from_micros(1_500)
+        );
+
+        // The default keeps the slice this checker has always used.
+        let ranges = vec![IntervalRange::from(("foo", "foo_3a")).into()];
+        let scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage: create_storage(),
+            ranges,
+            scan_backward_in_range: false,
+            is_key_only: false,
+            reschedule: ScanRescheduleOptions::default(),
+        });
+        assert_eq!(scanner.rescheduler.max_time_slice, Duration::from_millis(3));
     }
 
     #[test]
@@ -491,7 +556,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -527,7 +592,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -558,7 +623,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: true,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(
             block_on(scanner.next()).unwrap().unwrap(),
@@ -598,7 +663,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
         let mut scanned_rows_per_range = Vec::new();
 
@@ -655,7 +720,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(scanner.peek_scanned_bytes_sum(), 0);
@@ -687,7 +752,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         let r = scanner.take_scanned_range();
@@ -707,7 +772,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -723,7 +788,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -739,7 +804,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -777,7 +842,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
@@ -822,7 +887,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         let r = scanner.take_scanned_range();
@@ -842,7 +907,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -858,7 +923,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(block_on(scanner.next()).unwrap(), None);
@@ -874,7 +939,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo_3");
@@ -910,7 +975,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"bar_2");
@@ -949,7 +1014,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         // Only lower_inclusive is updated.
@@ -1001,7 +1066,7 @@ mod tests {
             ranges,
             scan_backward_in_range: false,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         // Only lower_inclusive is updated.
@@ -1056,7 +1121,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         // Only lower_inclusive is updated.
@@ -1106,7 +1171,7 @@ mod tests {
             ranges,
             scan_backward_in_range: true,
             is_key_only: false,
-            reschedule_check_keys: 0,
+            reschedule: ScanRescheduleOptions::default(),
         });
 
         // Lower_inclusive is updated. Upper_exclusive is not update.
