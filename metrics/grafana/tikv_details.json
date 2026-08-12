@@ -453,7 +453,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The storage size per TiKV instance",
+          "description": "Approximate durable local used size per TiKV instance (row SST catalog + raft). Equals all_used; excludes columnar / FTS / vector catalog physical sizes (see Catalog size) and IA local cache.",
           "editable": true,
           "error": false,
           "fieldConfig": {

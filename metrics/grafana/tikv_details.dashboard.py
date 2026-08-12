@@ -369,7 +369,10 @@ def Cluster() -> RowPanel:
         [
             graph_panel(
                 title="Store size",
-                description="The storage size per TiKV instance",
+                description=(
+                    "Approximate durable local used size per TiKV instance "
+                    "(row SST catalog + raft)."
+                ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
                 fill_gradient=1,

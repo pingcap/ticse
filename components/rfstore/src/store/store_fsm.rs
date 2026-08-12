@@ -626,8 +626,10 @@ impl RaftBatchSystem {
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
         let kv_size = kv_store_usage_stats.catalog_row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
-        // Currently, tikv only store the kv and raft data on local disk.
-        // columnar/fts/vector do no occupy local disk space.
+        // Store used_size approximates durable local data: row SST catalog + raft.
+        // Columnar/FTS/vector catalog physical size lives on S3 (FilePrepareType::Ia)
+        // and is excluded here; their local cache is managed/observed via the IA
+        // path, not folded into used_size.
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
             disk_usage_checker.inspect()
@@ -716,7 +718,8 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["catalog_row_size", "", "", ""])
             .set(kv_store_usage_stats.catalog_row_size as i64);
-        // columnar/fts/vector catalog sizes. Usually not on local disk.
+        // Columnar/FTS/vector catalog physical sizes (S3-backed). Excluded from
+        // all_used; local cache is tracked separately via the IA path.
         metric
             .with_label_values(&["catalog_columnar_size", "", "", ""])
             .set(kv_store_usage_stats.catalog_columnar_size as i64);
