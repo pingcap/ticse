@@ -240,7 +240,7 @@ pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>
                 path1.display(),
                 error
             );
-            return true;
+            return false;
         }
     };
     let device2 = match fs::metadata(path2) {
@@ -251,7 +251,7 @@ pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>
                 path2.display(),
                 error
             );
-            return true;
+            return false;
         }
     };
     device1 != device2
@@ -274,18 +274,18 @@ mod tests {
     fn test_path_in_diff_mount_point() {
         let (empty_path1, path2) = ("", "/");
         let result = path_in_diff_mount_point(empty_path1, path2);
-        assert!(result);
+        assert!(!result);
 
         let (no_mount_point_path, path2) = ("no_mount_point_path_w943nn", "/");
         let result = path_in_diff_mount_point(no_mount_point_path, path2);
-        assert!(result);
+        assert!(!result);
 
         let (not_existed_path, path2) = ("/non_existed_path_eu2yndh", "/");
         let result = path_in_diff_mount_point(not_existed_path, path2);
-        assert!(result);
+        assert!(!result);
 
         let result = path_in_diff_mount_point(path2, not_existed_path);
-        assert!(result);
+        assert!(!result);
 
         let (normal_path1, normal_path2) = ("/", "/");
         let result = path_in_diff_mount_point(normal_path1, normal_path2);
