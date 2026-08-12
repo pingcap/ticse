@@ -718,17 +718,21 @@ Why:
 - DFS round trips dominate startup with many small files;
 - Tiny metadata keeps recovery fast without loading full table data.
 
-### 13.5 Startup Read Attribution
+### 13.5 Startup Load Attribution
 
-- Attribution is recovery-only; normal ChangeSet preparation and online reads
-  must not enable it.
-- One operation covers constructing one local table/transaction chunk or
-  materializing one DFS file. Bytes are returned payload bytes and duration is
-  summed storage service time, excluding parsing and local writes.
-- Metadata and Raft-log replay expose stage wall time only because rfengine I/O
-  does not cross the table-file attribution boundary.
-- Labels are fixed enums without object identifiers. Counters reset with the
-  process; volume correlation belongs to the infrastructure layer.
+- Only `Engine::open` can create the startup-recovery capability. Public
+  `Engine::load_shards`, normal ChangeSet preparation, and online reads must
+  keep runtime attribution.
+- Logical load accounting stays at the centralized ChangeSet/txn-chunk load
+  boundary, not in individual table constructors. Local bytes are file length;
+  DFS bytes are returned payload bytes; duration is local open/add or DFS read
+  call wall time.
+- Metadata and Raft-log replay expose stage wall time only. Logical load
+  counters cover kvengine table and txn-chunk reads, not rfengine manifest/WAL
+  physical I/O or infrastructure device I/O.
+- Startup threads use the existing process I/O collector for aggregate physical
+  bytes. Device/EBS attribution remains an infrastructure-metric correlation;
+  labels here stay fixed and counters reset with the process.
 
 ## 14. Flush Implementation Details
 

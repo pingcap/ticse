@@ -376,6 +376,19 @@ pub trait IdAllocator: Sync + Send {
     async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>>;
 }
 
+/// Capability passed only by `Engine::open` while it reconstructs persisted
+/// state. Its private field prevents runtime callers from opting into startup
+/// attribution through public load APIs.
+pub struct StartupRecovery {
+    _private: (),
+}
+
+impl StartupRecovery {
+    pub(crate) fn new() -> Self {
+        Self { _private: () }
+    }
+}
+
 pub trait RecoverHandler: Clone + Send {
     // Recovers from the shard's state to the state that is stored in the toState
     // property. So the Engine has a chance to execute pre-split command.
@@ -387,6 +400,18 @@ pub trait RecoverHandler: Clone + Send {
         info: &ShardMeta,
         is_parent: bool,
     ) -> Result<()>;
+
+    /// Replays a shard during the `Engine::open` startup transaction.
+    fn recover_startup(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        info: &ShardMeta,
+        is_parent: bool,
+        _startup: &StartupRecovery,
+    ) -> Result<()> {
+        self.recover(engine, shard, info, is_parent)
+    }
 
     fn meta_pack_scheduler(&self) -> Option<&MetaPackScheduler> {
         None

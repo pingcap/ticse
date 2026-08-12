@@ -15,7 +15,6 @@ use xorf::{BinaryFuse8, Filter};
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::{BytesExt, next_aligned_offset},
-    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
@@ -219,16 +218,7 @@ pub struct PackedMeta {
 impl PackedFile {
     /// Create a new PackedFile from a file handle.
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
-        Self::new_with_startup_io(file, cache, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: FtsCache,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<PackedFile> {
-        let meta =
-            PackedFile::load_meta_with_cache_and_startup_io(file.as_ref(), &cache, startup_read)?;
+        let meta = PackedFile::load_meta_with_cache(file.as_ref(), &cache)?;
         Ok(Self(Arc::new(PackedFileCore {
             file,
             cache,
@@ -276,40 +266,28 @@ impl PackedFile {
 
     /// Load the footer from the packed file.
     fn load_footer(file: &dyn File) -> Result<PackedFileFooter> {
-        Self::load_footer_with_startup_io(file, None)
-    }
-
-    fn load_footer_with_startup_io(
-        file: &dyn File,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<PackedFileFooter> {
-        let footer_data = match startup_read {
-            Some(operation) => operation.read_footer(file, FTS_PACKED_FILE_FOOTER_SIZE)?,
-            None => file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?,
-        };
+        let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
         let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
-        Self::verify_meta_checksum_with_startup_io(file, &footer, startup_read)?;
+        Self::verify_meta_checksum(file, &footer)?;
         Self::validate_footer_offsets(file, &footer)?;
         Ok(footer)
     }
 
-    fn load_meta_with_cache_and_startup_io(
-        file: &dyn File,
-        cache: &FtsCache,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Arc<PackedMeta>> {
+    /// Load validated metadata through cache. If cache is disabled, `FtsCache`
+    /// falls back to direct initialization.
+    fn load_meta_with_cache(file: &dyn File, cache: &FtsCache) -> Result<Arc<PackedMeta>> {
         let meta_key = CacheKeyRef::PackedMeta { file_id: file.id() };
         cache.get_with::<PackedMeta>(meta_key, || {
-            let footer = Self::load_footer_with_startup_io(file, startup_read)?;
-            let props = Self::load_props_with_startup_io(file, &footer, startup_read)?;
+            let footer = Self::load_footer(file)?;
+            let props = Self::load_props(file, &footer)?;
             Ok(FtsCacheValue::new(Arc::new(PackedMeta { footer, props })))
         })
     }
 
-    fn load_props_with_startup_io(
+    /// Load the properties block from the packed file.
+    fn load_props(
         file: &dyn File,
         footer: &PackedFileFooter,
-        startup_read: Option<&StartupReadOperation>,
     ) -> Result<ftspb::PackedFilePropBlock> {
         let prop_offset = footer.prop_offset as u64;
         let prop_len = file
@@ -324,20 +302,14 @@ impl PackedFile {
             })? as usize;
         let mut prop = ftspb::PackedFilePropBlock::new();
         if prop_len > 0 {
-            let data = match startup_read {
-                Some(operation) => operation.read_table_meta(file, prop_offset, prop_len)?,
-                None => file.read_table_meta(prop_offset, prop_len)?,
-            };
+            let data = file.read_table_meta(prop_offset, prop_len)?;
             prop.merge_from_bytes(&data)?;
         }
         Ok(prop)
     }
 
-    fn verify_meta_checksum_with_startup_io(
-        file: &dyn File,
-        footer: &PackedFileFooter,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<()> {
+    /// Verify the metadata checksum for the packed file.
+    fn verify_meta_checksum(file: &dyn File, footer: &PackedFileFooter) -> Result<()> {
         let offset = footer.metadata_offset();
         let file_size = file.size();
         if file_size < offset + FTS_PACKED_FILE_FOOTER_SIZE as u64 {
@@ -351,10 +323,7 @@ impl PackedFile {
         let size = meta_size
             .checked_sub(FTS_PACKED_FILE_FOOTER_SIZE)
             .ok_or_else(|| anyhow!("metadata section too small for footer"))?;
-        let rest_meta_data = match startup_read {
-            Some(operation) => operation.read_table_meta(file, offset, size)?,
-            None => file.read_table_meta(offset, size)?,
-        };
+        let rest_meta_data = file.read_table_meta(offset, size)?;
         let checksum_actual = footer.checksum_type.checksum(&rest_meta_data);
         if checksum_actual != footer.checksum_other_meta {
             bail!(

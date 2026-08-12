@@ -25,7 +25,6 @@ use crate::{
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
-    startup_io::StartupReadOperation,
     table::{
         file::File,
         table::{Iterator, Result},
@@ -107,26 +106,8 @@ impl SsTable {
         encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
-        Self::new_with_ctx_and_startup_io(file, cache, encryption_state, ctx, None)
-    }
-
-    pub(crate) fn new_with_ctx_and_startup_io(
-        file: Arc<dyn File>,
-        cache: BlockCache,
-        encryption_state: EncryptionState,
-        ctx: &mut NewSsTableCtx,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new_with_startup_io(
-            file,
-            0,
-            size,
-            cache,
-            encryption_state,
-            ctx,
-            startup_read,
-        )?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_state, ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -140,27 +121,8 @@ impl SsTable {
         cache: BlockCache,
         encryption_state: EncryptionState,
     ) -> Result<Self> {
-        Self::new_l0_cf_with_startup_io(file, start, end, cache, encryption_state, None)
-    }
-
-    pub(crate) fn new_l0_cf_with_startup_io(
-        file: Arc<dyn File>,
-        start: u64,
-        end: u64,
-        cache: BlockCache,
-        encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
         let mut ctx = NewSsTableCtx::default();
-        let core = SsTableCore::new_with_startup_io(
-            file,
-            start,
-            end,
-            cache,
-            encryption_state,
-            &mut ctx,
-            startup_read,
-        )?;
+        let core = SsTableCore::new(file, start, end, cache, encryption_state, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -386,18 +348,6 @@ impl SsTableCore {
         encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
-        Self::new_with_startup_io(file, start_off, end_off, cache, encryption_state, ctx, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        start_off: u64,
-        end_off: u64,
-        cache: BlockCache,
-        encryption_state: EncryptionState,
-        ctx: &mut NewSsTableCtx,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
         let size = end_off - start_off;
 
         let (footer, props_data) = match ctx.take_footer_and_properties() {
@@ -408,7 +358,6 @@ impl SsTableCore {
                     start_off,
                     end_off,
                     &encryption_state,
-                    startup_read,
                 )?;
                 if end_off == file.size() {
                     // Handle normal SST (not L0) only by now.
@@ -486,38 +435,27 @@ impl SsTableCore {
         start_off: u64,
         end_off: u64,
         encryption_state: &EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
     ) -> Result<(Footer, Bytes)> {
         let size = end_off - start_off;
 
         let mut footer = Footer::default();
         let footer_data = if end_off == file.size() {
-            match startup_read {
-                Some(operation) => operation.read_footer(file, FOOTER_SIZE)?,
-                None => file.read_footer(FOOTER_SIZE)?,
-            }
+            file.read_footer(FOOTER_SIZE)?
         } else {
             if size < FOOTER_SIZE as u64 {
                 return Err(table::Error::InvalidFileSize);
             }
             // It's a L0 sst, and must be sync.
-            match startup_read {
-                Some(operation) => {
-                    operation.read(file, end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
-                }
-                None => file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?,
-            }
+            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
         };
         footer.unmarshal(footer_data.chunk());
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
-        let props_offset = start_off + footer.properties_offset as u64;
-        let props_len = footer.properties_len(size as usize);
-        let props_data = match startup_read {
-            Some(operation) => operation.read_table_meta(file, props_offset, props_len)?,
-            None => file.read_table_meta(props_offset, props_len)?,
-        };
+        let props_data = file.read_table_meta(
+            start_off + footer.properties_offset as u64,
+            footer.properties_len(size as usize),
+        )?;
         let prop_slice = props_data.chunk();
         validate_checksum_with_fix(prop_slice, &footer, file, encryption_state)?;
 

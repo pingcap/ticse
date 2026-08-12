@@ -38,7 +38,6 @@ pub mod prepare;
 pub mod read;
 pub mod shard;
 pub mod split;
-mod startup_io;
 pub mod stats;
 pub mod table;
 pub mod table_id;

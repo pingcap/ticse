@@ -20,7 +20,6 @@ use crate::{
     dfs::FileType,
     meta::is_move_down,
     metrics::*,
-    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
@@ -136,96 +135,43 @@ impl ChangeSet {
         tiny_meta: TypedTinyMeta,
         meta_pack_scheduler: Option<&MetaPackScheduler>,
     ) -> Result<()> {
-        self.add_file_with_startup_io(
-            id,
-            file,
-            meta,
-            cache,
-            vector_index_cache,
-            columnar_file_cache,
-            fts_cache,
-            encryption_state,
-            columnar_meta_cache,
-            tiny_meta,
-            meta_pack_scheduler,
-            None,
-        )
-    }
-
-    pub(crate) fn add_file_with_startup_io(
-        &mut self,
-        id: u64,
-        file: Arc<dyn File>,
-        meta: &FileMeta,
-        cache: BlockCache,
-        vector_index_cache: Option<VectorIndexCache>, // For vector index file.
-        columnar_file_cache: Option<ColumnarFileCache>,
-        fts_cache: FtsCache,
-        encryption_state: EncryptionState,
-        columnar_meta_cache: ColumnarMetaCache,
-        tiny_meta: TypedTinyMeta,
-        meta_pack_scheduler: Option<&MetaPackScheduler>,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new_with_startup_io(
-                        file,
-                        cache,
-                        false,
-                        encryption_state,
-                        startup_read,
-                    )?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_state)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
-                    let ln_table = SsTable::new_with_ctx_and_startup_io(
-                        file,
-                        cache,
-                        encryption_state,
-                        &mut ctx,
-                        startup_read,
-                    )?;
+                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_state, &mut ctx)?;
 
                     try_pack_sstable_meta(&ln_table, meta_pack_scheduler, ctx);
                     self.ln_tables.insert(id, ln_table);
                 }
             }
             FileType::Blob => {
-                let blob_table = BlobTable::new_with_startup_io(file, startup_read)?;
+                let blob_table = BlobTable::new(file)?;
                 self.blob_tables.insert(id, blob_table);
             }
             FileType::Columnar => {
                 self.col_files.insert(
                     id,
-                    ColumnarFile::open_with_startup_io(
-                        file,
-                        columnar_file_cache,
-                        columnar_meta_cache.clone(),
-                        startup_read,
-                    )?,
+                    ColumnarFile::open(file, columnar_file_cache, columnar_meta_cache.clone())?,
                 );
             }
             FileType::Schema => {
-                self.schema_file = Some(SchemaFile::open_with_startup_io(file, startup_read)?);
+                self.schema_file = Some(SchemaFile::open(file)?);
             }
             FileType::VectorIndex => {
-                let file = VectorIndexFile::new_with_startup_io(
-                    file,
-                    meta.table_meta_off,
-                    vector_index_cache,
-                    startup_read,
-                )?;
+                let file = VectorIndexFile::new(file, meta.table_meta_off, vector_index_cache)?;
                 self.vec_index_files.insert(id, file);
             }
             FileType::FtsPackedFile => {
-                let file = PackedFile::new_with_startup_io(file, fts_cache, startup_read).map_err(
-                    |e| Error::ErrOpen(format!("Failed to open FTS file {}: {}", id, e)),
-                )?;
+                let file = PackedFile::new(file, fts_cache).map_err(|e| {
+                    Error::ErrOpen(format!("Failed to open FTS file {}: {}", id, e))
+                })?;
                 match meta.level {
                     0 => self.fts_l0_files.insert(id, file),
                     1 => self.fts_l1_files.insert(id, file),
@@ -238,10 +184,9 @@ impl ChangeSet {
                 };
             }
             FileType::FtsDedicatedFile => {
-                let file = EDedicatedFile::new_with_startup_io(file, fts_cache, startup_read)
-                    .map_err(|e| {
-                        Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e))
-                    })?;
+                let file = EDedicatedFile::new(file, fts_cache).map_err(|e| {
+                    Error::ErrOpen(format!("Failed to open FTS L2 file {}: {}", id, e))
+                })?;
                 self.fts_l2_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),

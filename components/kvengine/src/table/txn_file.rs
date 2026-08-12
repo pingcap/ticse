@@ -9,9 +9,7 @@ use log_wrappers::Value as LogValue;
 use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
 
 use crate::{
-    USER_META_SIZE, UserMeta,
-    startup_io::StartupReadOperation,
-    table,
+    USER_META_SIZE, UserMeta, table,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
         Value, encode_val_to_outer_val_owner,
@@ -549,17 +547,7 @@ impl TxnChunk {
         cache: BlockCache,
         encryption_state: EncryptionState,
     ) -> Result<Self> {
-        Self::new_with_startup_io(file, cache, encryption_state, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: BlockCache,
-        encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
-        let inner =
-            TxnChunkInner::new_with_startup_io(file, cache, encryption_state, startup_read)?;
+        let inner = TxnChunkInner::new(file, cache, encryption_state)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -750,37 +738,14 @@ impl TxnChunkInner {
         cache: BlockCache,
         encryption_state: EncryptionState,
     ) -> Result<Self> {
-        Self::new_with_startup_io(file, cache, encryption_state, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: BlockCache,
-        encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
-        let footer = Self::load_footer(&file, startup_read)?;
+        let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
-        let raw_idx_data = match startup_read {
-            Some(operation) => operation.read(
-                file.as_ref(),
-                footer.index_offset as u64,
-                idx_length as usize,
-            )?,
-            None => file.read(footer.index_offset as u64, idx_length as usize)?,
-        };
+        let raw_idx_data = file.read(footer.index_offset as u64, idx_length as usize)?;
         let idx_data =
             Self::validate_and_trim_checksum(file.as_ref(), raw_idx_data, footer.checksum_type)?;
         let properties_length =
             file.size() as usize - footer.properties_offset as usize - TXN_FILE_CHUNK_FOOTER_SIZE;
-        let raw_properties = match startup_read {
-            Some(operation) => operation.read(
-                file.as_ref(),
-                footer.properties_offset as u64,
-                properties_length,
-            )?,
-            None => file.read(footer.properties_offset as u64, properties_length)?,
-        };
+        let raw_properties = file.read(footer.properties_offset as u64, properties_length)?;
         let properties =
             Self::validate_and_trim_checksum(file.as_ref(), raw_properties, footer.checksum_type)?;
         let mut inserts = 0;
@@ -828,7 +793,7 @@ impl TxnChunkInner {
             encryption_ver,
             check_constraint_blocks,
         };
-        chunk.load_hash_index_with_startup_io(startup_read)?;
+        chunk.load_hash_index()?;
         Ok(chunk)
     }
 
@@ -842,15 +807,9 @@ impl TxnChunkInner {
         (key, val, prop_data)
     }
 
-    fn load_footer(
-        file: &Arc<dyn File>,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<TxnChunkFooter> {
+    fn load_footer(file: &Arc<dyn File>) -> Result<TxnChunkFooter> {
         let mut footer = TxnChunkFooter::default();
-        let footer_buf = match startup_read {
-            Some(operation) => operation.read_footer(file.as_ref(), TxnChunk::footer_size())?,
-            None => file.read_footer(TxnChunk::footer_size())?,
-        };
+        let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert!(matches!(
@@ -952,27 +911,14 @@ impl TxnChunkInner {
     }
 
     fn load_hash_index(&self) -> Result<Arc<TxnChunkHashIndex>> {
-        self.load_hash_index_with_startup_io(None)
-    }
-
-    fn load_hash_index_with_startup_io(
-        &self,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Arc<TxnChunkHashIndex>> {
         self.hash_index
-            .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index(startup_read) })
+            .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index() })
     }
 
-    fn init_hash_index(
-        &self,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<TxnChunkHashIndex> {
+    fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
         let offset = self.footer.hash_index_offset as u64;
         let length = (self.footer.properties_offset as usize) - offset as usize;
-        let raw_hash_idx_data = match startup_read {
-            Some(operation) => operation.read(self.file.as_ref(), offset, length)?,
-            None => self.file.read(offset, length)?,
-        };
+        let raw_hash_idx_data = self.file.read(offset, length)?;
         let hash_idx_data = Self::validate_and_trim_checksum(
             self.file.as_ref(),
             raw_hash_idx_data,

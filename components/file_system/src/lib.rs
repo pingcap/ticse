@@ -36,7 +36,7 @@ use std::{
 
 pub use direct::{DirectWriter, open_direct_file};
 pub use file::{File, OpenOptions};
-pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
+pub use io_stats::{get_io_type, set_io_type};
 pub use metrics_manager::{BytesFetcher, MetricsManager};
 use online_config::ConfigValue;
 use openssl::{
@@ -74,6 +74,7 @@ pub enum IoType {
     Gc = 8,
     Import = 9,
     Export = 10,
+    KvEngineStartup = 11,
 }
 
 impl IoType {
@@ -90,8 +91,15 @@ impl IoType {
             IoType::Gc => "gc",
             IoType::Import => "import",
             IoType::Export => "export",
+            IoType::KvEngineStartup => "kv_engine_startup",
         }
     }
+}
+
+pub fn init_io_stats_collector() -> Result<(), String> {
+    let result = io_stats::init();
+    metrics::IO_STATS_COLLECTOR_AVAILABLE.set(i64::from(result.is_ok()));
+    result
 }
 
 pub struct WithIoType {

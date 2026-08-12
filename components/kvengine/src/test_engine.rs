@@ -626,6 +626,15 @@ pub fn new_test_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        metrics::{
+            ENGINE_STARTUP_LOAD_BYTES, ENGINE_STARTUP_LOAD_DURATION,
+            ENGINE_STARTUP_LOAD_OPERATIONS, ENGINE_STARTUP_STAGE_DURATION,
+            STARTUP_METRICS_TEST_LOCK, startup_activity, startup_source,
+        },
+        table::{InnerKey, Value, sstable::test_util::new_table_builder_for_test},
+        util::new_table_create_pb,
+    };
 
     #[test]
     fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {
@@ -634,6 +643,112 @@ mod tests {
         assert_eq!(
             engine.get_encryption_key_manager().current_mode(),
             Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+    }
+
+    #[test]
+    fn test_engine_open_records_persisted_local_startup_loads_only() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
+        let file_id = 77;
+        let mut builder = new_table_builder_for_test(file_id);
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"persisted-key"),
+                &Value::new_with_version(b"persisted-value", 1),
+                None,
+            )
+            .unwrap();
+        let mut data = Vec::new();
+        let build_result = builder.finish(0, &mut data).unwrap();
+        std::fs::write(
+            tester.opts.local_dirs[0].join(new_sst_filename(file_id)),
+            &data,
+        )
+        .unwrap();
+
+        let mut cs = new_initial_cs(false);
+        cs.set_sequence(2);
+        let table_create = new_table_create_pb(
+            file_id,
+            1,
+            0,
+            build_result.smallest,
+            build_result.biggest,
+            build_result.meta_offset,
+        );
+        cs.mut_snapshot()
+            .mut_table_creates()
+            .push(table_create.clone());
+        tester.metas.insert(1, Arc::new(ShardMeta::new(1, &cs)));
+
+        let load_labels = [
+            startup_activity::TABLE_OPEN,
+            startup_source::LOCAL,
+            "sst",
+            "success",
+        ];
+        let before_loads = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&load_labels)
+            .get();
+        let before_bytes = ENGINE_STARTUP_LOAD_BYTES
+            .with_label_values(&load_labels)
+            .get();
+        let before_duration = ENGINE_STARTUP_LOAD_DURATION
+            .with_label_values(&load_labels)
+            .get();
+        let before_recovery_stages = ENGINE_STARTUP_STAGE_DURATION
+            .with_label_values(&["shard_recovery", "success"])
+            .get_sample_count();
+        let (engine, _) = build_test_engine_from_tester(
+            tester.clone(),
+            false,
+            "",
+            None,
+            MasterKey::new(&[1u8; 32]),
+        );
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&load_labels)
+                .get(),
+            before_loads + 1
+        );
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_BYTES
+                .with_label_values(&load_labels)
+                .get(),
+            before_bytes + data.len() as u64
+        );
+        assert!(
+            ENGINE_STARTUP_LOAD_DURATION
+                .with_label_values(&load_labels)
+                .get()
+                > before_duration
+        );
+        assert_eq!(
+            ENGINE_STARTUP_STAGE_DURATION
+                .with_label_values(&["shard_recovery", "success"])
+                .get_sample_count(),
+            before_recovery_stages + 1
+        );
+
+        let mut runtime_cs = new_initial_cs(false);
+        runtime_cs.set_shard_id(2);
+        runtime_cs.set_shard_ver(1);
+        runtime_cs.set_sequence(1);
+        runtime_cs
+            .mut_snapshot()
+            .mut_table_creates()
+            .push(table_create);
+        engine
+            .load_shards([(2, ShardMeta::new(1, &runtime_cs))].into(), tester, None)
+            .unwrap();
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&load_labels)
+                .get(),
+            before_loads + 1,
+            "public load_shards must retain runtime attribution"
         );
     }
 }

@@ -28,10 +28,10 @@ use tikv_util::{
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    Error, Result, dfs,
+    Error, Result, StartupRecovery, dfs,
     dfs::{Dfs, FileType},
     error::IoContext,
-    startup_io::{StartupReadOperation, StartupStageGuard, activity, source, stage},
+    metrics::{StartupLoadGuard, startup_activity, startup_source},
     table,
     table::{
         TxnCtx, TxnFile, TxnFileId,
@@ -76,6 +76,7 @@ impl TxnChunkManager {
         fd_cache: Option<FdCache>,
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
+        _startup: &StartupRecovery,
     ) -> Self {
         Self::new_impl(local_paths, dfs, cache, fd_cache, worker_pool, config, true)
     }
@@ -87,7 +88,7 @@ impl TxnChunkManager {
         fd_cache: Option<FdCache>,
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
-        track_startup_io: bool,
+        track_startup: bool,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let txn_chunks = Arc::new(DashMap::new());
@@ -106,13 +107,7 @@ impl TxnChunkManager {
                 worker_pool,
             }),
         };
-        let mut startup_stage =
-            track_startup_io.then(|| StartupStageGuard::new(stage::TXN_CHUNK_SCAN));
-        let result = manager.init(track_startup_io);
-        if let Some(stage) = startup_stage.as_mut() {
-            stage.finish(&result);
-        }
-        result.unwrap();
+        manager.init(track_startup).unwrap();
         manager
     }
 }
@@ -217,7 +212,7 @@ impl Default for TxnChunkEntry {
 }
 
 impl TxnChunkManagerCore {
-    fn init(&self, track_startup_io: bool) -> Result<()> {
+    fn init(&self, track_startup: bool) -> Result<()> {
         for local_path in &self.local_paths {
             if !local_path.exists() {
                 fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
@@ -232,11 +227,11 @@ impl TxnChunkManagerCore {
                         // encrypted files.
                         // As the number of encrypted files is expected to be small, this should be
                         // fine.
-                        let txn_chunk = match self.load_txn_chunk(
+                        let txn_chunk = match self.load_txn_chunk_tracked(
                             txn_file_id,
                             entry.path(),
                             EncryptionState::Disabled,
-                            track_startup_io,
+                            track_startup,
                         ) {
                             Ok(txn_chunk) => txn_chunk,
                             Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => {
@@ -273,7 +268,7 @@ impl TxnChunkManagerCore {
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             if local_file_path.exists() {
                 let txn_chunk =
-                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state, false)?;
+                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state)?;
                 *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
                 return Ok(txn_chunk);
             }
@@ -291,7 +286,7 @@ impl TxnChunkManagerCore {
                 "txn_chunk_mgr.prepare.write_tmp",
                 "txn_chunk.prepare.rename",
             )?;
-            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state, false)?
+            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state)?
         } else {
             let file = InMemFile::new(txn_chunk_id, file_data);
             TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?
@@ -308,12 +303,11 @@ impl TxnChunkManagerCore {
         self.prepare_txn_chunks_impl(txn_chunks_id, encryption_state, false)
     }
 
-    /// Loads transaction chunks while attributing their local and DFS reads to
-    /// the current engine startup. Callers must be on the recovery path.
-    pub fn prepare_txn_chunks_for_startup(
+    pub fn prepare_txn_chunks_for_engine_startup(
         &self,
         txn_chunks_id: Vec<u64>,
         encryption_state: EncryptionState,
+        _startup: &StartupRecovery,
     ) -> Result<()> {
         self.prepare_txn_chunks_impl(txn_chunks_id, encryption_state, true)
     }
@@ -322,7 +316,7 @@ impl TxnChunkManagerCore {
         &self,
         mut txn_chunks_id: Vec<u64>,
         encryption_state: EncryptionState,
-        track_startup_io: bool,
+        track_startup: bool,
     ) -> Result<()> {
         // Sort to avoid deadlocks.
         txn_chunks_id.sort();
@@ -342,11 +336,11 @@ impl TxnChunkManagerCore {
 
             if let Some(local_file_path) = self.local_file_path(chunk_id) {
                 if local_file_path.exists() {
-                    let txn_chunk = self.load_txn_chunk(
+                    let txn_chunk = self.load_txn_chunk_tracked(
                         chunk_id,
                         local_file_path,
                         encryption_state.clone(),
-                        track_startup_io,
+                        track_startup,
                     )?;
                     *guard = Some(TxnChunkEntryData::new(txn_chunk));
                     continue;
@@ -357,22 +351,19 @@ impl TxnChunkManagerCore {
             let tx = tx.clone();
             runtime.spawn(async move {
                 let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-                let startup_read = track_startup_io.then(|| {
-                    StartupReadOperation::new(
-                        activity::TXN_CHUNK_DOWNLOAD,
-                        source::DFS,
+                let mut startup_load = track_startup.then(|| {
+                    StartupLoadGuard::new(
+                        startup_activity::TXN_CHUNK_OPEN,
+                        startup_source::DFS,
                         FileType::TxnChunk,
                     )
                 });
-                if let Some(operation) = startup_read.as_ref() {
-                    operation.begin();
-                }
                 let started_at = StdInstant::now();
                 let file_data = dfs.read_file(chunk_id, opts).await;
-                if let Some(operation) = startup_read.as_ref() {
+                if let Some(load) = startup_load.as_mut() {
                     let bytes = file_data.as_ref().map_or(0, |data| data.len() as u64);
-                    operation.record_download(started_at, &file_data, bytes);
-                    operation.finish(&file_data);
+                    load.record_call(started_at, &file_data, bytes);
+                    load.complete(&file_data);
                 }
                 if let Err(err) = tx.send((chunk_id, file_data, guard)) {
                     // Error should happen only when prepare_txn_chunks exit with error.
@@ -382,12 +373,12 @@ impl TxnChunkManagerCore {
             msg_count += 1;
 
             if msg_count >= READ_DFS_CONCURRENCY {
-                self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), track_startup_io)?;
+                self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), track_startup)?;
                 msg_count -= 1;
             }
         }
         for _ in 0..msg_count {
-            self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), track_startup_io)?;
+            self.recv_txn_chunk_file_data(&rx, encryption_state.clone(), track_startup)?;
         }
         Ok(())
     }
@@ -400,7 +391,7 @@ impl TxnChunkManagerCore {
             OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
         )>,
         encryption_state: EncryptionState,
-        track_startup_io: bool,
+        track_startup: bool,
     ) -> Result<()> {
         let (chunk_id, file_data, mut guard) = rx.recv().unwrap();
         let file_data = file_data.map_err(|err| -> Error {
@@ -416,12 +407,7 @@ impl TxnChunkManagerCore {
                     "txn_chunk_mgr.recv_chunk.rename",
                 )?;
             }
-            self.load_txn_chunk(
-                chunk_id,
-                local_file_path,
-                encryption_state,
-                track_startup_io,
-            )?
+            self.load_txn_chunk_tracked(chunk_id, local_file_path, encryption_state, track_startup)?
         } else {
             let file = InMemFile::new(chunk_id, file_data);
             TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?
@@ -435,22 +421,34 @@ impl TxnChunkManagerCore {
         txn_chunk_id: u64,
         path: PathBuf,
         encryption_state: EncryptionState,
-        track_startup_io: bool,
     ) -> Result<TxnChunk> {
         let file = LocalFile::open_ext(txn_chunk_id, path, None, self.fd_cache.clone(), false)?;
-        let startup_read = track_startup_io.then(|| {
-            StartupReadOperation::new(activity::TXN_CHUNK_OPEN, source::LOCAL, FileType::TxnChunk)
+        let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?;
+        Ok(txn_chunk)
+    }
+
+    fn load_txn_chunk_tracked(
+        &self,
+        txn_chunk_id: u64,
+        path: PathBuf,
+        encryption_state: EncryptionState,
+        track_startup: bool,
+    ) -> Result<TxnChunk> {
+        let mut startup_load = track_startup.then(|| {
+            StartupLoadGuard::new(
+                startup_activity::TXN_CHUNK_OPEN,
+                startup_source::LOCAL,
+                FileType::TxnChunk,
+            )
         });
-        let txn_chunk_result = TxnChunk::new_with_startup_io(
-            Arc::new(file),
-            self.cache.clone(),
-            encryption_state,
-            startup_read.as_ref(),
-        );
-        if let Some(operation) = startup_read.as_ref() {
-            operation.finish(&txn_chunk_result);
+        let started_at = StdInstant::now();
+        let result = self.load_txn_chunk(txn_chunk_id, path, encryption_state);
+        if let Some(load) = startup_load.as_mut() {
+            let bytes = result.as_ref().map_or(0, |chunk| chunk.size() as u64);
+            load.record_call(started_at, &result, bytes);
+            load.complete(&result);
         }
-        Ok(txn_chunk_result?)
+        result
     }
 
     pub fn write_local_chunk(&self, chunk_id: u64, file_data: Bytes) -> Result<()> {
@@ -658,26 +656,24 @@ impl TxnChunkManagerCore {
             shard_ver,
             txn_file_refs,
             encryption_state,
-            false,
+            None,
         )
     }
 
-    /// Loads transaction-file references during engine startup and attributes
-    /// transaction-chunk I/O. Online ChangeSet preparation must use
-    /// `load_txn_files_from_refs` instead.
-    pub fn load_txn_files_from_refs_for_startup(
+    pub fn load_txn_files_from_refs_for_engine_startup(
         &self,
         shard_id: u64,
         shard_ver: u64,
         txn_file_refs: &[kvenginepb::TxnFileRef],
         encryption_state: EncryptionState,
+        startup: &StartupRecovery,
     ) -> Result<Vec<TxnFile>> {
         self.load_txn_files_from_refs_impl(
             shard_id,
             shard_ver,
             txn_file_refs,
             encryption_state,
-            true,
+            Some(startup),
         )
     }
 
@@ -687,15 +683,19 @@ impl TxnChunkManagerCore {
         shard_ver: u64,
         txn_file_refs: &[kvenginepb::TxnFileRef],
         encryption_state: EncryptionState,
-        track_startup_io: bool,
+        startup: Option<&StartupRecovery>,
     ) -> Result<Vec<TxnFile>> {
         let txn_chunks_id = txn_file_refs
             .iter()
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        if track_startup_io {
-            self.prepare_txn_chunks_for_startup(txn_chunks_id, encryption_state.clone())?;
+        if let Some(startup) = startup {
+            self.prepare_txn_chunks_for_engine_startup(
+                txn_chunks_id,
+                encryption_state.clone(),
+                startup,
+            )?;
         } else {
             self.prepare_txn_chunks(txn_chunks_id, encryption_state.clone())?;
         }
@@ -795,6 +795,10 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
+        metrics::{
+            ENGINE_STARTUP_LOAD_OPERATIONS, STARTUP_METRICS_TEST_LOCK, startup_activity,
+            startup_source,
+        },
         table::{
             InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
             sstable::BlockCacheType,
@@ -859,6 +863,81 @@ mod tests {
         } else {
             assert!(!txn_chunk_manager.all_chunks_exists(&[2, 3]));
         }
+    }
+
+    #[test]
+    fn test_txn_chunk_startup_loads_cover_dfs_and_local_reopen() {
+        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 4 * 1024);
+        let runtime = dfs.get_runtime();
+        let chunk_id = 88;
+        runtime
+            .block_on(dfs.create(
+                chunk_id,
+                make_txn_chunk(chunk_id).into(),
+                dfs::Options::default().with_type(FileType::TxnChunk),
+            ))
+            .unwrap();
+        let startup = StartupRecovery::new();
+        let dfs_labels = [
+            startup_activity::TXN_CHUNK_OPEN,
+            startup_source::DFS,
+            "txn_chunk",
+            "success",
+        ];
+        let before_dfs = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&dfs_labels)
+            .get();
+        let manager = TxnChunkManager::new_for_engine_startup(
+            vec![temp_dir.path().to_path_buf()],
+            dfs.clone(),
+            cache.clone(),
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+            &startup,
+        );
+        manager
+            .prepare_txn_chunks_for_engine_startup(
+                vec![chunk_id],
+                EncryptionState::Disabled,
+                &startup,
+            )
+            .unwrap();
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&dfs_labels)
+                .get(),
+            before_dfs + 1
+        );
+        drop(manager);
+
+        let local_labels = [
+            startup_activity::TXN_CHUNK_OPEN,
+            startup_source::LOCAL,
+            "txn_chunk",
+            "success",
+        ];
+        let before_local = ENGINE_STARTUP_LOAD_OPERATIONS
+            .with_label_values(&local_labels)
+            .get();
+        let _reopened = TxnChunkManager::new_for_engine_startup(
+            vec![temp_dir.path().to_path_buf()],
+            dfs,
+            cache,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+            &startup,
+        );
+        assert_eq!(
+            ENGINE_STARTUP_LOAD_OPERATIONS
+                .with_label_values(&local_labels)
+                .get(),
+            before_local + 1
+        );
     }
 
     #[test]

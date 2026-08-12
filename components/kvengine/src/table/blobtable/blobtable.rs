@@ -12,7 +12,6 @@ use super::{BlobRef, builder::*};
 use crate::{
     error::IoContext,
     ia::types::FileSegmentIdent,
-    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION,
         Result, ZSTD_COMPRESSION,
@@ -48,38 +47,16 @@ pub struct BlobTable {
 
 impl BlobTable {
     pub fn new(file: Arc<dyn File>) -> Result<Self> {
-        Self::new_with_startup_io(file, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
         let mut footer = BlobFooter::default();
         let size = file.size();
-        let footer_data = match startup_read {
-            Some(operation) => operation.read_footer(file.as_ref(), Self::footer_size())?,
-            None => file.read_footer(Self::footer_size())?,
-        };
+        let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
-        let index_data = match startup_read {
-            Some(operation) => operation.read_table_meta(
-                file.as_ref(),
-                footer.index_offset as u64,
-                footer.index_len(),
-            )?,
-            None => file.read_table_meta(footer.index_offset as u64, footer.index_len())?,
-        };
+        let index_data = file.read_table_meta(footer.index_offset as u64, footer.index_len())?;
         let index = Index::new_for_blob(index_data)?;
-        let props_len = footer.properties_len(size as usize);
-        let props_data = match startup_read {
-            Some(operation) => operation.read_table_meta(
-                file.as_ref(),
-                footer.properties_offset as u64,
-                props_len,
-            )?,
-            None => file.read_table_meta(footer.properties_offset as u64, props_len)?,
-        };
+        let props_data = file.read_table_meta(
+            footer.properties_offset as u64,
+            footer.properties_len(size as usize),
+        )?;
         let mut prop_slice = props_data.chunk();
         let mut smallest_key = Bytes::new();
         let mut biggest_key = Bytes::new();

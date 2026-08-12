@@ -15,7 +15,6 @@ use xorf::BinaryFuse8;
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
-    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
@@ -258,32 +257,20 @@ pub struct DedicatedMeta {
 impl DedicatedFile<()> {
     /// Load the footer from the packed file.
     fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
-        Self::load_footer_with_startup_io(file, None)
-    }
-
-    fn load_footer_with_startup_io(
-        file: &dyn File,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<DedicatedFileFooter> {
-        let footer_data = match startup_read {
-            Some(operation) => operation.read_footer(file, FTS_DEDICATED_FILE_FOOTER_SIZE)?,
-            None => file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?,
-        };
+        let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::validate_footer_offsets(file, &footer)?;
-        Self::verify_meta_checksum_with_startup_io(file, &footer, startup_read)?;
+        Self::verify_meta_checksum(file, &footer)?;
         Ok(footer)
     }
 
-    fn load_meta_with_cache_and_startup_io(
-        file: &dyn File,
-        cache: &FtsCache,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Arc<DedicatedMeta>> {
+    /// Load validated metadata through cache. If cache is disabled, `FtsCache`
+    /// falls back to direct initialization.
+    fn load_meta_with_cache(file: &dyn File, cache: &FtsCache) -> Result<Arc<DedicatedMeta>> {
         let meta_key = CacheKeyRef::DedicatedMeta { file_id: file.id() };
         cache.get_with::<DedicatedMeta>(meta_key, || {
-            let footer = Self::load_footer_with_startup_io(file, startup_read)?;
-            let props = Self::load_props_with_startup_io(file, &footer, startup_read)?;
+            let footer = Self::load_footer(file)?;
+            let props = Self::load_props(file, &footer)?;
             Ok(FtsCacheValue::new(Arc::new(DedicatedMeta {
                 footer,
                 props,
@@ -298,14 +285,6 @@ impl DedicatedFile<()> {
     fn load_props(
         file: &dyn File,
         footer: &DedicatedFileFooter,
-    ) -> Result<ftspb::DedFilePropBlock> {
-        Self::load_props_with_startup_io(file, footer, None)
-    }
-
-    fn load_props_with_startup_io(
-        file: &dyn File,
-        footer: &DedicatedFileFooter,
-        startup_read: Option<&StartupReadOperation>,
     ) -> Result<ftspb::DedFilePropBlock> {
         let prop_offset = footer.prop_offset;
         let file_size = file.size();
@@ -326,10 +305,7 @@ impl DedicatedFile<()> {
             bail!("Property block has zero size, this should not happen");
         }
 
-        let data = match startup_read {
-            Some(operation) => operation.read_table_meta(file, prop_offset, prop_len)?,
-            None => file.read_table_meta(prop_offset, prop_len)?,
-        };
+        let data = file.read_table_meta(prop_offset, prop_len)?;
         let mut prop = ftspb::DedFilePropBlock::new();
         prop.merge_from_bytes(&data)
             .map_err(|e| anyhow!("Failed to parse property block: {}", e))?;
@@ -342,11 +318,11 @@ impl DedicatedFile<()> {
         Ok(prop)
     }
 
-    fn verify_meta_checksum_with_startup_io(
-        file: &dyn File,
-        footer: &DedicatedFileFooter,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<()> {
+    /// Verify the metadata checksum for the dedicated file.
+    /// The checksum covers metadata blocks in order: handle index, pk filter,
+    /// and property blocks. This matches the order used in
+    /// DedicatedFileBuilder::finish().
+    fn verify_meta_checksum(file: &dyn File, footer: &DedicatedFileFooter) -> Result<()> {
         let mut meta_checksum = 0u32;
 
         let file_size = file.size();
@@ -367,10 +343,7 @@ impl DedicatedFile<()> {
                 footer_start
             )
         })?;
-        let meta_data = match startup_read {
-            Some(operation) => operation.read_table_meta(file, meta_start, meta_len as usize)?,
-            None => file.read_table_meta(meta_start, meta_len as usize)?,
-        };
+        let meta_data = file.read_table_meta(meta_start, meta_len as usize)?;
         meta_checksum = footer.checksum_type.append(meta_checksum, &meta_data);
 
         // Verify accumulated checksum
@@ -643,19 +616,7 @@ impl BoundedDataSet for EDedicatedFile {
 
 impl EDedicatedFile {
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
-        Self::new_with_startup_io(file, cache, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: FtsCache,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Self> {
-        let meta = DedicatedFile::load_meta_with_cache_and_startup_io(
-            file.as_ref(),
-            &cache,
-            startup_read,
-        )?;
+        let meta = DedicatedFile::load_meta_with_cache(file.as_ref(), &cache)?;
         let is_int_handle = meta.props.get_is_int_handle();
 
         if is_int_handle {

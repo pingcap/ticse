@@ -8,7 +8,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
+    Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, StartupRecovery,
+    collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -244,6 +245,17 @@ impl RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
+        self.recover_with_apply_ctx_impl(ctx, shard, meta, is_parent, None)
+    }
+
+    fn recover_with_apply_ctx_impl(
+        &self,
+        ctx: &mut ApplyContext,
+        shard: &Arc<Shard>,
+        meta: &ShardMeta,
+        is_parent: bool,
+        startup: Option<&StartupRecovery>,
+    ) -> kvengine::Result<()> {
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -327,7 +339,7 @@ impl RecoverHandler {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     let encryption_state = encryption_key.to_encryption_state();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
+                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state, startup)?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
                     // parent table may failed to apply change set, because write cf sst is mising.
@@ -338,6 +350,7 @@ impl RecoverHandler {
                         encryption_key.as_ref(),
                         &custom,
                         self.meta_pack_reader.as_ref(),
+                        startup,
                     )?)
                 } else {
                     None
@@ -386,6 +399,18 @@ impl kvengine::RecoverHandler for RecoverHandler {
         self.recover_with_apply_ctx(&mut ctx, shard, meta, is_parent)
     }
 
+    fn recover_startup(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        meta: &ShardMeta,
+        is_parent: bool,
+        startup: &StartupRecovery,
+    ) -> kvengine::Result<()> {
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
+        self.recover_with_apply_ctx_impl(&mut ctx, shard, meta, is_parent, Some(startup))
+    }
+
     fn meta_pack_scheduler(&self) -> Option<&MetaPackScheduler> {
         self.meta_pack_scheduler.as_ref()
     }
@@ -399,9 +424,18 @@ fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
     encryption_state: EncryptionState,
+    startup: Option<&StartupRecovery>,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks_for_startup(txn_file_ref.chunk_ids.clone(), encryption_state)
+    if let Some(startup) = startup {
+        manager.prepare_txn_chunks_for_engine_startup(
+            txn_file_ref.chunk_ids.clone(),
+            encryption_state,
+            startup,
+        )
+    } else {
+        manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
+    }
 }
 
 fn recover_change_set(
@@ -411,6 +445,7 @@ fn recover_change_set(
     encryption_key: Option<&EncryptionKey>,
     custom: &CustomRaftLog<'_>,
     meta_pack_reader: Option<&MetaPackReader>,
+    startup: Option<&StartupRecovery>,
 ) -> kvengine::Result<ChangeSet> {
     let mut cs = custom.get_change_set().unwrap();
     // Change sets that only set property are applied synchronously by
@@ -420,15 +455,22 @@ fn recover_change_set(
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
             // We don't have a background region worker now, should do it
             // synchronously.
-            let cs1 = ctx.engine.prepare_change_set_for_startup(
-                std::mem::take(&mut cs),
-                PrepareOpts {
-                    prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_state: encryption_key.to_encryption_state(),
-                    meta_pack_reader,
-                    ..Default::default()
-                },
-            )?;
+            let opts = PrepareOpts {
+                prepare_type: FilePrepareType::from_shard_meta(meta),
+                encryption_state: encryption_key.to_encryption_state(),
+                meta_pack_reader,
+                ..Default::default()
+            };
+            let cs1 = if let Some(startup) = startup {
+                ctx.engine.prepare_change_set_for_engine_startup(
+                    std::mem::take(&mut cs),
+                    opts,
+                    startup,
+                )?
+            } else {
+                ctx.engine
+                    .prepare_change_set(std::mem::take(&mut cs), opts)?
+            };
             ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
         }

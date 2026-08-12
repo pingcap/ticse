@@ -6535,108 +6535,99 @@ def KvEngine() -> RowPanel:
             ),
         ],
     )
-    return layout.row_panel
-
-
-def KvEngineStartup() -> RowPanel:
-    layout = Layout(title="Kv Engine - Startup")
+    startup_instance_selector = ['instance=~"${instance:regex}"']
     startup_io_labels = ["instance", "activity", "source", "file_type", "result"]
-    startup_inflight_labels = ["instance", "activity", "source", "file_type"]
     layout.row(
         [
             graph_panel(
-                title="Startup Stage and I/O Inflight",
+                title="Startup Load Operations",
                 description=(
-                    "Active kvengine startup stages and logical startup file reads. "
-                    "Stage values are active counts; I/O is one table open or DFS download."
+                    "Current-process cumulative logical file loads performed by Engine::open. "
+                    "Raw counters preserve work completed before the first scrape; process uptime "
+                    "on the right axis aligns each reset with the TiKV restart."
                 ),
-                yaxes=yaxes(left_format=UNITS.SHORT),
+                yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_sum(
-                            "kv_engine_startup_stage_active",
-                            by_labels=["instance", "stage"],
-                        ),
-                        legend_format="stage {{instance}} {{stage}}",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "kv_engine_startup_io_inflight",
-                            by_labels=startup_inflight_labels,
-                        ),
-                        legend_format=(
-                            "io {{instance}} {{activity}} {{source}} {{file_type}}"
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Startup Read Operations",
-                description=(
-                    "Logical startup read rate. Counters reset on every process restart; "
-                    "use rate/increase rather than interpreting the first scrape as an "
-                    "instantaneous request rate."
-                ),
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_startup_read_operations_total",
+                            "kv_engine_startup_load_operations_total",
+                            label_selectors=startup_instance_selector,
                             by_labels=startup_io_labels,
+                            skip_default_instance=True,
                         ),
                         legend_format=(
-                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
+                            "operations {{instance}} {{activity}} {{source}} "
+                            "{{file_type}} {{result}}"
                         ),
                     ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Startup Read Throughput",
-                description=(
-                    "Actual bytes returned to kvengine by logical startup reads. Local "
-                    "table_open bytes aggregate metadata preads; a DFS file operation "
-                    "aggregates its response payloads."
-                ),
-                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_startup_read_bytes_total",
-                            by_labels=startup_io_labels,
-                        ),
-                        legend_format=(
-                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Startup Read Average Service Time",
-                description=(
-                    "Average storage service time per logical startup read. It excludes "
-                    "parsing, local materialization writes, and ChangeSet installation."
-                ),
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
                     target(
                         expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_startup_read_duration_seconds_total",
-                                by_labels=startup_io_labels,
+                            "time()",
+                            "-",
+                            expr_simple(
+                                "process_start_time_seconds",
+                                label_selectors=startup_instance_selector,
+                                skip_default_instance=True,
                             ),
-                            "/",
-                            expr_sum_rate(
-                                "kv_engine_startup_read_operations_total",
-                                by_labels=startup_io_labels,
-                            ),
+                        ),
+                        legend_format="process uptime {{instance}}",
+                    ),
+                ],
+                series_overrides=[
+                    series_override(
+                        alias="/process uptime/",
+                        yaxis=2,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Startup Load and Physical Read I/O",
+                description=(
+                    "Current-process cumulative logical load bytes and load-call wall time. "
+                    "Physical read bytes come from the existing process I/O collector and include "
+                    "all work executed on startup-attributed threads, including RFEngine recovery. "
+                    "A missing physical series means the collector is unavailable, not zero I/O. "
+                    "Per-device/EBS telemetry remains in the infrastructure metrics."
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_startup_load_bytes_total",
+                            label_selectors=startup_instance_selector,
+                            by_labels=startup_io_labels,
+                            skip_default_instance=True,
                         ),
                         legend_format=(
-                            "{{instance}} {{activity}} {{source}} {{file_type}} {{result}}"
+                            "bytes {{instance}} {{activity}} {{source}} "
+                            "{{file_type}} {{result}}"
                         ),
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_startup_load_duration_seconds_total",
+                            label_selectors=startup_instance_selector,
+                            by_labels=startup_io_labels,
+                            skip_default_instance=True,
+                        ),
+                        legend_format=(
+                            "load time {{instance}} {{activity}} {{source}} "
+                            "{{file_type}} {{result}}"
+                        ),
+                    ),
+                    target(
+                        expr=(
+                            f"{expr_sum('tikv_io_bytes', label_selectors=[*startup_instance_selector, 'type=\"kv_engine_startup\"', 'op=\"read\"'], by_labels=['instance'], skip_default_instance=True)} "
+                            "and on(instance) "
+                            f"({expr_simple('tikv_io_stats_collector_available', label_selectors=startup_instance_selector, skip_default_instance=True)} == 1)"
+                        ),
+                        legend_format="physical read bytes {{instance}}",
+                    ),
+                ],
+                series_overrides=[
+                    series_override(
+                        alias="/load time/",
+                        yaxis=2,
                     ),
                 ],
             ),
@@ -10563,8 +10554,6 @@ dashboard = Dashboard(
         StatusServer(),
         Encryption(),
         TTL(),
-        # Keep append-only diagnostic rows last so existing generated panel IDs stay stable.
-        KvEngineStartup(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445

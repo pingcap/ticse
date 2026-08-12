@@ -11,7 +11,6 @@ use kvenginepb::L0Create;
 use super::*;
 use crate::{
     NUM_CFS, WRITE_CF, max_ts_by_cf,
-    startup_io::StartupReadOperation,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, NO_COMPRESSION, SnapVersion,
         Value, blobtable::BlobRef, file::File, table::Result,
@@ -103,23 +102,7 @@ impl L0Table {
         write_cf_only: bool,
         encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        Self::new_with_startup_io(file, cache, write_cf_only, encryption_state, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: BlockCache,
-        write_cf_only: bool,
-        encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Option<Self>> {
-        let core = L0TableCore::new_with_startup_io(
-            file,
-            cache,
-            write_cf_only,
-            encryption_state,
-            startup_read,
-        )?;
+        let core = L0TableCore::new(file, cache, write_cf_only, encryption_state)?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -149,33 +132,17 @@ impl L0TableCore {
         write_cf_only: bool,
         encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        Self::new_with_startup_io(file, cache, write_cf_only, encryption_state, None)
-    }
-
-    pub(crate) fn new_with_startup_io(
-        file: Arc<dyn File>,
-        cache: BlockCache,
-        write_cf_only: bool,
-        encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
-    ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
-        let footer_buf = match startup_read {
-            Some(operation) => operation.read_footer(file.as_ref(), L0_FOOTER_SIZE)?,
-            None => file.read_footer(L0_FOOTER_SIZE)?,
-        };
+        let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            return Self::new_write_cf_l0(file, cache, encryption_state, startup_read);
+            return Self::new_write_cf_l0(file, cache, encryption_state);
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
-        let cf_offs_buf = match startup_read {
-            Some(operation) => operation.read(file.as_ref(), cf_offs_off, 4 * NUM_CFS)?,
-            None => file.read(cf_offs_off, 4 * NUM_CFS)?,
-        };
+        let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
         let mut cf_offs = [0u32; NUM_CFS];
         for i in 0..NUM_CFS {
             cf_offs[i] = LittleEndian::read_u32(&cf_offs_buf[i * 4..]);
@@ -192,13 +159,12 @@ impl L0TableCore {
             if start_off == end_off || write_cf_only && i != WRITE_CF {
                 continue;
             }
-            let tbl = sstable::SsTable::new_l0_cf_with_startup_io(
+            let tbl = sstable::SsTable::new_l0_cf(
                 file.clone(),
                 start_off,
                 end_off,
                 cache.clone(),
                 encryption_state.clone(),
-                startup_read,
             )?;
             entries += tbl.entries as u64;
             if i == WRITE_CF {
@@ -234,16 +200,8 @@ impl L0TableCore {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_state: EncryptionState,
-        startup_read: Option<&StartupReadOperation>,
     ) -> Result<Option<Self>> {
-        let mut ctx = NewSsTableCtx::default();
-        let tbl = SsTable::new_with_ctx_and_startup_io(
-            file.clone(),
-            cache,
-            encryption_state,
-            &mut ctx,
-            startup_read,
-        )?;
+        let tbl = SsTable::new(file.clone(), cache, encryption_state)?;
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();
