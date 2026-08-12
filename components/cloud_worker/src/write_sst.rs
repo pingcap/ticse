@@ -166,6 +166,7 @@ pub async fn handle_write_sst(
                 if builder.is_none() {
                     // Fetch the encryption key for the keyspace.
                     let encryption_key = match encryption::load_encryption_key_for_keyspace(
+                        &ctx.keyspace_encryption_info_cache,
                         current_keyspace_id,
                         ctx.pd.clone(),
                         ctx.dfs.clone(),

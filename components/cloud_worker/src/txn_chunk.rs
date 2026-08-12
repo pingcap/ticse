@@ -182,6 +182,7 @@ impl TxnChunkHandler {
         keyspace_id: u32,
     ) -> Result<KeyspaceInfo> {
         let encryption_key = encryption::load_encryption_key_for_keyspace(
+            &ctx.keyspace_encryption_info_cache,
             keyspace_id,
             ctx.pd.clone(),
             ctx.dfs.clone(),

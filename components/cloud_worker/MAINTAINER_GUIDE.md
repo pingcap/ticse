@@ -681,8 +681,9 @@ and store them in DFS for later commit.
 
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / TiKV.
-4. Worker derives encryption key from shard properties (if any).
+3. Worker resolves the keyspace encryption state through PD and DFS, falling
+   back to shard metadata when PD has no encryption-meta file id.
+4. Worker decrypts the selected encryption key (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
 7. Worker stores the file to DFS with type `TxnChunk`.
@@ -695,13 +696,17 @@ and store them in DFS for later commit.
 
 ### Encryption key handling
 
-- Key is retrieved from shard properties.
+- The normal next-generation CMEK path selects the current encryption-meta file
+  through PD and reads its stable `EncryptionMeta` from DFS.
+- Shard metadata is used only when PD reports the encryption-meta file id as
+  unavailable.
 - Master key decrypts the exported key.
-- The derived key is cached per keyspace.
+- Only next-generation keyspace-level encryption results are cached per worker
+  and keyspace; legacy per-shard keys are not cached by keyspace.
 
 Reasoning:
-- Avoid repeated PD or TiKV lookups.
-- Keep encryption consistent with store metadata.
+- Avoid repeated PD/DFS or fallback TiKV-store lookups.
+- Use encryption metadata that has rolled out consistently across regions.
 
 ### Integrity checks
 
@@ -1250,8 +1255,12 @@ If you merge the runtimes:
 
 ### Txn chunk encryption
 
-- Encryption keys are retrieved from shard metadata.
-- The key is cached per keyspace to avoid repeated calls.
+- Next-generation encryption keys normally come from the current
+  `EncryptionMeta` selected through PD and read from DFS; shard metadata is the
+  fallback when PD has no encryption-meta file id.
+- Only next-generation keyspace-level results are cached per worker and
+  keyspace. Legacy per-shard keys are not cached by keyspace, and cache state
+  does not leak across worker lifecycles.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------
