@@ -940,8 +940,8 @@ impl Shard {
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
-        // Row-format catalog only. Columnar / FTS / vector are S3-backed
-        // (`PrepareType::Ia`) and are tracked separately for metrics.
+        // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
+        // excluded from store used_size and tracked in separate fields.
         store_usage_stats.total_data_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {

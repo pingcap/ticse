@@ -710,13 +710,13 @@ impl RaftBatchSystem {
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
         metric
-            .with_label_values(&["columnar_used", "", "", ""])
+            .with_label_values(&["catalog_columnar_size", "", "", ""])
             .set(kv_store_usage_stats.columnar_size as i64);
         metric
-            .with_label_values(&["fts_used", "", "", ""])
+            .with_label_values(&["catalog_fts_size", "", "", ""])
             .set(kv_store_usage_stats.fts_size as i64);
         metric
-            .with_label_values(&["vector_used", "", "", ""])
+            .with_label_values(&["catalog_vector_size", "", "", ""])
             .set(kv_store_usage_stats.vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC

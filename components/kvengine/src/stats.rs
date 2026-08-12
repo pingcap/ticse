@@ -57,9 +57,8 @@ pub struct EngineStats {
     pub tombs: usize,
     pub kv_size: u64,
     /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
-    /// vector, which are S3-backed with local cache (`PrepareType::Ia`) and
-    /// reported separately via `columnar_levels` / `fts_levels` /
-    /// `vector_indexes`.
+    /// vector, which are reported separately via `columnar_levels` /
+    /// `fts_levels` / `vector_indexes`.
     pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
@@ -147,10 +146,14 @@ pub struct ObsoleteFileBuckets {
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
     /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
-    /// vector, which are S3-backed with local cache (`PrepareType::Ia`).
+    /// vector physical sizes, which are tracked in the fields below.
     pub total_data_size: u64,
+    /// Catalog physical size of columnar files (not part of store used_size).
     pub columnar_size: u64,
+    /// Catalog physical size of FTS files (not part of store used_size).
     pub fts_size: u64,
+    /// Catalog physical size of vector index files (not part of store
+    /// used_size).
     pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -163,10 +166,15 @@ pub struct StoreUsageStats {
     /// Estimated bytes charged to memtable memory limiters.
     pub mem_tables_memory_usage: u64,
     /// Row-format catalog size only (L0 + CF SST). Excludes columnar / FTS /
-    /// vector, which are S3-backed with local cache (`PrepareType::Ia`).
+    /// vector physical sizes, which are tracked in the fields below.
+    /// Store `used_size` / PD used is this value plus raft disk size.
     pub total_data_size: u64,
+    /// Catalog physical size of columnar files (not part of store used_size).
     pub columnar_size: u64,
+    /// Catalog physical size of FTS files (not part of store used_size).
     pub fts_size: u64,
+    /// Catalog physical size of vector index files (not part of store
+    /// used_size).
     pub vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
