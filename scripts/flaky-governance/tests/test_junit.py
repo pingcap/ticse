@@ -35,6 +35,17 @@ class JunitTest(unittest.TestCase):
     def test_nextest_retries_never_recover(self):
         self.assertEqual([], classify_reports("owner/repo", ".github/workflows/unit-test.yml", 9, 1, [self.parse("nextest_failed.xml", 1)]))
 
+    def test_failure_with_flaky_failure_still_classified_as_pass(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("junit.xml", b'<testsuite><testcase classname="pkg::tests" name="recovers"><failure message="flaky" /><flakyFailure message="first attempt" /></testcase></testsuite>')
+        report = read_junit_zip(data.getvalue(), 1)
+        self.assertEqual("pass", report.testcases[0].result)
+        self.assertEqual(1, report.testcases[0].flaky_retries)
+        occurrences = classify_reports("owner/repo", ".github/workflows/unit-test.yml", 9, 1, [report])
+        self.assertEqual(1, len(occurrences))
+        self.assertEqual(frozenset(("nextest retry",)), occurrences[0].modes)
+
     def test_nextest_retry_in_earlier_workflow_attempt_is_preserved(self):
         reports = [self.parse("nextest_flaky.xml", 1), self.parse("pass.xml", 2)]
         occurrences = classify_reports("owner/repo", ".github/workflows/unit-test.yml", 9, 2, reports)
@@ -95,7 +106,7 @@ class JunitTest(unittest.TestCase):
     def test_xml_rejects_doctype(self):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as archive:
-            archive.writestr("junit.xml", b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><testsuite/>')
+            archive.writestr("junit.xml", b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><testsuite><testcase classname="pkg" name="case"/></testsuite>')
         with self.assertRaises(ArtifactError):
             _ = read_junit_zip(data.getvalue(), 1)
 

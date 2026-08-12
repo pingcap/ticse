@@ -215,7 +215,7 @@ def discover(client: GitHubClient, args: Arguments, state: GovernanceState, now:
     return runs
 
 
-def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary, state: GovernanceState, retention_cutoff: datetime.datetime, record_rejections: bool) -> List[Occurrence]:
+def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary, state: GovernanceState, now: datetime.datetime, record_rejections: bool) -> List[Occurrence]:
     started = time.monotonic()
     log_progress("collecting artifacts for run %d" % run.id)
     path = run.path
@@ -233,7 +233,7 @@ def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary
         if artifact.expired:
             summary.rejected_artifacts += 1
             if record_rejections and artifact.id not in rejected_ids:
-                state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(retention_cutoff + datetime.timedelta(days=int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90"))))))
+                state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(now)))
             continue
         if artifact.id in rejected_ids:
             summary.rejected_artifacts += 1
@@ -245,14 +245,19 @@ def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary
             if report.ambiguous:
                 summary.rejected_artifacts += 1
                 if record_rejections and not any(record.id == artifact.id for record in state.rejected_artifacts):
-                    state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(retention_cutoff + datetime.timedelta(days=int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90")))), "partial"))
+                    state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(now), "partial"))
         except ArtifactError:
             summary.rejected_artifacts += 1
             if record_rejections and artifact.id not in rejected_ids:
-                state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(retention_cutoff + datetime.timedelta(days=int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90"))))))
+                state.rejected_artifacts.append(RejectedArtifact(artifact.id, iso(now)))
     if not matched_artifacts:
         print("run %s has no matching artifact" % run.id, file=sys.stderr)
-    attempt_times = {report.attempt: client.attempt_started_at(run.id, report.attempt) for report in reports}
+    attempt_times: Dict[int, str] = {}
+    for report in reports:
+        if report.attempt == run.run_attempt:
+            attempt_times[report.attempt] = run.run_started_at
+        else:
+            attempt_times[report.attempt] = client.attempt_started_at(run.id, report.attempt)
     occurrences = classify_reports(client.repository, path, run.id, run.run_attempt, reports, run.name, run.html_url, "", attempt_times)
     log_progress("collected run %d: %d matching artifact(s), %d report(s), %d occurrence(s) in %.1fs" % (run.id, matched_artifacts, len(reports), len(occurrences), time.monotonic() - started))
     return occurrences
@@ -313,18 +318,18 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
     else:
         log_progress("dry-run: skipping pending recurrence mutations")
     log_progress("starting workflow discovery")
-    runs = discover(client, args, state, now, int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90")))
+    retention_days = int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90"))
+    runs = discover(client, args, state, now, retention_days)
     summary.scanned_runs = len(runs)
     grouped: Dict[Tuple[str, str, str], List[Occurrence]] = {}
     selector_mode = args.run_id is not None or args.since is not None
-    retention_days = int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90"))
     retention_cutoff = now - datetime.timedelta(days=retention_days)
     if not selector_mode:
         state.rejected_artifacts = [record for record in state.rejected_artifacts if utc(record.rejected_at) >= retention_cutoff]
     for workflow_run in runs:
         try:
             branch = branch_for(workflow_run)
-            for occurrence in collect_occurrences(client, workflow_run, summary, state, retention_cutoff, not selector_mode):
+            for occurrence in collect_occurrences(client, workflow_run, summary, state, now, not selector_mode):
                 grouped.setdefault((branch, occurrence.classname, occurrence.testcase_name), []).append(occurrence)
         except ArtifactError:
             summary.rejected_artifacts += 1
@@ -360,6 +365,7 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
             continue
         if plan.kind == "create":
             created = client.create_issue(plan.title, plan.chunks[0], labels)
+            log_progress("created issue https://github.com/%s/issues/%d" % (repository, created.number))
             for chunk in plan.chunks[1:]:
                 client.comment(created.number, chunk)
         elif plan.kind == "comment":
@@ -367,6 +373,7 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
                 raise RuntimeError("comment plan is missing issue number")
             for chunk in plan.chunks:
                 client.comment(plan.issue_number, chunk)
+            log_progress("commented on issue https://github.com/%s/issues/%d" % (repository, plan.issue_number))
         elif plan.kind == "reopen":
             if plan.issue_number is None:
                 raise RuntimeError("reopen plan is missing issue number")
@@ -381,6 +388,7 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
                 client.comment(plan.issue_number, chunk)
             state.pending_recurrences.remove(record)
             save_state(state_path, state)
+            log_progress("reopened issue https://github.com/%s/issues/%d" % (repository, plan.issue_number))
     if not args.dry_run and args.run_id is None and args.since is None and not summary.conflicts:
         state.successful_scan_started_at = iso(now)
         save_state(state_path, state)

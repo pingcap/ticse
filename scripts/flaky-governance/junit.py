@@ -69,13 +69,20 @@ def parse_junit(data: bytes, attempt: int) -> Report:
         identity = (classname, name)
         identities.append(identity)
         child_tags = [_tag(child) for child in list(element)]
-        if "failure" in child_tags or "error" in child_tags:
+        flaky_retries = sum(tag in ("flakyFailure", "flakyError") for tag in child_tags)
+        failed_retries = sum(tag in ("rerunFailure", "rerunError") for tag in child_tags)
+        # A testcase with flakyFailure/flakyError recovered within the run.
+        # Classify it as "pass" regardless of any <failure> tag that nextest may
+        # emit alongside when flaky-fail-status = "failure" is configured.
+        if flaky_retries:
+            result = "pass"
+        elif "failure" in child_tags or "error" in child_tags:
             result = "failure"
         elif "skipped" in child_tags:
             result = "skipped"
         else:
             result = "pass"
-        parsed.append(Testcase(classname, name, result, sum(tag in ("flakyFailure", "flakyError") for tag in child_tags), sum(tag in ("rerunFailure", "rerunError") for tag in child_tags)))
+        parsed.append(Testcase(classname, name, result, flaky_retries, failed_retries))
     duplicates = frozenset(identity for identity, count in Counter(identities).items() if count > 1)
     if not identities:
         raise ArtifactError("junit report contains no testcases")
