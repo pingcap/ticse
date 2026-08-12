@@ -363,6 +363,11 @@ impl FairGlobalCpuAdmissionController {
             read_limiter,
         }
     }
+
+    fn update_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        self.manager
+            .update_fair_max_read_cpu_ratio(max_read_cpu_ratio);
+    }
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
@@ -1098,6 +1103,7 @@ impl ReadPool {
                 remote: pool.remote().clone(),
                 keyspace_fair_queue: keyspace_fair_queue.clone(),
                 fair_global_cpu_admission_enabled: fair_global_cpu_admission_controller.is_some(),
+                fair_global_cpu_admission_controller: fair_global_cpu_admission_controller.clone(),
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
                 fairness_max_time_slice_us: fairness_max_time_slice_us.clone(),
@@ -1146,6 +1152,7 @@ pub enum ReadPoolHandle {
         remote: Remote<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fair_global_cpu_admission_enabled: bool,
+        fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         fairness_max_time_slice_us: Arc<AtomicU64>,
@@ -1501,6 +1508,16 @@ impl ReadPoolHandle {
         }
     }
 
+    fn set_fairness_max_read_cpu_ratio(&self, max_read_cpu_ratio: f64) {
+        if let ReadPoolHandle::Yatp {
+            fair_global_cpu_admission_controller: Some(controller),
+            ..
+        } = self
+        {
+            controller.update_max_read_cpu_ratio(max_read_cpu_ratio);
+        }
+    }
+
     fn set_fairness_max_time_slice_us(&self, max_time_slice_us: u64) {
         if let ReadPoolHandle::Yatp {
             fairness_max_time_slice_us,
@@ -1647,9 +1664,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter.and_then(|limiter| {
             let manager = limiter.get_cpu_throttle_manager()?;
-            Some(Arc::new(FairGlobalCpuAdmissionController::new(
-                manager, limiter,
-            )))
+            let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager, limiter));
+            controller.update_max_read_cpu_ratio(config.keyspace_fairness.max_read_cpu_ratio);
+            Some(controller)
         })
     } else {
         None
@@ -1879,6 +1896,9 @@ impl Runnable for ReadPoolConfigRunner {
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 self.handle.set_max_tasks_per_keyspace(s);
             }
+            Task::KeyspaceFairnessMaxReadCpuRatio(s) => {
+                self.handle.set_fairness_max_read_cpu_ratio(s);
+            }
             Task::KeyspaceFairnessMaxTimeSliceUs(s) => {
                 self.handle.set_fairness_max_time_slice_us(s);
             }
@@ -1967,6 +1987,7 @@ enum Task {
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
     KeyspaceFairnessMaxTasksPerKeyspace(usize),
+    KeyspaceFairnessMaxReadCpuRatio(f64),
     KeyspaceFairnessMaxTimeSliceUs(u64),
 }
 
@@ -1983,6 +2004,9 @@ impl std::fmt::Display for Task {
             }
             Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
                 write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
+            }
+            Task::KeyspaceFairnessMaxReadCpuRatio(s) => {
+                write!(f, "KeyspaceFairnessMaxReadCpuRatio({})", *s)
             }
             Task::KeyspaceFairnessMaxTimeSliceUs(s) => {
                 write!(f, "KeyspaceFairnessMaxTimeSliceUs({})", *s)
@@ -2038,6 +2062,12 @@ impl ConfigManager for ReadPoolConfigManager {
                 self.scheduler.schedule(Task::AutoAdjust(*b))?;
             }
             if let Some(ConfigValue::Module(keyspace_fairness)) = unified.get("keyspace_fairness") {
+                if let Some(ConfigValue::F64(max_read_cpu_ratio)) =
+                    keyspace_fairness.get("max_read_cpu_ratio")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessMaxReadCpuRatio(*max_read_cpu_ratio))?;
+                }
                 if let Some(ConfigValue::Bool(use_wall_time)) =
                     keyspace_fairness.get("use_wall_time")
                 {
@@ -2363,6 +2393,7 @@ mod tests {
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: crate::config::FairnessConfig {
                 enabled: true,
+                max_read_cpu_ratio: 0.0,
                 use_wall_time: false,
                 slice_precharge_us: 0,
                 max_tasks_per_keyspace: 10,
@@ -4103,6 +4134,25 @@ mod tests {
     }
 
     #[test]
+    fn test_yatp_read_pool_applies_fairness_max_read_cpu_ratio_at_startup() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let config = UnifiedReadPoolConfig {
+            keyspace_fairness: crate::config::FairnessConfig {
+                max_read_cpu_ratio: 0.3,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
+
+        assert!(pool.handle().uses_fair_global_cpu_gate());
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((manager.enforced_max_read_cpu_ratio() - 0.3).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn test_yatp_read_pool_keyspace_fairness_config_can_change_online() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = UnifiedReadPoolConfig {
@@ -4138,11 +4188,12 @@ mod tests {
     #[test]
     fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
         let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, cpu_manager) = fair_global_cpu_read_limiter(1_000);
         let pool = build_yatp_read_pool(
             &keyspace_fairness_yatp_config(),
             DummyReporter,
             engine,
-            None,
+            Some(read_limiter),
         );
         let handle = pool.handle();
         let observed_handle = handle.clone();
@@ -4153,6 +4204,7 @@ mod tests {
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
         keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
         keyspace_fairness.insert("max_tasks_per_keyspace".to_owned(), ConfigValue::Usize(3));
+        keyspace_fairness.insert("max_read_cpu_ratio".to_owned(), ConfigValue::F64(0.3));
         keyspace_fairness.insert("max_time_slice_us".to_owned(), ConfigValue::U64(1_234));
         let mut unified = ConfigChange::default();
         unified.insert(
@@ -4175,10 +4227,25 @@ mod tests {
                 fairness_use_wall_time.load(Ordering::Relaxed)
                     && fairness_slice_precharge_us.load(Ordering::Relaxed) == 789
                     && limiter.max_tasks_per_keyspace() == 3
+                    && cpu_manager.fair_charge_scale() == 2.0
                     && fairness_max_time_slice_us.load(Ordering::Relaxed) == 1_234
             }),
             _ => unreachable!(),
         }
+
+        let mut keyspace_fairness = ConfigChange::default();
+        keyspace_fairness.insert("max_read_cpu_ratio".to_owned(), ConfigValue::F64(0.0));
+        let mut unified = ConfigChange::default();
+        unified.insert(
+            "keyspace_fairness".to_owned(),
+            ConfigValue::Module(keyspace_fairness),
+        );
+        let mut change = ConfigChange::default();
+        change.insert("unified".to_owned(), ConfigValue::Module(unified));
+        manager.dispatch(change).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            cpu_manager.fair_charge_scale() == 1.0
+        });
     }
 
     #[test]

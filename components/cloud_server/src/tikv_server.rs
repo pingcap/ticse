@@ -1825,15 +1825,16 @@ impl TikvServer {
 
             let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
-            // Calculate global CPU quota using the same formula as subscriber:
-            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
-            // This ensures baseline alignment between ratio calculation and fair
-            // allocation.
+            // Global CPU quota shares one formula with the subscriber so the
+            // startup and online paths cannot drift apart. The bucket is always
+            // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
+            // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
             let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
-            let global_cpu_us =
-                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+            let global_cpu_us = config
+                .resource_control
+                .global_cpu_us_per_interval(refill_interval_ms);
 
             // Parse keyspace quotas from config string
             // Note: parse_keyspace_quotas already converts millicores to us per interval
