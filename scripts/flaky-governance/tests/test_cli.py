@@ -82,6 +82,8 @@ class Scenario(BaseScenario, total=False):
     fail_first_comment: bool
     fail_first_reopen: bool
     cap_first_query: bool
+    search_error: bool
+    search_numbers: List[int]
 
 
 @dataclass(frozen=True)
@@ -384,8 +386,28 @@ class CliTest(unittest.TestCase):
         summary = self.summary(process)
         self.assertEqual(1, summary["creates"])
         self.assertFalse((self.directory / "state").exists())
-        methods = [call.args[call.args.index("--method") + 1] for call in self.calls() if "--method" in call.args]
-        self.assertFalse(any(method in ("POST", "PATCH") for method in methods))
+        mutation_calls = [
+            call for call in self.calls()
+            if "--method" in call.args
+            and call.args[call.args.index("--hostname") + 2] != "graphql"
+            and call.args[call.args.index("--method") + 1] in ("POST", "PATCH")
+        ]
+        self.assertEqual([], mutation_calls)
+
+    def test_create_logs_issue_title(self):
+        self.write_scenario(base_scenario())
+
+        process = self.invoke_python("--run-id", "7")
+
+        self.assertIn("issue title: Flaky test: case in pkg::tests", process.stderr)
+
+    def test_dry_run_logs_issue_body(self):
+        self.write_scenario(base_scenario())
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertIn("issue body:\nAutomated flaky test report.", process.stderr)
+        self.assertIn("- Repo: `owner/repo`\n- Branch: `main`", process.stderr)
 
     def test_created_issue_uses_repeated_labels_array_fields(self):
         self.write_scenario(base_scenario())
@@ -402,6 +424,76 @@ class CliTest(unittest.TestCase):
         process = self.invoke_python("--run-id", "7", "--dry-run")
         self.assertEqual(1, self.summary(process)["comments"])
         self.assertIn("plan reopen issue 4 with 1 comment", process.stderr)
+
+    def test_existing_issue_search_hit_avoids_complete_snapshot(self):
+        scenario = base_scenario()
+        scenario["issues"] = [{"number": 4, "state": "open", "closed_at": None, "body": rendered_issue_body(), "labels": [], "pull_request": None, "comments_data": []}]
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["comments"])
+        endpoints = [call.args[call.args.index("--hostname") + 2] for call in self.calls() if "--hostname" in call.args]
+        self.assertIn("search/issues", endpoints)
+        self.assertIn("repos/owner/repo/issues/4", endpoints)
+        self.assertNotIn("graphql", endpoints)
+
+    def test_empty_issue_search_falls_back_to_complete_snapshot(self):
+        self.write_scenario(base_scenario())
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["creates"])
+        endpoints = [call.args[call.args.index("--hostname") + 2] for call in self.calls() if "--hostname" in call.args]
+        self.assertIn("search/issues", endpoints)
+        self.assertIn("graphql", endpoints)
+
+    def test_issue_search_failure_falls_back_to_complete_snapshot(self):
+        scenario = base_scenario()
+        scenario["search_error"] = True
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["creates"])
+        endpoints = [call.args[call.args.index("--hostname") + 2] for call in self.calls() if "--hostname" in call.args]
+        self.assertIn("search/issues", endpoints)
+        self.assertIn("graphql", endpoints)
+
+    def test_ambiguous_issue_search_falls_back_to_complete_snapshot(self):
+        scenario = base_scenario()
+        scenario["issues"] = [
+            {"number": 4, "state": "open", "closed_at": None, "body": rendered_issue_body(), "labels": [], "pull_request": None, "comments_data": []},
+            {"number": 5, "state": "open", "closed_at": None, "body": "unrelated", "labels": [], "pull_request": None, "comments_data": []},
+        ]
+        scenario["search_numbers"] = [4, 5]
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["comments"])
+        endpoints = [call.args[call.args.index("--hostname") + 2] for call in self.calls() if "--hostname" in call.args]
+        self.assertIn("search/issues", endpoints)
+        self.assertIn("graphql", endpoints)
+        self.assertNotIn("repos/owner/repo/issues/4", endpoints)
+
+    def test_unverified_issue_search_hit_falls_back_to_complete_snapshot(self):
+        scenario = base_scenario()
+        scenario["issues"] = [
+            {"number": 4, "state": "open", "closed_at": None, "body": "unrelated", "labels": [], "pull_request": None, "comments_data": []},
+            {"number": 5, "state": "open", "closed_at": None, "body": rendered_issue_body(), "labels": [], "pull_request": None, "comments_data": []},
+        ]
+        scenario["search_numbers"] = [4]
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["comments"])
+        self.assertIn("plan comment issue 5", process.stderr)
+        endpoints = [call.args[call.args.index("--hostname") + 2] for call in self.calls() if "--hostname" in call.args]
+        self.assertIn("repos/owner/repo/issues/4", endpoints)
+        self.assertIn("graphql", endpoints)
+        self.assertEqual(1, endpoints.count("graphql"))
 
     def test_partial_reopen_comment_retry_is_exactly_once(self):
         scenario = base_scenario()
@@ -575,16 +667,30 @@ class CliTest(unittest.TestCase):
 
     def test_issue_enumeration_paginates_without_labels(self):
         scenario = base_scenario()
-        scenario["runs"] = []
         scenario["issues"] = [
             {"number": index, "state": "open", "closed_at": None, "body": "unrelated", "labels": [], "pull_request": None, "comments_data": []}
             for index in range(1, 102)
         ]
         self.write_scenario(scenario)
-        process = self.invoke_python("--since", "2026-08-01T00:00:00Z", "--dry-run")
-        self.assertEqual(0, self.summary(process)["detected_occurrences"])
-        issue_calls = [call for call in self.calls() if call.args and call.args[call.args.index("--hostname") + 2].endswith("/issues")]
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+        self.assertEqual(1, self.summary(process)["creates"])
+        issue_calls = [call for call in self.calls() if call.args and call.args[call.args.index("--hostname") + 2] == "graphql"]
         self.assertEqual(2, len(issue_calls))
+
+    def test_issue_enumeration_does_not_paginate_through_pull_requests(self):
+        scenario = base_scenario()
+        scenario["issues"] = [
+            {"number": index, "state": "open", "closed_at": None, "body": "pull request", "labels": [], "pull_request": {}, "comments_data": []}
+            for index in range(1, 101)
+        ]
+        scenario["issues"].append({"number": 101, "state": "open", "closed_at": None, "body": "issue", "labels": [], "pull_request": None, "comments_data": []})
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7", "--dry-run")
+
+        self.assertEqual(1, self.summary(process)["creates"])
+        issue_calls = [call for call in self.calls() if call.args and call.args[call.args.index("--hostname") + 2] == "graphql"]
+        self.assertEqual(1, len(issue_calls))
 
     def test_nullable_issue_and_comment_bodies_are_harmless(self):
         scenario = base_scenario()

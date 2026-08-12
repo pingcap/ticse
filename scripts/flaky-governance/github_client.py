@@ -1,4 +1,6 @@
 import subprocess
+import sys
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -18,6 +20,7 @@ from model import (
 
 
 Fields = Sequence[Tuple[str, str]]
+ISSUES_QUERY = """query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){issues(first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number state body closedAt labels(first:100){nodes{name}}}pageInfo{hasNextPage endCursor}}}}"""
 
 
 class GitHubError(Exception):
@@ -85,6 +88,12 @@ def _workflow_run(value: JsonValue) -> WorkflowRun:
     )
 
 
+def _remote_issue(value: JsonValue) -> RemoteIssue:
+    item = _mapping(value)
+    labels = tuple(_required_string(_mapping(label).get("name")) for label in _sequence(item.get("labels", [])))
+    return RemoteIssue(_integer(item.get("number")), _required_string(item.get("state")), _string(item.get("body")), _string(item.get("closed_at") if "closed_at" in item else item.get("closedAt")), labels, item.get("pull_request") is not None)
+
+
 class GitHubClient:
     repository: str
 
@@ -112,12 +121,21 @@ class GitHubClient:
 
     @staticmethod
     def _execute(command: Sequence[str]) -> bytes:
+        endpoint = command[4] if len(command) > 4 else "unknown endpoint"
+        started = time.monotonic()
+        print("GitHub request started: %s" % endpoint, file=sys.stderr, flush=True)
         try:
             process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         except OSError as error:
+            elapsed = time.monotonic() - started
+            print("GitHub request failed to start after %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
             raise GitHubError("unable to invoke GitHub CLI") from error
         if process.returncode:
+            elapsed = time.monotonic() - started
+            print("GitHub request failed after %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
             raise GitHubError("GitHub API request failed")
+        elapsed = time.monotonic() - started
+        print("GitHub request completed in %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
         return process.stdout
 
     def workflow(self, path: str) -> Workflow:
@@ -162,13 +180,39 @@ class GitHubClient:
         return self._call_bytes("repos/%s/actions/artifacts/%s/zip" % (self.repository, artifact_id))
 
     def issues(self) -> Tuple[RemoteIssue, ...]:
-        raw = self._paged_list("repos/%s/issues" % self.repository, (("state", "all"),))
         issues: List[RemoteIssue] = []
-        for value in raw:
-            item = _mapping(value)
-            labels = tuple(_required_string(_mapping(label).get("name")) for label in _sequence(item.get("labels", [])))
-            issues.append(RemoteIssue(_integer(item.get("number")), _required_string(item.get("state")), _string(item.get("body")), _string(item.get("closed_at")), labels, item.get("pull_request") is not None))
-        return tuple(issue for issue in issues if not issue.is_pull_request)
+        owner, separator, name = self.repository.partition("/")
+        if not separator or not owner or not name:
+            raise GitHubError("invalid GitHub repository")
+        cursor: Optional[str] = None
+        while True:
+            fields: Tuple[Tuple[str, str], ...] = (("query", ISSUES_QUERY), ("owner", owner), ("name", name))
+            if cursor is not None:
+                fields += (("cursor", cursor),)
+            response = _mapping(self._call_json("graphql", "POST", fields))
+            data = _mapping(response.get("data"))
+            repository = _mapping(data.get("repository"))
+            connection = _mapping(repository.get("issues"))
+            for value in _sequence(connection.get("nodes", [])):
+                item = _mapping(value)
+                labels = _mapping(item.get("labels"))
+                label_names = tuple(_required_string(_mapping(label).get("name")) for label in _sequence(labels.get("nodes", [])))
+                issues.append(RemoteIssue(_integer(item.get("number")), _required_string(item.get("state")).lower(), _string(item.get("body")), _string(item.get("closedAt")), label_names, False))
+            page_info = _mapping(connection.get("pageInfo"))
+            if not _boolean(page_info.get("hasNextPage")):
+                return tuple(issues)
+            cursor = _required_string(page_info.get("endCursor"))
+
+    def search_issue(self, key: str) -> Optional[int]:
+        query = 'repo:%s is:issue in:body "%s"' % (self.repository, key)
+        response = _mapping(self._call_json("search/issues", fields=(("q", query), ("per_page", "2"))))
+        if _integer(response.get("total_count")) != 1:
+            return None
+        items = _sequence(response.get("items", []))
+        return _integer(_mapping(items[0]).get("number")) if len(items) == 1 else None
+
+    def issue(self, issue_number: int) -> RemoteIssue:
+        return _remote_issue(self._call_json("repos/%s/issues/%s" % (self.repository, issue_number)))
 
     def comments(self, issue_number: int) -> Tuple[RemoteComment, ...]:
         values = self._paged_list("repos/%s/issues/%s/comments" % (self.repository, issue_number))

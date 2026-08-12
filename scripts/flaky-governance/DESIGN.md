@@ -378,10 +378,15 @@ This follows the referenced issue convention of one report per repository,
 target branch, package, and testcase. For pull-request runs, "target branch"
 always means the PR base branch. Testcase name alone is not sufficient.
 
-Before planning mutations, enumerate and paginate all repository issues in both
-states, regardless of labels, and exclude pull requests. Labels are mutable and
-cannot be part of a correctness-critical lookup. Do not rely on GitHub search
-indexing for correctness. Match candidates in this order:
+Before planning mutations, search GitHub Issues for the exact deterministic key
+marker. Treat search as an optimization only: accept a result only when exactly
+one issue is returned, fetch that issue directly, and validate its complete body
+with the matching rules below. If search returns zero or multiple results,
+fails, or the fetched issue does not validate, enumerate and cursor-paginate all
+repository issues in both states once for the run. The fallback excludes pull
+requests and is the correctness path when search indexing is stale. Labels are
+mutable and cannot be part of a correctness-critical lookup. Match candidates
+in this order:
 
 1. an exact hidden key marker in the issue body;
 2. for legacy issues without a marker, exact structured `Repo`, `Branch`,

@@ -82,8 +82,34 @@ elif "/actions/runs/" in endpoint and "/attempts/" in endpoint:
 elif "/actions/runs/" in endpoint:
     run_id = int(endpoint.rsplit("/", 1)[-1])
     print(json.dumps(next(item for item in scenario["runs"] if item["id"] == run_id)))
+elif endpoint == "graphql" and method == "POST":
+    issues = [item for item in remote["issues"] if item.get("pull_request") is None]
+    start = int(fields.get("cursor") or "0")
+    nodes = []
+    for issue in issues[start:start + 100]:
+        nodes.append({
+            "number": issue["number"],
+            "state": issue["state"].upper(),
+            "body": issue.get("body"),
+            "closedAt": issue.get("closed_at"),
+            "labels": {"nodes": [{"name": label["name"] if isinstance(label, dict) else label} for label in issue.get("labels", [])]},
+        })
+    next_start = start + len(nodes)
+    has_next_page = next_start < len(issues)
+    print(json.dumps({"data": {"repository": {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": has_next_page, "endCursor": str(next_start) if has_next_page else None}}}}}))
+elif endpoint == "search/issues" and method == "GET":
+    if scenario.get("search_error"):
+        sys.exit(1)
+    numbers = scenario.get("search_numbers")
+    if numbers is None:
+        query = fields.get("q", "")
+        numbers = [issue["number"] for issue in remote["issues"] if issue.get("pull_request") is None and issue.get("body") and any(part in issue["body"] for part in query.split('"')[1::2])]
+    print(json.dumps({"total_count": len(numbers), "items": [{"number": number} for number in numbers[:2]]}))
 elif endpoint.endswith("/issues") and method == "GET":
     print(json.dumps(page_items(remote["issues"])))
+elif "/issues/" in endpoint and method == "GET" and not endpoint.endswith("/comments"):
+    number = int(endpoint.rsplit("/", 1)[-1])
+    print(json.dumps(next(item for item in remote["issues"] if item["number"] == number)))
 elif endpoint.endswith("/issues") and method == "POST":
     labels = [{"name": value} for key, value in field_items if key == "labels[]"]
     issue = {"number": len(remote["issues"]) + 1, "state": "open", "body": fields["body"], "title": fields["title"], "closed_at": None, "pull_request": None, "labels": labels}

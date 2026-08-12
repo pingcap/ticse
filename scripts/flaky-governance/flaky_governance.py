@@ -7,14 +7,15 @@ import pathlib
 import re
 import sys
 import tempfile
-from typing import Dict, Iterable, List, NoReturn, Optional, Sequence, Set, Tuple
+import time
+from typing import Dict, List, NoReturn, Optional, Sequence, Set, Tuple
 
 from github_client import GitHubClient, GitHubError
-from issues import matching_candidates, occurrence_markers, plan_issue
+from issue_lookup import lookup_issue_candidates, snapshots
+from issues import occurrence_markers, plan_issue
 from junit import ArtifactError, classify_reports, read_junit_zip
 from model import (
     GovernanceState,
-    Issue,
     JsonValue,
     Occurrence,
     PendingRecurrence,
@@ -28,6 +29,11 @@ from model import (
 
 WORKFLOWS = ((".github/workflows/unit-test.yml", "unit-test-junit-attempt-"), (".github/workflows/integrations.yml", "integration-test-junit-attempt-"))
 STATE_VERSION = 1
+
+
+def log_progress(message: str) -> None:
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print("[flaky-governance] %s %s" % (timestamp, message), file=sys.stderr, flush=True)
 
 
 def utc(value: str) -> datetime.datetime:
@@ -195,6 +201,7 @@ def discover(client: GitHubClient, args: Arguments, state: GovernanceState, now:
     horizon = now - datetime.timedelta(days=max(30, retention_days))
     selected: Dict[int, WorkflowRun] = {}
     for path, _ in WORKFLOWS:
+        log_progress("discovering workflow runs: %s" % path)
         workflow = client.workflow(path)
         for run in discover_partition(client, workflow.id, horizon, now):
             if run.status == "completed" and utc(run.updated_at) >= threshold:
@@ -203,19 +210,14 @@ def discover(client: GitHubClient, args: Arguments, state: GovernanceState, now:
                     run.pull_requests, run.updated_at, run.run_started_at, run.html_url,
                     run.name, run.path or path,
                 )
-    return list(selected.values())
-
-
-def snapshots(client: GitHubClient, comment_numbers: Iterable[int] = ()) -> List[Issue]:
-    comment_numbers = set(comment_numbers)
-    result: List[Issue] = []
-    for item in client.issues():
-        comments = tuple(comment.body or "" for comment in client.comments(item.number)) if item.number in comment_numbers else ()
-        result.append(Issue(item.number, item.state, item.body or "", comments, item.closed_at, item.labels))
-    return result
+    runs = list(selected.values())
+    log_progress("workflow discovery found %d completed run(s)" % len(runs))
+    return runs
 
 
 def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary, state: GovernanceState, retention_cutoff: datetime.datetime, record_rejections: bool) -> List[Occurrence]:
+    started = time.monotonic()
+    log_progress("collecting artifacts for run %d" % run.id)
     path = run.path
     if path is None:
         raise ArtifactError("workflow path is missing")
@@ -251,11 +253,14 @@ def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary
     if not matched_artifacts:
         print("run %s has no matching artifact" % run.id, file=sys.stderr)
     attempt_times = {report.attempt: client.attempt_started_at(run.id, report.attempt) for report in reports}
-    return classify_reports(client.repository, path, run.id, run.run_attempt, reports, run.name, run.html_url, "", attempt_times)
+    occurrences = classify_reports(client.repository, path, run.id, run.run_attempt, reports, run.name, run.html_url, "", attempt_times)
+    log_progress("collected run %d: %d matching artifact(s), %d report(s), %d occurrence(s) in %.1fs" % (run.id, matched_artifacts, len(reports), len(occurrences), time.monotonic() - started))
+    return occurrences
 
 
 def apply_pending(client: GitHubClient, state: GovernanceState, summary: Summary) -> None:
     pending = list(state.pending_recurrences)
+    log_progress("applying %d pending recurrence(s)" % len(pending))
     for record in pending:
         remote = next((item for item in snapshots(client, (record.issue_number,)) if item.number == record.issue_number), None)
         markers: Set[str] = set()
@@ -283,8 +288,12 @@ def new_summary() -> Summary:
 
 
 def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
+    started = time.monotonic()
     summary = summary if summary is not None else new_summary()
     args = parse_args(argv)
+    mode = "dry-run" if args.dry_run else "live"
+    selector = "run %d" % args.run_id if args.run_id is not None else "since %s" % iso(args.since) if args.since is not None else "saved cursor"
+    log_progress("pipeline started (%s, %s)" % (mode, selector))
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     labels = tuple(filter(None, (part.strip() for part in os.environ.get("FLAKY_GOVERNANCE_LABELS", "").split(","))))
     if not repository or not labels:
@@ -292,12 +301,18 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
     state_dir = pathlib.Path(os.environ.get("FLAKY_GOVERNANCE_STATE_DIR") or pathlib.Path(__file__).parent / ".state")
     state_path = state_dir / "state.json"
     state = load_state(state_path)
+    log_progress("loaded state from %s" % state_path)
     now = utc(os.environ.get("FLAKY_GOVERNANCE_NOW", iso(datetime.datetime.now(datetime.timezone.utc))))
     summary.state_path = str(state_path)
     client = GitHubClient(repository)
+    log_progress("verifying configured labels")
     client.verify_labels(labels)
+    log_progress("configured labels verified")
     if not args.dry_run:
         apply_pending(client, state, summary)
+    else:
+        log_progress("dry-run: skipping pending recurrence mutations")
+    log_progress("starting workflow discovery")
     runs = discover(client, args, state, now, int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90")))
     summary.scanned_runs = len(runs)
     grouped: Dict[Tuple[str, str, str], List[Occurrence]] = {}
@@ -313,15 +328,13 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
                 grouped.setdefault((branch, occurrence.classname, occurrence.testcase_name), []).append(occurrence)
         except ArtifactError:
             summary.rejected_artifacts += 1
+    log_progress("classification found %d occurrence(s) across %d test identity group(s)" % (sum(len(items) for items in grouped.values()), len(grouped)))
     summary.detected_occurrences = sum(len(items) for items in grouped.values())
-    issue_list = snapshots(client)
-    comment_numbers: Set[int] = set()
-    for (branch, classname, testcase_name), occurrences in grouped.items():
-        latest = occurrences[-1]
-        comment_numbers.update(issue.number for issue in matching_candidates(latest.repository, branch, classname, testcase_name, issue_list))
-    if comment_numbers:
-        issue_list = snapshots(client, comment_numbers)
+    log_progress("loading GitHub issue candidates")
+    issue_list = lookup_issue_candidates(client, grouped)
+    log_progress("loaded %d GitHub issue candidate(s)" % len(issue_list))
     plans = [plan_issue(branch, occurrences, issue_list) for (branch, _, _), occurrences in grouped.items()]
+    log_progress("generated %d issue plan(s)" % len(plans))
     for plan in sorted(plans, key=lambda item: item.key):
         if plan.kind == "create":
             summary.creates += 1
@@ -339,6 +352,10 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
         if plan.kind not in ("noop", "conflict"):
             issue = "new" if plan.issue_number is None else str(plan.issue_number)
             print("plan %s issue %s with %d comment%s" % (plan.kind, issue, len(plan.chunks), "" if len(plan.chunks) == 1 else "s"), file=sys.stderr)
+        if plan.kind == "create":
+            print("issue title: %s" % plan.title, file=sys.stderr)
+            if args.dry_run:
+                print("issue body:\n%s" % plan.chunks[0], file=sys.stderr)
         if args.dry_run or plan.kind in ("noop", "conflict"):
             continue
         if plan.kind == "create":
@@ -370,6 +387,7 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
     if summary.rejected_artifacts:
         summary.exit_code = 2
     summary.state_path = None
+    log_progress("pipeline completed in %.1fs" % (time.monotonic() - started))
     return summary
 
 
@@ -377,8 +395,8 @@ def main() -> int:
     summary = new_summary()
     try:
         summary = run(sys.argv[1:], summary)
-    except Exception:  # noqa: BROAD_EXCEPT_OK
-        print("flaky governance failed", file=sys.stderr)
+    except Exception as error:  # noqa: BROAD_EXCEPT_OK
+        log_progress("pipeline failed: %s: %s" % (type(error).__name__, error))
         summary.state_path = None
         summary.exit_code = 1
     print(json.dumps(summary.as_json(), sort_keys=True, separators=(",", ":")))
