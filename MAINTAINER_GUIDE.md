@@ -497,11 +497,17 @@ Keyspace fairness and admission:
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
   without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
   and standalone remote-coprocessor execution do not.
-- `tikv_util::task_reschedule` owns only the poll's fixed three-millisecond
-  wall-time slice. Its context contains only `poll_started_at`, and its helper
-  performs a work-conserving Yatp reschedule when that slice expires. It does
-  not own a shared work counter or a forced-check/reset policy; each loop owns
-  the cadence at which it calls the helper.
+- `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
+  contains `poll_started_at` and the slice snapshotted when the context was
+  installed, and its helper performs a work-conserving Yatp reschedule when that
+  slice expires. It does not own a shared work counter or a forced-check/reset
+  policy; each loop owns the cadence at which it calls the helper. The slice
+  comes from `readpool.unified.keyspace-fairness.max-time-slice-us` and travels
+  with the task: the read-pool handle owns the current value, each task
+  snapshots it when it is spawned, and each poll installs that snapshot in its
+  context. An online change therefore applies to later tasks, matching the
+  other keyspace-fairness knobs, and never moves a slice that is already being
+  measured.
 - Fair-CPU accounting is independent of wall-time rescheduling.
   `tikv_util::yatp_pool::yield_if_fair_cpu_exhausted` consumes actual thread CPU
   from the active permit and returns a task with exhausted tokens to the fair
@@ -515,10 +521,17 @@ Keyspace fairness and admission:
   the last completed checkpoint when a dispatch ends, including when wall-time
   rescheduling makes the current poll return `Pending`.
 - The wall-time and fair-CPU helpers are independently inert when their own
-  contexts are absent. `RangesScanner` explicitly falls back to its original
-  three-millisecond / 32-key checker when neither new context is active,
-  preserving Tokio, remote-coprocessor, Analyze/Checksum, and other legacy
-  coprocessor behavior.
+  contexts are absent. `RangesScanner` explicitly falls back to its own
+  wall-time / 32-key checker when neither new context is active, preserving
+  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
+  behavior. That fallback slice is a separate mechanism from the read pool's:
+  it restarts after each yield and covers only the scanner loop, whereas the
+  poll slice starts at the poll and covers all work in that poll. The two are
+  therefore configured separately, by `storage.range-scan-max-time-slice-us`
+  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
+  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  the key cadence and the fallback slice, so a request snapshots one policy
+  instead of threading independent scalars.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
   not fold scheduling policy into that capability. Point reads and scanner
   construction use async implementations only for non-local snapshots.

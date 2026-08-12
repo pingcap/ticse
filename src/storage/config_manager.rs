@@ -109,6 +109,10 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             self.read_reschedule_config
                 .set_range_scan_reschedule_check_keys(v.into());
         }
+        if let Some(v) = change.remove("range_scan_max_time_slice_us") {
+            self.read_reschedule_config
+                .set_range_scan_max_time_slice_us(v.into());
+        }
         if let Some(v) = change.remove("batch_get_fairness_checkpoint_keys") {
             self.read_reschedule_config
                 .set_batch_get_fairness_checkpoint_keys(v.into());

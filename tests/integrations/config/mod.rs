@@ -668,6 +668,7 @@ fn test_serde_custom_tikv_config() {
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,
         range_scan_reschedule_check_keys: 32,
+        range_scan_max_time_slice_us: 3000,
         batch_get_fairness_checkpoint_keys: 32,
         cloud_store_fair_cpu_checkpoint_entries: 512,
         scheduler_concurrency: 123,
