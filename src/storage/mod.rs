@@ -2721,6 +2721,7 @@ mod tests {
                     lock_mgr: &MockLockManager::new(),
                     concurrency_manager: storage.concurrency_manager.clone(),
                     extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),

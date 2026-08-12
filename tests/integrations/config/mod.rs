@@ -138,7 +138,7 @@ fn test_serde_custom_tikv_config() {
             stack_size: ReadableSize::mb(20),
             max_tasks_per_worker: 2200,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
         },
         storage: StorageReadPoolConfig {
             use_unified_pool: Some(true),
@@ -679,6 +679,7 @@ fn test_serde_custom_tikv_config() {
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
+        extra_cf_scan_mode: "legacy".to_owned(),
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,

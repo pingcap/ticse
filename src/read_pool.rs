@@ -269,7 +269,7 @@ impl ReadPoolHandle {
                 let extras = Extras::new_multilevel(task_id, fixed_level);
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
-                        f.await;
+                        tikv_util::init_task_local(f).await;
                         running_tasks.dec();
                     }),
                     extras,
@@ -951,6 +951,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc,
         },
         thread,
         time::{Duration, Instant},
@@ -1002,6 +1003,78 @@ mod tests {
         fn finish(&self) {
             self.finishes.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn test_yatp_tasks_have_isolated_current_regions() {
+        const FIRST_REGION_ID: u64 = 11;
+        const SECOND_REGION_ID: u64 = 22;
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            use_tokio: false,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let handle = pool.handle();
+
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (resume_first_tx, resume_first_rx) = oneshot::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+
+        let first_observed_tx = observed_tx.clone();
+        handle
+            .spawn(
+                async move {
+                    assert_eq!(tikv_util::get_current_region(), 0);
+                    tikv_util::set_current_region(FIRST_REGION_ID);
+                    first_started_tx.send(()).unwrap();
+                    resume_first_rx.await.unwrap();
+                    first_observed_tx
+                        .send(("first", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                1,
+            )
+            .unwrap();
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        handle
+            .spawn(
+                async move {
+                    observed_tx
+                        .send(("second_initial", tikv_util::get_current_region()))
+                        .unwrap();
+                    tikv_util::set_current_region(SECOND_REGION_ID);
+                    observed_tx
+                        .send(("second", tikv_util::get_current_region()))
+                        .unwrap();
+                },
+                CommandPri::Normal,
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second_initial", 0)
+        );
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("second", SECOND_REGION_ID)
+        );
+
+        resume_first_tx.send(()).unwrap();
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("first", FIRST_REGION_ID)
+        );
     }
 
     #[test]

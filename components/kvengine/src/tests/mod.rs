@@ -9,14 +9,23 @@ mod test_storage_class;
 mod test_tombstone_triggered_compaction;
 mod test_txn_file;
 
-use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
+use std::{
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+    ops::Deref,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::Duration,
+    vec,
+};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
 use rand::prelude::*;
 use rstest::rstest;
-use tikv_util::{mpsc, time::Instant};
+use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
 use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 
 pub use crate::test_engine::*;
@@ -25,11 +34,17 @@ use crate::{
     table::{
         BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
+        memtable::CfTable,
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
 };
+
+const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DURATION";
+const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
+const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
+const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
@@ -72,6 +87,60 @@ async fn test_engine() {
     )
     .await;
     check_iterator(begin, end, &engine).await;
+}
+
+#[maybe_async::test]
+async fn test_large_value_survives_memtable_flush() {
+    const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
+
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = true;
+        });
+    let initial_mem_table_count = engine.get_shard_stat(1).mem_table_count;
+    let key = b"large-value";
+    let value = vec![b'x'; OLD_ARENA_LIMIT + 1];
+
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, key, &value, 0, &[], 1);
+    write_data(batch, &applier_tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+    {
+        let snap = shard.new_snap_access();
+        let item = snap.get(WRITE_CF, key, u64::MAX).await;
+        assert_eq!(item.get_value(), value);
+    }
+
+    switch_mem_table(&applier_tx);
+    assert!(try_wait(
+        || engine.get_shard_stat(1).mem_table_count == initial_mem_table_count,
+        10,
+    ));
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+
+    let snap = shard.new_snap_access();
+    let item = snap.get(WRITE_CF, key, u64::MAX).await;
+    assert_eq!(item.get_value(), value);
+}
+
+#[test]
+fn test_default_engine_uses_arena_memtable() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Arena
+    );
 }
 
 #[test]
@@ -285,9 +354,31 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let new_stats = engine.collect_store_usage_stats();
     assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
+    assert_eq!(
+        new_stats.mem_tables_memory_usage,
+        old_stats.mem_tables_memory_usage
+    );
     assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_shard_registry_reclaims_single_replaced_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_shard_ref = Arc::downgrade(&old_shard);
+    let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    let replaced_shard = engine.insert_shard(Arc::new(new_shard));
+    drop(old_shard);
+    drop(replaced_shard);
+
+    assert!(
+        old_shard_ref.upgrade().is_none(),
+        "a replaced shard should not wait for another registry retirement"
+    );
 }
 
 #[test]
@@ -521,6 +612,8 @@ async fn test_read_iterator_all_versions() {
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)
 // - since_ts > older_version returns only the newer version (1x keys)
+// - at the equality boundary, stable sources are pruned because WRITE_CF delta
+//   scanning has no key bound.
 #[test]
 fn test_delta_iterator_basic() {
     let (engine, _) = new_test_engine_api_v2();
@@ -572,6 +665,26 @@ fn test_delta_iterator_basic() {
         it2.next();
     }
     assert_eq!(cnt2, 50);
+
+    // since_ts = 100 -> expect only version 200
+    let mut it3 = snap.new_delta_iterator(false, 100);
+    it3.set_range(lower.clone(), upper.clone());
+    let mut cnt3 = 0;
+    while it3.valid() {
+        cnt3 += 1;
+        it3.next();
+    }
+    assert_eq!(cnt3, 50);
+
+    // since_ts = 200 -> expect no newer version
+    let mut it4 = snap.new_delta_iterator(false, 200);
+    it4.set_range(lower, upper);
+    let mut cnt4 = 0;
+    while it4.valid() {
+        cnt4 += 1;
+        it4.next();
+    }
+    assert_eq!(cnt4, 0);
 }
 
 #[test]
@@ -642,6 +755,83 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
         iter.next();
     }
     assert_eq!(expected, 25);
+}
+
+#[rstest]
+#[case::arena(false)]
+#[case::crossbeam(true)]
+fn test_delta_write_iterator_skips_initially_empty_writable_memtable(
+    #[case] enable_crossbeam_memtable: bool,
+) {
+    // Regression coverage for cloud-storage-engine#5705. The EXTRA_CF pruning
+    // port made CDC WRITE_CF delta scans share `collect_cf_iters_above_ts`.
+    // Retaining an initially empty writable memtable lets its live iterator
+    // admit post-snapshot commits, duplicating CDC scan/observe events, so the
+    // WRITE_CF caller must skip that source. Cover both memtable backends.
+    ::test_util::init_log_for_test();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = enable_crossbeam_memtable;
+        });
+    let shard = engine.get_shard(1).unwrap();
+    let snap = shard.new_snap_access();
+
+    let mut delta_iter = snap.new_delta_write_iterator(0);
+    put_write_cf_memtable_record(
+        &shard.get_writable_mem_table(),
+        b"write-after-delta-iterator-created",
+        10,
+        20,
+    );
+
+    let mut current_iter = snap.new_mem_table_iterator(WRITE_CF, false);
+    current_iter.rewind();
+    assert!(current_iter.valid());
+
+    delta_iter.rewind();
+    assert!(!delta_iter.valid());
+}
+
+#[rstest]
+#[case::arena(false)]
+#[case::crossbeam(true)]
+fn test_pruned_extra_cf_iterator_includes_initially_empty_writable_memtable(
+    #[case] enable_crossbeam_memtable: bool,
+) {
+    // Complementary coverage for cloud-storage-engine#5705. Unlike the CDC
+    // caller above, EXTRA_CF conflict pruning must retain an initially empty
+    // writable memtable: its empty-state metadata can lag a concurrent entry,
+    // and the retained live iterator must expose a later insert. Cover both
+    // memtable backends because #5705 was rebased across the Crossbeam port.
+    ::test_util::init_log_for_test();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = enable_crossbeam_memtable;
+        });
+    let shard = engine.get_shard(1).unwrap();
+    let snap = shard.new_snap_access();
+    let raw_key = b"extra-after-pruned-iterator-created";
+    let start_ts = 10;
+    let commit_ts = 20;
+
+    let mut stats = read::TsFilterStats::default();
+    let mut extra_iter = snap.build_pruned_extra_cf_iter(raw_key, start_ts, true, &mut stats);
+    assert_eq!(stats.candidate_memtables, 1);
+    assert_eq!(stats.surviving_memtables, 1);
+
+    put_extra_cf_memtable_record(
+        &shard.get_writable_mem_table(),
+        raw_key,
+        start_ts,
+        commit_ts,
+    );
+
+    extra_iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(extra_iter.valid());
+    assert!(extra_iter.key().starts_with(raw_key));
+    let user_meta = UserMeta::from_slice(extra_iter.value().user_meta());
+    assert_eq!(user_meta.start_ts, start_ts);
+    assert_eq!(user_meta.commit_ts, commit_ts);
 }
 
 #[test]
@@ -1482,7 +1672,41 @@ fn test_refresh_stats() {
 }
 
 #[test]
-fn test_l0table_write_cf_only() {
+fn test_refresh_stats_with_memtables() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    write_cf_builder.add_table(
+        new_table(&engine, 41, 100, 200, 150, true, &mut saved_vals),
+        1,
+    );
+    let extra_cf_builder = ShardCfBuilder::new(EXTRA_CF).build();
+
+    let mem_tbl = CfTable::new();
+    put_write_cf_memtable_record(&mem_tbl, b"write-max", 50, 180);
+    put_extra_cf_memtable_record(&mem_tbl, b"extra-max", 60, 220);
+    put_lock_cf_memtable_record(&mem_tbl, b"lock-ignored", 999);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![mem_tbl]);
+    builder.set_cfs([
+        write_cf_builder.build(),
+        ShardCf::new(LOCK_CF),
+        extra_cf_builder,
+    ]);
+    shard.set_data(builder.build());
+    shard.refresh_states();
+
+    assert_eq!(load_u64(&shard.sst_max_ts), 150);
+    assert_eq!(load_u64(&shard.max_ts), 220);
+    assert_eq!(shard.get_max_ts(), 220);
+}
+
+#[test]
+fn test_l0table_ignore_lock() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
@@ -1508,6 +1732,588 @@ fn test_l0table_write_cf_only() {
     let l0table_write_cf_only =
         L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled).unwrap();
     assert!(l0table_write_cf_only.is_none());
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    // The writable memtable (index 0) has data_max_ts below the threshold,
+    // but it must NOT be pruned because data_max_ts may lag behind actual
+    // entry versions during concurrent writes.
+    let writable = CfTable::new();
+    put_extra_cf_memtable_record(&writable, raw_key, 20, 20);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![writable]);
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let mut stats = read::TsFilterStats::default();
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 30, true, &mut stats);
+
+    assert_eq!(stats.candidate_memtables, 1);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 0);
+    assert_eq!(stats.surviving_memtables, 1);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(iter.valid());
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    // Use a frozen memtable (index 1) so the pruning check is exercised.
+    // WRITE_CF data_max_ts (500) is above threshold, but EXTRA_CF (100) is
+    // below; the pruning helper must use per-CF max_ts, not the cross-CF
+    // aggregate.
+    let writable = CfTable::new();
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 100, 100);
+    put_write_cf_memtable_record(&frozen, b"write-only-key", 200, 500);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![writable, frozen]);
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let mut stats = read::TsFilterStats::default();
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 200, true, &mut stats);
+
+    // The writable memtable is retained even when empty because its size
+    // counter may lag behind a concurrent insert.
+    assert_eq!(stats.candidate_memtables, 2);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
+    assert_eq!(stats.surviving_memtables, 1);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(!iter.valid());
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    let writable = CfTable::new();
+    put_extra_cf_memtable_record(&writable, raw_key, 400, 400);
+
+    let immutable = CfTable::new();
+    put_extra_cf_memtable_record(&immutable, raw_key, 200, 200);
+
+    let l0_tbl = new_extra_cf_l0_table(&engine, 7001, raw_key, &[(150, 150)]);
+    let stable_overlap = new_extra_cf_table(&engine, 7002, raw_key, &[(100, 100)]);
+    let stable_other = new_extra_cf_table(&engine, 7003, b"other-extra-key", &[(900, 900)]);
+
+    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+    extra_cf_builder.add_table(stable_overlap, 1);
+    extra_cf_builder.add_table(stable_other, 1);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![writable, immutable]);
+    builder.set_l0_tbls(vec![l0_tbl]);
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        extra_cf_builder.build(),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let mut stats = read::TsFilterStats::default();
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 250, true, &mut stats);
+
+    assert_eq!(stats.candidate_memtables, 2);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
+    assert_eq!(stats.surviving_memtables, 1);
+    assert_eq!(stats.candidate_l0s, 1);
+    assert_eq!(stats.pruned_l0s_by_max_ts, 1);
+    assert_eq!(stats.surviving_l0s, 0);
+    assert_eq!(stats.candidate_stables, 1);
+    assert_eq!(stats.pruned_stables_by_max_ts, 1);
+    assert_eq!(stats.surviving_stables, 0);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(iter.valid());
+    let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
+    assert_eq!(um.start_ts, 400);
+    assert_eq!(um.commit_ts, 400);
+    iter.next();
+    assert!(!iter.valid() || !iter.key().starts_with(raw_key));
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_prunes_sources_when_max_ts_equals_threshold() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    let writable = CfTable::new();
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 30, 30);
+
+    let l0_tbl = new_extra_cf_l0_table(&engine, 7101, raw_key, &[(30, 30)]);
+    let stable_tbl = new_extra_cf_table(&engine, 7102, raw_key, &[(30, 30)]);
+    let stable_other = new_extra_cf_table(&engine, 7103, b"other-extra-key", &[(30, 30)]);
+
+    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+    extra_cf_builder.add_table(stable_tbl, 1);
+    extra_cf_builder.add_table(stable_other, 1);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![writable, frozen]);
+    builder.set_l0_tbls(vec![l0_tbl]);
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        extra_cf_builder.build(),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 30);
+
+    // The writable memtable is retained even when empty because its size
+    // counter may lag behind a concurrent insert.
+    assert_eq!(stats.candidate_memtables, 2);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
+    assert_eq!(stats.surviving_memtables, 1);
+    assert_eq!(stats.candidate_l0s, 1);
+    assert_eq!(stats.pruned_l0s_by_max_ts, 1);
+    assert_eq!(stats.surviving_l0s, 0);
+    assert_eq!(stats.candidate_stables, 1);
+    assert_eq!(stats.pruned_stables_by_max_ts, 1);
+    assert_eq!(stats.surviving_stables, 0);
+    assert!(metas.is_empty());
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_skips_non_overlapping_l0_from_candidates() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    let writable = CfTable::new();
+    put_extra_cf_memtable_record(&writable, raw_key, 251, 251);
+
+    let l0_tbl = new_extra_cf_l0_table(&engine, 7351, b"other-extra-key", &[(999, 999)]);
+    let stable_tbl = new_extra_cf_table(&engine, 7352, raw_key, &[(249, 249)]);
+
+    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+    extra_cf_builder.add_table(stable_tbl, 1);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![writable]);
+    builder.set_l0_tbls(vec![l0_tbl]);
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        extra_cf_builder.build(),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
+
+    assert_eq!(stats.candidate_memtables, 1);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 0);
+    assert_eq!(stats.surviving_memtables, 1);
+    assert_eq!(stats.candidate_l0s, 0);
+    assert_eq!(stats.pruned_l0s_by_max_ts, 0);
+    assert_eq!(stats.surviving_l0s, 0);
+    assert_eq!(stats.candidate_stables, 1);
+    assert_eq!(stats.pruned_stables_by_max_ts, 1);
+    assert_eq!(stats.surviving_stables, 0);
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].start_ts, 251);
+    assert_eq!(metas[0].commit_ts, 251);
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_keeps_rollback_only_source_with_inflated_max_ts() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let raw_key = b"extra-prune-key";
+
+    let stable_tbl = new_extra_cf_table(&engine, 7401, raw_key, &[(500, 0)]);
+
+    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+    extra_cf_builder.add_table(stable_tbl, 1);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        ShardCf::new(LOCK_CF),
+        extra_cf_builder.build(),
+    ]);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
+
+    assert_eq!(stats.candidate_stables, 1);
+    assert_eq!(stats.pruned_stables_by_max_ts, 0);
+    assert_eq!(stats.surviving_stables, 1);
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].start_ts, 500);
+    assert_eq!(metas[0].commit_ts, 0);
+    assert!(metas[0].is_rollback());
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_matches_full_scan_randomized() {
+    ::test_util::init_log_for_test();
+
+    let duration_override = extra_cf_fuzz_duration_from_env(EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV);
+    let root_seed = rand::thread_rng().next_u64();
+    println!(
+        "extra cf kvengine differential fuzz start: root_seed={root_seed:#x} duration_override={duration_override:?} default_rounds={} cases_per_round={}",
+        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS, EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+    );
+
+    let start = Instant::now();
+    let mut next_report = EXTRA_CF_KVENGINE_REPORT_INTERVAL;
+    let mut completed_rounds = 0;
+    let mut round_seed_rng = StdRng::seed_from_u64(root_seed);
+    while should_continue_extra_cf_fuzz(
+        duration_override,
+        start,
+        completed_rounds,
+        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS,
+    ) {
+        let round_seed = round_seed_rng.next_u64();
+        run_randomized_pruned_extra_cf_diff(round_seed, EXTRA_CF_KVENGINE_CASES_PER_ROUND);
+        completed_rounds += 1;
+
+        let elapsed = start.saturating_elapsed();
+        while duration_override.is_some() && elapsed >= next_report {
+            println!(
+                "extra cf kvengine differential fuzz progress: root_seed={root_seed:#x} elapsed={elapsed:?} rounds={completed_rounds} cases={}",
+                completed_rounds * EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+            );
+            next_report += EXTRA_CF_KVENGINE_REPORT_INTERVAL;
+        }
+    }
+
+    println!(
+        "extra cf kvengine differential fuzz done: root_seed={root_seed:#x} elapsed={:?} rounds={completed_rounds} cases={}",
+        start.saturating_elapsed(),
+        completed_rounds * EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+    );
+}
+
+fn collect_pruned_extra_cf_user_metas(
+    snap: &SnapAccess,
+    raw_key: &[u8],
+    threshold: u64,
+) -> (read::TsFilterStats, Vec<UserMeta>) {
+    let mut stats = read::TsFilterStats::default();
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    if !iter.valid() {
+        return (stats, Vec::new());
+    }
+
+    let mut metas = Vec::new();
+    while iter.valid() && iter.key().starts_with(raw_key) {
+        if !iter.value().is_deleted() {
+            metas.push(parse_test_user_meta(
+                iter.value().user_meta(),
+                iter.key().deref(),
+            ));
+        }
+        iter.next();
+    }
+    (stats, metas)
+}
+
+fn run_randomized_pruned_extra_cf_diff(seed: u64, cases: usize) {
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let target_key = b"extra-prune-key".to_vec();
+    let other_keys = [
+        b"alpha-other-key".to_vec(),
+        b"middle-other-key".to_vec(),
+        b"omega-other-key".to_vec(),
+    ];
+    let all_keys = {
+        let mut keys = vec![target_key.clone()];
+        keys.extend(other_keys.iter().cloned());
+        keys
+    };
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut next_file_id = 80_000_u64;
+
+    for case_idx in 0..cases {
+        let mut used_start_ts = HashSet::new();
+        let mut all_entries = Vec::new();
+
+        let mut mem_tbls = Vec::new();
+        for _ in 0..rng.gen_range(0..=3) {
+            let entries = gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts);
+            if entries.is_empty() {
+                continue;
+            }
+            let mem_tbl = CfTable::new();
+            for (raw_key, start_ts, commit_ts) in &entries {
+                put_extra_cf_memtable_record(&mem_tbl, raw_key, *start_ts, *commit_ts);
+            }
+            all_entries.extend(entries);
+            mem_tbls.push(mem_tbl);
+        }
+        if mem_tbls.is_empty() {
+            mem_tbls.push(CfTable::new());
+        }
+
+        let mut l0_tbls = Vec::new();
+        for _ in 0..rng.gen_range(0..=3) {
+            let entries = gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts);
+            if entries.is_empty() {
+                continue;
+            }
+            let l0_tbl = new_extra_cf_l0_table_entries(&engine, next_file_id, &entries);
+            next_file_id += 1;
+            all_entries.extend(entries);
+            l0_tbls.push(l0_tbl);
+        }
+
+        let stable_entries = if rng.gen_bool(0.75) {
+            gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts)
+        } else {
+            Vec::new()
+        };
+        if !stable_entries.is_empty() {
+            all_entries.extend(stable_entries.clone());
+        }
+
+        let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+        if !stable_entries.is_empty() {
+            let stable_tbl = new_extra_cf_table_entries(&engine, next_file_id, &stable_entries);
+            next_file_id += 1;
+            extra_cf_builder.add_table(stable_tbl, 1);
+        }
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        builder.set_l0_tbls(l0_tbls);
+        builder.set_cfs([
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            extra_cf_builder.build(),
+        ]);
+        shard.set_data(builder.build());
+
+        let threshold = choose_random_threshold(&mut rng, &all_entries, &target_key);
+        let snap = shard.new_snap_access();
+        let full = collect_full_extra_cf_conflicts(&snap, &target_key, threshold);
+        let pruned = collect_pruned_extra_cf_conflicts(&snap, &target_key, threshold);
+
+        assert_eq!(
+            pruned,
+            full,
+            "seed={seed} case={case_idx} threshold={threshold} entries={:?}",
+            debug_extra_cf_entries(&all_entries)
+        );
+    }
+}
+
+fn should_continue_extra_cf_fuzz(
+    duration_override: Option<Duration>,
+    start: Instant,
+    completed_rounds: usize,
+    default_rounds: usize,
+) -> bool {
+    match duration_override {
+        Some(duration) => completed_rounds == 0 || start.saturating_elapsed() < duration,
+        None => completed_rounds < default_rounds,
+    }
+}
+
+fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
+    match std::env::var(env_var) {
+        Ok(value) => Some(Duration::from(
+            value
+                .parse::<ReadableDuration>()
+                .unwrap_or_else(|err| panic!("invalid {}={value:?}: {}", env_var, err)),
+        )),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => panic!("failed to read {}: {}", env_var, err),
+    }
+}
+
+fn gen_random_extra_cf_entries(
+    rng: &mut StdRng,
+    keys: &[Vec<u8>],
+    used_start_ts: &mut HashSet<u64>,
+) -> Vec<(Vec<u8>, u64, u64)> {
+    let mut entries = Vec::new();
+    for key in keys {
+        let record_count = rng.gen_range(0..=3);
+        for _ in 0..record_count {
+            let start_ts = loop {
+                let candidate = rng.gen_range(1..=2_000);
+                if used_start_ts.insert(candidate) {
+                    break candidate;
+                }
+            };
+            let commit_ts = if rng.gen_bool(0.35) {
+                0
+            } else {
+                start_ts + rng.gen_range(1..=200)
+            };
+            entries.push((key.clone(), start_ts, commit_ts));
+        }
+    }
+    entries
+}
+
+fn choose_random_threshold(
+    rng: &mut StdRng,
+    entries: &[(Vec<u8>, u64, u64)],
+    target_key: &[u8],
+) -> u64 {
+    let mut versions: Vec<u64> = entries
+        .iter()
+        .filter(|(raw_key, ..)| raw_key.as_slice() == target_key)
+        .map(|(_, start_ts, commit_ts)| {
+            if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            }
+        })
+        .collect();
+    versions.sort_unstable();
+    versions.dedup();
+
+    let mut candidates = vec![0, 1, 50, 250, 500, 1_000, 2_000];
+    if let Some(min) = versions.first().copied() {
+        candidates.push(min);
+        candidates.push(min.saturating_sub(1));
+        candidates.push(min.saturating_add(1));
+    }
+    if let Some(max) = versions.last().copied() {
+        candidates.push(max);
+        candidates.push(max.saturating_add(1));
+    }
+    for version in versions.choose_multiple(rng, versions.len().min(4)) {
+        candidates.push(*version);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates[rng.gen_range(0..candidates.len())]
+}
+
+fn collect_full_extra_cf_conflicts(
+    snap: &SnapAccess,
+    raw_key: &[u8],
+    threshold: u64,
+) -> Vec<(u64, u64)> {
+    let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+    snap.iter_tables(EXTRA_CF, |table_ref| match table_ref {
+        read::TableRef::Memtable(mem_tbl) => {
+            iters.push(mem_tbl.get_cf(EXTRA_CF).new_iterator(false))
+        }
+        read::TableRef::L0(l0_tbl) => {
+            if let Some(tbl) = l0_tbl.get_cf(EXTRA_CF) {
+                iters.push(tbl.new_iterator(false, true));
+            }
+        }
+        read::TableRef::SsTable(tbl) => iters.push(tbl.new_iterator(false, true)),
+    });
+
+    if iters.is_empty() {
+        return Vec::new();
+    }
+
+    let mut iter = table::new_merge_iterator(iters, false);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    let mut conflicts = Vec::new();
+    while iter.valid() && iter.key().starts_with(raw_key) {
+        if !iter.value().is_deleted() {
+            let user_meta = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
+            if !user_meta.is_rollback() && user_meta.commit_ts > threshold {
+                conflicts.push((user_meta.start_ts, user_meta.commit_ts));
+            }
+        }
+        iter.next();
+    }
+    conflicts
+}
+
+fn collect_pruned_extra_cf_conflicts(
+    snap: &SnapAccess,
+    raw_key: &[u8],
+    threshold: u64,
+) -> Vec<(u64, u64)> {
+    let mut stats = read::TsFilterStats::default();
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    if !iter.valid() {
+        return Vec::new();
+    }
+    let mut conflicts = Vec::new();
+    while iter.valid() && iter.key().starts_with(raw_key) {
+        if !iter.value().is_deleted() {
+            let user_meta = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
+            if !user_meta.is_rollback() && user_meta.commit_ts > threshold {
+                conflicts.push((user_meta.start_ts, user_meta.commit_ts));
+            }
+        }
+        iter.next();
+    }
+    conflicts
+}
+
+fn debug_extra_cf_entries(entries: &[(Vec<u8>, u64, u64)]) -> Vec<(String, u64, u64)> {
+    let mut debug_entries: Vec<(String, u64, u64)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            (
+                String::from_utf8_lossy(raw_key).into_owned(),
+                *start_ts,
+                *commit_ts,
+            )
+        })
+        .collect();
+    debug_entries.sort();
+    debug_entries
+}
+
+fn parse_test_user_meta(user_meta: &[u8], key: impl AsRef<[u8]>) -> UserMeta {
+    let key = key.as_ref();
+    assert!(
+        !user_meta.is_empty(),
+        "empty user_meta for key {:?}",
+        String::from_utf8_lossy(key)
+    );
+    assert_eq!(
+        user_meta[0],
+        USER_META_FORMAT_V1,
+        "unexpected user_meta format for key {:?}: {:?}",
+        String::from_utf8_lossy(key),
+        user_meta
+    );
+    UserMeta::from_slice(user_meta)
 }
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
@@ -1643,6 +2449,155 @@ async fn new_table(
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
     new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
+}
+
+fn new_extra_cf_table(
+    engine: &TestEngine,
+    id: u64,
+    raw_key: &[u8],
+    records: &[(u64, u64)],
+) -> SsTable {
+    let entries: Vec<(Vec<u8>, u64, u64)> = records
+        .iter()
+        .map(|(start_ts, commit_ts)| (raw_key.to_vec(), *start_ts, *commit_ts))
+        .collect();
+    new_extra_cf_table_entries(engine, id, &entries)
+}
+
+fn new_extra_cf_table_entries(
+    engine: &TestEngine,
+    id: u64,
+    entries: &[(Vec<u8>, u64, u64)],
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    let mut rows: Vec<(Vec<u8>, u64, u8, Vec<u8>)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            let key = encode_extra_txn_status_key(raw_key, *start_ts);
+            let version = if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            };
+            let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
+            let mut buf = Vec::with_capacity(user_meta.len() + 1);
+            buf.extend_from_slice(&user_meta);
+            buf.push(0);
+            (key.to_vec(), version, user_meta.len() as u8, buf)
+        })
+        .collect();
+    rows.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+    for (key, version, user_meta_len, buf) in rows {
+        let val = table::Value::new_with_meta_version(0, version, user_meta_len, &buf);
+        builder
+            .add(InnerKey::from_inner_buf(key.as_slice()), &val, None)
+            .unwrap();
+    }
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let opts = dfs::Options::default();
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts).unwrap();
+    let file = InMemFile::new(id, data);
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
+}
+
+fn new_extra_cf_l0_table(
+    engine: &TestEngine,
+    id: u64,
+    raw_key: &[u8],
+    records: &[(u64, u64)],
+) -> L0Table {
+    let entries: Vec<(Vec<u8>, u64, u64)> = records
+        .iter()
+        .map(|(start_ts, commit_ts)| (raw_key.to_vec(), *start_ts, *commit_ts))
+        .collect();
+    new_extra_cf_l0_table_entries(engine, id, &entries)
+}
+
+fn new_extra_cf_l0_table_entries(
+    engine: &TestEngine,
+    id: u64,
+    entries: &[(Vec<u8>, u64, u64)],
+) -> L0Table {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let fs = engine.fs.clone();
+    let mut builder = L0Builder::new(id, block_size, 1.into(), ChecksumType::Crc32, None);
+    let mut rows: Vec<(Vec<u8>, u64, u8, Vec<u8>)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            let key = encode_extra_txn_status_key(raw_key, *start_ts);
+            let version = if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            };
+            let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
+            let mut buf = Vec::with_capacity(user_meta.len() + 1);
+            buf.extend_from_slice(&user_meta);
+            buf.push(0);
+            (key.to_vec(), version, user_meta.len() as u8, buf)
+        })
+        .collect();
+    rows.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+    for (key, version, user_meta_len, buf) in rows {
+        let val = table::Value::new_with_meta_version(0, version, user_meta_len, &buf);
+        builder
+            .add(
+                EXTRA_CF,
+                InnerKey::from_inner_buf(key.as_slice()),
+                &val,
+                None,
+            )
+            .unwrap();
+    }
+    let (_, data) = builder.finish().unwrap();
+    let opts = dfs::Options::default();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = Arc::new(InMemFile::new(id, data));
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+        .unwrap()
+        .unwrap()
+}
+
+fn put_write_cf_memtable_record(mem_tbl: &CfTable, raw_key: &[u8], start_ts: u64, commit_ts: u64) {
+    let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+    let mut wb = crate::table::memtable::WriteBatch::new();
+    wb.put(
+        InnerKey::from_outer_key(raw_key),
+        0,
+        &user_meta,
+        commit_ts,
+        b"value",
+    );
+    mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+}
+
+fn put_lock_cf_memtable_record(mem_tbl: &CfTable, raw_key: &[u8], version: u64) {
+    let mut wb = crate::table::memtable::WriteBatch::new();
+    wb.put(InnerKey::from_outer_key(raw_key), 0, &[], version, b"lock");
+    mem_tbl.get_cf(LOCK_CF).put_batch(&mut wb, None, LOCK_CF);
+}
+
+fn put_extra_cf_memtable_record(mem_tbl: &CfTable, raw_key: &[u8], start_ts: u64, commit_ts: u64) {
+    let key = encode_extra_txn_status_key(raw_key, start_ts);
+    let version = if commit_ts == 0 { start_ts } else { commit_ts };
+    let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+    let mut wb = crate::table::memtable::WriteBatch::new();
+    wb.put(InnerKey::from_inner_buf(&key), 0, &user_meta, version, &[0]);
+    mem_tbl.get_cf(EXTRA_CF).put_batch(&mut wb, None, EXTRA_CF);
 }
 
 fn dfs_create_table(

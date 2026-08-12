@@ -731,9 +731,8 @@ async fn start<S, R>(
                     .broadcast_unreachable(back_end.store_id);
             }
             continue;
-        } else {
-            debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
         }
+        debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
 
         let client = TikvClient::new(channel);
         let f = back_end.batch_call(&client, addr.clone());

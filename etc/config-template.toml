@@ -126,6 +126,10 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+## Whether to use Tokio instead of YATP for the unified read pool.
+## YATP is the default; set this to true to switch back to Tokio.
+# use-tokio = false
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
@@ -288,6 +292,11 @@
 ## existing txn-file locks.
 # max-txn-file-locks-per-region = 32
 
+## EXTRA_CF conflict scan mode. `pruned` skips immutable datasets whose max timestamp cannot
+## contain a conflicting write and uses the physical-gap strategy heuristic. Set to `legacy`
+## to restore the pre-pruning ordered full scan and conflict-selection behavior.
+# extra-cf-scan-mode = "pruned"
+
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.
 ##
@@ -399,6 +408,11 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+[kvengine]
+## Use the Crossbeam-backed MemTable implementation. This startup-only switch
+## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
+# enable-crossbeam-memtable = false
+
 [raftstore]
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
@@ -437,8 +451,10 @@
 ## The interval of triggering Region split check.
 # split-region-check-tick-interval = "10s"
 
-## When the number of Raft entries exceeds the max size, TiKV rejects to propose the entry.
-# raft-entry-max-size = "8MB"
+## TiKV rejects a Raft entry when its size exceeds this limit.
+## Values above 16MiB, up to 128MiB, require
+## `kvengine.enable-crossbeam-memtable = true`.
+# raft-entry-max-size = "16MB"
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"

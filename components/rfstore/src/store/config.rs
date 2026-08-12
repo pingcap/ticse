@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::Path, time::Duration};
+use std::{convert::TryFrom, path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -8,7 +8,7 @@ use online_config::OnlineConfig;
 use raftstore::{
     Result,
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
-    store::config::SPLIT_REGION_MAX_KEYS_DEF,
+    store::config::{MAX_RAFT_ENTRY_SIZE, SPLIT_REGION_MAX_KEYS_DEF},
 };
 use serde::{Deserialize, Serialize};
 use serde_with::with_prefix;
@@ -29,6 +29,55 @@ use time::Duration as TimeDuration;
 ///   tick"; we keep the same effective ceiling for compatibility.
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
+const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
+// An idle worker can overshoot its target by one entry or append message. The
+// main Raft worker and IO worker can each combine it with almost one more
+// target-sized batch.
+const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
+    ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
+const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
+
+fn max_raft_wal_batch_data_size(
+    raft_entry_max_size: ReadableSize,
+    raft_max_size_per_msg: ReadableSize,
+    raft_worker_max_batch_size: ReadableSize,
+) -> u64 {
+    raft_worker_max_batch_size
+        .0
+        .saturating_mul(3)
+        .saturating_add(raft_entry_max_size.0.max(raft_max_size_per_msg.0))
+}
+
+pub(crate) fn validate_raft_batch_sizes(
+    raft_entry_max_size: ReadableSize,
+    raft_max_size_per_msg: ReadableSize,
+    raft_worker_max_batch_size: ReadableSize,
+) -> std::result::Result<(), String> {
+    if raft_max_size_per_msg.0 == 0 || raft_max_size_per_msg.0 > ReadableSize::gb(3).0 {
+        return Err(
+            "raft max size per message should be greater than 0 and less than or equal to 3GiB"
+                .to_owned(),
+        );
+    }
+    if raft_entry_max_size.0 == 0 || raft_entry_max_size.0 > MAX_RAFT_ENTRY_SIZE.0 {
+        return Err(format!(
+            "raft entry max size should be greater than 0 and less than or equal to {}MiB",
+            MAX_RAFT_ENTRY_SIZE.as_mb()
+        ));
+    }
+    if max_raft_wal_batch_data_size(
+        raft_entry_max_size,
+        raft_max_size_per_msg,
+        raft_worker_max_batch_size,
+    ) > MAX_RFENGINE_WAL_BATCH_DATA_SIZE.0
+    {
+        return Err(format!(
+            "the larger of raft entry max size and raft max size per message plus three times raft worker max batch size should be less than or equal to {}MiB",
+            MAX_RFENGINE_WAL_BATCH_DATA_SIZE.as_mb()
+        ));
+    }
+    Ok(())
+}
 
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
@@ -50,6 +99,93 @@ impl Default for TxnFileLockActiveResolveConfig {
         Self {
             threshold: ReadableDuration::secs(30),
             concurrency: 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColdRegionPolicy {
+    /// Do not allow peers to enter Cold.
+    #[default]
+    Disabled,
+    /// Allow only followers to stop their regular Raft ticks.
+    EnableFollower,
+    /// Allow both leaders and followers to stop their regular Raft ticks.
+    Enabled,
+}
+
+impl ColdRegionPolicy {
+    /// Returns whether both leaders and followers may enter Cold.
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
+    }
+
+    pub(crate) fn allows_cold(self, is_leader: bool) -> bool {
+        self.is_enabled() || (self == Self::EnableFollower && !is_leader)
+    }
+}
+
+impl std::fmt::Display for ColdRegionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("disabled"),
+            Self::EnableFollower => f.write_str("enable-follower"),
+            Self::Enabled => f.write_str("enabled"),
+        }
+    }
+}
+
+impl From<ColdRegionPolicy> for online_config::ConfigValue {
+    fn from(policy: ColdRegionPolicy) -> Self {
+        Self::String(policy.to_string())
+    }
+}
+
+impl TryFrom<online_config::ConfigValue> for ColdRegionPolicy {
+    type Error = String;
+
+    fn try_from(value: online_config::ConfigValue) -> std::result::Result<Self, Self::Error> {
+        let online_config::ConfigValue::String(value) = value else {
+            return Err(format!("expected string cold-region policy, got {value:?}"));
+        };
+        match value.as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "enable-follower" => Ok(Self::EnableFollower),
+            "enabled" => Ok(Self::Enabled),
+            _ => Err(format!("invalid cold-region policy: {value}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColdRegionConfig {
+    /// Controls which Raft roles may enter Cold.
+    pub policy: ColdRegionPolicy,
+    /// The minimum age of shard max_ts before a region can enter Cold.
+    #[online_config(skip)]
+    pub max_ts_threshold: ReadableDuration,
+    /// Required PD Store heartbeat age before cold recovery is allowed.
+    #[online_config(skip)]
+    pub store_down_grace_period: ReadableDuration,
+    /// Nominal interval for a full cold-region sweep.
+    #[online_config(skip)]
+    pub region_heartbeat_interval: ReadableDuration,
+    /// Nominal Raft heartbeat interval for cold leaders.
+    #[online_config(skip)]
+    pub leader_heartbeat_interval: ReadableDuration,
+}
+
+impl Default for ColdRegionConfig {
+    fn default() -> Self {
+        Self {
+            policy: ColdRegionPolicy::Disabled,
+            max_ts_threshold: ReadableDuration::hours(24),
+            store_down_grace_period: ReadableDuration::minutes(10),
+            region_heartbeat_interval: ReadableDuration::minutes(5),
+            leader_heartbeat_interval: ReadableDuration::minutes(30),
         }
     }
 }
@@ -540,6 +676,9 @@ pub struct Config {
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
     #[online_config(submodule)]
+    pub cold_region: ColdRegionConfig,
+
+    #[online_config(submodule)]
     pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,
 }
 
@@ -630,7 +769,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(16),
+            raft_entry_max_size: RAFT_ENTRY_MAX_SIZE_DEFAULT,
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -692,6 +831,7 @@ impl Default for Config {
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
+            cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
             startup_peer_per_batch: 10_000,
@@ -756,6 +896,90 @@ impl Config {
         false
     }
 
+    pub(crate) fn validate_cold_region(&self) -> Result<()> {
+        if self.cold_region.policy == ColdRegionPolicy::Disabled {
+            return Ok(());
+        }
+        if self.split_region_check_tick_interval.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.split-region-check-tick-interval should be greater than 0 when \
+                 cold-region is enabled"
+            ));
+        }
+        if self.cold_region.max_ts_threshold.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.max-ts-threshold should be greater than 0"
+            ));
+        }
+        if self.cold_region.store_down_grace_period.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.store-down-grace-period should be greater than 0"
+            ));
+        }
+        let region_heartbeat_interval = self.cold_region.region_heartbeat_interval.as_millis();
+        if region_heartbeat_interval == 0
+            || region_heartbeat_interval < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "raftstore.cold-region.region-heartbeat-interval should be greater than \
+                 or equal to raft-base-tick-interval"
+            ));
+        }
+        let configured_leader_heartbeat_interval =
+            self.cold_region.leader_heartbeat_interval.as_millis();
+        if configured_leader_heartbeat_interval == 0 {
+            return Err(box_err!(
+                "raftstore.cold-region.leader-heartbeat-interval should be greater than 0"
+            ));
+        }
+        let leader_heartbeat_interval = configured_leader_heartbeat_interval
+            .div_ceil(region_heartbeat_interval)
+            * region_heartbeat_interval;
+        if self.cold_region.policy.is_enabled()
+            && leader_heartbeat_interval >= self.max_leader_missing_duration.as_millis()
+        {
+            return Err(box_err!(
+                "cold leader heartbeat interval should be less than \
+                 raftstore.max-leader-missing-duration"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adjusts worker counts that are bounded by the current CPU quota.
+    pub fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        let pool_size_limit = max_apply_pool_size(cpu_cores_quota);
+        if self.apply_batch_system.pool_size > pool_size_limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.apply-pool-size",
+                "configured" => self.apply_batch_system.pool_size,
+                "limit" => pool_size_limit,
+            );
+            self.apply_batch_system.pool_size = pool_size_limit;
+        }
+        if self.store_batch_system.pool_size > pool_size_limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.store-pool-size",
+                "configured" => self.store_batch_system.pool_size,
+                "limit" => pool_size_limit,
+            );
+            self.store_batch_system.pool_size = pool_size_limit;
+        }
+
+        let aux_worker_limit = cpu_cores_quota.ceil() as usize;
+        if self.aux_worker_count > aux_worker_limit {
+            warn!(
+                "configured worker count exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.aux-worker-count",
+                "configured" => self.aux_worker_count,
+                "limit" => aux_worker_limit,
+            );
+            self.aux_worker_count = aux_worker_limit;
+        }
+    }
+
     pub fn validate(
         &mut self,
         region_split_size: ReadableSize,
@@ -811,17 +1035,12 @@ impl Config {
             ));
         }
 
-        if self.raft_max_size_per_msg.0 == 0 || self.raft_max_size_per_msg.0 > ReadableSize::gb(3).0
-        {
-            return Err(box_err!(
-                "raft max size per message should be greater than 0 and less than or equal to 3GiB"
-            ));
-        }
-
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
-            return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
-            ));
+        if let Err(error) = validate_raft_batch_sizes(
+            self.raft_entry_max_size,
+            self.raft_max_size_per_msg,
+            self.raft_worker_max_batch_size,
+        ) {
+            return Err(box_err!(error));
         }
 
         if self.txn_file_lock_active_resolve.concurrency == 0 {
@@ -829,6 +1048,7 @@ impl Config {
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
         }
+        self.validate_cold_region()?;
 
         let election_timeout =
             self.raft_base_tick_interval.as_millis() * self.raft_election_timeout_ticks as u64;
@@ -1079,14 +1299,6 @@ impl Config {
             ));
         }
 
-        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-        if self.aux_worker_count > cpu_cores_quota {
-            return Err(box_err!(
-                "aux_worker_count must be smaller or equal to {}",
-                cpu_cores_quota
-            ));
-        }
-
         (|| {
             fail_point!(
                 "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -1130,15 +1342,100 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
+fn max_apply_pool_size(cpu_cores_quota: f64) -> usize {
+    let cpu_cores_quota = cpu_cores_quota.ceil() as usize;
+    std::cmp::max(cpu_cores_quota.div_ceil(2), 2)
+}
+
 // the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
-    let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota.div_ceil(2), 2)
+    max_apply_pool_size(SysQuota::cpu_cores_quota())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cold_region_policy_semantics() {
+        assert!(!ColdRegionPolicy::Disabled.is_enabled());
+        assert!(!ColdRegionPolicy::Disabled.allows_cold(false));
+        assert!(!ColdRegionPolicy::Disabled.allows_cold(true));
+        assert!(!ColdRegionPolicy::EnableFollower.is_enabled());
+        assert!(ColdRegionPolicy::EnableFollower.allows_cold(false));
+        assert!(!ColdRegionPolicy::EnableFollower.allows_cold(true));
+        assert!(ColdRegionPolicy::Enabled.is_enabled());
+        assert!(ColdRegionPolicy::Enabled.allows_cold(false));
+        assert!(ColdRegionPolicy::Enabled.allows_cold(true));
+    }
+
+    #[test]
+    fn test_raft_batch_size_limits() {
+        let mut cfg = Config::new();
+        assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+
+        cfg.raft_entry_max_size = ReadableSize(MAX_RAFT_ENTRY_SIZE.0 + 1);
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("less than or equal to 128MiB"));
+
+        cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(37);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(129);
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        cfg.raft_max_size_per_msg = ReadableSize::mb(130);
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("plus three times")
+        );
+        cfg.raft_max_size_per_msg = ReadableSize::mb(1);
+        cfg.raft_worker_max_batch_size = ReadableSize::mb(38);
+        assert!(
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("plus three times")
+        );
+    }
 
     #[test]
     fn test_serde_with_custom_config() {
@@ -1164,6 +1461,13 @@ mod tests {
         threshold = "45s"
         concurrency = 6
 
+        [cold-region]
+        policy = "enable-follower"
+        max-ts-threshold = "12h"
+        store-down-grace-period = "2m"
+        region-heartbeat-interval = "6m"
+        leader-heartbeat-interval = "36m"
+
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
         assert_eq!(cfg.report_region_flow_interval, ReadableDuration::secs(55));
@@ -1182,6 +1486,23 @@ mod tests {
             ReadableDuration::secs(45)
         );
         assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
+        assert_eq!(cfg.cold_region.policy, ColdRegionPolicy::EnableFollower);
+        assert_eq!(
+            cfg.cold_region.max_ts_threshold,
+            ReadableDuration::hours(12)
+        );
+        assert_eq!(
+            cfg.cold_region.store_down_grace_period,
+            ReadableDuration::minutes(2)
+        );
+        assert_eq!(
+            cfg.cold_region.region_heartbeat_interval,
+            ReadableDuration::minutes(6)
+        );
+        assert_eq!(
+            cfg.cold_region.leader_heartbeat_interval,
+            ReadableDuration::minutes(36)
+        );
     }
 
     #[test]
@@ -1202,6 +1523,49 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
+    }
+
+    #[test]
+    fn test_adjust_cpu_limited_worker_counts() {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let pool_size_limit = get_max_apply_pool_size();
+        let aux_worker_limit = cpu_cores_quota.ceil() as usize;
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = pool_size_limit + 1;
+        cfg.store_batch_system.pool_size = pool_size_limit + 1;
+        cfg.aux_worker_count = aux_worker_limit + 1;
+        validate(&mut cfg).unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        validate(&mut cfg).unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, pool_size_limit);
+        assert_eq!(cfg.store_batch_system.pool_size, pool_size_limit);
+        assert_eq!(cfg.aux_worker_count, aux_worker_limit);
+
+        let adjusted = cfg.clone();
+        cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        assert_eq!(cfg, adjusted);
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.store_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.aux_worker_count = 0;
+        validate(&mut cfg).unwrap();
+        assert_eq!(cfg.aux_worker_count, 0);
     }
 
     #[test]
@@ -1345,6 +1709,60 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_cold_region_config() {
+        let mut heartbeat_too_frequent = Config::new();
+        heartbeat_too_frequent.cold_region.policy = ColdRegionPolicy::Enabled;
+        heartbeat_too_frequent.raft_base_tick_interval = ReadableDuration::secs(5);
+        heartbeat_too_frequent.cold_region.region_heartbeat_interval = ReadableDuration::secs(1);
+
+        let mut zero_down_grace = Config::new();
+        zero_down_grace.cold_region.policy = ColdRegionPolicy::Enabled;
+        zero_down_grace.cold_region.store_down_grace_period = ReadableDuration::secs(0);
+
+        let mut zero_leader_heartbeat = Config::new();
+        zero_leader_heartbeat.cold_region.policy = ColdRegionPolicy::Enabled;
+        zero_leader_heartbeat.cold_region.leader_heartbeat_interval = ReadableDuration::secs(0);
+
+        let mut split_check_disabled = Config::new();
+        split_check_disabled.cold_region.policy = ColdRegionPolicy::Enabled;
+        split_check_disabled.split_region_check_tick_interval = ReadableDuration::secs(0);
+
+        for (mut cfg, expected_error) in [
+            (
+                heartbeat_too_frequent,
+                "cold-region.region-heartbeat-interval should be greater than",
+            ),
+            (
+                zero_down_grace,
+                "cold-region.store-down-grace-period should be greater than 0",
+            ),
+            (
+                zero_leader_heartbeat,
+                "cold-region.leader-heartbeat-interval should be greater than 0",
+            ),
+            (
+                split_check_disabled,
+                "split-region-check-tick-interval should be greater than 0 when cold-region is \
+                 enabled",
+            ),
+        ] {
+            let err = cfg
+                .validate(
+                    ReadableSize::mb(96),
+                    Some(960_000),
+                    false,
+                    ReadableSize::mb(96),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_error),
+                "unexpected error: {}",
+                err
+            );
+        }
     }
 }
 

@@ -459,6 +459,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
+        let mut decoded = Self::decode(preamble);
+        decoded.len = value.len() as u32;
+        decoded.blob_ptr = value.as_ptr();
+        decoded
+    }
+
     pub(crate) fn new_with_meta_version(
         meta: u8,
         version: u64,

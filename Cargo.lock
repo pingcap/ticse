@@ -2131,6 +2131,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -5096,6 +5097,7 @@ dependencies = [
  "aliyun",
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "arrow-buffer",
  "async-once-cell",
  "async-recursion 1.1.1",
@@ -5122,6 +5124,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
+ "crossbeam-skiplist",
  "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
@@ -5170,6 +5173,7 @@ dependencies = [
  "rusoto_s3",
  "schema",
  "security",
+ "seize",
  "serde",
  "serde_derive",
  "serde_json",
@@ -5213,7 +5217,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#a15c348f8713e5c492b6dfb41224c464b5824979"
+source = "git+https://github.com/pingcap/kvproto.git?rev=b41e86365ce0e0fba482005c0dfa5e2ca967d74c#b41e86365ce0e0fba482005c0dfa5e2ca967d74c"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10180,7 +10184,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
+ "slog",
+ "slog-global",
  "thiserror 1.0.44",
+ "tokio",
  "workspace-hack",
 ]
 

@@ -202,6 +202,11 @@ lazy_static! {
         &["reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_topn_paging_rewrite_total",
+        "Total number of remote TopN requests whose paging size is rewritten before dispatch",
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
         "tikv_coprocessor_remote_total_cpu_ratio",
         "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",

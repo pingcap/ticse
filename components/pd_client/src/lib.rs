@@ -802,6 +802,16 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Load exactly one keyspace by ID from PD.
+    ///
+    /// The returned keyspace meta must have the requested ID. Missing keyspaces
+    /// and mismatched IDs are returned as errors. Implementations may use
+    /// `get_all_keyspaces(start_id = keyspace_id, limit = 1)` as a
+    /// compatibility fallback, but must still verify the returned ID.
+    fn load_keyspace_by_id(&self, _keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        unimplemented!();
+    }
+
     /// Get keyspaces from the keyspace manager. The name `get_all_keyspaces` is
     /// somewhat misleading, as it does not return all keyspaces, but only a
     /// subset of them.
