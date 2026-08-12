@@ -42,6 +42,9 @@ and the MANIFEST as the index tying everything together.
 - `engine.rs`:
   - Public engine entry points, write/apply/persist flow.
   - Lifecycle: open, load, close, and worker wiring.
+- `config.rs` and `config_manager.rs`:
+  - Static configuration and the deliberately narrow online adapter for
+    lightweight backup.
 - `writer.rs`:
   - WAL file format, alignment, rotation, and double-writer logic.
 - `iterator.rs`:
@@ -615,6 +618,11 @@ Tasks handled:
 ## Lightweight backup and DFS worker
 
 Lightweight backup can be enabled either by static configuration or at runtime.
+Runtime changes use TiKV's normal online-config path with
+`rfengine.lightweight-backup`. `RfEngineConfigManager` translates only that
+field to the existing engine state transition; all other rfengine fields remain
+restart-only. The online-config encoder still exposes the complete rfengine
+configuration so reads keep their existing shape.
 The DFS worker is available when:
 
 - DFS is configured with S3 access, and

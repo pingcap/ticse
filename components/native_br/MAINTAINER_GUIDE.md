@@ -103,7 +103,9 @@ The interfaces and failure modes shape many design choices.
   - Used for restoring PD state in a fresh cluster.
 
 - **Store status HTTP**
-  - `/rfengine/dfs_worker`: enable, disable, and poll the normal DFS worker.
+  - `/config`: enable or disable lightweight backup with the
+    `rfengine.lightweight-backup` field.
+  - `GET /rfengine/dfs_worker`: poll the normal DFS worker.
   - `/rfengine/backup`: capture a store-local lightweight-backup WAL boundary.
   - `/rfengine/flush_wal`: make prior captured WAL boundaries durable before
     cluster metadata publication.

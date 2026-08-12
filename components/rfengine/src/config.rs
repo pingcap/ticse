@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     warn,
@@ -192,6 +193,39 @@ pub struct Config {
     pub force_rotate_interval: Option<ReadableDuration>,
 }
 
+impl<'a> OnlineConfig<'a> for Config {
+    type Encoder = &'a Self;
+
+    fn diff(&self, incoming: &Self) -> ConfigChange {
+        let mut diff = ConfigChange::new();
+        if self.lightweight_backup != incoming.lightweight_backup {
+            diff.insert(
+                "lightweight_backup".to_owned(),
+                ConfigValue::Bool(incoming.lightweight_backup),
+            );
+        }
+        diff
+    }
+
+    fn update(&mut self, mut incoming: ConfigChange) -> online_config::Result<()> {
+        if let Some(value) = incoming.remove("lightweight_backup") {
+            self.lightweight_backup = value.into();
+        }
+        Ok(())
+    }
+
+    fn get_encoder(&'a self) -> Self::Encoder {
+        self
+    }
+
+    fn typed(&self) -> ConfigChange {
+        ConfigChange::from([(
+            "lightweight_backup".to_owned(),
+            ConfigValue::Bool(self.lightweight_backup),
+        )])
+    }
+}
+
 #[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
@@ -235,6 +269,12 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
+        if self.lightweight_backup && self.rlog_cache_size_threshold.0 == 0 {
+            return Err(
+                "rfengine rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                    .to_owned(),
+            );
+        }
         if self.compaction_concurrency == 0 {
             return Err(
                 "rfengine compaction_concurrency is invalid, it must be at least 1".to_owned(),
@@ -392,6 +432,12 @@ mod tests {
         // Test 5: Invalid compaction_batch_size - zero
         let mut cfg = Config::default();
         cfg.compaction_batch_size = 0;
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Lightweight backup needs a valid persisted startup configuration.
+        let mut cfg = Config::default();
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
         // Invalid snapshot rlog max object size - zero

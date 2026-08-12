@@ -1733,7 +1733,7 @@ pub mod v1x {
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
     use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
-    use hyper::{Body, Request, Response, Uri};
+    use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
     use kvproto::metapb::Store;
@@ -3607,11 +3607,10 @@ pub mod v1x {
         }
     }
 
-    async fn send_store_dfs_worker_request(
+    async fn send_store_dfs_worker_status_request(
         store: Store,
         security_mgr: Arc<security::SecurityManager>,
         client: security::HttpClient,
-        build_request: impl FnOnce(Uri) -> http::Result<Request<Body>>,
     ) -> StoreDfsWorkerStatus {
         let store_id = store.id;
         let uri =
@@ -3619,36 +3618,49 @@ pub mod v1x {
                 Ok(uri) => uri,
                 Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
             };
-        let request = match build_request(uri) {
+        let request = match Request::get(uri).body(Body::empty()) {
             Ok(request) => request,
             Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
         };
         match send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await {
-            Ok((status_code, body)) if status_code.is_success() => {
-                match serde_json::from_slice::<DfsWorkerStatus>(&body) {
-                    Ok(status) => StoreDfsWorkerStatus::from_status(store_id, status),
-                    Err(err) => StoreDfsWorkerStatus::from_error(store_id, err),
-                }
-            }
-            Ok((status_code, body)) => StoreDfsWorkerStatus::from_error(
-                store_id,
-                format!(
-                    "store returned {}: {}",
-                    status_code,
-                    String::from_utf8_lossy(&body)
-                ),
-            ),
+            Ok((_, body)) => match serde_json::from_slice::<DfsWorkerStatus>(&body) {
+                Ok(status) => StoreDfsWorkerStatus::from_status(store_id, status),
+                Err(err) => StoreDfsWorkerStatus::from_error(store_id, err),
+            },
             Err(err) => StoreDfsWorkerStatus::from_error(store_id, err),
         }
     }
 
-    async fn request_cluster_dfs_worker_status<F>(
+    async fn send_store_dfs_worker_config_request(
+        store: Store,
+        security_mgr: Arc<security::SecurityManager>,
+        client: security::HttpClient,
+        enabled: bool,
+    ) -> StoreDfsWorkerStatus {
+        let store_id = store.id;
+        let uri = match security_mgr.build_uri(format!("{}/config", store.status_address)) {
+            Ok(uri) => uri,
+            Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
+        };
+        let change = HashMap::from([("rfengine.lightweight-backup", enabled)]);
+        let request = match Request::post(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&change).unwrap()))
+        {
+            Ok(request) => request,
+            Err(err) => return StoreDfsWorkerStatus::from_error(store_id, err),
+        };
+        if let Err(err) =
+            send_request_to_store(request, &store, &client, DFS_WORKER_REQUEST_TIMEOUT).await
+        {
+            return StoreDfsWorkerStatus::from_error(store_id, err);
+        }
+        send_store_dfs_worker_status_request(store, security_mgr, client).await
+    }
+
+    pub(super) async fn get_cluster_dfs_worker_status(
         pdc: &Arc<dyn PdClient>,
-        build_request: F,
-    ) -> Result<ClusterDfsWorkerStatus>
-    where
-        F: Fn(Uri) -> http::Result<Request<Body>> + Sync,
-    {
+    ) -> Result<ClusterDfsWorkerStatus> {
         let stores = crate::get_all_stores_except_tiflash(pdc)?;
         let security_mgr = pdc.get_security_mgr();
         let client = security_mgr
@@ -3657,12 +3669,7 @@ pub mod v1x {
         let statuses: Vec<_> = stores
             .into_iter()
             .map(|store| {
-                send_store_dfs_worker_request(
-                    store,
-                    security_mgr.clone(),
-                    client.clone(),
-                    &build_request,
-                )
+                send_store_dfs_worker_status_request(store, security_mgr.clone(), client.clone())
             })
             .collect::<FuturesUnordered<_>>()
             .collect()
@@ -3670,23 +3677,29 @@ pub mod v1x {
         Ok(ClusterDfsWorkerStatus::aggregate(statuses))
     }
 
-    pub(super) async fn get_cluster_dfs_worker_status(
-        pdc: &Arc<dyn PdClient>,
-    ) -> Result<ClusterDfsWorkerStatus> {
-        request_cluster_dfs_worker_status(pdc, |uri| Request::get(uri).body(Body::empty())).await
-    }
-
     async fn update_cluster_dfs_worker_enabled(
         pdc: &Arc<dyn PdClient>,
         enabled: bool,
     ) -> Result<ClusterDfsWorkerStatus> {
-        let body = serde_json::to_vec(&SetDfsWorkerRequest { enabled }).unwrap();
-        request_cluster_dfs_worker_status(pdc, |uri| {
-            Request::post(uri)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone()))
-        })
-        .await
+        let stores = crate::get_all_stores_except_tiflash(pdc)?;
+        let security_mgr = pdc.get_security_mgr();
+        let client = security_mgr
+            .http_client(hyper::Client::builder())
+            .map_err(|err| Error::Other(box_err!("failed to create http client: {}", err)))?;
+        let statuses: Vec<_> = stores
+            .into_iter()
+            .map(|store| {
+                send_store_dfs_worker_config_request(
+                    store,
+                    security_mgr.clone(),
+                    client.clone(),
+                    enabled,
+                )
+            })
+            .collect::<FuturesUnordered<_>>()
+            .collect()
+            .await;
+        Ok(ClusterDfsWorkerStatus::aggregate(statuses))
     }
 
     async fn set_cluster_dfs_worker_enabled(

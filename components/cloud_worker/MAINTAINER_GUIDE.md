@@ -736,7 +736,8 @@ backups, and lock conflicts fail immediately instead of waiting.
 - `GET /api/v1/x/cluster/dfs_worker`: aggregate runtime DFS worker state for
   all non-tombstone TiKV stores.
 - `POST /api/v1/x/cluster/dfs_worker` with `{"enabled": bool}`: idempotently
-  change runtime lightweight-backup state on those stores. The response is
+  change runtime lightweight-backup state on those stores through each store's
+  `POST /config`, then read each store's DFS-worker status. The response is
   `200` when every store reaches the requested enable value and `503` for a
   partial result. Per-store errors are retained, and no rollback is attempted.
 - `PUT /api/v1/x/task/on_demand_backup/<id>`: start an on-demand backup on the

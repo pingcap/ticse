@@ -8470,6 +8470,7 @@ dependencies = [
  "log_wrappers",
  "lz4",
  "matches",
+ "online_config",
  "papaya",
  "prometheus",
  "prometheus-static-metric",

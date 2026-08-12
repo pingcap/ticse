@@ -1056,7 +1056,8 @@ Storage engine operations.
   DFS worker must already be enabled and healthy.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
-  `healthy`; `POST /rfengine/dfs_worker` accepts `{"enabled": bool}`.
+  `healthy`. Runtime enable and disable use `POST /config` with the
+  `rfengine.lightweight-backup` field; there is no DFS-worker-specific POST.
 - Restore shard (ChangeSet based).
 - DFS file read and write helpers.
 - Columnar build and cleanup.
