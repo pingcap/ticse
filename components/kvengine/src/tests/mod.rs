@@ -344,7 +344,7 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let old_stats = engine.collect_store_usage_stats();
     assert!(
-        old_stats.total_data_size > 0,
+        old_stats.catalog_row_size > 0,
         "expected persisted data before cloning shard version: {:?}",
         old_stats
     );
@@ -359,10 +359,13 @@ fn test_new_shard_version_keeps_store_usage_stats() {
         new_stats.mem_tables_memory_usage,
         old_stats.mem_tables_memory_usage
     );
-    assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
-    assert_eq!(new_stats.columnar_size, old_stats.columnar_size);
-    assert_eq!(new_stats.fts_size, old_stats.fts_size);
-    assert_eq!(new_stats.vector_size, old_stats.vector_size);
+    assert_eq!(new_stats.catalog_row_size, old_stats.catalog_row_size);
+    assert_eq!(
+        new_stats.catalog_columnar_size,
+        old_stats.catalog_columnar_size
+    );
+    assert_eq!(new_stats.catalog_fts_size, old_stats.catalog_fts_size);
+    assert_eq!(new_stats.catalog_vector_size, old_stats.catalog_vector_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -412,20 +415,24 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             let all_shard_stats = engine.get_all_shard_stats();
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
-                && store_usage_stats.total_data_size == engine_stats.total_data_size
-                && store_usage_stats.columnar_size
+                && store_usage_stats.catalog_row_size
+                    + store_usage_stats.catalog_columnar_size
+                    + store_usage_stats.catalog_fts_size
+                    + store_usage_stats.catalog_vector_size
+                    == engine_stats.total_data_size
+                && store_usage_stats.catalog_columnar_size
                     == engine_stats
                         .columnar_levels
                         .iter()
                         .map(|l| l.data_size)
                         .sum::<u64>()
-                && store_usage_stats.fts_size
+                && store_usage_stats.catalog_fts_size
                     == engine_stats
                         .fts_levels
                         .iter()
                         .map(|l| l.data_size)
                         .sum::<u64>()
-                && store_usage_stats.vector_size == engine_stats.vector_indexes.data_size
+                && store_usage_stats.catalog_vector_size == engine_stats.vector_indexes.data_size
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]

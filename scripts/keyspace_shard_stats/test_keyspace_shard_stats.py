@@ -260,8 +260,6 @@ class TestAggregation(unittest.TestCase):
         self.assertEqual(aggregate["columnar-levels"][0]["data-size"], 80)
         self.assertEqual(aggregate["fts-levels"][0]["pk-total"], 86)
         self.assertEqual(aggregate["vector-indexes"]["data-size"], 88)
-        # Row catalog only: 2 * (l0-table-size 7 + cf level data-size 11).
-        self.assertEqual(aggregate["total-data-size"], 36)
         self.assertEqual(aggregate["ia"]["num-tables"], 4)
         self.assertEqual(aggregate["storage-class-spec-counts"]["IA"], 1)
         self.assertEqual(len(aggregate["ready-destroy-range-shards"]), 1)

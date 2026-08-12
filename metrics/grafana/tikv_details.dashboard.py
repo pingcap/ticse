@@ -654,15 +654,22 @@ def Cluster() -> RowPanel:
             graph_panel(
                 title="Catalog size",
                 description=(
-                    "Catalog physical sizes of columnar / FTS / vector files per "
-                    "TiKV instance. These sizes are excluded from store used_size "
-                    "(all_used)."
+                    "Catalog physical sizes per TiKV instance. "
+                    "catalog_row_size is included in store used_size (all_used); "
+                    "columnar / FTS / vector sizes are excluded."
                 ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
                 fill_gradient=1,
                 legend=graph_legend(max=False),
                 targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type="catalog_row_size"'],
+                        ),
+                        legend_format=r"{{instance}}-row",
+                    ),
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",

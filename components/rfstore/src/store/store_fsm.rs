@@ -624,8 +624,10 @@ impl RaftBatchSystem {
         last_available: &mut u64,
     ) {
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
-        let kv_size = kv_store_usage_stats.total_data_size;
+        let kv_size = kv_store_usage_stats.catalog_row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
+        // Currently, tikv only store the kv and raft data on local disk.
+        // columnar/fts/vector do no occupy local disk space.
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
             disk_usage_checker.inspect()
@@ -706,18 +708,24 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["available", "", "", ""])
             .set(available as i64);
+        // disk used size
         metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
+        // Row catalog size (local SST). Part of all_used together with raft.
+        metric
+            .with_label_values(&["catalog_row_size", "", "", ""])
+            .set(kv_store_usage_stats.catalog_row_size as i64);
+        // columnar/fts/vector catalog sizes. Usually not on local disk.
         metric
             .with_label_values(&["catalog_columnar_size", "", "", ""])
-            .set(kv_store_usage_stats.columnar_size as i64);
+            .set(kv_store_usage_stats.catalog_columnar_size as i64);
         metric
             .with_label_values(&["catalog_fts_size", "", "", ""])
-            .set(kv_store_usage_stats.fts_size as i64);
+            .set(kv_store_usage_stats.catalog_fts_size as i64);
         metric
             .with_label_values(&["catalog_vector_size", "", "", ""])
-            .set(kv_store_usage_stats.vector_size as i64);
+            .set(kv_store_usage_stats.catalog_vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])

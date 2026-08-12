@@ -450,11 +450,15 @@ def aggregate_shard_stats(aggregate, shard_stats):
     _merge_dict(aggregate, "vector-indexes", shard_stats.get("vector-indexes"), VECTOR_SUM_FIELDS)
     _merge_dict(aggregate, "ia", shard_stats.get("ia"), IA_SUM_FIELDS)
 
-    # Row-format catalog only (L0 + CF SST), matching EngineStats.total_data_size.
     total_data_size = shard_stats.get("l0-table-size", 0)
     for cf in shard_stats.get("cfs", []) or []:
         for level in cf.get("levels", []) if isinstance(cf, dict) else []:
             total_data_size += _number(level.get("data-size"))
+    for level in shard_stats.get("columnar-levels", []) or []:
+        total_data_size += _number(level.get("data-size"))
+    for level in shard_stats.get("fts-levels", []) or []:
+        total_data_size += _number(level.get("data-size"))
+    total_data_size += _number((shard_stats.get("vector-indexes") or {}).get("data-size"))
     aggregate["total-data-size"] = aggregate.get("total-data-size", 0) + total_data_size
 
 

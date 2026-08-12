@@ -3881,7 +3881,7 @@ fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) ->
 }
 
 #[test]
-fn test_store_usage_stats_excludes_fts_from_total_data_size() {
+fn test_store_usage_stats_excludes_fts_from_catalog_row_size() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;
     let table_id = 41;
@@ -3913,17 +3913,23 @@ fn test_store_usage_stats_excludes_fts_from_total_data_size() {
 
     let after = engine.collect_store_usage_stats();
     assert_eq!(
-        after.total_data_size, before.total_data_size,
-        "total_data_size must stay row-only when FTS files are added"
+        after.catalog_row_size, before.catalog_row_size,
+        "catalog_row_size must stay row-only when FTS files are added"
     );
-    assert_eq!(after.fts_size, before.fts_size + fts_size);
-    assert_eq!(after.columnar_size, before.columnar_size);
-    assert_eq!(after.vector_size, before.vector_size);
+    assert_eq!(after.catalog_fts_size, before.catalog_fts_size + fts_size);
+    assert_eq!(after.catalog_columnar_size, before.catalog_columnar_size);
+    assert_eq!(after.catalog_vector_size, before.catalog_vector_size);
 
     let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
-    assert_eq!(after.total_data_size, engine_stats.total_data_size);
     assert_eq!(
-        after.fts_size,
+        after.catalog_row_size
+            + after.catalog_columnar_size
+            + after.catalog_fts_size
+            + after.catalog_vector_size,
+        engine_stats.total_data_size
+    );
+    assert_eq!(
+        after.catalog_fts_size,
         engine_stats
             .fts_levels
             .iter()
