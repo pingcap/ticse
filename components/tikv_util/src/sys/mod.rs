@@ -293,7 +293,7 @@ mod tests {
 
         let root_device = fs::metadata(normal_path1).unwrap().dev();
         let different_device_path = ["/dev", "/proc", "/sys"]
-            .into_iter()
+            .iter()
             .find(|path| fs::metadata(path).is_ok_and(|metadata| metadata.dev() != root_device))
             .unwrap();
         let result = path_in_diff_mount_point(normal_path1, different_device_path);
