@@ -1710,7 +1710,10 @@ mod tests {
                 StdInstant::now()
             };
             poll_count += 1;
-            let _context = crate::task_reschedule::PollRescheduleContextGuard::new(poll_started_at);
+            let _context = crate::task_reschedule::PollRescheduleContextGuard::new(
+                poll_started_at,
+                Duration::from_micros(crate::task_reschedule::DEFAULT_MAX_TIME_SLICE_US),
+            );
             std::future::Future::poll(inner.as_mut(), cx)
         });
         let mut extras = Extras::new_multilevel(1, None);

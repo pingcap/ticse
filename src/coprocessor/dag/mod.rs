@@ -13,7 +13,9 @@ use protobuf::Message;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage,
-    storage::{FindRegionResult, IntervalRange, RegionStorageAccessor},
+    storage::{
+        FindRegionResult, IntervalRange, RegionStorageAccessor, scanner::ScanRescheduleOptions,
+    },
 };
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::trace::MemoryTraceGuard;
@@ -41,7 +43,7 @@ where
     paging_size: Option<u64>,
     paging_size_bytes: Option<u64>,
     max_resp_size: u64,
-    reschedule_check_keys: usize,
+    reschedule: ScanRescheduleOptions,
 }
 
 impl<R, S> DagHandlerBuilder<R, S>
@@ -60,7 +62,7 @@ where
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        reschedule_check_keys: usize,
+        reschedule: ScanRescheduleOptions,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -74,7 +76,7 @@ where
             paging_size,
             paging_size_bytes,
             max_resp_size,
-            reschedule_check_keys,
+            reschedule,
         }
     }
 
@@ -98,7 +100,7 @@ where
             self.paging_size,
             self.paging_size_bytes,
             self.max_resp_size,
-            self.reschedule_check_keys,
+            self.reschedule,
         )?
         .into_boxed())
     }
@@ -167,7 +169,7 @@ impl BatchDagHandler {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        reschedule_check_keys: usize,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
@@ -184,7 +186,7 @@ impl BatchDagHandler {
                 paging_size_bytes,
                 max_resp_size,
                 snap,
-                reschedule_check_keys,
+                reschedule,
             )?,
             data_version,
         })

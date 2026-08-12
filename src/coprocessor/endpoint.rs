@@ -1013,7 +1013,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
-                            read_reschedule_options.range_scan_reschedule_check_keys,
+                            read_reschedule_options.range_scan(),
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -2293,7 +2293,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
+                ReadRescheduleOptions::default().range_scan(),
             )
             .data_version(data_version)
             .build::<F>()?

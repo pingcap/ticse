@@ -25,7 +25,10 @@ use prometheus::{CounterVec, HistogramVec, IntGauge};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use test::Bencher;
 use tikv::read_pool::{ReadPool, ReadPoolHandle};
-use tikv_util::yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder};
+use tikv_util::{
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+    yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder},
+};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token,
@@ -105,6 +108,7 @@ impl BenchPool {
             fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics,
             running_tasks: IntGauge::new(
                 "bench_yatp_fair_pool_running_tasks",
