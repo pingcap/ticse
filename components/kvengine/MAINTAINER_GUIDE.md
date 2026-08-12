@@ -718,23 +718,6 @@ Why:
 - DFS round trips dominate startup with many small files;
 - Tiny metadata keeps recovery fast without loading full table data.
 
-### 13.5 Startup Load Attribution
-
-- Only `Engine::open` can create the startup-recovery capability. Public
-  `Engine::load_shards`, normal ChangeSet preparation, and online reads must
-  keep runtime attribution.
-- Logical load accounting stays at the centralized ChangeSet/txn-chunk load
-  boundary, not in individual table constructors. Local bytes are file length;
-  DFS bytes are returned payload bytes; duration is local open/add or DFS read
-  call wall time.
-- Metadata and Raft-log replay expose stage wall time only. Logical load
-  counters cover kvengine table and txn-chunk reads, not rfengine manifest/WAL
-  physical I/O or infrastructure device I/O.
-- Only txn-chunk scan, metadata replay, and shard recovery execution is tagged
-  for aggregate physical bytes; unrelated engine initialization stays untagged.
-  This aggregate cannot be split by logical activity, file type, or device;
-  device/EBS attribution remains an infrastructure-metric correlation.
-
 ## 14. Flush Implementation Details
 
 ### 14.1 Normal Flush
