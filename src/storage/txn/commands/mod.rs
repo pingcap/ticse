@@ -211,6 +211,27 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pessimistic_prewrite_with_txn_chunks_requires_explicit_txn_file_support() {
+        let mut req = PrewriteRequest::default();
+        req.set_start_version(10);
+        req.set_for_update_ts(20);
+        req.set_txn_file_chunks(vec![42]);
+
+        let cmd: TypedCommand<PrewriteResult> = req.into();
+        assert!(matches!(&cmd.cmd, Command::PrewritePessimistic(_)));
+        assert!(
+            !cmd.cmd.can_build_txn_file(),
+            "TxnFile PrewritePessimistic was enabled; also port PR #5192's \
+             EXTRA_CF scan-mode plumbing into TxnFileCommand before removing this guard"
+        );
+    }
+}
+
 impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLockResults>> {
     fn from(mut req: PessimisticLockRequest) -> Self {
         let keys = req
@@ -606,6 +627,8 @@ pub struct WriteContext<'a, L: LockManager> {
     pub lock_mgr: &'a L,
     pub concurrency_manager: ConcurrencyManager,
     pub extra_op: ExtraOp,
+    /// EXTRA_CF scan mode captured when the scheduler starts this command.
+    pub extra_cf_scan_mode: crate::storage::config::ExtraCfScanMode,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
     pub txn_status_cache: &'a TxnStatusCache,
@@ -875,6 +898,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager: cm,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1015,6 +1039,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -1040,6 +1065,7 @@ pub mod test_util {
             lock_mgr: &MockLockManager::new(),
             concurrency_manager,
             extra_op: ExtraOp::Noop,
+            extra_cf_scan_mode: Default::default(),
             statistics,
             async_apply_prewrite: false,
             txn_status_cache: &TxnStatusCache::new_for_test(),

@@ -465,6 +465,7 @@ fn start_server_impl(
         master_key,
         encryption_key_manager,
         quota_limiter: Arc::new(QuotaLimiter::default()),
+        keyspace_encryption_info_cache: Default::default(),
         memory_limiter,
         block_cache,
         columnar_meta_cache,

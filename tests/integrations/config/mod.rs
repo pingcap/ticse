@@ -671,6 +671,7 @@ fn test_serde_custom_tikv_config() {
         scheduler_pending_write_threshold: ReadableSize::kb(123),
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: true,
+        enable_get_in_read_pool: true,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
@@ -678,6 +679,7 @@ fn test_serde_custom_tikv_config() {
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
+        extra_cf_scan_mode: "legacy".to_owned(),
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
