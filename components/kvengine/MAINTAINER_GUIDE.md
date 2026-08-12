@@ -11,6 +11,11 @@ It intentionally:
 Status: describes current behavior as implemented in `components/kvengine`.
 If you change a design invariant, update this doc in the same patch.
 
+Terminology note: CSE is maintained as a separate project from TiKV. New
+CSE-owned code, comments, and documentation should refer to the product as CSE.
+Keep `TiKV` only when naming inherited upstream APIs, crates or binaries,
+compatibility behavior, historical sources, or external TiKV-specific concepts.
+
 ## Contents
 
 1. Scope And Reading Strategy
@@ -348,6 +353,39 @@ Invariant:
 
 - Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
+Memtable storage invariants:
+
+- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
+  original Arena skiplist is the default; every new, split, or switched
+  memtable inherits the selected backend.
+- Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
+  above 16 MiB are accepted only when the Crossbeam backend is enabled.
+- In the Crossbeam backend, versions for one key form an immutable newest-first
+  chain published through `ArcSwap`, so reads are lock-free and encoded `Bytes`
+  allocations stay stable.
+- Crossbeam writes to one skiplist are serialized; reads and iterators remain
+  concurrent. Point reads and iterators own the value nodes backing their raw
+  `Value` views, so a removed chain can be reclaimed after its active readers
+  release it. Uniquely owned version tails are detached iteratively during
+  destruction to avoid recursive drops for hot keys with deep version chains.
+- The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
+  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
+  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
+  node reference, while navigation and release pin the calling thread. Any
+  Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
+  release, and drop order, then rerun the forward/reverse deletion and
+  cross-thread iterator tests.
+- Write batches keep legal Arena-sized values in the reusable packed buffer.
+  Values whose encoded size exceeds the Arena limit use one dedicated `Bytes`
+  allocation; Crossbeam value nodes clone that backing without copying the
+  payload, and batch reset releases its reference. Dedicated backing is per
+  value so one surviving entry cannot retain unrelated deleted values.
+- `MemTable::size()` remains cumulative submitted bytes and controls switching
+  and flush scheduling. Memory limiters use the separate `memory_usage()` value:
+  Arena preserves its existing accounting, while Crossbeam tracks keys, values,
+  and stable node overhead until active readers and epoch reclamation release
+  them, so deleted churn does not remain charged until the whole memtable drops.
+
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
@@ -398,7 +436,34 @@ The read order is deterministic:
 
 Ensures the latest visible version is returned.
 
-### 8.4 Blob Reference Resolution
+### 8.4 Timestamp-Pruned EXTRA_CF Scans
+
+- EXTRA_CF conflict scans may prune immutable memtables, L0 tables, and
+  level tables whose max timestamp cannot contain a conflicting write.
+- The writable memtable must always be included even if its current
+  `data_max_ts` is below the pruning threshold, because writers insert entries
+  before publishing the updated max timestamp.
+- Key-bound pruning for EXTRA_CF uses the timestamp-free raw key prefix so all
+  status records for the same user key remain visible.
+- `storage.extra-cf-scan-mode = "legacy"` restores the pre-pruning conflict
+  check: one ordered scan over all sources, with self-rollback detection inline.
+  `pruned` and the test-only `both` mode use the physical-gap strategy heuristic.
+  When a scan is needed, `both` runs full-source and pruned-source scans with
+  identical conflict parameters and compares their results.
+- The runtime scan mode is owned by each Storage scheduler, captured once per
+  command, and passed explicitly to readers that perform EXTRA_CF conflict
+  checks. It must not use process-global state because tests and embedded users
+  can run multiple Storage instances with different modes concurrently.
+
+Why:
+
+- Dataset pruning reduces conflict-check scan cost without changing MVCC
+  visibility.
+- The writable-memtable exception avoids a read/write race where a concurrent
+  reader could observe a stale max timestamp and skip a newly inserted status
+  record.
+
+### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
@@ -409,7 +474,7 @@ Why:
 - Blob separation reduces large-value write amplification;
 - Also allows different storage classes for large values.
 
-### 8.5 Value Cache
+### 8.6 Value Cache
 
 - Optional cache stores latest visible values per (shard, keyspace, key).
 - Cache entries include a valid SnapVersion.
@@ -420,7 +485,7 @@ Why:
 - Avoids repeated L0/L1+ traversals for hot keys;
 - Validation prevents stale reads after memtable or L0 changes.
 
-### 8.6 Snapshot Construction For Remote Reads
+### 8.7 Snapshot Construction For Remote Reads
 
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Remote ChangeSet snapshots carry storage-class properties so worker-side
@@ -459,11 +524,17 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- WRITE_CF delta scans group memtable and L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with stable-level
+  iterators in the outer async merge.
 
 Why:
 
 - Async is needed when reads can block on remote fetches;
 - Dual-mode traits reuse the same logic in both paths.
+- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
+  by the number of stable levels plus one, instead of the number of memtables,
+  L0s, and stable levels combined.
 
 ## 10. LSM Layout And File Types
 
@@ -1211,6 +1282,8 @@ Why:
 
 - Store limiter throttles write throughput based on memtable usage.
 - Region limiter controls per-shard memtable and L0 growth.
+- Submitted memtable size and estimated live memory usage are separate stats;
+  store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
 
 Why:

@@ -51,12 +51,17 @@ impl TestPdRunnerSuite {
 
         let (engine, temp_dir) = new_test_engines();
         let rf_store_cfg = Config::default();
+        let cold_region_cfg_tracker =
+            Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
+                .tracker("test-pd-cold-region".to_owned());
 
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
+            cold_region_cfg_tracker,
             1,
             pd_client,
             router,
+            Arc::default(),
             pd_worker.scheduler(),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),

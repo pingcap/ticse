@@ -36,7 +36,7 @@ use std::{
 
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
-use crossbeam::utils::CachePadded;
+use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvengine::ToEncryptionState;
@@ -81,7 +81,7 @@ use crate::{
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
         PessimisticLockKeyResult, PessimisticLockResults,
-        config::Config,
+        config::{Config, ExtraCfScanMode},
         errors::SharedError,
         get_priority_tag,
         kv::{
@@ -362,6 +362,8 @@ struct SchedulerInner<L: LockManager> {
     lock_mgr: L,
 
     concurrency_manager: ConcurrencyManager,
+
+    extra_cf_scan_mode: AtomicCell<ExtraCfScanMode>,
 
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
@@ -659,6 +661,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
             concurrency_manager,
+            extra_cf_scan_mode: AtomicCell::new(config.extra_cf_scan_mode()),
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
@@ -697,6 +700,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     pub fn scale_pool_size(&self, pool_size: usize) {
         self.inner.scale_pool_size(pool_size);
+    }
+
+    /// Returns the EXTRA_CF scan mode used by new commands on this scheduler.
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        self.inner.extra_cf_scan_mode.load()
+    }
+
+    /// Updates the EXTRA_CF scan mode for new commands on this scheduler.
+    /// Commands already being processed keep the mode captured in their
+    /// `WriteContext`.
+    pub fn set_extra_cf_scan_mode(&self, mode: ExtraCfScanMode) {
+        self.inner.extra_cf_scan_mode.store(mode);
     }
 
     pub fn get_max_txn_file_locks_per_region(&self) -> usize {
@@ -772,7 +787,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
                 .flatten()
                 .unwrap_or(region.is_leader());
-                if is_leader {
+                // Let Snap trigger a cold-follower probe or campaign.
+                if is_leader || region.is_cold_peer {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();
@@ -1605,6 +1621,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_mgr: &self.inner.lock_mgr,
                 concurrency_manager,
                 extra_op: task.extra_op,
+                extra_cf_scan_mode: self.extra_cf_scan_mode(),
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 txn_status_cache: &self.inner.txn_status_cache,

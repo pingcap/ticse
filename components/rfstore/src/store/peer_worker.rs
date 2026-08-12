@@ -2,8 +2,8 @@
 
 use std::{
     cell::RefCell,
-    cmp::min,
-    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    cmp::{Reverse, min},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt::Debug,
     mem::{self, MaybeUninit},
     sync::{
@@ -43,7 +43,7 @@ use super::*;
 use crate::{
     RaftRouter,
     store::metrics::{
-        IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        COLD_LEADER_PROBE_PENDING_COUNT, IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
@@ -53,6 +53,9 @@ use crate::{
 // If an `ApplyFuture`'s running time exceeds this threshold, it should
 // call `reschedule` to release the thread for other tasks.
 const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
+const COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK: usize = 64;
+const COLD_DEADLINE_HEAP_REBUILD_SLACK: usize = 1024;
+const COLD_REGION_SEGMENTS: usize = 4096;
 
 const STARTUP_PEER_STATE_UNMANAGED: u8 = 0;
 const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
@@ -169,12 +172,27 @@ impl PeerInbox {
         let start = Instant::now_coarse();
         tikv_util::set_current_region_thread_local(region_id);
         let msg_type = self.msgs[0].type_code();
+        let was_cold = peer_fsm.peer.is_cold();
+        let was_leader = peer_fsm.peer.is_leader();
         PeerMsgHandler::new(&mut peer_fsm, ctx).handle_msgs(&mut self.msgs);
         let tick_flag = peer_fsm.ticker.tick_flag;
         peer_fsm.ticker.tick_flag = 0;
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
         peer_fsm.peer.handle_raft_ready(ctx, None);
+        if peer_fsm.peer.is_cold() || was_leader != peer_fsm.peer.is_leader() {
+            peer_fsm.refresh_cold_state(ctx);
+        }
+        if ctx.worker_type != WorkerType::Idle && (was_cold || peer_fsm.peer.is_cold()) {
+            let cold_leader_probe_task =
+                peer_fsm.cold_leader_probe_task(&ctx.global.cold_store_liveness);
+            ctx.peer_tick_schedule_updates.push(PeerTickScheduleUpdate {
+                region_id,
+                cold: peer_fsm.peer.is_cold(),
+                cold_read_timeout_after: peer_fsm.cold_read_timeout_after(&ctx.cfg),
+                cold_leader_probe_task,
+            });
+        }
         peer_fsm.maybe_report_startup_connected(ctx);
         let handle_ready_duration = handle_ready_start.saturating_elapsed();
         if !ctx.apply_msgs.msgs.is_empty() {
@@ -197,11 +215,11 @@ impl PeerInbox {
             return;
         };
         // We are in main raft worker thread, so we can check the idle time.
-        if ctx.worker_type == WorkerType::Main
+        let can_consider_idle = !peer_fsm.peer.is_cold()
             && start.saturating_duration_since(peer_fsm.peer.last_active_time)
                 > ctx.cfg.peer_idle_duration.0
-            && !peer_fsm.peer.pending_remove
-        {
+            && !peer_fsm.peer.pending_remove;
+        if ctx.worker_type == WorkerType::Main && can_consider_idle {
             let store = peer_fsm.peer.get_store();
             // The heartbeat message generate persist ready, if we send it to idle, we will
             // receive PersistReady message soon, then it will wakeup instantly, so we check
@@ -282,7 +300,7 @@ pub(crate) struct RaftWorker {
     batch_msg_count: usize,
     max_batch_msg_limit: usize,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
-    aux_res_receivers: Vec<Receiver<()>>,
+    aux_res_receivers: Vec<Receiver<Vec<PeerTickScheduleUpdate>>>,
     sent_aux_task: Vec<bool>,
     aux_handles: Vec<std::thread::JoinHandle<()>>,
     // The cpu usage percent for sum of raft worker thread and aux threads.
@@ -293,6 +311,11 @@ pub(crate) struct RaftWorker {
     idle_handle: Option<std::thread::JoinHandle<()>>,
 
     apply_pool: FuturePool,
+    cold_region_ticker: SegmentTicker,
+    cold_read_timeout_deadlines: HashMap<u64, StdInstant>,
+    cold_read_timeout_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
+    cold_leader_probe_deadlines: HashMap<u64, StdInstant>,
+    cold_leader_probe_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
 }
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
@@ -309,6 +332,17 @@ impl RaftWorker {
     ) -> Self {
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
         let max_batch_msg_limit = ctx.cfg.store_batch_system.max_batch_size();
+        // Disabled configurations historically did not validate cold-only
+        // intervals. Keep the empty ticker safe; online activation validates
+        // the configured value before any peer can enter Cold.
+        let cold_region_ticker = SegmentTicker::new(
+            ctx.cfg
+                .cold_region
+                .region_heartbeat_interval
+                .as_millis()
+                .max(ctx.cfg.raft_base_tick_interval.as_millis()),
+            COLD_REGION_SEGMENTS,
+        );
         Self {
             ctx,
             receiver,
@@ -328,6 +362,11 @@ impl RaftWorker {
             active_aux_count: 0,
             apply_pool,
             idle_handle: None,
+            cold_region_ticker,
+            cold_read_timeout_deadlines: HashMap::default(),
+            cold_read_timeout_heap: BinaryHeap::default(),
+            cold_leader_probe_deadlines: HashMap::default(),
+            cold_leader_probe_heap: BinaryHeap::default(),
         }
     }
 
@@ -387,7 +426,6 @@ impl RaftWorker {
             if self.receive_msgs(&mut inboxes).is_err() {
                 return; // channel closed, exit loop
             }
-
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
 
@@ -402,6 +440,7 @@ impl RaftWorker {
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(&mut self.ctx, &self.apply_pool, Some(&mut inbox_peer_stats));
             });
+            self.apply_peer_tick_schedule_updates();
             for idle_region in mem::take(&mut self.ctx.pending_idles) {
                 let peer_state = self.ctx.get_peer(idle_region);
                 let idle = PeerInbox::new(peer_state);
@@ -412,6 +451,7 @@ impl RaftWorker {
                 let store_id = self.ctx.store_id();
                 info!("{}:{}: region is idle", store_id, idle_region);
                 self.ctx.idle_regions.insert(idle_region);
+                self.ctx.set_peer_regular_tick(idle_region, false);
             }
             let process_inbox_duration = process_start.saturating_elapsed();
             STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
@@ -439,9 +479,65 @@ impl RaftWorker {
             return;
         };
         fail_point!("rfstore_raft_worker_update_cfg");
+        self.sync_aux_worker();
         let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
         self.max_batch_msg_limit = max_batch_msg_limit;
+        self.active_aux_count = self.active_aux_count.min(new_cfg.aux_worker_count);
         self.ctx.cfg = new_cfg;
+    }
+
+    fn apply_peer_tick_schedule_updates(&mut self) {
+        let mut now = None;
+        for update in mem::take(&mut self.ctx.peer_tick_schedule_updates) {
+            self.set_peer_tick_schedule(update.region_id, update.cold);
+
+            if let Some(after) = update.cold_read_timeout_after {
+                let now = *now.get_or_insert_with(StdInstant::now);
+                let new_deadline = now + after;
+                let deadline = self
+                    .cold_read_timeout_deadlines
+                    .get(&update.region_id)
+                    .copied()
+                    .map_or(new_deadline, |current| current.min(new_deadline));
+                update_cold_deadline(
+                    &mut self.cold_read_timeout_deadlines,
+                    &mut self.cold_read_timeout_heap,
+                    update.region_id,
+                    deadline,
+                );
+            } else {
+                self.cold_read_timeout_deadlines.remove(&update.region_id);
+            }
+
+            if let Some(task) = update.cold_leader_probe_task {
+                update_cold_deadline(
+                    &mut self.cold_leader_probe_deadlines,
+                    &mut self.cold_leader_probe_heap,
+                    update.region_id,
+                    task.deadline,
+                );
+            } else {
+                self.cold_leader_probe_deadlines.remove(&update.region_id);
+            }
+        }
+        rebuild_cold_deadline_heap_if_needed(
+            &self.cold_read_timeout_deadlines,
+            &mut self.cold_read_timeout_heap,
+        );
+        rebuild_cold_deadline_heap_if_needed(
+            &self.cold_leader_probe_deadlines,
+            &mut self.cold_leader_probe_heap,
+        );
+        COLD_LEADER_PROBE_PENDING_COUNT.set(self.cold_leader_probe_deadlines.len() as i64);
+    }
+
+    fn set_peer_tick_schedule(&mut self, region_id: u64, cold: bool) {
+        self.ctx.set_peer_regular_tick(region_id, !cold);
+        if cold {
+            self.cold_region_ticker.insert(region_id);
+        } else {
+            self.cold_region_ticker.remove(region_id);
+        }
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
@@ -487,9 +583,10 @@ impl RaftWorker {
     }
 
     fn sync_aux_worker(&mut self) {
-        for i in 0..self.ctx.cfg.aux_worker_count {
+        for i in 0..self.sent_aux_task.len() {
             if self.sent_aux_task[i] {
-                self.aux_res_receivers[i].recv().unwrap();
+                let updates = self.aux_res_receivers[i].recv().unwrap();
+                self.ctx.peer_tick_schedule_updates.extend(updates);
                 self.sent_aux_task[i] = false;
             }
         }
@@ -551,14 +648,17 @@ impl RaftWorker {
             Ok((region_id, msg)) => {
                 let mut batch_size = msg.size();
                 self.append_msg(inboxes, region_id, msg);
-                while let Ok((region_id, msg)) = self.receiver.try_recv() {
+                // Check the current batch before receiving another message. A single
+                // entry can exceed the worker target, and pairing two such entries can
+                // exceed rfengine's WAL batch limit.
+                while self.batch_msg_count <= self.max_batch_msg_limit
+                    && batch_size <= self.ctx.cfg.raft_worker_max_batch_size.0 as usize
+                {
+                    let Ok((region_id, msg)) = self.receiver.try_recv() else {
+                        break;
+                    };
                     batch_size += msg.size();
                     self.append_msg(inboxes, region_id, msg);
-                    if self.batch_msg_count > self.max_batch_msg_limit
-                        || batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize
-                    {
-                        break;
-                    }
                 }
                 // record batch size and batch count metrics
                 STORE_RECV_MSGS_COUNT_HISTOGRAM.observe(self.batch_msg_count as f64);
@@ -574,25 +674,7 @@ impl RaftWorker {
         );
         let mut tick_cnt = 0;
         for seg_idx in self.tick_seg_idx..next_tick_seg_idx {
-            let peer_map = &self.ctx.peers[seg_idx];
-            for (region_id, peer) in peer_map.iter() {
-                if self.ctx.idle_regions.contains(region_id) || peer.startup_state.is_inactive() {
-                    continue;
-                }
-                match inboxes.inboxes.entry(*region_id) {
-                    Entry::Occupied(mut entry) => {
-                        entry.get_mut().msgs.push(Box::new(PeerMsg::Tick));
-                        tick_cnt += 1;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(PeerInbox {
-                            peer: peer.clone(),
-                            msgs: vec![Box::new(PeerMsg::Tick)],
-                        });
-                        tick_cnt += 1;
-                    }
-                }
-            }
+            tick_cnt += self.append_peer_ticks_for_segment(inboxes, seg_idx);
         }
         self.batch_msg_count += tick_cnt;
         if next_tick_seg_idx == PEER_SEGMENTS {
@@ -602,14 +684,121 @@ impl RaftWorker {
             self.tick_seg_idx = next_tick_seg_idx;
         }
 
+        let cold_segment_peer_count = self.append_cold_region_ticks(inboxes);
+        self.append_cold_read_index_timeouts(inboxes);
+        if let Some(peer_count) = cold_segment_peer_count {
+            // Empty segments still make progress for sparse cold-region sets.
+            self.append_cold_leader_probe_timeouts(inboxes, peer_count.max(1));
+        }
         STORE_RECV_MSGS_DURATION_HISTOGRAM
             .observe(duration_to_sec(receive_time.saturating_elapsed()));
         Ok(())
     }
 
+    fn append_peer_ticks_for_segment(&mut self, inboxes: &mut Inboxes, seg_idx: usize) -> usize {
+        let mut tick_cnt = 0;
+        let mut stale_regions = Vec::new();
+        let peer_map = &self.ctx.peers[seg_idx];
+        for &region_id in self.ctx.active_tick_regions(seg_idx) {
+            let Some(peer) = peer_map.get(&region_id) else {
+                stale_regions.push(region_id);
+                continue;
+            };
+            if peer.startup_state.is_inactive() {
+                continue;
+            }
+            Self::append_tick(inboxes, region_id, peer.clone());
+            tick_cnt += 1;
+        }
+        for region_id in stale_regions {
+            self.ctx.set_peer_regular_tick(region_id, false);
+        }
+        tick_cnt
+    }
+
+    fn append_tick(inboxes: &mut Inboxes, region_id: u64, peer: PeerStates) {
+        match inboxes.inboxes.entry(region_id) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().msgs.push(Box::new(PeerMsg::Tick));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(PeerInbox {
+                    peer,
+                    msgs: vec![Box::new(PeerMsg::Tick)],
+                });
+            }
+        }
+    }
+
+    fn append_cold_region_ticks(&mut self, inboxes: &mut Inboxes) -> Option<usize> {
+        let (region_ids, sweep_id) = {
+            let ticker = &mut self.cold_region_ticker;
+            if ticker.is_empty() {
+                return None;
+            }
+            let sweep_id = ticker.sweep_id;
+            let segment = ticker.tick_next_segment()?;
+            (segment.iter().copied().collect::<Vec<_>>(), sweep_id)
+        };
+        let mut stale_regions = Vec::new();
+        let mut peer_count = 0;
+        for region_id in region_ids {
+            if self.ctx.try_get_peer(region_id).is_none() {
+                stale_regions.push(region_id);
+                continue;
+            }
+            self.append_msg(
+                inboxes,
+                region_id,
+                Box::new(PeerMsg::ColdRegionTick(sweep_id)),
+            );
+            peer_count += 1;
+        }
+        for region_id in stale_regions {
+            self.cold_region_ticker.remove(region_id);
+        }
+        Some(peer_count)
+    }
+
+    fn append_cold_read_index_timeouts(&mut self, inboxes: &mut Inboxes) {
+        let expired = take_expired_cold_deadlines(
+            &mut self.cold_read_timeout_deadlines,
+            &mut self.cold_read_timeout_heap,
+            StdInstant::now(),
+            COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK,
+        );
+        for region_id in expired {
+            if self.ctx.try_get_peer(region_id).is_some() {
+                self.append_msg(inboxes, region_id, Box::new(PeerMsg::ColdReadIndexTimeout));
+            }
+        }
+    }
+
+    fn append_cold_leader_probe_timeouts(&mut self, inboxes: &mut Inboxes, max_work_count: usize) {
+        let now = StdInstant::now();
+        let expired = take_expired_cold_deadlines(
+            &mut self.cold_leader_probe_deadlines,
+            &mut self.cold_leader_probe_heap,
+            now,
+            max_work_count,
+        );
+        for region_id in expired {
+            if self.ctx.try_get_peer(region_id).is_some() {
+                self.append_msg(
+                    inboxes,
+                    region_id,
+                    Box::new(PeerMsg::ColdLeaderProbeTimeout),
+                );
+            }
+        }
+        COLD_LEADER_PROBE_PENDING_COUNT.set(self.cold_leader_probe_deadlines.len() as i64);
+    }
+
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
         if let PeerMsg::WakeUp(idle_peer) = *msg {
             self.ctx.idle_regions.remove(&region_id);
+            let cold = idle_peer.peer.peer_fsm.lock().unwrap().peer.is_cold();
+            self.set_peer_tick_schedule(region_id, cold);
             self.batch_msg_count += idle_peer.msgs.len();
             inboxes.inboxes.insert(region_id, idle_peer);
             return;
@@ -648,6 +837,9 @@ impl RaftWorker {
                 cmd.callback.invoke_with_response(resp);
             }
             PeerMsg::Tick => {}
+            PeerMsg::ColdRegionTick(_) => {}
+            PeerMsg::ColdReadIndexTimeout => {}
+            PeerMsg::ColdLeaderProbeTimeout => {}
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(_) => {}
@@ -693,6 +885,12 @@ impl RaftWorker {
                 cpu_usage
             );
         }
+    }
+}
+
+impl Drop for RaftWorker {
+    fn drop(&mut self) {
+        COLD_LEADER_PROBE_PENDING_COUNT.set(0);
     }
 }
 
@@ -744,7 +942,7 @@ pub(crate) struct RaftAuxWorker {
     ctx: RaftContext,
     task_tx: Sender<Vec<PeerInbox>>,
     task_rx: Receiver<Vec<PeerInbox>>,
-    result_tx: Sender<()>,
+    result_tx: Sender<Vec<PeerTickScheduleUpdate>>,
     io_sender: Sender<Option<IoWorkerTask>>,
     apply_pool: FuturePool,
 }
@@ -754,7 +952,7 @@ impl RaftAuxWorker {
         ctx: GlobalContext,
         io_sender: Sender<Option<IoWorkerTask>>,
         apply_pool: FuturePool,
-    ) -> (Self, Receiver<()>) {
+    ) -> (Self, Receiver<Vec<PeerTickScheduleUpdate>>) {
         let ctx = RaftContext::new(ctx, WorkerType::Aux);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
@@ -796,7 +994,9 @@ impl RaftAuxWorker {
                 self.ctx.global.trans.flush();
             }
             persist_states(&mut self.ctx, &self.io_sender);
-            self.result_tx.send(()).unwrap();
+            self.result_tx
+                .send(mem::take(&mut self.ctx.peer_tick_schedule_updates))
+                .unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }
     }
@@ -1085,6 +1285,9 @@ struct SegmentTicker {
     tick_interval_ms: u64,
     last_tick: Instant,
     tick_segment_idx: usize,
+    /// Identifies the sweep currently being processed.
+    sweep_id: u64,
+    len: usize,
 }
 
 impl SegmentTicker {
@@ -1094,7 +1297,13 @@ impl SegmentTicker {
             tick_interval_ms,
             last_tick: Instant::now(),
             tick_segment_idx: 0,
+            sweep_id: 0,
+            len: 0,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     fn tick(&mut self) -> &[HashSet<u64>] {
@@ -1106,6 +1315,7 @@ impl SegmentTicker {
             segment_count,
         );
         if next_tick_seg_idx == segment_count {
+            self.sweep_id = self.sweep_id.wrapping_add(1);
             self.last_tick = Instant::now();
             self.tick_segment_idx = 0;
         } else {
@@ -1114,19 +1324,104 @@ impl SegmentTicker {
         &self.segments[current_tick_seg_idx..next_tick_seg_idx]
     }
 
-    fn insert(&mut self, region_id: u64) {
+    /// Ticks the next segment in order without catching up after a delayed
+    /// loop.
+    fn tick_next_segment(&mut self) -> Option<&HashSet<u64>> {
+        let segment_interval =
+            Duration::from_millis(self.tick_interval_ms) / self.segments.len() as u32;
+        if self.last_tick.saturating_elapsed() < segment_interval {
+            return None;
+        }
+        self.last_tick = Instant::now();
+        let segment_idx = self.tick_segment_idx;
+        self.tick_segment_idx = (segment_idx + 1) % self.segments.len();
+        if self.tick_segment_idx == 0 {
+            self.sweep_id = self.sweep_id.wrapping_add(1);
+        }
+        Some(&self.segments[segment_idx])
+    }
+
+    fn insert(&mut self, region_id: u64) -> bool {
+        if self.is_empty() {
+            self.last_tick = Instant::now();
+            self.tick_segment_idx = 0;
+        }
         let seg_idx = self.region_segment_idx(region_id);
-        self.segments[seg_idx].insert(region_id);
+        let inserted = self.segments[seg_idx].insert(region_id);
+        if inserted {
+            self.len += 1;
+        }
+        inserted
     }
 
     fn remove(&mut self, region_id: u64) {
         let seg_idx = self.region_segment_idx(region_id);
-        self.segments[seg_idx].remove(&region_id);
+        if self.segments[seg_idx].remove(&region_id) {
+            self.len -= 1;
+        }
     }
 
     fn region_segment_idx(&self, region_id: u64) -> usize {
         crc32c::crc32c(&region_id.to_le_bytes()) as usize % self.segments.len()
     }
+}
+
+fn update_cold_deadline(
+    deadlines: &mut HashMap<u64, StdInstant>,
+    heap: &mut BinaryHeap<Reverse<(StdInstant, u64)>>,
+    region_id: u64,
+    deadline: StdInstant,
+) {
+    if deadlines.get(&region_id).copied() == Some(deadline) {
+        return;
+    }
+    deadlines.insert(region_id, deadline);
+    heap.push(Reverse((deadline, region_id)));
+}
+
+fn take_expired_cold_deadlines(
+    deadlines: &mut HashMap<u64, StdInstant>,
+    heap: &mut BinaryHeap<Reverse<(StdInstant, u64)>>,
+    now: StdInstant,
+    max_work_count: usize,
+) -> Vec<u64> {
+    let Some(&Reverse((first_deadline, _))) = heap.peek() else {
+        return Vec::new();
+    };
+    if first_deadline > now {
+        return Vec::new();
+    }
+    let mut expired = Vec::with_capacity(max_work_count.min(deadlines.len()));
+    for _ in 0..max_work_count {
+        let Some(&Reverse((deadline, region_id))) = heap.peek() else {
+            break;
+        };
+        if deadline > now {
+            break;
+        }
+        heap.pop();
+        if deadlines.get(&region_id).copied() != Some(deadline) {
+            continue;
+        }
+        deadlines.remove(&region_id);
+        expired.push(region_id);
+    }
+    expired
+}
+
+fn rebuild_cold_deadline_heap_if_needed(
+    deadlines: &HashMap<u64, StdInstant>,
+    heap: &mut BinaryHeap<Reverse<(StdInstant, u64)>>,
+) {
+    let stale_entries = heap.len().saturating_sub(deadlines.len());
+    let rebuild_threshold = deadlines.len().max(COLD_DEADLINE_HEAP_REBUILD_SLACK);
+    if stale_entries < rebuild_threshold {
+        return;
+    }
+    *heap = deadlines
+        .iter()
+        .map(|(&region_id, &deadline)| Reverse((deadline, region_id)))
+        .collect();
 }
 
 const IDLE_SEGMENTS: usize = 128;
@@ -1181,8 +1476,13 @@ impl RaftIdleWorker {
         }
     }
 
+    fn peer_is_cold(idle_peer: &PeerInbox) -> bool {
+        idle_peer.peer.peer_fsm.lock().unwrap().peer.is_cold()
+    }
+
     fn run(&mut self) {
         let mut update_regions = HashSet::new();
+        let mut cold_regions = Vec::new();
         loop {
             self.ctx.maybe_refresh_raft_config();
             let loop_start = match self.receive_msgs(&mut update_regions) {
@@ -1205,21 +1505,40 @@ impl RaftIdleWorker {
                         .send(*region_id, PeerMsg::WakeUp(idle_peer));
                 }
             }
-            IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
             for segment in self.ticker.tick() {
                 for region_id in segment {
                     if let Some(idle_peer) = self.idle_peers.get_mut(region_id) {
                         idle_peer.msgs.push(Box::new(PeerMsg::Tick));
                         idle_peer.process(&mut self.ctx, &self.apply_pool, None);
                         update_regions.remove(region_id);
+                        if Self::peer_is_cold(idle_peer) {
+                            cold_regions.push(*region_id);
+                        }
                     }
                 }
             }
             for region_id in update_regions.drain() {
                 if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
                     idle_peer.process(&mut self.ctx, &self.apply_pool, None);
+                    if Self::peer_is_cold(idle_peer) {
+                        cold_regions.push(region_id);
+                    }
                 }
             }
+            for region_id in cold_regions.drain(..) {
+                let idle_peer = self.idle_peers.remove(&region_id).unwrap();
+                self.ticker.remove(region_id);
+                debug!(
+                    "cold peer leaves idle worker";
+                    "store_id" => self.ctx.store_id(),
+                    "region_id" => region_id,
+                );
+                self.ctx
+                    .global
+                    .router
+                    .send(region_id, PeerMsg::WakeUp(idle_peer));
+            }
+            IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
             flush_idle_raft_write_batch(
                 &self.ctx.global.engines.raft,
                 &mut self.ctx.raft_wb,
@@ -1249,15 +1568,21 @@ impl RaftIdleWorker {
         let mut messages = vec![];
         match res {
             Ok((region_id, msg)) => {
+                let mut batch_size = msg.size();
                 messages.push((region_id, msg));
+
+                let msg_len = self.rx.len();
+                for _ in 0..msg_len {
+                    if batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize {
+                        break;
+                    }
+                    let (region_id, msg) = self.rx.recv()?;
+                    batch_size += msg.size();
+                    messages.push((region_id, msg));
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
-        }
-        let msg_len = self.rx.len();
-        for _ in 0..msg_len {
-            let (region_id, msg) = self.rx.recv()?;
-            messages.push((region_id, msg));
         }
         for (region_id, message) in messages {
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
@@ -1356,6 +1681,64 @@ mod tests {
         assert!(!state.is_inactive());
         assert!(state.maybe_mark_connected());
         assert!(!state.maybe_mark_connected());
+    }
+
+    #[test]
+    fn test_segment_ticker_restarts_epoch_after_empty_period() {
+        let mut ticker = SegmentTicker::new(60_000, 16);
+        ticker.last_tick = Instant::now() - Duration::from_secs(120);
+        ticker.tick_segment_idx = 8;
+
+        assert!(ticker.insert(42));
+        assert_eq!(ticker.tick_segment_idx, 0);
+        assert!(ticker.tick().is_empty());
+
+        ticker.last_tick = Instant::now() - Duration::from_secs(60);
+        assert_eq!(ticker.tick().len(), 16);
+        assert_eq!(ticker.sweep_id, 1);
+    }
+
+    #[test]
+    fn test_segment_ticker_ticks_next_segment_after_slow_loop() {
+        let mut ticker = SegmentTicker::new(60_000, 16);
+        ticker.segments[0].insert(1);
+        ticker.segments[1].insert(2);
+        ticker.last_tick = Instant::now() - Duration::from_secs(30);
+
+        assert!(ticker.tick_next_segment().unwrap().contains(&1));
+        assert_eq!(ticker.tick_segment_idx, 1);
+        assert!(ticker.tick_next_segment().is_none());
+
+        ticker.last_tick = Instant::now() - Duration::from_secs(30);
+        assert!(ticker.tick_next_segment().unwrap().contains(&2));
+        assert_eq!(ticker.tick_segment_idx, 2);
+
+        ticker.tick_segment_idx = 15;
+        ticker.last_tick = Instant::now() - Duration::from_secs(30);
+        let sweep_id = ticker.sweep_id;
+        ticker.tick_next_segment().unwrap();
+        assert_eq!(sweep_id, 0);
+        assert_eq!(ticker.tick_segment_idx, 0);
+        assert_eq!(ticker.sweep_id, 1);
+    }
+
+    #[test]
+    fn test_expired_cold_deadlines_respect_limit() {
+        let now = StdInstant::now();
+        let deadline = now - Duration::from_secs(1);
+        let mut deadlines = HashMap::default();
+        let mut heap = BinaryHeap::default();
+        for region_id in 1..=3 {
+            update_cold_deadline(&mut deadlines, &mut heap, region_id, deadline);
+        }
+
+        let first = take_expired_cold_deadlines(&mut deadlines, &mut heap, now, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(deadlines.len(), 1);
+
+        let second = take_expired_cold_deadlines(&mut deadlines, &mut heap, now, 2);
+        assert_eq!(second.len(), 1);
+        assert!(deadlines.is_empty());
     }
 }
 

@@ -3679,6 +3679,7 @@ fn to_request(
     cf: usize,
     entry: &WriteBatchEntry,
     buf: &[u8],
+    value: &[u8],
     requests: &mut Vec<Request>,
     keyspace_id: u32,
 ) {
@@ -3709,8 +3710,7 @@ fn to_request(
         }
         _ => unreachable!(),
     };
-    let val = entry.value(buf);
-    let is_delete = val.is_empty();
+    let is_delete = value.is_empty();
 
     match (is_delete, cf) {
         (true, WRITE_CF) => {
@@ -3740,7 +3740,7 @@ fn to_request(
                 let default_key = Key::from_raw(&key).append_ts(user_meta.start_ts.into());
 
                 default_put_req.set_key(default_key.into_encoded());
-                default_put_req.set_value(entry.value(buf).to_vec());
+                default_put_req.set_value(value.to_vec());
                 default_req.set_cmd_type(CmdType::Put);
                 default_req.set_put(default_put_req);
                 requests.push(default_req);
@@ -3748,7 +3748,7 @@ fn to_request(
             let write = Write::new(
                 txn_types::WriteType::Put,
                 user_meta.start_ts.into(),
-                (!has_default).then(|| entry.value(buf).to_vec()),
+                (!has_default).then(|| value.to_vec()),
             );
             put_req.set_cf(CF_WRITE.to_string());
             put_req.set_key(key);
@@ -3762,7 +3762,7 @@ fn to_request(
             let mut put_req = PutRequest::default();
             put_req.set_cf(CF_LOCK.to_string());
             put_req.set_key(key);
-            put_req.set_value(val.to_vec());
+            put_req.set_value(value.to_vec());
             req.set_cmd_type(CmdType::Put);
             req.set_put(put_req);
             requests.push(req);
@@ -3804,28 +3804,28 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
     let lock_cf = wb.get_cf(LOCK_CF);
     let extra_cf = wb.get_cf(EXTRA_CF);
     let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
-    write_cf.iterate(|entry, buf| {
+    write_cf.iterate(|entry, buf, value| {
         if is_index_key(entry.key(buf)) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(WRITE_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(WRITE_CF, entry, buf, value, &mut requests, keyspace_id);
     });
-    lock_cf.iterate(|entry, buf| {
+    lock_cf.iterate(|entry, buf, value| {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(LOCK_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(LOCK_CF, entry, buf, value, &mut requests, keyspace_id);
     });
-    extra_cf.iterate(|entry, buf| {
+    extra_cf.iterate(|entry, buf, value| {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        to_request(EXTRA_CF, entry, buf, &mut requests, keyspace_id);
+        to_request(EXTRA_CF, entry, buf, value, &mut requests, keyspace_id);
     });
     requests
 }

@@ -55,6 +55,12 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_remote_cop_topn_paging_rewrite_total",
+        "Number of remote TopN requests whose paging size is rewritten by the worker",
+    )
+    .unwrap();
+
     pub static ref REMOTE_COPR_DAG_RESP_SIZE: IntCounter = register_int_counter!(
         "tikv_worker_remote_cop_dag_response_size",
         "Total size of remote copr responses",

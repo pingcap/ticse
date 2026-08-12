@@ -478,6 +478,7 @@ impl Engine {
                     old_shard.range.clone(),
                     inner_key_off,
                     old_shard.get_data().limiter.clone(),
+                    old_shard.get_writable_mem_table().implementation(),
                 ),
                 false,
             );

@@ -2131,6 +2131,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -5096,6 +5097,7 @@ dependencies = [
  "aliyun",
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "arrow-buffer",
  "async-once-cell",
  "async-recursion 1.1.1",
@@ -5122,6 +5124,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
+ "crossbeam-skiplist",
  "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
@@ -10181,7 +10184,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
+ "slog",
+ "slog-global",
  "thiserror 1.0.44",
+ "tokio",
  "workspace-hack",
 ]
 
@@ -11036,7 +11042,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf#9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf"
+source = "git+https://github.com/tikv/client-rust.git?rev=6501047f52f63b86733491d4f9f8ba58f0041417#6501047f52f63b86733491d4f9f8ba58f0041417"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",

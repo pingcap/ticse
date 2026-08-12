@@ -1,6 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "testexport"))]
+use std::collections::HashSet;
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    fmt,
+    fmt::Debug,
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
+};
 
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
@@ -17,6 +26,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
 };
 use pd_client::{BucketMeta, BucketStat};
+use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
@@ -25,6 +35,7 @@ use raftstore::store::{
 use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
 use tracker::{TrackerToken, get_tls_tracker_token};
+use uuid::Uuid;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
@@ -62,9 +73,28 @@ pub enum PeerMsg {
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
+    ColdRegionTick(u64 /* sweep id */),
+    ColdReadIndexTimeout,
+    ColdLeaderProbeTimeout,
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColdCampaignReason {
+    ReadIndexTimeout,
+    LeaderUnknown,
+    LeaderStoreDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdLeaderProbeTask {
+    /// Time at which the follower may campaign if the probe has not completed.
+    pub(crate) deadline: StdInstant,
+    pub(crate) probe_id: Uuid,
+    pub(crate) leader_id: u64,
+    pub(crate) campaign_reason: ColdCampaignReason,
 }
 
 impl PeerMsg {
@@ -78,12 +108,7 @@ impl PeerMsg {
                 }
                 size
             }
-            PeerMsg::RaftCommand(cmd) => {
-                if cmd.request.has_custom_request() {
-                    return cmd.request.get_custom_request().data.len();
-                }
-                0
-            }
+            PeerMsg::RaftCommand(cmd) => cmd.request_size,
             PeerMsg::RaftlogFetched(res) => {
                 if let Ok(ents) = &res.logs.ents {
                     let mut size = 0;
@@ -93,6 +118,9 @@ impl PeerMsg {
                     return size;
                 }
                 0
+            }
+            PeerMsg::Idle(inbox) | PeerMsg::WakeUp(inbox) => {
+                inbox.msgs.iter().map(|msg| msg.size()).sum()
             }
             _ => 0,
         }
@@ -114,6 +142,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
+            PeerMsg::ColdRegionTick(_) => "ColdRegionTick",
+            PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
+            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -136,6 +167,9 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
+            PeerMsg::ColdRegionTick(_) => 18,
+            PeerMsg::ColdReadIndexTimeout => 19,
+            PeerMsg::ColdLeaderProbeTimeout => 20,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -269,7 +303,48 @@ pub enum StoreMsg {
     },
     Stop,
     #[cfg(any(test, feature = "testexport"))]
+    QueryColdPeerStates {
+        region_ids: Arc<HashSet<u64>>,
+        callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
+    },
+    #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
+}
+
+/// Observable non-Cold states exposed only to tests.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColdPeerStateKind {
+    Regular,
+    TempRegular,
+}
+
+/// Identifies a tracked peer that is not currently Cold.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonColdPeerState {
+    /// Region containing the peer.
+    pub region_id: u64,
+    /// Peer ID local to the region.
+    pub peer_id: u64,
+    /// Current non-Cold scheduling state.
+    pub state: ColdPeerStateKind,
+}
+
+/// Aggregate Cold state for the tracked peers on one store.
+#[cfg(any(test, feature = "testexport"))]
+#[derive(Debug, Default)]
+pub struct ColdPeerStateSnapshot {
+    /// Number of tracked peers found on the store.
+    pub peer_count: usize,
+    /// Number of tracked peers in Cold.
+    pub cold_count: usize,
+    /// Number of tracked peers in Regular.
+    pub regular_count: usize,
+    /// Number of tracked peers in TempRegular.
+    pub temp_regular_count: usize,
+    /// Details for Regular and TempRegular peers.
+    pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
 impl fmt::Debug for StoreMsg {
@@ -308,16 +383,20 @@ pub(crate) enum IoWorkerTask {
 #[derive(Debug)]
 pub struct RaftCommand {
     pub send_time: Instant,
-    pub request: RaftCmdRequest,
+    pub(crate) request: RaftCmdRequest,
     pub callback: Callback,
+    request_size: usize,
 }
 
 impl RaftCommand {
     pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+        let send_time = Instant::now();
+        let request_size = request.compute_size() as usize;
         Self {
             request,
             callback,
-            send_time: Instant::now(),
+            send_time,
+            request_size,
         }
     }
 }
@@ -738,5 +817,28 @@ impl fmt::Debug for CasualMessage {
                 write!(fmt, "manual flush")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::raft_cmdpb::{CmdType, Request};
+
+    use super::*;
+
+    #[test]
+    fn test_raft_command_size_includes_normal_write_value() {
+        let value = vec![b'x'; 1024 * 1024];
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.mut_put().set_key(b"key".to_vec());
+        request.mut_put().set_value(value.clone());
+        let mut command = RaftCmdRequest::default();
+        command.set_requests(vec![request].into());
+        let expected_size = command.compute_size() as usize;
+
+        let message = PeerMsg::RaftCommand(RaftCommand::new(command, Callback::None));
+        assert_eq!(message.size(), expected_size);
+        assert!(message.size() >= value.len());
     }
 }

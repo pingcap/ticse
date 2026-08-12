@@ -189,6 +189,10 @@ Worker loops and schedulers.
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
 - The choice is made during init_servers and affects storage reads.
+- `storage.enable-get-in-read-pool` additionally routes the value-read stage of
+  synchronous transactional point gets to that pool. This restart-only option
+  protects gRPC threads when point reads may block on disk or object-store IO;
+  snapshot acquisition remains on the request executor.
 
 Design rationale.
 - Keep admin and debug work off the data plane.
@@ -240,6 +244,8 @@ Key steps.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.
+- For either active cold-region policy, record the lease guard timestamp before
+  engine recovery and wait out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
@@ -754,6 +760,8 @@ Failure handling.
 - Resolve failure clears pending messages and increments metrics.
 - Tombstone errors remove the connection and mark store as tombstoned.
 - Connection timeouts broadcast unreachable to rfstore.
+- Cold-region store-down recovery does not consume connection reachability;
+  it uses PD Store heartbeat metadata instead.
 - Disconnection triggers backoff and stream rebuild.
 
 Why fallback exists.
