@@ -124,20 +124,6 @@ impl ColumnarMetaCache {
         }
     }
 
-    /// Number of cached TableMeta entries in this cache instance.
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
-    }
-
-    /// Total weighter weight currently held by this cache instance.
-    pub fn weight(&self) -> u64 {
-        self.cache.weight()
-    }
-
     pub(crate) fn try_get_with(
         &self,
         file_id: u64,
