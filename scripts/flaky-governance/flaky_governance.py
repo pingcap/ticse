@@ -170,14 +170,21 @@ def discover_partition(client: GitHubClient, workflow_id: int, start: datetime.d
     return list({item.id: item for item in combined}.values())
 
 
+class TransientBranchError(Exception):
+    pass
+
+
 def branch_for(run: WorkflowRun) -> str:
     if run.event == "pull_request":
-        branches = {item.base_ref for item in run.pull_requests}
-        branches.discard(None)
+        branches = {item.base_ref for item in run.pull_requests if item.base_ref is not None}
         if len(branches) == 1:
-            branch = branches.pop()
-            if branch is not None:
-                return branch
+            return next(iter(branches))
+        if not branches:
+            # GitHub intermittently reports an empty pull_requests array for
+            # pull_request runs (forks, older runs). A later scan may see the
+            # association, so the run is skipped rather than permanently
+            # rejected.
+            raise TransientBranchError("pull request run %d has no associated base branch" % run.id)
         raise ArtifactError("ambiguous pull request base branch")
     if run.event == "workflow_dispatch" and run.head_branch:
         return run.head_branch
@@ -266,8 +273,11 @@ def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary
 def apply_pending(client: GitHubClient, state: GovernanceState, summary: Summary) -> None:
     pending = list(state.pending_recurrences)
     log_progress("applying %d pending recurrence(s)" % len(pending))
+    if not pending:
+        return
+    remotes = {item.number: item for item in snapshots(client, (record.issue_number for record in pending))}
     for record in pending:
-        remote = next((item for item in snapshots(client, (record.issue_number,)) if item.number == record.issue_number), None)
+        remote = remotes.get(record.issue_number)
         markers: Set[str] = set()
         if remote:
             markers.update(occurrence_markers(remote.body))
@@ -331,6 +341,8 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
             branch = branch_for(workflow_run)
             for occurrence in collect_occurrences(client, workflow_run, summary, state, now, not selector_mode):
                 grouped.setdefault((branch, occurrence.classname, occurrence.testcase_name), []).append(occurrence)
+        except TransientBranchError as error:
+            log_progress("skipping run: %s" % error)
         except ArtifactError:
             summary.rejected_artifacts += 1
     log_progress("classification found %d occurrence(s) across %d test identity group(s)" % (sum(len(items) for items in grouped.values()), len(grouped)))

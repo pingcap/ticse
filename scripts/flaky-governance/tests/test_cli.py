@@ -609,6 +609,28 @@ class CliTest(unittest.TestCase):
         _ = self.invoke_python("--run-id", "7", check=False)
         self.assertEqual(original, json_mapping(state_path.read_text(encoding="utf-8")))
 
+    def test_empty_pull_requests_run_is_skipped_without_rejection(self):
+        scenario = base_scenario()
+        scenario["runs"][0]["pull_requests"] = []
+        self.write_scenario(scenario)
+        process = self.invoke_python("--run-id", "7")
+        summary = self.summary(process)
+        self.assertEqual(0, summary["exit_code"])
+        self.assertEqual(0, summary["rejected_artifacts"])
+        self.assertEqual(0, summary["creates"])
+        self.assertIn("skipping run", process.stderr)
+
+    def test_disagreeing_pull_request_base_branches_are_rejected(self):
+        scenario = base_scenario()
+        scenario["runs"][0]["pull_requests"] = [
+            {"base": {"ref": "main"}, "head": {"ref": "feature/a"}},
+            {"base": {"ref": "release"}, "head": {"ref": "feature/b"}},
+        ]
+        self.write_scenario(scenario)
+        process = self.invoke_python("--run-id", "7", check=False)
+        self.assertEqual(2, process.returncode)
+        self.assertEqual(1, self.summary(process)["rejected_artifacts"])
+
     def test_incomplete_run_id_is_not_analyzed(self):
         scenario = base_scenario()
         scenario["runs"][0]["status"] = "in_progress"

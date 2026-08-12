@@ -132,8 +132,10 @@ class GitHubClient:
             raise GitHubError("unable to invoke GitHub CLI") from error
         if process.returncode:
             elapsed = time.monotonic() - started
-            print("GitHub request failed after %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
-            raise GitHubError("GitHub API request failed")
+            stderr_lines = process.stderr.decode("utf-8", "replace").strip().splitlines()
+            detail = ": %s" % stderr_lines[0][:200] if stderr_lines else ""
+            print("GitHub request failed after %.1fs: %s%s" % (elapsed, endpoint, detail), file=sys.stderr, flush=True)
+            raise GitHubError("GitHub API request failed%s" % detail)
         elapsed = time.monotonic() - started
         print("GitHub request completed in %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
         return process.stdout

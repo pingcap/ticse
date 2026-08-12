@@ -365,8 +365,11 @@ Determine the issue branch as follows:
   branch recorded in the flaky issue and its deduplication key. Never use
   `head_branch`, `pull_requests[].head.ref`, or any other PR source-branch value.
 - For `workflow_dispatch`, use `head_branch`.
-- If the branch is absent or multiple PRs disagree on the base branch, reject
-  governance for that run as ambiguous.
+- If a pull-request run has no associated base branch (GitHub intermittently
+  reports an empty `pull_requests` array, for example for fork PRs or older
+  runs), skip the run without counting it as a rejection; a later scan
+  re-examines it once the association is visible. If multiple PRs disagree on
+  the base branch, reject governance for that run as ambiguous.
 
 The stable issue key is:
 
@@ -541,17 +544,22 @@ to GitHub's 256-character maximum. If truncation is required, preserve the
 `Flaky test:` prefix and append `… [<first 12 hex characters of issue key>]` so
 different long identities remain distinguishable.
 
-Generated markers are parsed only when an entire line in the reserved footer
-matches one of these anchored forms exactly:
+Generated markers appear on anchored lines matching one of these forms
+exactly:
 
 ```text
 <!-- flaky-governance-key:v1 [64 lowercase hexadecimal characters] -->
 <!-- flaky-governance-occurrence:v1 [64 lowercase hexadecimal characters] -->
 ```
 
-Escaped user-controlled values never enter that footer. A marker-shaped string
-elsewhere in an issue or comment is ordinary text and cannot affect
-deduplication.
+Markers are extracted only from documents the reconciler generated, identified
+by a leading prefix line (`Automated flaky test report.` and its update,
+reopen, and continuation variants). This tolerates maintainer edits elsewhere
+in a generated document. Escaped user-controlled values stay on one line and
+can never form an anchored marker line, and a hand-written document can only
+pass the prefix gate by starting with visible bot-imitating text, so forgery
+cannot hide in an invisible HTML comment. A marker-shaped line in any other
+issue or comment is ordinary text and cannot affect deduplication.
 
 Limit each issue body or comment to 60,000 UTF-8 bytes, below GitHub's content
 limit. Sort occurrences by fingerprint and split only between complete evidence
@@ -560,6 +568,9 @@ chunks are follow-up comments. Update and recurrence batches use one or more
 comments, with subsequent chunks beginning `Automated flaky test report
 continuation.` Every occurrence marker is placed in the same chunk as its
 evidence. Partial retries inspect remote markers and post only missing chunks.
+If a new occurrence shifts the fingerprint-sorted chunk boundaries so a
+re-rendered continuation would mix posted and fresh records, all missing
+occurrences are posted as one ordinary update batch instead.
 
 ## State, concurrency, and idempotency
 

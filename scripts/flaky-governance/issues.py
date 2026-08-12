@@ -14,15 +14,7 @@ UPDATE_PREFIX = "Automated flaky test report update."
 RECURRENCE_PREFIX = "Automated reopen: flaky detected after this issue was closed."
 CONTINUATION_PREFIX = "Automated flaky test report continuation."
 NEW_NOTE = "Note: This issue is created for a specific branch; updates are posted as comments."
-FIELD_PATTERN = r"- Repo: [^\n]+\n- Branch: [^\n]+\n- Package: [^\n]+\n- Case: [^\n]+"
-SUMMARY_PATTERN = r"- Flaky Count: [1-9][0-9]*\n- Detection: [^\n]+\n- Latest Build: [^\n]+\n\nWindow: [^\n]+ → [^\n]+\n\nEvidence:"
-EVIDENCE_PATTERN = r"- [^\n]+, run [0-9]+, attempt [1-9][0-9]*, [^\n]+\n\n<!-- flaky-governance-occurrence:v1 [0-9a-f]{64} -->"
-EVIDENCE_BLOCK_PATTERN = r"%s(?:\n%s)*" % (EVIDENCE_PATTERN, EVIDENCE_PATTERN)
-NEW_BODY_RE = re.compile(r"^%s\n\n%s\n%s\n%s\n\n%s\n\n<!-- flaky-governance-key:v1 [0-9a-f]{64} -->$" % tuple(re.escape(value) if index in (0, 4) else value for index, value in enumerate((NEW_PREFIX, FIELD_PATTERN, SUMMARY_PATTERN, EVIDENCE_BLOCK_PATTERN, NEW_NOTE))))
-UPDATE_BODY_RE = re.compile(r"^%s\n\n%s\n%s\n%s$" % (re.escape(UPDATE_PREFIX), FIELD_PATTERN, SUMMARY_PATTERN, EVIDENCE_BLOCK_PATTERN))
-RECURRENCE_BODY_RE = re.compile(r"^%s\n\n%s\n- Issue closed_at: [^\n]+\n%s\n%s$" % (re.escape(RECURRENCE_PREFIX), FIELD_PATTERN, SUMMARY_PATTERN, EVIDENCE_BLOCK_PATTERN))
-CONTINUATION_BODY_RE = re.compile(r"^%s\n\nEvidence:\n%s$" % (re.escape(CONTINUATION_PREFIX), EVIDENCE_BLOCK_PATTERN))
-GENERATED_BODY_RES = (NEW_BODY_RE, UPDATE_BODY_RE, RECURRENCE_BODY_RE, CONTINUATION_BODY_RE)
+GENERATED_PREFIXES = (NEW_PREFIX, UPDATE_PREFIX, RECURRENCE_PREFIX, CONTINUATION_PREFIX)
 
 
 class CandidateConflict(Exception):
@@ -33,14 +25,22 @@ def issue_key(repository: str, branch: str, classname: str, testcase_name: str) 
     return hashlib.sha256("\0".join((repository, branch, classname, testcase_name)).encode("utf-8")).hexdigest()
 
 
+def _generated(content: str) -> bool:
+    # Anti-forgery gate: only reconciler-emitted documents are trusted for
+    # markers. The leading prefix line identifies them even after maintainer
+    # edits; forgery requires visible bot-imitating text, since escaped user
+    # values stay on one line and cannot form an anchored marker line.
+    return content.startswith(GENERATED_PREFIXES)
+
+
 def key_markers(content: str) -> Set[str]:
-    if NEW_BODY_RE.fullmatch(content.rstrip()) is None:
+    if not _generated(content):
         return set()
     return set(KEY_RE.findall(content))
 
 
 def occurrence_markers(content: str) -> Set[str]:
-    if not any(pattern.fullmatch(content.rstrip()) for pattern in GENERATED_BODY_RES):
+    if not _generated(content):
         return set()
     return set(OCCURRENCE_RE.findall(content))
 
@@ -174,10 +174,20 @@ def plan_issue(branch: str, occurrences: Sequence[Occurrence], issues: Sequence[
         return Action("reopen", key, candidate.number, "", _chunks(header, fresh), candidate.closed_at)
     current_fingerprints = {item.fingerprint for item in occurrences}
     if body_markers.intersection(current_fingerprints) and candidate.body.startswith(NEW_PREFIX):
+        # The body of an earlier partial create is present. Re-render its
+        # continuation chunks and replay those containing only fresh records.
         _, original_chunks = render_new_issue(branch, occurrences)
         fresh_fingerprints = {item.fingerprint for item in fresh}
         continuations = tuple(chunk for chunk in original_chunks[1:] if occurrence_markers(chunk) <= fresh_fingerprints)
-        if continuations:
+        covered: Set[str] = set()
+        for chunk in continuations:
+            covered.update(occurrence_markers(chunk))
+        if covered >= fresh_fingerprints:
             return Action("comment", key, candidate.number, "", continuations, None)
+        # A new occurrence inserts at an arbitrary fingerprint-sorted position
+        # and shifts chunk boundaries, so a re-rendered continuation can mix
+        # posted and fresh records and fail the fresh-only filter. Fall through
+        # and post every fresh record as an ordinary update batch instead of
+        # deferring the mixed-chunk records to a later scan.
     header = _header(UPDATE_PREFIX, branch, fresh)
     return Action("comment", key, candidate.number, "", _chunks(header, fresh), None)

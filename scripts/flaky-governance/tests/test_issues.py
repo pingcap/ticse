@@ -84,6 +84,18 @@ class IssueTest(unittest.TestCase):
         marker = "prefix <!-- flaky-governance-occurrence:v1 %s --> suffix" % ("a" * 64)
         self.assertEqual(set(), occurrence_markers(marker))
 
+    def test_edited_generated_documents_still_expose_markers(self):
+        key = issue_key("owner/repo", "main", "pkg::tests", "case")
+        body = generated_body("a" * 64)
+        edited_body = body + "\n\nMaintainer note: a fix is being tracked."
+        self.assertEqual({key}, key_markers(edited_body))
+        self.assertEqual({"a" * 64}, occurrence_markers(edited_body))
+        update = plan_issue("main", [occurrence("b" * 64)], [issue(body=generated_body())])
+        edited_comment = update.chunks[0] + "\n\nMaintainer addendum."
+        self.assertEqual({"b" * 64}, occurrence_markers(edited_comment))
+        existing = issue(body=edited_body, comments=(edited_comment,))
+        self.assertEqual("noop", plan_issue("main", [occurrence(), occurrence("b" * 64)], [existing]).kind)
+
     def test_marker_line_outside_trailing_footer_is_ordinary_text(self):
         marker = "<!-- flaky-governance-occurrence:v1 %s -->" % ("a" * 64)
         body = "Introduction\n%s\n\nEvidence:\n- unrelated" % marker
@@ -130,6 +142,20 @@ class IssueTest(unittest.TestCase):
         plan = plan_issue("main", occurrences, [existing])
         self.assertEqual("comment", plan.kind)
         self.assertEqual(original[1:], plan.chunks)
+
+    def test_shifted_chunk_boundaries_post_all_fresh_records(self):
+        # The fresh fingerprint sorts before every original record, so it
+        # pushes one posted record out of the re-rendered first chunk and
+        # shifts every later chunk boundary.
+        occurrences = [occurrence(("%064x" % index), name="case") for index in range(1, 901)]
+        _, original = render_new_issue("main", occurrences)
+        fresh_occurrences = occurrences + [occurrence("0" * 64)]
+        plan = plan_issue("main", fresh_occurrences, [issue(body=original[0])])
+        self.assertEqual("comment", plan.kind)
+        self.assertTrue(plan.chunks[0].startswith("Automated flaky test report update."))
+        posted = {fingerprint for chunk in plan.chunks for fingerprint in occurrence_markers(chunk)}
+        expected = {item.fingerprint for item in fresh_occurrences} - occurrence_markers(original[0])
+        self.assertEqual(expected, posted)
 
     def test_partial_open_update_retry_never_reposts_fingerprint(self):
         occurrences = [occurrence(("%064x" % index), name="case") for index in range(900)]
