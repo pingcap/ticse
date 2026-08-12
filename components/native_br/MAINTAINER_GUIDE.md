@@ -147,14 +147,13 @@ beyond their interactions with complex flows.
 
 The current deployment routes cluster backup requests to one designated cloud
 worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
-On-demand backups bypass `BackupWorker`, run on the API runtime's blocking pool,
-and are accepted only when periodic backup is disabled. An API-layer execution
-lock prevents overlap with explicit instant backups; conflicting requests fail
-immediately instead of waiting.
+Temporary DFS-worker enablement still uses the ordinary instant-backup path and
+therefore enters the same `BackupRunner` queue; there is no separate on-demand
+backup entry point.
 
-This process-local exclusion protects the shared native-BR GC service safe
-point and second-based backup names. If backup routing is changed to allow
-multiple owners, equivalent cluster-wide coordination is required first.
+The worker protects second-based backup names within that owner. If backup
+routing is changed to allow multiple owners, equivalent cluster-wide
+coordination is required first.
 
 ## Lightweight backup: correctness and operational behavior
 
@@ -180,13 +179,6 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-  - An on-demand request allocates `backup_ts`, pins the shared `native_br`
-    service at that exact timestamp, and removes it when the attempt finishes,
-    whether the backup succeeds or fails. If GC wins the allocation-to-pin race,
-    the request discards that timestamp and retries. Its TTL is only a crash
-    fallback. The cloud-worker API permits this path only when periodic backup
-    is disabled and rejects it when another explicit backup holds the execution
-    lock.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -211,14 +203,10 @@ Why tolerate store errors at all?
 - It is better to succeed with metadata that declares partial coverage
   than to fail and block all backup progress.
 
-On-demand backup uses the same ordinary `/rfengine/backup` fan-out and metadata
-assembly after cloud_worker has enabled the DFS workers and polled them healthy.
-For each successful store response, native_br immediately sends the existing
-WAL Flush request before merging that store metadata. The cluster metadata is
-therefore published only after every recorded store boundary is durable.
-Cluster-side native_br pins the shared GC service safe point only while the
-backup body uses its selected `backup_ts`, then removes it on both success and
-failure.
+A caller that temporarily enables DFS workers uses the same ordinary instant
+backup and `/rfengine/backup` fan-out. The cloud-worker instant-backup endpoint
+issues the existing cluster WAL Flush before returning; native_br has no
+dedicated on-demand path or per-store flush mode.
 
 ### backup_pd_keyspace_meta and etcd behavior
 
@@ -263,10 +251,8 @@ Why use several explicit PD paths?
 
 Incremental backup files are named by UTC second.
 `BackupWorker` serializes periodic and instant requests and retries a batch when
-its name matches the last successful backup. On-demand backups do not enter the
-worker: the API rejects them when periodic backup is enabled and uses one
-process-local mutex to exclude overlap with explicit instant requests. Lock
-conflicts are returned immediately rather than queued.
+its name matches the last successful backup. Client-composed temporary
+enablement uses this same queue.
 
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
@@ -278,12 +264,6 @@ The worker coordinates instant and periodic requests:
 - **backup_delay** defers instant and periodic batch execution to allow WAL
   flush to complete.
 - **periodic_backup_interval** injects periodic requests into the queue.
-
-On-demand backups are separate V1X tasks. The handler reserves the API backup
-mutex before creating a task; if it is occupied, the request returns `409
-Conflict` without creating one. An accepted task runs the synchronous backup
-body on Tokio's blocking pool and records its result in the V1X task state.
-On-demand backups never enter the `BackupRunner` queue.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks

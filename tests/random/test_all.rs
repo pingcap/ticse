@@ -254,7 +254,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             Arc::new(SecurityManager::new(&security_conf).unwrap()),
         )
         .unwrap();
-        br_client.set_timeout(Duration::from_secs(5), Duration::from_secs(5));
+        br_client.set_timeout(BACKUP_OPERATION_TIMEOUT, BACKUP_OPERATION_TIMEOUT);
         // The workload controls its own one-second retry cadence. In particular,
         // do not let a 503 status response spin inside the generic REST client.
         br_client.set_retry_on_server_error(false);
@@ -556,7 +556,7 @@ fn prepare_cluster(
         cluster.start_tikv_api_worker(
             tikv_api_worker_id,
             NativeBrConfig {
-                on_demand_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
+                instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,
                 backup_delay: ReadableDuration::secs(1),
                 backup_skip_keyspace_meta: true,

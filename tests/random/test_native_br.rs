@@ -7,14 +7,11 @@ use std::{
     time::Duration,
 };
 
-use cloud_worker::native_br::{
-    test_utils::NativeBrSvcClient,
-    v1x::{ClusterDfsWorkerState, DurabilityMode, OnDemandBackupResponse, TaskState},
-};
+use cloud_worker::native_br::{test_utils::NativeBrSvcClient, v1x::ClusterDfsWorkerState};
 use engine_traits::ObjectCache;
 use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
-    backup::{BackupConfig, IncrementalBackupFile},
+    backup::BackupConfig,
     backup_worker::BackupWorker,
     error::Error,
     limiter::ThroughputLimiter,
@@ -282,20 +279,22 @@ impl BackupWorkload {
                 tokio::time::sleep(BACKUP_NAME_BOUNDARY).await;
             }
 
-            let task_id = self.pd_client.alloc_id().map_err(|err| err.to_string())?;
-            match self.submit_and_wait_on_demand_backup(task_id).await {
+            match self
+                .br_client
+                .create_on_demand_backup(self.config.operation_timeout)
+                .await
+            {
                 Ok(response) => {
                     return self
-                        .record_on_demand_backup(keyspace_id, task_id, response)
+                        .record_on_demand_backup(keyspace_id, response.backup_name)
                         .await;
                 }
                 Err(err) => {
                     warn!("on-demand backup failed";
                         "keyspace" => keyspace_id,
-                        "task_id" => task_id,
                         "attempt" => attempt + 1,
                         "err" => %err);
-                    last_error = Some(err);
+                    last_error = Some(err.to_string());
                 }
             }
         }
@@ -303,64 +302,11 @@ impl BackupWorkload {
         Err(last_error.unwrap_or_else(|| "on-demand backup was not attempted".to_owned()))
     }
 
-    async fn submit_and_wait_on_demand_backup(
-        &self,
-        task_id: u64,
-    ) -> Result<OnDemandBackupResponse, String> {
-        self.br_client
-            .on_demand_backup(task_id)
-            .await
-            .map_err(|err| err.to_string())?;
-
-        let start_time = Instant::now();
-        let hard_timeout = self.config.operation_timeout.saturating_mul(2);
-        let mut last_query_error = None;
-        let mut timeout_reported = false;
-        loop {
-            match self.br_client.get_task_status(task_id).await {
-                Ok(task) => match task.state() {
-                    TaskState::Done { info } => {
-                        return serde_json::from_value(info.clone()).map_err(|err| err.to_string());
-                    }
-                    TaskState::Error { error } => return Err(error.clone()),
-                    _ => {}
-                },
-                Err(err) => last_query_error = Some(err.to_string()),
-            }
-
-            let elapsed = start_time.saturating_elapsed();
-            if elapsed >= hard_timeout {
-                panic!(
-                    "on-demand backup task {} did not finish within {:?}: {:?}",
-                    task_id, hard_timeout, last_query_error
-                );
-            }
-            if elapsed >= self.config.operation_timeout && !timeout_reported {
-                warn!("on-demand backup task is still running";
-                    "task_id" => task_id,
-                    "elapsed" => ?elapsed,
-                    "last_query_error" => ?last_query_error);
-                timeout_reported = true;
-            }
-            tokio::time::sleep(DFS_WORKER_POLL_INTERVAL).await;
-        }
-    }
-
     async fn record_on_demand_backup(
         &self,
         keyspace_id: u32,
-        task_id: u64,
-        response: OnDemandBackupResponse,
+        backup_name: String,
     ) -> Result<(), String> {
-        if response.durability_mode != DurabilityMode::OnDemand {
-            return Err(format!(
-                "task {task_id} returned unexpected durability mode {:?}",
-                response.durability_mode
-            ));
-        }
-        let backup_file = IncrementalBackupFile::try_from_full_path(&response.path)
-            .ok_or_else(|| format!("invalid on-demand backup path: {}", response.path))?;
-        let backup_name = backup_file.into_name();
         let backup_meta =
             get_cluster_backup_meta_async(self.dfs.as_ref(), backup_name.clone()).await;
 
@@ -374,8 +320,6 @@ impl BackupWorkload {
 
         info!("on-demand backup success";
             "keyspace" => keyspace_id,
-            "task_id" => task_id,
-            "response" => ?response,
             "backup_meta" => ?backup_meta);
         Ok(())
     }

@@ -1247,9 +1247,9 @@ If status endpoints fail.
 For backup.
 - Confirm cluster id match in backup config.
 - Ensure concurrency manager backup ts is advanced.
-- On-demand backup orchestration lives in cloud_worker. It enables the normal DFS
-  worker through the runtime endpoint, polls health, captures the ordinary
-  backup boundary, flushes WAL, and disables the worker again.
+- Temporary backup orchestration is client-side. It changes the normal DFS
+  worker through `/config`, polls health, invokes the ordinary cloud-worker
+  instant backup, and restores the initial disabled state.
 
 For restore.
 - Validate ChangeSet input and shard range coverage.

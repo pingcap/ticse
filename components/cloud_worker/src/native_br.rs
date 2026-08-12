@@ -459,7 +459,6 @@ fn handle_restore_status(
 fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     match err {
         Error::CheckError(msg) => Ok(make_response(StatusCode::BAD_REQUEST, msg)),
-        err @ Error::BackupTaskConflict => Ok(make_response(StatusCode::CONFLICT, err.to_string())),
         err => Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             err.to_string(),
@@ -772,13 +771,6 @@ pub(crate) struct BrContext {
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
-    // Prevents API-triggered backup executions from overlapping without queuing.
-    backup_execution_lock: Arc<tokio::sync::Mutex<()>>,
-    // Snapshot of the periodic mode used to construct BackupWorker. Config reloads do not
-    // reconfigure the worker, so reading the current config could diverge from its actual mode.
-    // TODO: Remove this field once BackupWorker supports dynamic periodic interval updates and
-    // derive the mode from config updated atomically with the worker.
-    periodic_backup_enabled: bool,
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
     /// Global/shared rate limiter token bucket for native_br operations.
@@ -796,17 +788,6 @@ pub(crate) struct BrContext {
 }
 
 impl BrContext {
-    async fn instant_backup_with_retry(
-        &self,
-        timeout: Duration,
-    ) -> Result<Arc<backup_worker::InstantBackupResult>> {
-        let _backup_guard = self.try_acquire_backup_execution()?;
-        Ok(self
-            .backup_worker
-            .instant_backup_with_retry(timeout)
-            .await?)
-    }
-
     async fn should_run_restore_instant_backup(&self) -> Result<bool> {
         let status = v1x::get_cluster_dfs_worker_status(&self.pd_client).await?;
         if status.state == v1x::ClusterDfsWorkerState::Disabled {
@@ -817,12 +798,6 @@ impl BrContext {
             return Ok(false);
         }
         Ok(true)
-    }
-
-    fn try_acquire_backup_execution(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        Arc::clone(&self.backup_execution_lock)
-            .try_lock_owned()
-            .map_err(|_| Error::BackupTaskConflict)
     }
 
     fn make_byte_limiter(
@@ -1026,7 +1001,8 @@ impl BrContext {
         let instant_backup = if should_run_instant_backup {
             progress_reporter.report_step(RestoreStep::InstantBackup);
             let instant_backup = self.runtime.block_on(
-                self.instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
+                self.backup_worker
+                    .instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
             )?;
             info!("restore keyspace: instant backup: {:?}", instant_backup;
                 "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
@@ -1327,9 +1303,6 @@ pub struct NativeBrConfig {
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
-    /// The timeout budget for an on-demand backup, including store-side WAL
-    /// durability.
-    pub on_demand_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
     /// Interval for gathering backup requests as a batch.
@@ -1387,7 +1360,6 @@ impl Default for NativeBrConfig {
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
-            on_demand_backup_timeout: ReadableDuration::minutes(10),
             backup_interval: ReadableDuration::ZERO,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
@@ -1437,7 +1409,6 @@ impl NativeBrManager {
         config: Config,
     ) -> Self {
         let backup_config = config.to_backup_config();
-        let periodic_backup_enabled = !config.native_br.backup_interval.0.is_zero();
         let backup_worker = BackupWorker::new(
             backup_config,
             pd_client.clone(),
@@ -1498,8 +1469,6 @@ impl NativeBrManager {
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
-            backup_execution_lock: Default::default(),
-            periodic_backup_enabled,
             restore_concurrency,
             object_cache,
             global_limiter,
@@ -1820,7 +1789,6 @@ pub mod v1x {
             Error::CheckError(_) => "CheckErr",
             Error::NotFound { .. } => "NotFound",
             Error::RestoreKeyspaceTaskConflict(_) => "RestoreKeyspaceTaskConflict",
-            Error::BackupTaskConflict => "BackupTaskConflict",
             Error::Existed(_) => "Existed",
             Error::InvalidStateTrans { .. } => "InvalidStateTrans",
             Error::ReachConcurrencyLimit { .. } => "ReachConcurrencyLimit",
@@ -1849,9 +1817,6 @@ pub mod v1x {
                 ),
                 Error::RestoreKeyspaceTaskConflict(task_id) => {
                     Self::error_response(ic, StatusCode::CONFLICT, json!({"task_id": task_id}))
-                }
-                err @ Error::BackupTaskConflict => {
-                    Self::error_response(ic, StatusCode::CONFLICT, err.to_string())
                 }
                 Error::Existed(msg) => Self::error_response(
                     ic,
@@ -2157,28 +2122,6 @@ pub mod v1x {
         pub enabled: bool,
     }
 
-    /// Describes how remote durability is maintained for a backup.
-    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-    pub enum DurabilityMode {
-        /// Remote durability is maintained continuously before the request.
-        AlwaysOn,
-        /// The request waits for its captured boundary to become remotely
-        /// durable.
-        ///
-        /// The client temporarily enables and polls the normal DFS workers,
-        /// then flushes each captured store boundary before publishing meta.
-        OnDemand,
-    }
-
-    /// Result returned after an on-demand backup task completes.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct OnDemandBackupResponse {
-        /// Object-storage path of the cluster backup metadata.
-        pub path: String,
-        /// How remote durability was established for this backup.
-        pub durability_mode: DurabilityMode,
-    }
-
     #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
     pub enum TaskState {
@@ -2285,7 +2228,6 @@ pub mod v1x {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
-        OnDemandBackup(CreateOnDemandBackupRequest),
     }
 
     impl TaskRequest {
@@ -2294,7 +2236,6 @@ pub mod v1x {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
-                TaskRequest::OnDemandBackup(r) => r.id,
             }
         }
 
@@ -2303,15 +2244,10 @@ pub mod v1x {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
                 TaskRequest::CopyPacked(_) => "copy_packed",
-                TaskRequest::OnDemandBackup(_) => "on_demand_backup",
             }
         }
 
-        async fn run(
-            self,
-            br_mgr: Arc<NativeBrManager>,
-            backup_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-        ) {
+        async fn run(self, br_mgr: Arc<NativeBrManager>) {
             let m = metrics::NATIVE_BR_V1X_BACKGROUND_TASKS.with_label_values(&[self.task_type()]);
             m.inc();
             defer! { m.dec() }
@@ -2319,12 +2255,6 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
-                TaskRequest::OnDemandBackup(req) => {
-                    let backup_guard = backup_guard.expect(
-                        "on-demand backup task must reserve backup execution before spawning",
-                    );
-                    Self::run_on_demand_backup(br_mgr, req, backup_guard).await
-                }
             }
         }
 
@@ -2354,20 +2284,6 @@ pub mod v1x {
             };
 
             br_cx.finish_task(req.id, exec.await)
-        }
-
-        async fn run_on_demand_backup(
-            br: Arc<NativeBrManager>,
-            req: CreateOnDemandBackupRequest,
-            backup_guard: tokio::sync::OwnedMutexGuard<()>,
-        ) {
-            let br_cx = &br.context;
-            br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
-
-            let cfg = br.config.rl().clone();
-            let res = run_on_demand_backup_inner(br_cx, &cfg, req.id).await;
-            br_cx.finish_task(req.id, res);
-            drop(backup_guard);
         }
 
         async fn run_restore_packed(
@@ -2429,6 +2345,7 @@ pub mod v1x {
                         RestoreStep::InstantBackup,
                     );
                     br_cx
+                        .backup_worker
                         .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
                         .await?;
                 }
@@ -2560,12 +2477,6 @@ pub mod v1x {
         keyspace: String,
         #[serde(flatten)]
         s3_override: S3Override,
-    }
-
-    #[derive(Deserialize, Clone, Serialize, Debug, PartialEq, Eq)]
-    pub struct CreateOnDemandBackupRequest {
-        #[serde(with = "serde_with::rust::display_fromstr")]
-        id: u64,
     }
 
     #[derive(Deserialize)]
@@ -2838,18 +2749,6 @@ pub mod v1x {
                 )));
             }
 
-            let backup_guard = if matches!(&request, TaskRequest::OnDemandBackup(_)) {
-                if self.context.periodic_backup_enabled {
-                    return Err(Error::CheckError(
-                        "on-demand backup is unavailable while periodic backup is enabled"
-                            .to_string(),
-                    ));
-                }
-                Some(self.context.try_acquire_backup_execution()?)
-            } else {
-                None
-            };
-
             let state = TaskState::Pending;
             let task = Task {
                 id: task_id,
@@ -2861,9 +2760,7 @@ pub mod v1x {
             tasks.insert(task_id, task);
             drop(tasks);
 
-            self.context
-                .runtime
-                .spawn(request.run(self.clone(), backup_guard));
+            self.context.runtime.spawn(request.run(self.clone()));
             self.context.get_task_for_api(task_id)
         }
     }
@@ -2957,74 +2854,6 @@ pub mod v1x {
                 task.with_mut_state(|s| s.running_info(step.stage_name().to_owned(), step))
             })
         }
-    }
-
-    async fn run_on_demand_backup_inner(
-        cx: &Arc<BrContext>,
-        cfg: &crate::Config,
-        task_id: u64,
-    ) -> Result<OnDemandBackupResponse> {
-        let backup_config = cfg.to_on_demand_backup_config();
-        let timeout = backup_config.timeout.0;
-        let initial = get_cluster_dfs_worker_status(&cx.pd_client).await?;
-        let disable_after = match initial.state {
-            ClusterDfsWorkerState::Disabled => true,
-            ClusterDfsWorkerState::Enabled => false,
-            state => {
-                return Err(Error::CheckError(format!(
-                    "cannot start on-demand backup while DFS worker state is {state:?}"
-                )));
-            }
-        };
-
-        let backup_result = async {
-            if disable_after {
-                cx.with_task(task_id, |task| {
-                    task.with_mut_state(|state| state.running("enable_dfs_worker".to_string()))
-                });
-                set_cluster_dfs_worker_enabled(&cx.pd_client, true).await?;
-            }
-
-            cx.with_task(task_id, |task| {
-                task.with_mut_state(|state| state.running("wait_dfs_worker".to_string()))
-            });
-            wait_cluster_dfs_workers_ready(cx, task_id, timeout).await?;
-
-            cx.with_task(task_id, |task| {
-                task.with_mut_state(|state| state.running("backup_lightweight".to_string()))
-            });
-            let pd_client = cx.pd_client.clone();
-            let (backup_path, _) = spawn_blocking(move || {
-                native_br::backup::backup_cluster_on_demand(
-                    backup_config,
-                    String::new(),
-                    pd_client.as_ref(),
-                    None,
-                )
-            })
-            .await
-            .map_err(|err| {
-                Error::Other(box_err!("on-demand backup task join failed: {:?}", err))
-            })??;
-            Ok(OnDemandBackupResponse {
-                path: backup_path,
-                durability_mode: DurabilityMode::OnDemand,
-            })
-        }
-        .await;
-
-        if disable_after {
-            cx.with_task(task_id, |task| {
-                task.with_mut_state(|state| state.running("disable_dfs_worker".to_string()))
-            });
-            if let Err(cleanup_err) = set_cluster_dfs_worker_enabled(&cx.pd_client, false).await {
-                if backup_result.is_ok() {
-                    return Err(cleanup_err);
-                }
-                warn!("failed to disable DFS workers after on-demand backup"; "err" => ?cleanup_err);
-            }
-        }
-        backup_result
     }
 
     fn estimate_packed_backup_size(packed: &PackedBackup) -> u64 {
@@ -3148,16 +2977,6 @@ pub mod v1x {
                         .await
                         .json_with_status(StatusCode::CREATED);
                     (res, "x_create_pack_backup")
-                }
-                _ => method_not_allowed(&ctx),
-            },
-            [.., "task", "on_demand_backup", id] => match method {
-                Method::PUT => {
-                    ctx.request_params.insert("id".to_string(), id.to_string());
-                    let res = handle_create_on_demand_backup(ctx)
-                        .await
-                        .json_with_status(StatusCode::CREATED);
-                    (res, "x_create_on_demand_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -3343,13 +3162,6 @@ pub mod v1x {
         let req: CreatePackBackupRequest = ctx.query_params()?;
         ctx.br
             .spawn_task(TaskRequest::PackBackup(req.clone()))
-            .map_err(HttpError::from)
-    }
-
-    async fn handle_create_on_demand_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let req: CreateOnDemandBackupRequest = ctx.query_params()?;
-        ctx.br
-            .spawn_task(TaskRequest::OnDemandBackup(req.clone()))
             .map_err(HttpError::from)
     }
 
@@ -3702,46 +3514,6 @@ pub mod v1x {
         Ok(ClusterDfsWorkerStatus::aggregate(statuses))
     }
 
-    async fn set_cluster_dfs_worker_enabled(
-        pdc: &Arc<dyn PdClient>,
-        enabled: bool,
-    ) -> Result<ClusterDfsWorkerStatus> {
-        let status = update_cluster_dfs_worker_enabled(pdc, enabled).await?;
-        if !status.reached_enabled(enabled) {
-            return Err(Error::Other(box_err!(
-                "not all DFS workers reached enabled={enabled}: {status:?}"
-            )));
-        }
-        Ok(status)
-    }
-
-    async fn wait_cluster_dfs_workers_ready(
-        cx: &BrContext,
-        task_id: u64,
-        timeout: Duration,
-    ) -> Result<()> {
-        const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let status = get_cluster_dfs_worker_status(&cx.pd_client).await?;
-            cx.with_task(task_id, |task| {
-                task.with_mut_state(|state| {
-                    state.running_info("wait_dfs_worker".to_string(), &status)
-                })
-            });
-            if status.ready {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Other(box_err!(
-                    "timed out waiting for DFS workers to become ready: {status:?}"
-                )));
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-
     async fn handle_get_cluster_dfs_worker(
         cx: HttpRequestContext,
     ) -> HttpResult<ClusterDfsWorkerStatus> {
@@ -3813,7 +3585,12 @@ pub mod v1x {
     ) -> HttpResult<CreateLightweightBackupResponse> {
         // "Instant backup" in native-br is a lightweight backup.
         let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
-        let bk = cx.br.context.instant_backup_with_retry(timeout).await?;
+        let bk = cx
+            .br
+            .context
+            .backup_worker
+            .instant_backup_with_retry(timeout)
+            .await?;
         flush_all_wal(&cx.br.context.pd_client).await?;
         Ok(CreateLightweightBackupResponse {
             backup_name: bk.backup_file.name().to_owned(),
@@ -4397,14 +4174,14 @@ pub mod test_utils {
     use std::{sync::Arc, time::Duration};
 
     use chrono::{DateTime, NaiveDate, Utc};
-    use security::{HttpResult, RestfulClient, SecurityManager};
-    use tikv_util::box_try;
+    use security::{HttpClientError, HttpResult, RestfulClient, SecurityManager};
+    use tikv_util::{box_err, box_try};
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
         v1x::{
-            ClusterDfsWorkerStatus, CreateLightweightBackupResponse, FlushResult,
-            SetDfsWorkerRequest,
+            ClusterDfsWorkerState, ClusterDfsWorkerStatus, CreateLightweightBackupResponse,
+            FlushResult, SetDfsWorkerRequest,
         },
     };
 
@@ -4671,17 +4448,6 @@ pub mod test_utils {
             ))
         }
 
-        pub async fn on_demand_backup(&self, id: u64) -> HttpResult<super::v1x::Task> {
-            Ok(box_try!(
-                self.inner
-                    .put(
-                        format!("api/v1/x/task/on_demand_backup/{id}"),
-                        &DummyRequest {}
-                    )
-                    .await
-            ))
-        }
-
         pub async fn get_backup_status(
             &self,
             start_date: Option<NaiveDate>,
@@ -4810,6 +4576,57 @@ pub mod test_utils {
                     .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
                     .await
             ))
+        }
+
+        /// Temporarily enables DFS workers when needed and creates a backup.
+        pub async fn create_on_demand_backup(
+            &self,
+            timeout: Duration,
+        ) -> HttpResult<CreateLightweightBackupResponse> {
+            let initial = self.get_dfs_worker_status().await?;
+            let disable_after = match initial.state {
+                ClusterDfsWorkerState::Disabled => true,
+                ClusterDfsWorkerState::Enabled => false,
+                state => {
+                    return Err(HttpClientError::Other(box_err!(
+                        "cannot create backup while DFS worker state is {:?}",
+                        state
+                    )));
+                }
+            };
+
+            let backup = async {
+                if disable_after {
+                    self.set_dfs_worker_enabled(true).await?;
+                }
+                tokio::time::timeout(timeout, async {
+                    loop {
+                        if self.get_dfs_worker_status().await?.ready {
+                            return Ok::<(), HttpClientError>(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    HttpClientError::Timeout(
+                        "timed out waiting for DFS workers to become ready".to_owned(),
+                    )
+                })??;
+                self.create_lightweight_backup_async().await
+            }
+            .await;
+
+            if disable_after {
+                let cleanup = self.set_dfs_worker_enabled(false).await;
+                match (backup, cleanup) {
+                    (Ok(backup), Ok(_)) => Ok(backup),
+                    (Ok(_), Err(err)) => Err(err),
+                    (Err(err), _) => Err(err),
+                }
+            } else {
+                backup
+            }
         }
 
         /// Queries runtime DFS worker state for the cluster.

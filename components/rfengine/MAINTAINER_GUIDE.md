@@ -643,7 +643,7 @@ Initialization deliberately does not inspect the open epoch, because async WAL
 may still be catching up during process startup. Runtime enable keeps the same
 path, so its first `Sync` may resend the open epoch from offset zero. WAL chunk
 assembly already supports overlapping chunks, and this extra upload is
-acceptable because on-demand backups are expected to be infrequent.
+acceptable because temporary runtime enablement is expected to be infrequent.
 
 Runtime disable stops forwarding `Sync`, `Rotate`, and snapshot work and marks
 the worker unhealthy. It is not a durability barrier. A caller that needs a

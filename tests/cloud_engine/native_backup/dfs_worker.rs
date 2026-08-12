@@ -40,12 +40,13 @@ fn test_cluster_dfs_worker_runtime_api() {
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
 
     let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();
-    let client = NativeBrSvcClient::new(
+    let mut client = NativeBrSvcClient::new(
         cluster_id,
         cluster.tikv_worker_endpoints(),
         Arc::new(SecurityManager::default()),
     )
     .unwrap();
+    client.set_timeout(Duration::from_secs(30), Duration::from_secs(30));
 
     let assert_store_order = |status: &ClusterDfsWorkerStatus| {
         assert_eq!(status.stores.len(), nodes.len());
@@ -93,6 +94,12 @@ fn test_cluster_dfs_worker_runtime_api() {
 
     let idempotent_disable = block_on(client.set_dfs_worker_enabled(false)).unwrap();
     assert_eq!(idempotent_disable.state, ClusterDfsWorkerState::Disabled);
+
+    let backup = block_on(client.create_on_demand_backup(Duration::from_secs(30))).unwrap();
+    assert!(!backup.backup_name.is_empty());
+    let restored = block_on(client.get_dfs_worker_status()).unwrap();
+    assert_eq!(restored.state, ClusterDfsWorkerState::Disabled);
+    assert!(!restored.ready);
 
     cluster.stop_node(nodes[0]);
     let partial = block_on(client.get_dfs_worker_status()).unwrap();

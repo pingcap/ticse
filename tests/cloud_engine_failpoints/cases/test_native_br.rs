@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -15,15 +15,10 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{
-        Backup, BackupStatusResponse, ClusterDfsWorkerState, DurabilityMode,
-        OnDemandBackupResponse, PackedBackupView, S3Override, StoreDfsWorkerStatus, TaskState,
-    },
+    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
 };
 use collections::HashMap;
 use futures::executor::block_on;
-use http::StatusCode;
-use hyper::{Body, Client, Request};
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
     kvrpcpb::Op,
@@ -52,7 +47,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, defer, info};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
@@ -407,14 +402,6 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-    let on_demand_backup_err = block_on(br_cli.on_demand_backup(u64::MAX)).unwrap_err();
-    assert!(
-        on_demand_backup_err
-            .to_string()
-            .contains("on-demand backup is unavailable while periodic backup is enabled"),
-        "unexpected on-demand backup error: {}",
-        on_demand_backup_err
-    );
     let backup = if !use_api_v1x {
         let backup = TryWaiter::timeout(10)
             .interval(1)
@@ -817,323 +804,6 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
-}
-
-#[test]
-fn test_on_demand_backup() {
-    native_br::common::step_to_stdout();
-
-    const KEYSPACE_ID: u32 = 1;
-    const RESTORE_KEYSPACE_ID: u32 = 2;
-    const RESTORE_TASK_ID: u64 = 3;
-    const DATA_LEN: usize = 100;
-    const VALUE_SIZE: usize = 64;
-    const ON_DEMAND_BACKUP_FP: &str = "native_br::backup_cluster_on_demand";
-
-    let runtime = Runtime::new().unwrap();
-    let _enter = runtime.enter();
-
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("on_demand_backup_");
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let nodes = alloc_node_id_vec(3);
-    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
-        conf.dfs = dfs_config.clone();
-        conf.rfengine.lightweight_backup = false;
-    })
-    .pd(pd_wrapper)
-    .build();
-    let tikv_worker_id = alloc_node_id();
-    cluster.start_tikv_workers(vec![tikv_worker_id], TikvWorkerOptions::default());
-    cluster.wait_region_replicated(&[], 3);
-
-    let pd_client = cluster.get_pd_client();
-    assert!(
-        pd_client
-            .get_gc_service_safe_points()
-            .iter()
-            .all(|safe_point| safe_point.service != "native_br")
-    );
-    let cluster_id = pd_client.get_cluster_id().unwrap();
-    let mut client = cluster.new_client();
-    let source_keyspace_name = format!("ks{KEYSPACE_ID}");
-    let restore_keyspace_name = format!("ks{RESTORE_KEYSPACE_ID}");
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        KEYSPACE_ID,
-        source_keyspace_name.clone(),
-        &Default::default(),
-        false,
-    ));
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        RESTORE_KEYSPACE_ID,
-        restore_keyspace_name.clone(),
-        &Default::default(),
-        false,
-    ));
-    client.split_keyspace(KEYSPACE_ID);
-    client.split_keyspace(RESTORE_KEYSPACE_ID);
-    let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
-    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
-    client.verify_data_with_ref_store();
-    let backup_ref_store = client.dump_ref_store();
-
-    let security_mgr = Arc::new(SecurityManager::default());
-    let br_cli =
-        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-
-    let request_regular_backup = || {
-        let store = pd_client
-            .get_all_stores(true)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let config = rfengine::BackupConfig {
-            cluster_id,
-            store_id: store.id,
-            lightweight: true,
-            ..Default::default()
-        };
-        let request = Request::post(format!(
-            "http://{}/rfengine/backup",
-            store.get_status_address()
-        ))
-        .body(Body::from(serde_json::to_vec(&config).unwrap()))
-        .unwrap();
-        runtime.block_on(Client::new().request(request)).unwrap()
-    };
-    let assert_regular_backup_rejected = || {
-        let response = request_regular_backup();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = runtime
-            .block_on(hyper::body::to_bytes(response.into_body()))
-            .unwrap();
-        let message = std::str::from_utf8(&body).unwrap();
-        assert!(
-            message.contains("lightweight backup not enabled"),
-            "{}",
-            message
-        );
-    };
-    assert_regular_backup_rejected();
-
-    let on_demand_backup_calls = Arc::new(AtomicUsize::new(0));
-    let on_demand_backup_gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let callback_calls = on_demand_backup_calls.clone();
-    let callback_gate = on_demand_backup_gate.clone();
-    fail::cfg_callback(ON_DEMAND_BACKUP_FP, move || {
-        callback_calls.fetch_add(1, Ordering::SeqCst);
-        let (released, condvar) = &*callback_gate;
-        let mut released = released.lock().unwrap();
-        while !*released {
-            released = condvar.wait(released).unwrap();
-        }
-    })
-    .unwrap();
-    let cleanup_gate = on_demand_backup_gate.clone();
-    defer!({
-        let (released, condvar) = &*cleanup_gate;
-        *released.lock().unwrap() = true;
-        condvar.notify_all();
-        fail::remove(ON_DEMAND_BACKUP_FP);
-    });
-
-    let task = block_on(br_cli.on_demand_backup(1)).unwrap();
-    info!("on-demand backup task created: {:?}", task);
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            let task = block_on(br_cli.get_task_status(1)).unwrap();
-            matches!(
-                task.state(),
-                TaskState::Running { step, .. } if step == "backup_lightweight"
-            )
-        },
-        || "first on-demand backup did not reach backup step".to_string(),
-    );
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || on_demand_backup_calls.load(Ordering::SeqCst) > 0,
-        || "first on-demand backup did not start execution".to_string(),
-    );
-
-    // The client-side on-demand path enables the normal workers and polls until
-    // they are healthy before entering native BR.
-    let running_status = block_on(br_cli.get_dfs_worker_status()).unwrap();
-    assert_eq!(running_status.state, ClusterDfsWorkerState::Enabled);
-    assert!(running_status.ready);
-    assert_eq!(running_status.stores.len(), nodes.len());
-
-    let instant_backup_err = block_on(br_cli.create_lightweight_backup_async()).unwrap_err();
-    assert!(
-        instant_backup_err
-            .to_string()
-            .contains("another backup is already running"),
-        "unexpected instant backup error: {}",
-        instant_backup_err
-    );
-    let on_demand_backup_err = block_on(br_cli.on_demand_backup(2)).unwrap_err();
-    assert!(
-        on_demand_backup_err
-            .to_string()
-            .contains("another backup is already running"),
-        "unexpected on-demand backup error: {}",
-        on_demand_backup_err
-    );
-    assert_eq!(on_demand_backup_calls.load(Ordering::SeqCst), 1);
-
-    let native_br_safe_points = pd_client
-        .get_gc_service_safe_points()
-        .into_iter()
-        .filter(|safe_point| safe_point.service == "native_br")
-        .collect::<Vec<_>>();
-    assert_eq!(native_br_safe_points.len(), 1);
-
-    let (released, condvar) = &*on_demand_backup_gate;
-    *released.lock().unwrap() = true;
-    condvar.notify_all();
-    fail::remove(ON_DEMAND_BACKUP_FP);
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            let task = block_on(br_cli.get_task_status(1)).unwrap();
-            assert!(
-                !matches!(task.state(), TaskState::Error { .. }),
-                "on-demand backup failed: {:?}",
-                task
-            );
-            task.state().is_done()
-        },
-        || "on-demand backup not done".to_string(),
-    );
-
-    assert!(
-        pd_client
-            .get_gc_service_safe_points()
-            .iter()
-            .all(|safe_point| safe_point.service != "native_br")
-    );
-
-    // Keep writes local while DFS workers are disabled. Restoring the first
-    // backup below must recover the values from before these overwrites.
-    client.put_kv(0..DATA_LEN / 2, &i_to_key, |_| {
-        b"written after first on-demand backup".to_vec()
-    });
-    client.verify_data_with_ref_store();
-
-    let task = block_on(br_cli.on_demand_backup(2)).unwrap();
-    info!(
-        "second on-demand backup task created after releasing the lock: {:?}",
-        task
-    );
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || {
-            let task = block_on(br_cli.get_task_status(2)).unwrap();
-            assert!(
-                !matches!(task.state(), TaskState::Error { .. }),
-                "second on-demand backup failed: {:?}",
-                task
-            );
-            task.state().is_done()
-        },
-        || "second on-demand backup not done".to_string(),
-    );
-
-    let task = block_on(br_cli.get_task_status(1)).unwrap();
-    let TaskState::Done { info } = task.state() else {
-        panic!("on-demand backup not done: {:?}", task);
-    };
-    let resp = serde_json::from_value::<OnDemandBackupResponse>(info.clone()).unwrap();
-    assert_eq!(resp.durability_mode, DurabilityMode::OnDemand);
-    assert!(resp.path.contains("/backup/"), "{:?}", resp);
-    assert!(resp.path.ends_with(".meta"), "{:?}", resp);
-
-    let second_task = block_on(br_cli.get_task_status(2)).unwrap();
-    let TaskState::Done { info } = second_task.state() else {
-        panic!("second on-demand backup not done: {:?}", second_task);
-    };
-    let second_resp = serde_json::from_value::<OnDemandBackupResponse>(info.clone()).unwrap();
-    assert_eq!(second_resp.durability_mode, DurabilityMode::OnDemand);
-    assert_ne!(resp.path, second_resp.path);
-    let native_br_safe_points = pd_client
-        .get_gc_service_safe_points()
-        .into_iter()
-        .filter(|safe_point| safe_point.service == "native_br")
-        .collect::<Vec<_>>();
-    assert!(native_br_safe_points.is_empty());
-
-    let task_json = serde_json::to_value(&task).unwrap();
-    let state_trans = task_json["state_trans"].as_array().unwrap();
-    assert!(
-        state_trans.iter().any(|trans| {
-            trans["to"]
-                .as_str()
-                .is_some_and(|to| to == "Running::backup_lightweight")
-        }),
-        "missing backup state transition: {:?}",
-        state_trans
-    );
-
-    TryWaiter::timeout(10).interval(1).must_wait(
-        || {
-            block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| {
-                status.state == ClusterDfsWorkerState::Disabled
-                    && status.stores.iter().all(|store| {
-                        matches!(
-                            store,
-                            StoreDfsWorkerStatus::Status { status, .. }
-                                if !status.enabled && !status.running
-                        )
-                    })
-            })
-        },
-        || "on-demand backup did not restore the original DFS worker states".to_string(),
-    );
-
-    assert_regular_backup_rejected();
-
-    // Restore through the service API while PiTR and its DFS workers remain
-    // disabled. The restore must use the selected backup without first taking
-    // a protective instant backup.
-    let backup_file = backup::IncrementalBackupFile::try_from_full_path(&resp.path)
-        .unwrap_or_else(|| panic!("invalid on-demand backup path: {}", resp.path));
-    let backup_item: BackupItem = backup_file.into();
-    let progress = block_on(br_cli.restore_keyspace_to_backup(
-        RESTORE_TASK_ID,
-        restore_keyspace_name.clone(),
-        Some(source_keyspace_name),
-        &backup_item,
-    ))
-    .unwrap();
-    info!("create restore from on-demand backup: {:?}", progress);
-
-    TryWaiter::timeout(60).interval(1).must_wait(
-        || {
-            let progress = block_on(
-                br_cli.get_restore_progress(RESTORE_TASK_ID, restore_keyspace_name.clone()),
-            )
-            .unwrap();
-            assert_ne!(
-                progress.status,
-                RestoreState::Error,
-                "restore from on-demand backup failed: {:?}",
-                progress
-            );
-            progress.status == RestoreState::Succeed
-        },
-        || "restore from on-demand backup did not finish".to_string(),
-    );
-
-    let mut restored_ref_store = backup_ref_store;
-    restored_ref_store.rewrite_keyspace_prefix(RESTORE_KEYSPACE_ID);
-    let (existed, deleted) = client
-        .verify_data_with_given_ref_store(&restored_ref_store, None, &RequestOptions::default())
-        .unwrap();
-    assert_eq!(existed, DATA_LEN);
-    assert_eq!(deleted, 0);
-
-    let status_after_restore = block_on(br_cli.get_dfs_worker_status()).unwrap();
-    assert_eq!(status_after_restore.state, ClusterDfsWorkerState::Disabled);
-    assert_regular_backup_rejected();
-
-    cluster.stop();
-    oss.shutdown();
 }
 
 #[test]

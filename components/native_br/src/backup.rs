@@ -203,21 +203,6 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     })
 }
 
-fn remove_service_safe_point(pd_client: &dyn PdClient) -> Result<()> {
-    block_on(pd_client.update_service_safe_point(
-        BACKUP_GC_SERVICE_NAME.to_string(),
-        TimeStamp::zero(),
-        Duration::ZERO,
-    ))
-    .map_err(|err| {
-        let err = Error::PdError(err);
-        error!("fail to remove gc service safepoint";
-            "service_id" => BACKUP_GC_SERVICE_NAME,
-            "err" => ?err);
-        err
-    })
-}
-
 /// Installs a service safepoint at the current GC safepoint.
 ///
 /// The update is retried at PD's current minimum when GC advances between
@@ -251,26 +236,6 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
             } else {
                 Err(e.into())
             }
-        }
-    }
-}
-
-fn pin_on_demand_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    loop {
-        let backup_ts = get_backup_ts(pd_client)?;
-        match update_service_safe_point(pd_client, backup_ts) {
-            Ok(()) => return Ok(backup_ts),
-            Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                requested,
-                current_minimal,
-            })) => {
-                debug_assert_eq!(requested, backup_ts.into());
-                info!("gc advanced past on-demand backup ts before it was pinned, retry";
-                    "service_id" => BACKUP_GC_SERVICE_NAME,
-                    "backup_ts" => backup_ts,
-                    "current" => current_minimal.into_inner());
-            }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -315,61 +280,6 @@ pub fn backup_cluster_with_ts(
         backup_ts,
         last_backup_meta,
         None,
-        false,
-    )
-}
-
-/// Creates a lightweight backup with durable store boundaries and temporary GC
-/// protection.
-///
-/// It pins the selected `backup_ts` as the native-BR service safepoint, flushes
-/// each store's WAL after capturing its backup boundary, and always requests
-/// removal of the pin before returning. The caller must ensure DFS workers are
-/// healthy and prevent this operation from overlapping other cluster backups.
-pub fn backup_cluster_on_demand(
-    config: BackupConfig,
-    name: String,
-    pd_client: &dyn PdClient,
-    last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<(String, ClusterBackupMeta)> {
-    let backup_ts = pin_on_demand_backup_ts(pd_client)?;
-    let backup_result =
-        backup_cluster_on_demand_body(config, name, pd_client, backup_ts, last_backup_meta);
-
-    // On-demand backup does not maintain an incremental GC-retention window. Its
-    // service safepoint exists only while the selected backup_ts is in use.
-    // A TTL remains as crash protection, but every normal return removes it.
-    let remove_result = remove_service_safe_point(pd_client);
-    match (backup_result, remove_result) {
-        (Ok(backup), Ok(())) => Ok(backup),
-        (Err(backup_err), Ok(())) => Err(backup_err),
-        (Ok(_), Err(remove_err)) => Err(remove_err),
-        (Err(backup_err), Err(remove_err)) => {
-            error!("on-demand backup failed and its gc service safepoint could not be removed";
-                "backup_err" => ?backup_err,
-                "remove_err" => ?remove_err);
-            Err(backup_err)
-        }
-    }
-}
-
-fn backup_cluster_on_demand_body(
-    config: BackupConfig,
-    name: String,
-    pd_client: &dyn PdClient,
-    backup_ts: u64,
-    last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<(String, ClusterBackupMeta)> {
-    fail_point!("native_br::backup_cluster_on_demand");
-    backup_cluster_with_ts_and_pd_meta_provider_impl(
-        config,
-        BackupType::Lightweight,
-        name,
-        pd_client,
-        backup_ts,
-        last_backup_meta,
-        None,
-        true,
     )
 }
 
@@ -390,7 +300,6 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         backup_ts,
         last_backup_meta,
         pd_meta_provider,
-        false,
     )
 }
 
@@ -402,7 +311,6 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    flush_wal: bool,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -463,7 +371,6 @@ fn backup_cluster_with_ts_and_pd_meta_provider_impl(
             stores.clone(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
-            flush_wal,
         )) {
             Ok(tolerated_err_stores) => {
                 break tolerated_err_stores;
@@ -533,7 +440,6 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
-    flush_wal: bool,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
@@ -542,7 +448,7 @@ async fn backup_stores(
         let rf_config = get_rf_backup_config(cluster_id, store.id, backup_ts, config);
         let security_mgr = pd_client.get_security_mgr();
         let task = async move {
-            let res = backup_store(rf_config, &store, &security_mgr, timeout, flush_wal).await;
+            let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
             (store, res)
         };
         tasks.spawn(task);
@@ -594,7 +500,6 @@ async fn backup_store(
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
-    flush_wal: bool,
 ) -> Result<StoreBackupMeta> {
     fail_point!("native_br::backup_store");
 
@@ -611,9 +516,6 @@ async fn backup_store(
         Ok((_, resp)) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
-            if flush_wal {
-                flush_store_wal(store, security_mgr, &client, timeout).await?;
-            }
             Ok(store_backup_meta)
         }
         Err(Error::HttpError(_, err_msg))
@@ -626,21 +528,6 @@ async fn backup_store(
 
     fail_point!("native_br::backup_store::ret");
     res
-}
-
-async fn flush_store_wal(
-    store: &Store,
-    security_mgr: &SecurityManager,
-    client: &security::HttpClient,
-    timeout: Duration,
-) -> Result<()> {
-    let uri = security_mgr
-        .build_uri(format!("{}/rfengine/flush_wal", &store.status_address))
-        .unwrap();
-    let request = Request::post(uri).body(Body::empty()).unwrap();
-    send_request_to_store(request, store, client, timeout)
-        .await
-        .map(|_| ())
 }
 
 fn merge_store_backup_meta(

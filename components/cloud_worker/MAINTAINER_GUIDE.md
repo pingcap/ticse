@@ -721,10 +721,8 @@ It runs inside the worker process and handles:
 
 Cluster backup ownership is an exception to the general multi-worker deployment
 model: cluster backup requests are routed to one designated cloud worker. Its
-`BackupWorker` owns periodic and instant backups. On-demand backups run
-separately on the Tokio blocking pool and are accepted only when periodic
-backup is disabled. An API-layer mutex prevents overlap with explicit instant
-backups, and lock conflicts fail immediately instead of waiting.
+`BackupWorker` owns periodic and instant backups, including instant requests
+made while a client temporarily enables DFS workers.
 
 ### API surface (conceptual)
 
@@ -740,16 +738,13 @@ backups, and lock conflicts fail immediately instead of waiting.
   `POST /config`, then read each store's DFS-worker status. The response is
   `200` when every store reaches the requested enable value and `503` for a
   partial result. Per-store errors are retained, and no rollback is attempted.
-- `PUT /api/v1/x/task/on_demand_backup/<id>`: start an on-demand backup on the
-  Tokio blocking pool. Before creating the task, the endpoint returns `409
-  Conflict` if another explicit backup holds the execution lock, and rejects
-  requests while periodic backup is enabled. The current implementation reports
-  `durability_mode = OnDemand`: cloud_worker enables the ordinary DFS workers,
-  polls until every store is healthy, runs the ordinary backup fan-out, and
-  disables the workers again. native_br flushes each captured store boundary
-  before publishing cluster metadata. On-demand backups use the independently
-  configured `native-br.on-demand-backup-timeout` (10 minutes by default),
-  because normal worker recovery can require uploading a snapshot.
+- `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
+  backup and flush every store's WAL before returning its backup name.
+- `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+
+There is no dedicated on-demand-backup task API. A caller that needs temporary
+remote durability composes the DFS-worker config/status API with the ordinary
+instant-backup API and restores the initial disabled state afterwards.
 
 `GET /api/v1/x/backups?load_details=true` derives keyspace details from
 backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
@@ -1349,12 +1344,11 @@ Use targeted tests during iteration:
   - Unit tests in `worker_scaler.rs`.
 - Native BR and restore keyspace:
   - Integration tests under `tests/cloud_engine/`.
-  - The random-test harness starts one dedicated `tikv_api_worker` for on-demand
-    backup and DFS-worker runtime control. Periodic backup is disabled on this
-    API worker so it can accept on-demand backups. The random backup workload
-    owns, stops, and rebuilds its regular `BackupWorker` around those requests.
-    Ordinary `tikv_workers` keep periodic backup disabled and continue serving
-    non-BR worker workloads.
+  - The random-test harness starts one dedicated `tikv_api_worker` for instant
+    backup and DFS-worker runtime control. The random backup workload
+    temporarily enables DFS workers through the client helper and owns, stops,
+    and rebuilds its regular `BackupWorker` around those requests. Ordinary
+    `tikv_workers` continue serving non-BR worker workloads.
 - Txn chunk:
   - Unit tests in `txn_chunk.rs`.
 
