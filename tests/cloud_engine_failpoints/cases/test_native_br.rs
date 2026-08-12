@@ -1088,14 +1088,9 @@ fn test_on_demand_backup() {
 
     assert_regular_backup_rejected();
 
-    // Restore through the service API. Restore takes a protective instant
-    // backup first, so temporarily enable the ordinary DFS workers again.
-    block_on(br_cli.set_dfs_worker_enabled(true)).unwrap();
-    TryWaiter::timeout(30).interval(1).must_wait(
-        || block_on(br_cli.get_dfs_worker_status()).is_ok_and(|status| status.ready),
-        || "DFS workers did not become ready for restore".to_string(),
-    );
-
+    // Restore through the service API while PiTR and its DFS workers remain
+    // disabled. The restore must use the selected backup without first taking
+    // a protective instant backup.
     let backup_file = backup::IncrementalBackupFile::try_from_full_path(&resp.path)
         .unwrap_or_else(|| panic!("invalid on-demand backup path: {}", resp.path));
     let backup_item: BackupItem = backup_file.into();
@@ -1133,8 +1128,9 @@ fn test_on_demand_backup() {
     assert_eq!(existed, DATA_LEN);
     assert_eq!(deleted, 0);
 
-    let disabled = block_on(br_cli.set_dfs_worker_enabled(false)).unwrap();
-    assert_eq!(disabled.state, ClusterDfsWorkerState::Disabled);
+    let status_after_restore = block_on(br_cli.get_dfs_worker_status()).unwrap();
+    assert_eq!(status_after_restore.state, ClusterDfsWorkerState::Disabled);
+    assert_regular_backup_rejected();
 
     cluster.stop();
     oss.shutdown();

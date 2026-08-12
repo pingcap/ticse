@@ -6,7 +6,6 @@ use std::{
     collections::HashMap,
     fmt, fs,
     io::Write,
-    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -808,6 +807,18 @@ impl BrContext {
             .await?)
     }
 
+    async fn should_run_restore_instant_backup(&self) -> Result<bool> {
+        let status = v1x::get_cluster_dfs_worker_status(&self.pd_client).await?;
+        if status.state == v1x::ClusterDfsWorkerState::Disabled {
+            info!(
+                "restore keyspace: skip instant backup because DFS workers are disabled";
+                "dfs_worker_status" => ?status,
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn try_acquire_backup_execution(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         Arc::clone(&self.backup_execution_lock)
             .try_lock_owned()
@@ -1006,15 +1017,23 @@ impl BrContext {
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
         self.register_rfengine_cache(keyspace_name, &restore_source)?;
-        // Instant backup must be performed before every restore.
-        // Otherwise the data from previous backup to now will be lost, and can not be
-        // restored by PiTR.
-        progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self
+        // Preserve the current data for PiTR while DFS workers maintain a continuous
+        // recovery chain. When every worker is disabled, that guarantee is already
+        // unavailable, so an instant backup would provide no additional protection.
+        let should_run_instant_backup = self
             .runtime
-            .block_on(self.instant_backup_with_retry(config.native_br.instant_backup_timeout.0))?;
-        info!("restore keyspace: instant backup: {:?}", instant_backup;
-            "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
+            .block_on(self.should_run_restore_instant_backup())?;
+        let instant_backup = if should_run_instant_backup {
+            progress_reporter.report_step(RestoreStep::InstantBackup);
+            let instant_backup = self.runtime.block_on(
+                self.instant_backup_with_retry(config.native_br.instant_backup_timeout.0),
+            )?;
+            info!("restore keyspace: instant backup: {:?}", instant_backup;
+                "keyspace" => &keyspace_name, "target_keyspace" => &target_keyspace_name);
+            Some(instant_backup)
+        } else {
+            None
+        };
 
         let get_truncate_ts =
             |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
@@ -1033,20 +1052,30 @@ impl BrContext {
 
         let (backup_file, truncate_ts) = match restore_source {
             RestoreSource::ExistFile(f, utc_time) => (f, get_truncate_ts(utc_time, restore_type)),
-            RestoreSource::InstantBackup(utc_time) => (
-                instant_backup.deref().backup_file.clone(),
-                get_truncate_ts(Some(utc_time), restore_type),
-            ),
+            RestoreSource::InstantBackup(utc_time) => {
+                let instant_backup = instant_backup.as_ref().ok_or_else(|| {
+                    Error::CheckError(
+                        "cannot restore to the point in time without a later backup while DFS workers are disabled"
+                            .to_string(),
+                    )
+                })?;
+                (
+                    instant_backup.backup_file.clone(),
+                    get_truncate_ts(Some(utc_time), restore_type),
+                )
+            }
         };
-        let rfengien_cache_may_hit = match truncate_ts {
-            Some(ts) => instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts,
-            None => false,
-        };
-        let rfengine_cache = if rfengien_cache_may_hit {
-            self.fill_rfengine_cache(instant_backup.backup_file.name(), instant_backup.backup_ts);
-            self.rfengine_cache.clone()
-        } else {
-            None
+        let rfengine_cache = match (truncate_ts, instant_backup.as_deref()) {
+            (Some(ts), Some(instant_backup))
+                if instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts =>
+            {
+                self.fill_rfengine_cache(
+                    instant_backup.backup_file.name(),
+                    instant_backup.backup_ts,
+                );
+                self.rfengine_cache.clone()
+            }
+            _ => None,
         };
 
         let limiter = self.make_throughput_limiter(
@@ -2394,10 +2423,15 @@ pub mod v1x {
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
-                ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
-                br_cx
-                    .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
-                    .await?;
+                if br_cx.should_run_restore_instant_backup().await? {
+                    ReportRestoreStepTrait::report_step(
+                        reporter.as_ref(),
+                        RestoreStep::InstantBackup,
+                    );
+                    br_cx
+                        .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
+                        .await?;
+                }
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -3636,7 +3670,7 @@ pub mod v1x {
         Ok(ClusterDfsWorkerStatus::aggregate(statuses))
     }
 
-    async fn get_cluster_dfs_worker_status(
+    pub(super) async fn get_cluster_dfs_worker_status(
         pdc: &Arc<dyn PdClient>,
     ) -> Result<ClusterDfsWorkerStatus> {
         request_cluster_dfs_worker_status(pdc, |uri| Request::get(uri).body(Body::empty())).await

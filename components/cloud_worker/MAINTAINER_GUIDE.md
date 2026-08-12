@@ -767,10 +767,16 @@ A PiTR request can select:
 - An existing incremental backup after the target time.
 - An instant backup if no later backup exists.
 
-Why instant backup is always taken:
-- PiTR needs a consistent boundary for WAL replay.
-- Even normal restore uses instant backup to protect new data.
-- This avoids data loss between last backup and restore start.
+When instant backup is taken:
+- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
+  instant backup to protect data written after the selected backup.
+- Restore skips this backup only when every non-tombstone TiKV store reports
+  that its DFS worker is disabled. PiTR is already unavailable in this state,
+  so the extra backup provides no recovery guarantee.
+- Mixed or unknown DFS-worker state does not qualify for skipping; restore
+  keeps the conservative instant-backup behavior.
+- A PiTR request with no later incremental backup still needs an instant backup
+  as its restore source and fails if all DFS workers are disabled.
 
 ### Restore task state machine
 
@@ -822,7 +828,8 @@ Why persistence is needed:
 Main steps (simplified):
 1. Resolve source and target keyspace names through the injected `PdClient` and
    register rfengine cache if enabled.
-2. Run instant backup.
+2. Read the cluster DFS-worker state and run instant backup unless every worker
+   is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
    - `BrContext` injects the startup-resolved master key into the restore
