@@ -21,6 +21,7 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -467,6 +468,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
+    storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -479,6 +481,7 @@ impl SnapAccessCore {
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         let is_sync = data.is_sync();
+        let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -499,6 +502,7 @@ impl SnapAccessCore {
                 )
             }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
+            storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -1227,6 +1231,13 @@ impl SnapAccessCore {
         if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
+        }
+        if self.storage_class_spec.is_specified() {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                &mut properties,
+                self.storage_class_spec.marshal(),
+            );
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -2346,6 +2357,12 @@ impl SnapAccessCore {
     #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    /// Returns whether this snapshot is from an IA/Auto-IA region.
+    #[inline]
+    pub fn from_ia_region(&self) -> bool {
+        self.storage_class_spec.can_be_ia()
     }
 
     #[inline]
@@ -3914,17 +3931,17 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
-        UserMeta, WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, STORAGE_CLASS_KEY, Shard, ShardRange,
+        SnapAccess, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
-        shard::ShardDataBuilder,
+        shard::{ShardDataBuilder, get_shard_property, set_shard_property},
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
             TxnFileId,
@@ -3992,6 +4009,103 @@ mod tests {
         dk.set_ciphertext(data_key.export());
         meta.mut_data_keys().insert(data_key_id, dk);
         meta
+    }
+
+    #[test]
+    fn test_remote_snapshot_preserves_storage_class_spec() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+        let storage_class_specs = [
+            StorageClassSpec::default(),
+            StorageClass::Standard.into(),
+            StorageClass::Ia.into(),
+            StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: std::time::Duration::from_secs(10),
+                }],
+            },
+        ];
+
+        for (shard_id, storage_class_spec) in storage_class_specs.iter().cloned().enumerate() {
+            let shard_id = shard_id as u64 + 1;
+            let mut properties = kvenginepb::Properties {
+                shard_id,
+                ..Default::default()
+            };
+            if storage_class_spec.is_specified() {
+                set_shard_property(
+                    STORAGE_CLASS_KEY,
+                    &mut properties,
+                    storage_class_spec.marshal(),
+                );
+            }
+            let master_key = MasterKey::new(&[1u8; 32]);
+            let shard = Shard::new(
+                1,
+                &properties,
+                1,
+                ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+                0,
+                Arc::new(crate::options::Options::default()),
+                &master_key,
+                Arc::new(EncryptionKeyManager::new()),
+            );
+            let snap_access = shard.new_snap_access();
+            let (_, snapshot_bytes) = snap_access.marshal(
+                &[(Bytes::new(), Bytes::copy_from_slice(GLOBAL_SHARD_END_KEY))],
+                false,
+                false,
+            );
+
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+            let serialized_spec = get_shard_property(
+                STORAGE_CLASS_KEY,
+                change_set.get_snapshot().get_properties(),
+            );
+            assert_eq!(serialized_spec.is_some(), storage_class_spec.is_specified());
+            assert_eq!(
+                StorageClassSpec::unmarshal(serialized_spec.as_deref()),
+                storage_class_spec
+            );
+
+            let remote_snap = block_on(SnapAccess::from_change_set(
+                "test", &snap_ctx, change_set, false,
+            ))
+            .unwrap();
+            assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
+            assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
+        }
     }
 
     #[test]
