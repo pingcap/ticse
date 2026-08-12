@@ -250,6 +250,22 @@ impl TableMeta {
     pub(crate) fn has_pack_mvcc_stats(&self) -> bool {
         self.pack_mvcc_stats.is_some()
     }
+
+    /// Build a minimal TableMeta with a controllable `size` for unit tests.
+    #[cfg(test)]
+    pub(crate) fn stub_for_cache_test(table_id: i64, size: u64) -> Arc<TableMeta> {
+        let col = Arc::new(ColumnMeta::new(ColumnInfo::new(), false));
+        Arc::new(TableMeta {
+            table_id,
+            size,
+            handle_index: HandleIndex::new(ColumnBuffer::new(0, 8, false)),
+            handle_column: col.clone(),
+            version_column: col,
+            columns: HashMap::default(),
+            max_version: None,
+            pack_mvcc_stats: None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

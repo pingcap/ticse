@@ -736,23 +736,23 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_COLUMNAR_META_CACHE_PARSE: IntCounter = register_int_counter!(
         "kv_engine_columnar_meta_cache_parse",
-        "Total number of TableMeta::parse invocations via columnar meta cache",
+        "Successful TableMeta fills via columnar meta cache miss path",
     )
     .unwrap();
     pub static ref ENGINE_COLUMNAR_META_CACHE_ENTRIES: IntGauge = register_int_gauge!(
         "kv_engine_columnar_meta_cache_entries",
-        "Approximate number of entries in the most recently updated columnar meta cache shard set",
+        "Approximate number of live columnar TableMeta cache entries in this process",
     )
     .unwrap();
     pub static ref ENGINE_COLUMNAR_META_CACHE_WEIGHTED_SIZE: IntGauge = register_int_gauge!(
         "kv_engine_columnar_meta_cache_weighted_size",
-        "Weighted size reported by the most recently updated columnar meta cache",
+        "Approximate sum of weighter weights for live columnar TableMeta cache entries in this process",
     )
     .unwrap();
     pub static ref ENGINE_COLUMNAR_META_CACHE_REPORTED_SIZE_BYTES: IntCounter =
         register_int_counter!(
             "kv_engine_columnar_meta_cache_reported_size_bytes",
-            "Sum of TableMeta.size reported on each meta cache parse/insert",
+            "Sum of TableMeta.size on each successful meta cache fill",
         )
         .unwrap();
 }
