@@ -39303,7 +39303,7 @@
           "maxDataPoints": null,
           "maxPerRow": null,
           "minSpan": null,
-          "nullPointMode": "null as zero",
+          "nullPointMode": "null",
           "options": {
             "alertThreshold": true,
             "dataLinks": []
@@ -39461,7 +39461,7 @@
           "maxDataPoints": null,
           "maxPerRow": null,
           "minSpan": null,
-          "nullPointMode": "null as zero",
+          "nullPointMode": "null",
           "options": {
             "alertThreshold": true,
             "dataLinks": []

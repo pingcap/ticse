@@ -6579,6 +6579,7 @@ def KvEngine() -> RowPanel:
                         yaxis=2,
                     ),
                 ],
+                null_point_mode=NULL_AS_NULL,
             ),
             graph_panel(
                 title="Startup Load and Physical Read I/O",
@@ -6630,6 +6631,7 @@ def KvEngine() -> RowPanel:
                         yaxis=2,
                     ),
                 ],
+                null_point_mode=NULL_AS_NULL,
             ),
         ]
     )
