@@ -2553,6 +2553,7 @@ mod tests {
     use prometheus::IntGauge;
     use tikv_util::{
         config::ReadableSize,
+        task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
         yatp_pool::{
             DefaultTicker, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit,
             FairQueueAdmissionController, FairQueueAdmissionResult, YatpPoolBuilder,
@@ -3472,6 +3473,7 @@ mod tests {
             fair_global_cpu_admission_enabled: true,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics: None,
             running_tasks: IntGauge::new(
                 "batch_get_fair_cpu_test_running_tasks",
@@ -3566,6 +3568,7 @@ mod tests {
             fair_global_cpu_admission_enabled: true,
             fairness_use_wall_time: Arc::new(AtomicBool::new(false)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics: None,
             running_tasks: IntGauge::new(
                 "scan_fair_cpu_test_running_tasks",

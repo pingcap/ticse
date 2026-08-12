@@ -9,8 +9,9 @@ use std::{
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
@@ -22,6 +23,9 @@ use kvengine::config::{
 use kvproto::kvrpcpb::ApiVersion;
 use libc::c_int;
 use online_config::OnlineConfig;
+use tidb_query_common::storage::scanner::{
+    DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
+};
 use tikv_util::{
     config::{self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     sys::SysQuota,
@@ -35,6 +39,8 @@ const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
 pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
 pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
@@ -74,6 +80,9 @@ const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 pub struct ReadRescheduleOptions {
     /// Number of range-scan keys between caller-owned reschedule checks.
     pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path, used when no cooperative safe-point context is active.
+    pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
     /// Number of bottom-level CloudStore entries between cooperative
@@ -85,9 +94,20 @@ impl Default for ReadRescheduleOptions {
     fn default() -> Self {
         Self {
             range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        }
+    }
+}
+
+impl ReadRescheduleOptions {
+    /// Returns the rescheduling policy a range scan should use.
+    pub fn range_scan(&self) -> ScanRescheduleOptions {
+        ScanRescheduleOptions {
+            check_keys: self.range_scan_reschedule_check_keys,
+            max_time_slice: Duration::from_micros(self.range_scan_max_time_slice_us),
         }
     }
 }
@@ -100,6 +120,7 @@ impl Default for ReadRescheduleOptions {
 #[derive(Clone, Debug)]
 pub struct ReadRescheduleConfig {
     range_scan_reschedule_check_keys: Arc<AtomicUsize>,
+    range_scan_max_time_slice_us: Arc<AtomicU64>,
     batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
     cloud_store_fair_cpu_checkpoint_entries: Arc<AtomicUsize>,
 }
@@ -109,6 +130,7 @@ impl ReadRescheduleConfig {
     pub fn new(config: &Config) -> Self {
         Self::from_options(ReadRescheduleOptions {
             range_scan_reschedule_check_keys: config.range_scan_reschedule_check_keys,
+            range_scan_max_time_slice_us: config.range_scan_max_time_slice_us,
             batch_get_fairness_checkpoint_keys: config.batch_get_fairness_checkpoint_keys,
             cloud_store_fair_cpu_checkpoint_entries: config.cloud_store_fair_cpu_checkpoint_entries,
         })
@@ -118,6 +140,9 @@ impl ReadRescheduleConfig {
         Self {
             range_scan_reschedule_check_keys: Arc::new(AtomicUsize::new(
                 options.range_scan_reschedule_check_keys,
+            )),
+            range_scan_max_time_slice_us: Arc::new(AtomicU64::new(
+                options.range_scan_max_time_slice_us,
             )),
             batch_get_fairness_checkpoint_keys: Arc::new(AtomicUsize::new(
                 options.batch_get_fairness_checkpoint_keys,
@@ -134,6 +159,7 @@ impl ReadRescheduleConfig {
             range_scan_reschedule_check_keys: self
                 .range_scan_reschedule_check_keys
                 .load(Ordering::Relaxed),
+            range_scan_max_time_slice_us: self.range_scan_max_time_slice_us.load(Ordering::Relaxed),
             batch_get_fairness_checkpoint_keys: self
                 .batch_get_fairness_checkpoint_keys
                 .load(Ordering::Relaxed),
@@ -145,6 +171,11 @@ impl ReadRescheduleConfig {
 
     pub(crate) fn set_range_scan_reschedule_check_keys(&self, value: usize) {
         self.range_scan_reschedule_check_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_range_scan_max_time_slice_us(&self, value: u64) {
+        self.range_scan_max_time_slice_us
             .store(value, Ordering::Relaxed);
     }
 
@@ -179,6 +210,10 @@ pub struct Config {
     /// Number of range-scan keys between reschedule checks. Zero disables
     /// checkpoints owned by the range-scan caller.
     pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path. It applies only when keyspace fairness is not installing a
+    /// poll-scoped slice for the request.
+    pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
@@ -242,6 +277,7 @@ impl Default for Config {
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
             range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
@@ -285,6 +321,15 @@ impl Config {
                 self.scheduler_concurrency, MAX_SCHED_CONCURRENCY
             );
             self.scheduler_concurrency = MAX_SCHED_CONCURRENCY;
+        }
+        if !(MIN_RANGE_SCAN_MAX_TIME_SLICE_US..=MAX_RANGE_SCAN_MAX_TIME_SLICE_US)
+            .contains(&self.range_scan_max_time_slice_us)
+        {
+            return Err(format!(
+                "storage.range-scan-max-time-slice-us should be between {} and {}",
+                MIN_RANGE_SCAN_MAX_TIME_SLICE_US, MAX_RANGE_SCAN_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
@@ -709,6 +754,44 @@ mod tests {
 
         cfg.scheduler_worker_pool_size = max_pool_size + 1;
         cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_validate_range_scan_max_time_slice() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.range_scan_max_time_slice_us,
+            DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US
+        );
+
+        for value in [
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap();
+        }
+
+        for value in [
+            0,
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US - 1,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US + 1,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_read_reschedule_options_build_range_scan_policy() {
+        let options = ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: 7,
+            range_scan_max_time_slice_us: 1_500,
+            ..Default::default()
+        };
+        let range_scan = options.range_scan();
+        assert_eq!(range_scan.check_keys, 7);
+        assert_eq!(range_scan.max_time_slice, Duration::from_micros(1_500));
     }
 
     #[test]
