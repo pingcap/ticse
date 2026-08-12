@@ -6535,100 +6535,127 @@ def KvEngine() -> RowPanel:
             ),
         ],
     )
-    startup_instance_selector = ['instance=~"${instance:regex}"']
-    startup_io_labels = ["instance", "activity", "source", "file_type", "result"]
+    return layout.row_panel
+
+
+def KvEngineStartup() -> RowPanel:
+    layout = Layout(title="Kv Engine - Startup")
+    instance_selector = ['instance=~"${instance:regex}"']
+    process_selector = (
+        'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",'
+        'instance=~"${instance:regex}"'
+    )
+    logical_labels = ["instance", "source", "file_type", "result"]
+
+    # A range can span multiple process lifetimes with identical metric labels. Keep
+    # only samples from the TiKV process active at the panel range end, so stale DFS
+    # series from an earlier lifetime cannot look like current startup work.
+    current_process = (
+        f"max by(instance) (process_start_time_seconds{{{process_selector}}} "
+        f"and on(instance) tikv_engine_size_bytes{{{process_selector}}}) "
+        "== on(instance) "
+        f"max by(instance) (process_start_time_seconds{{{process_selector}}} @ end() "
+        f"and on(instance) tikv_engine_size_bytes{{{process_selector}}} @ end())"
+    )
+
+    def current_process_only(expr):
+        return f"({expr}) and on(instance) ({current_process})"
+
+    def logical_targets(metric: str):
+        return [
+            target(
+                expr=current_process_only(
+                    expr_sum(
+                        metric,
+                        label_selectors=[*instance_selector, 'activity="table_open"'],
+                        by_labels=logical_labels,
+                        skip_default_instance=True,
+                    )
+                ),
+                legend_format="{{instance}} {{source}} {{file_type}} ({{result}})",
+            ),
+            target(
+                expr=current_process_only(
+                    expr_sum(
+                        metric,
+                        label_selectors=[
+                            *instance_selector,
+                            'activity="txn_chunk_open"',
+                            'file_type="txn_chunk"',
+                        ],
+                        by_labels=["instance", "source", "result"],
+                        skip_default_instance=True,
+                    )
+                ),
+                legend_format="{{instance}} {{source}} txn chunk ({{result}})",
+            ),
+        ]
+
+    load_phase_description = (
+        "Each series is one startup load phase from Engine::open: instance, source, file type, "
+        "and result are attributes, not separate operations. A DFS fetch followed by a local "
+        "open for the same file appears once under each source, so do not sum sources as a "
+        "unique-file count. The panel keeps only the process active at the selected time range's "
+        "end; raw counters preserve work completed before its first scrape."
+    )
     layout.row(
         [
             graph_panel(
-                title="Startup Load Operations",
-                description=(
-                    "Current-process cumulative logical file loads performed by Engine::open. "
-                    "Raw counters preserve work completed before the first scrape; process uptime "
-                    "on the right axis aligns each reset with the TiKV restart."
-                ),
-                yaxes=yaxes(left_format=UNITS.SHORT, right_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "kv_engine_startup_load_operations_total",
-                            label_selectors=startup_instance_selector,
-                            by_labels=startup_io_labels,
-                            skip_default_instance=True,
-                        ),
-                        legend_format=(
-                            "operations {{instance}} {{activity}} {{source}} "
-                            "{{file_type}} {{result}}"
-                        ),
-                    ),
-                    target(
-                        expr=expr_operator(
-                            "time()",
-                            "-",
-                            expr_simple(
-                                "process_start_time_seconds",
-                                label_selectors=startup_instance_selector,
-                                skip_default_instance=True,
-                            ),
-                        ),
-                        legend_format="process uptime {{instance}}",
-                    ),
-                ],
-                series_overrides=[
-                    series_override(
-                        alias="/process uptime/",
-                        yaxis=2,
-                    ),
-                ],
+                title="Startup File Loads",
+                description=load_phase_description,
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                legend=graph_legend(max=False),
+                targets=logical_targets("kv_engine_startup_load_operations_total"),
                 null_point_mode=NULL_AS_NULL,
             ),
             graph_panel(
-                title="Startup Load and Physical Read I/O",
+                title="Startup Logical File Bytes",
                 description=(
-                    "Current-process cumulative logical load bytes and load-call wall time. "
-                    "Physical read bytes are an aggregate for explicitly tagged startup sections, "
-                    "not a per-activity, per-file-type, RFEngine, or device attribution. "
-                    "A missing physical series means the collector is unavailable, not zero I/O. "
-                    "Per-device/EBS telemetry remains in the infrastructure metrics."
+                    f"{load_phase_description} Local values are full file lengths; DFS values "
+                    "are returned payload bytes. They are logical attribution, not device bytes."
                 ),
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SECONDS),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                legend=graph_legend(max=False),
+                targets=logical_targets("kv_engine_startup_load_bytes_total"),
+                null_point_mode=NULL_AS_NULL,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Startup Load Call Time (Cumulative)",
+                description=(
+                    "Sum of the individual local add_file and DFS read call wall times recorded "
+                    "by Engine::open. Calls run concurrently, so this can exceed elapsed startup "
+                    "time; it is not the process startup duration."
+                ),
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                legend=graph_legend(max=False),
+                targets=logical_targets(
+                    "kv_engine_startup_load_duration_seconds_total"
+                ),
+                null_point_mode=NULL_AS_NULL,
+            ),
+            graph_panel(
+                title="Startup Disk Read Bytes",
+                description=(
+                    "OS-reported disk read bytes caused by explicitly tagged kvengine startup "
+                    "work, summed per TiKV instance. This cannot be split by activity, file type, "
+                    "RFEngine component, or device, and is not EBS volume bytes. Do not divide it "
+                    "by logical file bytes as a cache-hit ratio. A missing series means the "
+                    "collector is unavailable, not zero I/O."
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                legend=graph_legend(max=False),
                 targets=[
                     target(
-                        expr=expr_sum(
-                            "kv_engine_startup_load_bytes_total",
-                            label_selectors=startup_instance_selector,
-                            by_labels=startup_io_labels,
-                            skip_default_instance=True,
-                        ),
-                        legend_format=(
-                            "bytes {{instance}} {{activity}} {{source}} "
-                            "{{file_type}} {{result}}"
-                        ),
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "kv_engine_startup_load_duration_seconds_total",
-                            label_selectors=startup_instance_selector,
-                            by_labels=startup_io_labels,
-                            skip_default_instance=True,
-                        ),
-                        legend_format=(
-                            "load time {{instance}} {{activity}} {{source}} "
-                            "{{file_type}} {{result}}"
-                        ),
-                    ),
-                    target(
-                        expr=(
-                            f"{expr_sum('tikv_io_bytes', label_selectors=[*startup_instance_selector, 'type=\"kv_engine_startup\"', 'op=\"read\"'], by_labels=['instance'], skip_default_instance=True)} "
+                        expr=current_process_only(
+                            f"{expr_sum('tikv_io_bytes', label_selectors=[*instance_selector, 'type=\"kv_engine_startup\"', 'op=\"read\"'], by_labels=['instance'], skip_default_instance=True)} "
                             "and on(instance) "
-                            f"({expr_simple('tikv_io_stats_collector_available', label_selectors=startup_instance_selector, skip_default_instance=True)} == 1)"
+                            f"({expr_simple('tikv_io_stats_collector_available', label_selectors=instance_selector, skip_default_instance=True)} == 1)"
                         ),
-                        legend_format="physical read bytes {{instance}}",
-                    ),
-                ],
-                series_overrides=[
-                    series_override(
-                        alias="/load time/",
-                        yaxis=2,
+                        legend_format="{{instance}}",
                     ),
                 ],
                 null_point_mode=NULL_AS_NULL,
@@ -10520,6 +10547,7 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
+        KvEngineStartup(),
         KvEngineCompaction(),
         # Not supported.
         # InMemoryEngine(),
