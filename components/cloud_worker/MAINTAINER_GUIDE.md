@@ -697,7 +697,7 @@ and store them in DFS for later commit.
 
 - Key is retrieved from shard properties.
 - Master key decrypts the exported key.
-- The derived key is cached per keyspace.
+- The derived key is cached per worker and keyspace.
 
 Reasoning:
 - Avoid repeated PD or CSE-node lookups.
@@ -1261,7 +1261,8 @@ If you merge the runtimes:
 ### Txn chunk encryption
 
 - Encryption keys are retrieved from shard metadata.
-- The key is cached per keyspace to avoid repeated calls.
+- The key is cached per worker and keyspace to avoid repeated calls without
+  leaking encryption state across worker lifecycles.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------
