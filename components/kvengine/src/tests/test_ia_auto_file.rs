@@ -107,5 +107,10 @@ pub(crate) fn convert_local_sst_to_auto(
         max_ts.unwrap_or(t.max_ts),
         sc_spec,
     );
-    SsTable::new(Arc::new(ia_auto_file), BlockCache::None, None).unwrap()
+    SsTable::new(
+        Arc::new(ia_auto_file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
 }

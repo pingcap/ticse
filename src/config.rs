@@ -1434,6 +1434,19 @@ pub struct UnifiedReadPoolConfig {
 }
 
 impl UnifiedReadPoolConfig {
+    fn adjust_cpu_limited_worker_count(&mut self, cpu_cores_quota: f64) {
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
+        if self.max_thread_count > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "readpool.unified.max-thread-count",
+                "configured" => self.max_thread_count,
+                "limit" => limit,
+            );
+            self.max_thread_count = limit;
+        }
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.min_thread_count == 0 {
             return Err("readpool.unified.min-thread-count should be > 0".into());
@@ -1483,7 +1496,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
         }
     }
 }
@@ -1493,7 +1506,14 @@ mod unified_read_pool_tests {
     use super::*;
 
     #[test]
+    fn test_default_uses_yatp() {
+        assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
+
+    #[test]
     fn test_validate() {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 2,
@@ -1505,10 +1525,7 @@ mod unified_read_pool_tests {
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ),
+            max_thread_count: limit,
             ..cfg
         };
         cfg.validate().unwrap();
@@ -1537,12 +1554,20 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
-        let invalid_cfg = UnifiedReadPoolConfig {
+
+        let mut oversized_cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ) + 1,
+            max_thread_count: limit + 1,
+            ..cfg
+        };
+        oversized_cfg.validate().unwrap_err();
+        oversized_cfg.adjust_cpu_limited_worker_count(cpu_cores_quota);
+        oversized_cfg.validate().unwrap();
+        assert_eq!(oversized_cfg.max_thread_count, limit);
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            min_thread_count: limit + 1,
+            max_thread_count: limit + 2,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
@@ -1820,6 +1845,11 @@ impl ReadPoolConfig {
     pub fn adjust_use_unified_pool(&mut self) {
         self.storage.adjust_use_unified_pool();
         self.coprocessor.adjust_use_unified_pool();
+    }
+
+    fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        self.unified
+            .adjust_cpu_limited_worker_count(cpu_cores_quota);
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
@@ -2746,6 +2776,20 @@ impl TikvConfig {
         config::canonicalize_sub_path(data_dir, DEFAULT_ROCKSDB_SUB_DIR)
     }
 
+    /// Adjusts worker counts that are bounded by the current CPU quota.
+    ///
+    /// Call this after applying all config sources and compatibility
+    /// migrations, and before [`TikvConfig::validate`].
+    pub fn adjust_cpu_limited_worker_counts(&mut self) {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        self.readpool
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.storage
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.raft_store
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+    }
+
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
         self.readpool.validate()?;
@@ -2860,6 +2904,13 @@ impl TikvConfig {
         self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.enable_crossbeam_memtable
+            && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
+        {
+            return Err("raftstore.raft-entry-max-size above 16MiB requires \
+                 kvengine.enable-crossbeam-memtable = true"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3389,6 +3440,7 @@ pub fn check_critical_config(config: &TikvConfig) -> Result<(), String> {
     // changes, user must guarantee relevant works have been done.
     if let Some(mut cfg) = get_last_config(&config.storage.data_dir) {
         cfg.compatible_adjust();
+        cfg.adjust_cpu_limited_worker_counts();
         if let Err(e) = cfg.validate() {
             warn!("last_tikv.toml is invalid but ignored: {:?}", e);
         }
@@ -3800,7 +3852,8 @@ impl ConfigController {
             let incoming = self.get_current();
             let mut updated = incoming.clone();
             updated.update(diff)?;
-            // Config might be adjusted in `validate`.
+            updated.adjust_cpu_limited_worker_counts();
+            // Other config values might still be adjusted in `validate`.
             updated.validate()?;
             incoming.diff(&updated)
         };
@@ -4672,19 +4725,117 @@ mod tests {
     }
 
     #[test]
-    fn test_compatible_adjust_validate_equal() {
-        // After calling many time of `compatible_adjust` and `validate` should has
-        // the same effect as calling `compatible_adjust` and `validate` one time
+    fn test_config_adjustments_are_idempotent() {
+        // Repeated compatibility and CPU-limit adjustments should have the same
+        // effect as running them once.
         let mut c = TikvConfig::default();
         let mut cfg = c.clone();
         c.compatible_adjust();
+        c.adjust_cpu_limited_worker_counts();
         c.validate().unwrap();
 
         for _ in 0..10 {
             cfg.compatible_adjust();
+            cfg.adjust_cpu_limited_worker_counts();
             cfg.validate().unwrap();
             assert_eq!(c, cfg);
         }
+    }
+
+    #[test]
+    fn test_adjust_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        cfg.readpool.unified.max_thread_count = read_pool_limit + 1;
+        cfg.storage.scheduler_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.storage.scheduler_background_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.raft_store.apply_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.store_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.aux_worker_count = aux_worker_limit + 1;
+
+        cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(cfg.storage.scheduler_worker_pool_size, scheduler_pool_limit);
+        assert_eq!(
+            cfg.storage.scheduler_background_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(cfg.raft_store.aux_worker_count, aux_worker_limit);
+    }
+
+    #[test]
+    fn test_online_config_adjusts_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.max-thread-count".to_owned(),
+            (read_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "storage.scheduler-worker-pool-size".to_owned(),
+            (scheduler_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.apply-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.store-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.aux-worker-count".to_owned(),
+            (aux_worker_limit + 1).to_string(),
+        );
+
+        let controller = ConfigController::new(cfg);
+        controller.update(change).unwrap();
+        let current = controller.get_current();
+        assert_eq!(current.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(
+            current.storage.scheduler_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(current.raft_store.aux_worker_count, aux_worker_limit);
     }
 
     #[test]
@@ -5399,6 +5550,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            enable-crossbeam-memtable = true
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -5406,6 +5558,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.kvengine.enable_crossbeam_memtable);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
@@ -5415,5 +5568,37 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].keyspace, 2);
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
+    }
+
+    #[test]
+    fn test_large_raft_entry_requires_crossbeam_memtable() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.enable-crossbeam-memtable = true")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        assert!(
+            controller
+                .update_config("raftstore.raft-entry-max-size", "17MiB")
+                .is_err()
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = true;
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("raftstore.raft-entry-max-size", "128MiB")
+            .unwrap();
+        assert_eq!(
+            controller.get_current().raft_store.raft_entry_max_size,
+            ReadableSize::mb(128)
+        );
     }
 }

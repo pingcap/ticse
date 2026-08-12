@@ -14,6 +14,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use cloud_encryption::ToEncryptionState;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvengine::{
@@ -808,7 +809,7 @@ impl Delegate {
         }
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
 
-        let encryption_key = loader.encryption_key.clone();
+        let encryption_state = loader.encryption_key.to_encryption_state();
         let txn_file = loader
             .txn_chunk_manager
             .load_txn_file_from_ref(
@@ -816,7 +817,7 @@ impl Delegate {
                 record.region_version,
                 &txn_file_ref,
                 false,
-                encryption_key,
+                encryption_state,
             )
             .map_err(|err| {
                 Error::Other(box_err!(

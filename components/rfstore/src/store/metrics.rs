@@ -51,6 +51,21 @@ make_static_metric! {
             region_sum,
         },
     }
+    pub struct ColdRegionStateTransitionCounterVec: IntCounter {
+        "state" => {
+            regular,
+            temp_regular,
+            cold,
+        },
+    }
+
+    pub struct ColdCampaignEventCounterVec: IntCounter {
+        "reason" => {
+            read_index,
+            leader_unknown,
+            store_down,
+        },
+    }
 }
 
 lazy_static! {
@@ -61,6 +76,32 @@ lazy_static! {
     .unwrap();
     pub static ref IDLE_PEER_COUNT: IntGauge =
         register_int_gauge!("rfstore_idle_peers_count", "The number of idle peers").unwrap();
+    pub static ref COLD_REGION_COUNT: IntGauge = register_int_gauge!(
+        "rfstore_cold_regions_count",
+        "The number of local regions whose peer is in the Cold state."
+    )
+    .unwrap();
+    pub static ref COLD_REGION_STATE_TRANSITION_COUNTER_VEC:
+        ColdRegionStateTransitionCounterVec = register_static_int_counter_vec!(
+        ColdRegionStateTransitionCounterVec,
+        "rfstore_cold_region_state_transitions_total",
+        "Total number of cold-region state transitions by destination state.",
+        &["state"]
+    )
+    .unwrap();
+    pub static ref COLD_LEADER_PROBE_PENDING_COUNT: IntGauge = register_int_gauge!(
+        "rfstore_cold_leader_probe_pending_count",
+        "The number of cold-region leader probes waiting for their timeout."
+    )
+    .unwrap();
+    pub static ref COLD_CAMPAIGN_EVENT_COUNTER_VEC: ColdCampaignEventCounterVec =
+        register_static_int_counter_vec!(
+            ColdCampaignEventCounterVec,
+            "rfstore_cold_campaign_events_total",
+            "Total number of cold-region campaign attempts by reason.",
+            &["reason"]
+        )
+        .unwrap();
     pub static ref LOCK_CACHE_LEN: IntGauge =
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
@@ -216,6 +257,11 @@ lazy_static! {
     pub static ref STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE: IntGauge = register_int_gauge!(
         "tikv_raft_enable_unpersisted_apply_regions",
         "The number of regions that enable apply unpersisted raft log."
+    ).unwrap();
+
+    pub static ref ENCRYPTION_APPLY_PAUSED_PEERS: IntGauge = register_int_gauge!(
+        "tikv_rfstore_encryption_apply_paused_peers",
+        "Current number of peers paused because an encrypted raft entry cannot be decrypted."
     ).unwrap();
 
     pub static ref APPLY_HANDLE_BATCH_COUNT_HISTOGRAM: Histogram =

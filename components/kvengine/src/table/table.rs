@@ -459,6 +459,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
+        let mut decoded = Self::decode(preamble);
+        decoded.len = value.len() as u32;
+        decoded.blob_ptr = value.as_ptr();
+        decoded
+    }
+
     pub(crate) fn new_with_meta_version(
         meta: u8,
         version: u64,
@@ -640,6 +647,8 @@ pub enum Error {
     SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("Encryption key unavailable: {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]

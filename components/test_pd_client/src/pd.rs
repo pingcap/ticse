@@ -2106,6 +2106,15 @@ impl PdClient for TestPdClient {
         // Cache it directly now.
         let store_id = stats.get_store_id();
         let mut cluster = self.cluster.wl();
+        if let Some(store) = cluster.stores.get_mut(&store_id) {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            store
+                .store
+                .set_last_heartbeat(now.min(i64::MAX as u128) as i64);
+        }
         let hot_spots = cluster
             .store_hotspots
             .entry(store_id)
@@ -2380,6 +2389,15 @@ impl PdClient for TestPdClient {
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
 
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let info = self
+            .cluster
+            .rl()
+            .get_keyspace_info(keyspace_id)
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
+        self.keyspace_meta_from_info(info)
+    }
+
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,
@@ -2411,9 +2429,7 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
-            return Box::pin(err(Error::Other(
-                format!("keyspace not found: {}", keyspace_id).into(),
-            )));
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
         }
 
         {

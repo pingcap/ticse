@@ -970,6 +970,7 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use cloud_encryption::EncryptionState;
     use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
     use super::*;
@@ -1483,7 +1484,7 @@ mod tests {
         let table = SsTable::new(
             std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
             BlockCache::new(BlockCacheType::None, 0, 4096),
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         assert_eq!(table.entries, 1);
