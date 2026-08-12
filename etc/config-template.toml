@@ -130,6 +130,11 @@
 ## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
 # max-tasks-per-keyspace = 2048
 
+## Wall time a read-pool task may poll before it cooperatively reschedules.
+## A shorter slice lets a keyspace that is behind on virtual time reach the
+## worker sooner, at the cost of rescheduling long tasks more often.
+# max-time-slice-us = 1000
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
@@ -266,6 +271,11 @@
 ## Number of range-scan keys between reschedule checks. Set to 0 to disable checkpoints owned by
 ## the range-scan caller.
 # range-scan-reschedule-check-keys = 32
+
+## Wall time a range-scan coroutine may run between yields on the legacy path. It applies only
+## when keyspace fairness is not installing a poll-scoped slice for the request; see
+## `readpool.unified.keyspace-fairness.max-time-slice-us` for that case.
+# range-scan-max-time-slice-us = 3000
 
 ## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by
 ## the BatchGet loop.
