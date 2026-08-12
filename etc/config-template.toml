@@ -446,9 +446,9 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
-## Use the Crossbeam-backed MemTable implementation. This startup-only switch
-## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
-# enable-crossbeam-memtable = false
+## Use the Crossbeam-backed MemTable implementation for serving shards. Set
+## this startup-only switch to false to use Arena for those MemTables.
+# enable-crossbeam-memtable = true
 
 [raftstore]
 ## Whether to enable Raft prevote.

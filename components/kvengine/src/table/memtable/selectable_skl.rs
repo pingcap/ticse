@@ -12,16 +12,14 @@ use crate::{
     table::{InnerKey, table::Value},
 };
 
-pub(crate) const ARENA_MAX_ENCODED_VALUE_SIZE: usize = super::arena::MAX_VAL_SIZE as usize;
-
 /// Selects the in-memory ordered-map implementation for a memtable.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MemTableImplementation {
     /// The original arena-backed skiplist. It cannot store values of 16 MiB or
     /// larger.
-    #[default]
     Arena,
     /// The Crossbeam skiplist, which has no 16 MiB value-size limit.
+    #[default]
     Crossbeam,
 }
 
@@ -88,12 +86,12 @@ enum SkipListInner {
 
 impl Default for SkipList {
     fn default() -> Self {
-        Self::new(None)
+        Self::with_implementation(MemTableImplementation::default(), None)
     }
 }
 
 impl SkipList {
-    /// Creates the default, arena-backed skiplist.
+    /// Creates an arena-backed skiplist.
     pub fn new(arena: Option<Arc<Arena>>) -> Self {
         Self::with_implementation(MemTableImplementation::Arena, arena)
     }

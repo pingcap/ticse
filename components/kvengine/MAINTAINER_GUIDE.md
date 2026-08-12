@@ -355,9 +355,11 @@ Invariant:
 
 Memtable storage invariants:
 
-- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
-  original Arena skiplist is the default; every new, split, or switched
-  memtable inherits the selected backend.
+- `kvengine.enable-crossbeam-memtable` selects the production shard backend at
+  startup. Crossbeam is the default; set the option to false to use the
+  original Arena skiplist. Every new, split, or switched memtable inherits the
+  selected backend. Code paths without a production shard configuration,
+  including remote memtable reconstruction, also default to Crossbeam.
 - Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
   above 16 MiB are accepted only when the Crossbeam backend is enabled.
 - In the Crossbeam backend, versions for one key form an immutable newest-first
