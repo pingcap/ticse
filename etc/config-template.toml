@@ -112,6 +112,15 @@
 ## Whether to enable keyspace fairness scheduling in the unified read pool.
 # enabled = false
 
+## Optional online override for the fair global CPU gate's read CPU ratio.
+## 0 inherits resource-control.max-read-cpu-ratio, which remains the startup
+## token-bucket ratio and the ratio used by the legacy admission path.
+## A non-zero value affects only the keyspace-fair YATP read pool and scales
+## measured CPU charges without resizing the token bucket. It must be in the
+## range [0.01, 1.0). It has no runtime effect unless keyspace fairness and its
+## global CPU gate are active.
+# max-read-cpu-ratio = 0
+
 ## Virtual time charged before polling a task.
 ## It is recommended to keep this much smaller than the YATP keyspace fair queue's
 ## max virtual-time lag. Multiple read-pool workers can precharge the same
@@ -1277,6 +1286,11 @@
 # ignore-keyspace-ids = "[]"
 
 ## Maximum CPU ratio for read operations.
+## This is a startup-only setting because it sizes the CPU token bucket and is
+## also the denominator used by the legacy admission path. Online config rejects
+## changes to it; change the static configuration and restart the process.
+## When keyspace fairness is enabled, its max-read-cpu-ratio setting can
+## override this ratio online for the fair read-pool path only.
 # max-read-cpu-ratio = 0.6
 
 ## Maximum read bytes per core per second.
@@ -1384,6 +1398,9 @@
 # burst-window = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
+## This applies only to the legacy CPU admission path. It is disabled while the
+## keyspace-fair global CPU gate is active so two feedback controls cannot
+## adjust the same global bucket.
 ## Hot update supported.
 # enable-dynamic-adjustment = false
 

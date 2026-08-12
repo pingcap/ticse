@@ -32,6 +32,7 @@ pub struct ReadLimiter {
 
 pub struct ReadLimiterCore {
     pub(crate) dry_run: AtomicBool,
+    startup_max_read_cpu_ratio: f64,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
     pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
 }
@@ -48,6 +49,7 @@ impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
         Self {
             dry_run: AtomicBool::from(config.dry_run),
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
         }
@@ -72,6 +74,7 @@ impl ReadLimiter {
 
     pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
         info!("set cpu throttle manager");
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         let mut guard = self.cpu_throttle_manager.write().unwrap();
         *guard = Some(manager);
     }
