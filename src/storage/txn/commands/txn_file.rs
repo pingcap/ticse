@@ -309,6 +309,14 @@ impl TxnFileCommand {
 
     #[maybe_async::both]
     async fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
+        // Only txn-file prewrite reaches this scan. Prewrite construction
+        // always populates `txn_file_snapshot`, so `gen_lock` uses
+        // `TxnFileLatchTarget::Present` and can block overlapping keys.
+        // The scheduler holds the txn-file region latch while processing this
+        // command. Prior overlapping commands release their latches only after
+        // apply finishes, and later overlapping commands wait, satisfying
+        // `SnapAccessCore::get_txn_file_conflict_write`'s concurrency contract.
+        fail::fail_point!("txn::before_get_txn_file_conflict_write");
         if let Some((key, um)) = snap_access
             .get_txn_file_conflict_write(self.txn_file())
             .await

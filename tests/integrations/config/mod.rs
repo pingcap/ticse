@@ -678,6 +678,7 @@ fn test_serde_custom_tikv_config() {
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
+        extra_cf_scan_mode: "legacy".to_owned(),
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,

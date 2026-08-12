@@ -288,6 +288,11 @@
 ## existing txn-file locks.
 # max-txn-file-locks-per-region = 32
 
+## EXTRA_CF conflict scan mode. `pruned` skips immutable datasets whose max timestamp cannot
+## contain a conflicting write and uses the physical-gap strategy heuristic. Set to `legacy`
+## to restore the pre-pruning ordered full scan and conflict-selection behavior.
+# extra-cf-scan-mode = "pruned"
+
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.
 ##
