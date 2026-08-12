@@ -41,18 +41,6 @@ pub(crate) fn resolve_field_kind(
     }
 }
 
-pub(crate) fn build_legacy_physical_index_analysis(
-    tokenizer_name: &str,
-    layout: &crate::IndexLayout,
-) -> Result<(PhysicalIndexSchema, TokenizerManager)> {
-    let index_fields = layout
-        .fields()
-        .iter()
-        .map(|field| legacy_index_field_with_bm25(tokenizer_name, field.enable_bm25()))
-        .collect::<Result<Vec<_>>>()?;
-    build_physical_index_analysis(&index_fields, layout)
-}
-
 pub(crate) fn build_physical_index_analysis(
     index_fields: &[FullTextIndexFieldDef],
     layout: &crate::IndexLayout,
@@ -65,17 +53,10 @@ pub(crate) fn build_physical_index_analysis(
 }
 
 pub(crate) fn legacy_index_field(tokenizer_name: &str) -> Result<FullTextIndexFieldDef> {
-    legacy_index_field_with_bm25(tokenizer_name, true)
-}
-
-fn legacy_index_field_with_bm25(
-    tokenizer_name: &str,
-    enable_bm25: bool,
-) -> Result<FullTextIndexFieldDef> {
     let mut index_field = FullTextIndexFieldDef::new();
     let mut index_field_option = FullTextIndexFieldOption::new();
     index_field_option.set_analyzer_type(legacy_tokenizer_name_to_analyzer_type(tokenizer_name)?);
-    index_field_option.set_enable_bm25(enable_bm25);
+    index_field_option.set_enable_bm25(true);
     index_field.set_index_field_option(index_field_option);
     Ok(index_field)
 }

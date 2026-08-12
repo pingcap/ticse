@@ -142,10 +142,7 @@ mod tests {
 
     fn text_document(query: &Query, text: &str) -> tantivy::TantivyDocument {
         let mut document = tantivy::TantivyDocument::new();
-        document.add_text(
-            query.document_fields().expect("resolved query")[0].field(),
-            text,
-        );
+        document.add_text(query.document_fields()[0].field(), text);
         document
     }
 
@@ -225,7 +222,7 @@ mod tests {
 
         // An empty query has no BM25 terms, so its field is not included in
         // `bm25_fields` and no token total is prepared for it.
-        let document_field = query.document_fields()?[0].field();
+        let document_field = query.document_fields()[0].field();
         assert!(Bm25StatisticsProvider::total_num_tokens(&query, document_field).is_err());
 
         let term = Term::from_field_text(document_field, "rust");

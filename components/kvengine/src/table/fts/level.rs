@@ -1251,11 +1251,16 @@ mod tests {
         );
         let mut query_info = tipb::FtsQueryInfo::new();
         query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        query_info.set_index_id(9);
+        query_info
+            .mut_columns()
+            .push(column(101, FieldTypeTp::String));
         query_info.mut_match_expr().push(match_expr);
-        let query = clara_fts::Query::new(query_info)
-            .unwrap()
-            .resolve_with_index_layout(&index_fields, &tracked_layout.index_layout)
-            .unwrap();
-        query.tantivy_query().unwrap();
+        clara_fts::Query::new_with_index_layout(
+            query_info,
+            &index_fields,
+            &tracked_layout.index_layout,
+        )
+        .unwrap();
     }
 }

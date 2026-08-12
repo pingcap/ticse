@@ -68,7 +68,7 @@ impl BruteScoredSearcher {
     }
 
     fn compile_evaluator(&self) -> Result<Box<dyn SingleDocumentEvaluator>> {
-        let schema = self.query.evaluation_schema()?;
+        let schema = self.query.evaluation_schema();
         let context = match self.query.info().get_query_type() {
             tipb::FtsQueryType::FtsQueryTypeWithScore => {
                 SingleDocumentEvaluationContext::with_scoring(schema, &self.query)
@@ -79,7 +79,7 @@ impl BruteScoredSearcher {
             query_type => return Err(anyhow!("unsupported FTS query type {query_type:?}")),
         };
         self.query
-            .tantivy_query()?
+            .tantivy_query()
             .single_document_evaluator(context)
             .map_err(map_evaluator_error)
     }
@@ -95,13 +95,13 @@ impl BruteScoredSearcher {
         let evaluator = self.compile_evaluator()?;
         let required_fields = self
             .query
-            .document_fields()?
+            .document_fields()
             .iter()
             .map(|field| field.field())
             .collect::<Vec<_>>();
         let preparer = SingleDocumentPreparer::for_fields(
-            self.query.evaluation_schema()?,
-            self.query.document_tokenizers()?,
+            self.query.evaluation_schema(),
+            self.query.document_tokenizers(),
             &required_fields,
         )
         .map_err(map_evaluator_error)?;
@@ -144,10 +144,7 @@ mod tests {
 
     fn text_document(query: &crate::Query, text: &str) -> tantivy::TantivyDocument {
         let mut document = tantivy::TantivyDocument::new();
-        document.add_text(
-            query.document_fields().expect("resolved query")[0].field(),
-            text,
-        );
+        document.add_text(query.document_fields()[0].field(), text);
         document
     }
 
@@ -426,10 +423,7 @@ mod benches {
 
     fn text_document(query: &crate::Query, text: &str) -> tantivy::TantivyDocument {
         let mut document = tantivy::TantivyDocument::new();
-        document.add_text(
-            query.document_fields().expect("resolved query")[0].field(),
-            text,
-        );
+        document.add_text(query.document_fields()[0].field(), text);
         document
     }
 

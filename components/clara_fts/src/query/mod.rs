@@ -13,6 +13,7 @@ use tantivy::{
     schema::{Field, Schema},
     tokenizer::TokenizerManager,
 };
+use tidb_query_datatype::FieldTypeAccessor;
 
 mod bm25;
 pub use bm25::{Bm25Stats, PreparedBm25Stats};
@@ -65,20 +66,10 @@ struct QueryCore {
     info: tipb::FtsQueryInfo,
 
     /// Executable query for indexed search and single-document evaluation.
-    ///
-    /// `None` is only valid when `match_expr` is present and still needs
-    /// index-layout resolution.
-    tantivy_query: Option<Box<dyn TantivyQuery + 'static>>,
-
-    /// Parsed match-expression metadata when this query uses the new
-    /// multi-field representation. Placeholder queries must be resolved with an
-    /// index layout before they can be executed by Tantivy.
-    match_expr: Option<FtsMatchExpr>,
+    tantivy_query: Box<dyn TantivyQuery + 'static>,
 
     /// Physical schema and analyzers used to prepare external documents.
-    ///
-    /// It is absent only on unresolved match-expression placeholders.
-    physical_context: Option<QueryPhysicalContext>,
+    physical_context: QueryPhysicalContext,
 
     /// Deduplicated terms that may request BM25 document frequencies.
     ///
@@ -118,18 +109,51 @@ fn ensure_text_field_layout(layout: &crate::SingleFieldLayout) -> Result<()> {
 }
 
 impl Query {
-    pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
+    /// Validates request metadata shared by every FTS query construction path.
+    ///
+    /// Legacy `query_text` requests identify their source through exactly one
+    /// entry in `columns`. Match-expression requests identify every source
+    /// through their expression metadata, so `columns` is not required for
+    /// that representation.
+    ///
+    /// Physical index fields and their layout are validated separately by
+    /// [`Query::new_with_index_layout`].
+    pub fn validate_info(info: &tipb::FtsQueryInfo) -> Result<()> {
+        match info.get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeWithScore | tipb::FtsQueryType::FtsQueryTypeNoScore => {
+            }
+            _ => {
+                bail!(
+                    "unsupported fts_query.query_type {:?}",
+                    info.get_query_type()
+                );
+            }
+        }
+        if !info.has_index_id() {
+            bail!("missing fts_query.index_id");
+        }
         if !info.get_match_expr().is_empty() {
             let match_expr = parse_match_exprs(info.get_match_expr())?;
-            tantivy_query::validate_scored_match_expr(&info, &match_expr)?;
-            return Self::new_match_expr_placeholder(info, match_expr);
+            tantivy_query::validate_scored_match_expr(info, &match_expr)?;
+            return Ok(());
         }
-        let layout = crate::IndexLayout::legacy_body();
-        let analysis = crate::physical_index_analysis::build_legacy_physical_index_analysis(
-            info.get_query_tokenizer(),
-            &layout,
-        )?;
-        Self::new_legacy_with_physical_analysis(info, layout.first_field(), analysis)
+        if info.get_columns().len() != 1 {
+            bail!(
+                "legacy FTS query requires exactly one column, got {}",
+                info.get_columns().len()
+            );
+        }
+        let fts_col = &info.get_columns()[0];
+        if !fts_col.has_column_id() {
+            bail!("missing fts_query.column.column_id");
+        }
+        if !fts_col.as_accessor().is_string_like() {
+            bail!(
+                "legacy fts_query.column.tp must be string, but got {}",
+                fts_col.get_tp()
+            );
+        }
+        Ok(())
     }
 
     fn new_legacy_with_physical_analysis(
@@ -141,12 +165,6 @@ impl Query {
             bail!("match_expr queries require index-layout resolution");
         }
         ensure_text_field_layout(selected_field)?;
-        if info.get_columns().len() != 1 {
-            bail!(
-                "legacy FTS query requires exactly one column, got {}",
-                info.get_columns().len()
-            );
-        }
         if info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore
             && !selected_field.enable_bm25()
         {
@@ -197,9 +215,8 @@ impl Query {
 
         Ok(Query(Arc::new(QueryCore {
             info,
-            tantivy_query: Some(Box::new(BooleanQuery::new(subqueries))),
-            match_expr: None,
-            physical_context: Some(QueryPhysicalContext {
+            tantivy_query: Box::new(BooleanQuery::new(subqueries)),
+            physical_context: QueryPhysicalContext {
                 schema,
                 tokenizers,
                 document_fields: vec![QueryDocumentField {
@@ -207,25 +224,25 @@ impl Query {
                     field,
                     field_type: selected_field.field_type(),
                 }],
-            }),
+            },
             bm25_terms,
             bm25_fields,
             prepared_bm25: OnceLock::new(),
         })))
     }
 
+    /// Builds a complete executable query against a persisted physical index
+    /// layout.
+    ///
+    /// Both indexed search and brute-force evaluation require this physical
+    /// context, so `Query` does not expose an unresolved construction state.
     pub fn new_with_index_layout(
         info: tipb::FtsQueryInfo,
         tracked_index_fields: &[FullTextIndexFieldDef],
         index_layout: &crate::IndexLayout,
     ) -> Result<Self> {
+        Self::validate_info(&info)?;
         if info.get_match_expr().is_empty() {
-            if info.get_columns().len() != 1 {
-                bail!(
-                    "legacy FTS query requires exactly one column, got {}",
-                    info.get_columns().len()
-                );
-            }
             if tracked_index_fields.len() != index_layout.fields().len() {
                 bail!(
                     "tracked index field count {} does not match index layout field count {}",
@@ -264,42 +281,6 @@ impl Query {
         Self::new_match_expr_with_index_layout(info, match_expr, tracked_index_fields, index_layout)
     }
 
-    pub fn resolve_with_index_layout(
-        &self,
-        tracked_index_fields: &[FullTextIndexFieldDef],
-        index_layout: &crate::IndexLayout,
-    ) -> Result<Self> {
-        if self.0.tantivy_query.is_some() {
-            return Ok(self.clone());
-        }
-        let match_expr = self
-            .0
-            .match_expr
-            .clone()
-            .ok_or_else(|| anyhow!("missing parsed match_expr on placeholder query"))?;
-        Self::new_match_expr_with_index_layout(
-            self.info().clone(),
-            match_expr,
-            tracked_index_fields,
-            index_layout,
-        )
-    }
-
-    fn new_match_expr_placeholder(
-        info: tipb::FtsQueryInfo,
-        match_expr: FtsMatchExpr,
-    ) -> Result<Self> {
-        Ok(Query(Arc::new(QueryCore {
-            info,
-            tantivy_query: None,
-            match_expr: Some(match_expr),
-            physical_context: None,
-            bm25_terms: Vec::new(),
-            bm25_fields: Vec::new(),
-            prepared_bm25: OnceLock::new(),
-        })))
-    }
-
     fn new_match_expr_with_index_layout(
         info: tipb::FtsQueryInfo,
         match_expr: FtsMatchExpr,
@@ -320,13 +301,12 @@ impl Query {
         )?;
         Ok(Query(Arc::new(QueryCore {
             info,
-            tantivy_query: Some(lowered.query),
-            match_expr: Some(match_expr),
-            physical_context: Some(QueryPhysicalContext {
+            tantivy_query: lowered.query,
+            physical_context: QueryPhysicalContext {
                 schema,
                 tokenizers,
                 document_fields: lowered.document_fields,
-            }),
+            },
             bm25_terms: lowered.bm25_terms,
             bm25_fields: lowered.bm25_fields,
             prepared_bm25: OnceLock::new(),
@@ -339,38 +319,28 @@ impl Query {
     }
 
     #[inline]
-    pub fn uses_match_expr(&self) -> bool {
-        self.0.match_expr.is_some()
-    }
-
-    #[inline]
-    fn physical_context(&self) -> Result<&QueryPhysicalContext> {
-        self.0
-            .physical_context
-            .as_ref()
-            .ok_or_else(|| anyhow!("query does not have a resolved physical index context"))
+    fn physical_context(&self) -> &QueryPhysicalContext {
+        &self.0.physical_context
     }
 
     /// Returns the physical Tantivy schema used to prepare external documents.
     #[inline]
-    pub fn evaluation_schema(&self) -> Result<&Schema> {
-        Ok(&self.physical_context()?.schema)
+    pub fn evaluation_schema(&self) -> &Schema {
+        &self.physical_context().schema
     }
 
     /// Returns the per-index tokenizer registry paired with
     /// [`Self::evaluation_schema`].
     #[inline]
-    pub fn document_tokenizers(&self) -> Result<&TokenizerManager> {
-        Ok(&self.physical_context()?.tokenizers)
+    pub fn document_tokenizers(&self) -> &TokenizerManager {
+        &self.physical_context().tokenizers
     }
 
     /// Returns logical-column to physical-field bindings required to build an
     /// external Tantivy document.
-    ///
-    /// Returns an error until the query is resolved against an index layout.
     #[inline]
-    pub fn document_fields(&self) -> Result<&[QueryDocumentField]> {
-        Ok(self.physical_context()?.document_fields.as_slice())
+    pub fn document_fields(&self) -> &[QueryDocumentField] {
+        self.physical_context().document_fields.as_slice()
     }
 
     /// Returns deduplicated, sorted terms that may request BM25 document
@@ -387,14 +357,9 @@ impl Query {
     }
 
     /// Returns the executable Tantivy query.
-    ///
-    /// Returns an error until a match-expression query has been resolved
-    /// against an index layout.
     #[inline]
-    pub fn tantivy_query(&self) -> Result<&(dyn TantivyQuery + 'static)> {
-        self.0.tantivy_query.as_deref().ok_or_else(|| {
-            anyhow!("match_expr query must be resolved with an index layout before execution")
-        })
+    pub fn tantivy_query(&self) -> &(dyn TantivyQuery + 'static) {
+        self.0.tantivy_query.as_ref()
     }
 
     /// Returns the prepared BM25 statistics if available.
@@ -416,15 +381,6 @@ impl Query {
         }
         let prepared = PreparedBm25Stats::new(self.bm25_fields(), self.bm25_terms(), stats)?;
         Ok(self.0.prepared_bm25.set(prepared).is_ok())
-    }
-}
-
-impl std::convert::TryFrom<tipb::FtsQueryInfo> for Query {
-    type Error = anyhow::Error;
-
-    #[inline]
-    fn try_from(info: tipb::FtsQueryInfo) -> Result<Self> {
-        Self::new(info)
     }
 }
 
@@ -503,14 +459,22 @@ pub mod test_util {
     pub fn make_scored_query(plain_info: &PlainFtsQueryInfo) -> Query {
         let mut info = plain_info.as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
-        Query::new(info).unwrap()
+        make_legacy_query(info)
     }
 
     /// Creates a new query for searching without scoring.
     pub fn make_unscored_query(plain_info: &PlainFtsQueryInfo) -> Query {
         let mut info = plain_info.as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-        Query::new(info).unwrap()
+        make_legacy_query(info)
+    }
+
+    fn make_legacy_query(info: tipb::FtsQueryInfo) -> Query {
+        let mut index_field =
+            crate::physical_index_analysis::legacy_index_field(info.get_query_tokenizer()).unwrap();
+        index_field.set_col_id(info.get_columns()[0].get_column_id());
+        Query::new_with_index_layout(info, &[index_field], &crate::IndexLayout::legacy_body())
+            .unwrap()
     }
 }
 
@@ -580,6 +544,53 @@ mod tests {
         results.iter().map(|result| result.doc_id).collect()
     }
 
+    #[test]
+    fn test_query_constructor_rejects_invalid_request_metadata() {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let column_id = info.get_columns()[0].get_column_id();
+        info.clear_index_id();
+
+        let index_fields = vec![standard_index_field(column_id, true)];
+        let index_layout = crate::IndexLayout::legacy_body();
+        let error = Query::new_with_index_layout(info, &index_fields, &index_layout)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("missing fts_query.index_id"));
+    }
+
+    #[test]
+    fn test_validate_info_rejects_invalid_match_expr() {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.mut_match_expr().push(tipb::Expr::new());
+
+        let error = Query::validate_info(&info).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported FTS match_expr type")
+        );
+    }
+
+    #[test]
+    fn test_legacy_query_requires_column_metadata() {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.clear_columns();
+
+        let index_fields = vec![standard_index_field(test_util::DEFAULT_FTS_COLUMN_ID, true)];
+        let index_layout = crate::IndexLayout::legacy_body();
+        let error = Query::new_with_index_layout(info, &index_fields, &index_layout)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("legacy FTS query requires exactly one column, got 0")
+        );
+    }
+
     fn score_for_doc(results: &[crate::ScoredResult], doc_id: u32) -> f32 {
         results
             .iter()
@@ -597,21 +608,20 @@ mod tests {
         .as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
 
-        let query = Query::new(info)?;
+        let index_fields = vec![standard_index_field(test_util::DEFAULT_FTS_COLUMN_ID, true)];
+        let query =
+            Query::new_with_index_layout(info, &index_fields, &crate::IndexLayout::legacy_body())?;
         assert_eq!(
-            query.evaluation_schema()?.get_field("body")?,
+            query.evaluation_schema().get_field("body")?,
             crate::SINGLE_TEXT_FIELD
         );
-        assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
-        assert_eq!(query.document_fields()?.len(), 1);
+        assert!(query.document_tokenizers().get("STANDARD_V1").is_some());
+        assert_eq!(query.document_fields().len(), 1);
         assert_eq!(
-            query.document_fields()?[0].column_id(),
+            query.document_fields()[0].column_id(),
             test_util::DEFAULT_FTS_COLUMN_ID
         );
-        assert_eq!(
-            query.document_fields()?[0].field(),
-            crate::SINGLE_TEXT_FIELD
-        );
+        assert_eq!(query.document_fields()[0].field(), crate::SINGLE_TEXT_FIELD);
         assert!(query.bm25_terms().is_empty());
         assert!(query.bm25_fields().is_empty());
         Ok(())
@@ -633,16 +643,16 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
 
         let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
-        assert_eq!(query.evaluation_schema()?.num_fields(), 2);
-        assert!(query.document_tokenizers()?.get("STANDARD_V1").is_some());
-        assert_eq!(query.document_fields()?.len(), 1);
-        assert_eq!(query.document_fields()?[0].column_id(), 202);
-        assert_eq!(query.document_fields()?[0].field(), Field::from_field_id(1));
+        assert_eq!(query.evaluation_schema().num_fields(), 2);
+        assert!(query.document_tokenizers().get("STANDARD_V1").is_some());
+        assert_eq!(query.document_fields().len(), 1);
+        assert_eq!(query.document_fields()[0].column_id(), 202);
+        assert_eq!(query.document_fields()[0].field(), Field::from_field_id(1));
         Ok(())
     }
 
     #[test]
-    fn test_match_expr_query_requires_resolution_before_search() -> Result<()> {
+    fn test_match_expr_query_is_complete_after_construction() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
         let index_fields = vec![standard_index_field(101, true)];
         let mut writer =
@@ -658,26 +668,12 @@ mod tests {
             "rust",
             vec![field_ref(101, "STANDARD_V1")],
         ));
-        let query = Query::new(info)?;
-        assert!(
-            query
-                .document_fields()
-                .unwrap_err()
-                .to_string()
-                .contains("does not have a resolved physical index context")
-        );
-        assert!(
-            query
-                .tantivy_query()
-                .unwrap_err()
-                .to_string()
-                .contains("must be resolved with an index layout")
-        );
-        let err = match reader.search_new(&query) {
-            Ok(_) => panic!("expected unresolved match_expr query to fail"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("must be resolved with an index layout"));
+        info.clear_columns();
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        assert!(query.info().get_columns().is_empty());
+        assert_eq!(query.document_fields().len(), 1);
+        assert_eq!(query.document_fields()[0].column_id(), 101);
+        assert_eq!(reader.search_new(&query)?.count(), 1);
         Ok(())
     }
 
@@ -716,11 +712,11 @@ mod tests {
             "rust",
             vec![field_ref(101, "STANDARD_V1")],
         ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
-        assert_eq!(query.document_fields()?.len(), 2);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        assert_eq!(query.document_fields().len(), 2);
         assert_eq!(
             query
-                .document_fields()?
+                .document_fields()
                 .iter()
                 .map(|binding| binding.field().field_id())
                 .collect::<Vec<_>>(),
@@ -781,7 +777,7 @@ mod tests {
             "rus",
             vec![field_ref(101, "STANDARD_V1")],
         ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
 
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
         let mut matching_document = tantivy::TantivyDocument::new();
@@ -812,7 +808,7 @@ mod tests {
             vec![field_ref(101, "STANDARD_V1")],
         ));
 
-        let error = match Query::new(info)?.resolve_with_index_layout(&index_fields, &layout) {
+        let error = match Query::new_with_index_layout(info, &index_fields, &layout) {
             Ok(_) => panic!("expected scored multi-token prefix query to fail"),
             Err(error) => error,
         };
@@ -842,10 +838,10 @@ mod tests {
             "database systems",
             vec![field_ref(202, "NGRAM_V1")],
         ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
         assert!(
             query
-                .document_tokenizers()?
+                .document_tokenizers()
                 .get("NGRAM_V1_FIELD_0")
                 .is_some()
         );
@@ -873,7 +869,7 @@ mod tests {
             "rust",
             vec![field_ref(101, "STANDARD_V1")],
         ));
-        let query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
         assert_eq!(query.bm25_terms().len(), 1);
         assert_eq!(query.bm25_fields().len(), 1);
 
@@ -957,8 +953,7 @@ mod tests {
             "rust",
             vec![field_ref(101, "STANDARD_V1"), field_ref(202, "STANDARD_V1")],
         ));
-        let prepared_query =
-            Query::new(info.clone())?.resolve_with_index_layout(&index_fields, &layout)?;
+        let prepared_query = Query::new_with_index_layout(info.clone(), &index_fields, &layout)?;
         assert_eq!(prepared_query.bm25_terms().len(), 2);
         assert_eq!(prepared_query.bm25_fields().len(), 2);
 
@@ -967,7 +962,7 @@ mod tests {
         reader_b.accumulate_bm25_stats(&prepared_query, &mut stats)?;
         assert!(prepared_query.prepare_bm25_once(stats)?);
 
-        let combined_query = Query::new(info)?.resolve_with_index_layout(&index_fields, &layout)?;
+        let combined_query = Query::new_with_index_layout(info, &index_fields, &layout)?;
         let mut results_a = Vec::new();
         let mut results_b = Vec::new();
         let mut results_combined = Vec::new();
