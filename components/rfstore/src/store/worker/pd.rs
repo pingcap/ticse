@@ -1718,7 +1718,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        mut region_stat: RegionStat,
+        region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
         bucket_meta: Option<metapb::BucketMeta>,
@@ -1796,12 +1796,6 @@ impl PdRunner {
         } else {
             None
         };
-
-        // FIXME: Do we need this logic?
-        // For EssentialV2/Premium, update the region_stat.approximate_columnar_kv_size
-        // to record the region’s uncompressed columnar KV size. It will be
-        // collected by PD for metering.
-        // region_stat.approximate_columnar_kv_size = columnar_kv_size.unwrap_or(0);
 
         // For Starter/Essential, update the storage_size metrics for metering
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
