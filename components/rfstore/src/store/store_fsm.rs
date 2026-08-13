@@ -94,6 +94,8 @@ struct Workers {
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
+    fail_fast_check_worker: tikv_util::worker::Worker,
+    fail_fast_monitor: Option<FailFastMonitor>,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -248,12 +250,15 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let last_raft_append_success_at_millis = Arc::new(AtomicU64::new(0));
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
             disk_check_dispatch_worker,
+            fail_fast_check_worker: Builder::new("fail_fast_check").thread_count(1).create(),
+            fail_fast_monitor: None,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -340,7 +345,6 @@ impl RaftBatchSystem {
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
-        self.workers = Some(workers);
 
         #[derive(Clone)]
         struct ApplyPoolCtx {
@@ -396,6 +400,42 @@ impl RaftBatchSystem {
             .build_future_pool();
         self.apply_pool = Some(apply_pool);
 
+        // Build one symmetric target list for the fail-fast monitor while
+        // keeping the producer-side differences explicit:
+        // - raft WAL carries the `rfengine.persist` progress veto
+        // - raft data is probed only when it lives on a different mount
+        // - kv contributes one target per independent local dir
+        let mut fail_fast_targets = vec![FailFastTarget::raft_wal(
+            rf_wal_dir.unwrap().to_path_buf(),
+            last_raft_append_success_at_millis.clone(),
+        )];
+        if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            fail_fast_targets.push(FailFastTarget::raft_data(
+                rfdb_dir.unwrap().to_path_buf(),
+                ctx.engines.raft.async_wal_sync_success_at_millis(),
+            ));
+        }
+        fail_fast_targets.extend(
+            engines
+                .kv
+                .local_disk_sync_progress_targets()
+                .into_iter()
+                .filter(|(dir, _)| {
+                    path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
+                        && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
+                })
+                .map(|(dir, last_sync_success_at_millis)| {
+                    FailFastTarget::kv(dir, last_sync_success_at_millis)
+                }),
+        );
+        let fail_fast_monitor = FailFastMonitor::new(
+            cfg.clone(),
+            fail_fast_targets,
+            workers.fail_fast_check_worker.clone(),
+        )?;
+        workers.fail_fast_monitor = Some(fail_fast_monitor);
+        self.workers = Some(workers);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
             self.router.clone(),
@@ -404,6 +444,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            last_raft_append_success_at_millis,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -476,6 +517,10 @@ impl RaftBatchSystem {
         workers.schema_worker.stop();
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
+        if let Some(monitor) = workers.fail_fast_monitor.as_ref() {
+            monitor.stop();
+        }
+        workers.fail_fast_check_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }

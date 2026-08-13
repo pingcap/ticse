@@ -125,6 +125,12 @@ pub fn timespec_to_ns(t: Timespec) -> u64 {
     (t.sec as u64) * NANOSECONDS_PER_SECOND + t.nsec as u64
 }
 
+/// Returns the current raw monotonic time in milliseconds.
+#[inline]
+pub fn monotonic_raw_now_millis() -> u64 {
+    timespec_to_ns(monotonic_raw_now()) / NANOSECONDS_PER_MILLISECOND
+}
+
 #[inline]
 pub fn get_time() -> Timespec {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
