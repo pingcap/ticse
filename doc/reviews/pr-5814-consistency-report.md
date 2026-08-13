@@ -22,7 +22,7 @@ The production behavior is consistent with PR #5814:
 The core production patch is a release-context adaptation rather than a textual
 copy because `archive.rs` diverged between branches. The resulting behavior is
 implemented in
-[`components/native_br/src/archive.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/components/native_br/src/archive.rs).
+[`components/native_br/src/archive.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/components/native_br/src/archive.rs).
 
 #### Intentional Differences
 
@@ -30,9 +30,9 @@ implemented in
   `restore_keyspace.rs` to a new `archive.rs`. The release branch already had
   additional archive coverage and release-specific restore behavior in the old
   module. The backport preserves those existing tests in
-  [`restore_keyspace.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/tests/cloud_engine/native_backup/restore_keyspace.rs)
+  [`restore_keyspace.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/tests/cloud_engine/native_backup/restore_keyspace.rs)
   and places only the new retry regression in
-  [`archive.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/tests/cloud_engine/native_backup/archive.rs).
+  [`archive.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/tests/cloud_engine/native_backup/archive.rs).
   This avoids duplicate long-running clusters and a process-global failpoint
   race.
 - **Restore API:** Three calls were adapted to the release signature, which does

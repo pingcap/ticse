@@ -10,10 +10,10 @@ aborted the entire archive run.
 
 #### Solution Walkthrough
 
-- [`ArchiveCandidateErrorClass`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/components/native_br/src/archive.rs#L299)
+- [`ArchiveCandidateErrorClass`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/components/native_br/src/archive.rs#L299)
   classifies only `RejectReplayRestore` as skippable. All other errors remain
   fatal.
-- [`ArchiveState::advance`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/components/native_br/src/archive.rs#L445)
+- [`ArchiveState::advance`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/components/native_br/src/archive.rs#L445)
   borrows `previous_backup` while evaluating a candidate. A rejected candidate
   therefore cannot consume the last usable comparison base.
 - Rejection advances through the existing next-backup lookup without publishing
@@ -32,7 +32,7 @@ No blocking findings remain.
 During review, the first conflict resolution duplicated the release branch's
 existing archive integration suite, including a process-global failpoint test.
 This was fixed before handoff: the existing release tests remain in
-[`restore_keyspace.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/pingyu/cherry-pick-5814-to-release-nextgen-202603/tests/cloud_engine/native_backup/restore_keyspace.rs#L154),
+[`restore_keyspace.rs`](https://github.com/tidbcloud/cloud-storage-engine/blob/4c2c2a4e25f836b6d7591b2459fc934e6e41cf26/tests/cloud_engine/native_backup/restore_keyspace.rs#L154),
 while the new module contains only the retry regression.
 
 Residual risk, low: the integration scenario is timing-dependent because an
