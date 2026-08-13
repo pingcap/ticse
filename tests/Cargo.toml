@@ -197,7 +197,6 @@ codec = { workspace = true }
 concurrency_manager = { workspace = true }
 criterion = "0.3"
 criterion-cpu-time = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 external_storage_export = { workspace = true }
 file_system = { workspace = true }
