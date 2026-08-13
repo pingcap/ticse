@@ -26,7 +26,10 @@ use tikv_util::error;
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
-use crate::{interface::*, util::columnar_scanner::build_columnar_scanner};
+use crate::{
+    interface::*,
+    util::columnar_scanner::{build_columnar_scanner, table_scan_uses_cse_columnar_features},
+};
 
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
@@ -38,8 +41,22 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
     /// Checks whether this executor can be used.
     #[inline]
     pub fn check_supported(descriptor: &TableScan) -> Result<()> {
-        check_columns_info_supported(descriptor.get_columns())
+        check_columns_info_supported(descriptor.get_columns())?;
+        check_commit_ts_with_columnar_features(descriptor)
     }
+}
+
+fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<()> {
+    let load_commit_ts = table_scan
+        .get_columns()
+        .iter()
+        .any(|column| column.get_column_id() == EXTRA_COMMIT_TS_COL_ID);
+    if load_commit_ts && table_scan_uses_cse_columnar_features(table_scan) {
+        return Err(other_err!(
+            "TableScan cannot output _tidb_commit_ts with CSE columnar-only features"
+        ));
+    }
+    Ok(())
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
@@ -53,6 +70,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         allow_columnar_scanner: bool,
         reschedule_check_keys: usize,
     ) -> Result<Self> {
+        check_commit_ts_with_columnar_features(&table_scan)?;
         let load_commit_ts = table_scan
             .get_columns()
             .iter()

@@ -125,6 +125,16 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         user_key: &Key,
         load_commit_ts: bool,
     ) -> Result<Option<ValueEntry>> {
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get_entry entry";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "load_commit_ts" => load_commit_ts
+        );
+
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
@@ -135,23 +145,39 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         )
         .await?;
 
-        if item.value_len() == 0 {
-            return Ok(None);
-        }
-
-        let commit_ts = if load_commit_ts {
-            let commit_ts = if item.user_meta_len() > 0 {
-                UserMeta::from_slice(item.user_meta()).commit_ts
+        let result = if item.value_len() > 0 {
+            let commit_ts = if load_commit_ts {
+                if item.user_meta_len() == 0 {
+                    return Err(ErrorInner::Other(box_err!(
+                        "CloudStore visible value is missing user metadata"
+                    ))
+                    .into());
+                }
+                Some(TimeStamp::new(
+                    UserMeta::from_slice(item.user_meta()).commit_ts,
+                ))
             } else {
-                // Legacy values may not have UserMeta. Their MVCC version is still the
-                // commit timestamp used to select the visible value.
-                item.version
+                None
             };
-            Some(TimeStamp::new(commit_ts))
+            Some(ValueEntry::new(item.get_value().to_vec(), commit_ts))
         } else {
             None
         };
-        Ok(Some(ValueEntry::new(item.get_value().to_vec(), commit_ts)))
+
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get_entry result";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?result
+                .as_ref()
+                .map(|entry| log_wrappers::Value::value(&entry.value)),
+            "commit_ts" => ?result.as_ref().and_then(|entry| entry.commit_ts)
+        );
+
+        Ok(result)
     }
 
     fn incremental_get_take_statistics(&mut self) -> Statistics {

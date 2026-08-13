@@ -23,7 +23,7 @@ use tidb_query_executors::{
 };
 use tikv::storage::{Scanner, mvcc::CloudReader, txn::CloudStoreScanner};
 use tikv_kv::SEEK_BOUND;
-use tipb::{ColumnInfo, IndexScan, TableScan};
+use tipb::{AnnQueryInfo, ColumnInfo, ColumnarIndexInfo, Expr, IndexScan, TableScan};
 use txn_types::{Key, LockType, TsSet, WriteType};
 
 use super::{
@@ -141,6 +141,71 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
                 .to_int_vec(),
             expected_commit_ts
         );
+    }
+}
+
+#[test]
+fn test_reject_commit_ts_with_cse_columnar_features() {
+    let mut commit_ts_column = ColumnInfo::default();
+    commit_ts_column
+        .as_mut_accessor()
+        .set_tp(FieldTypeTp::LongLong);
+    commit_ts_column.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
+
+    let mut deprecated_ann_scan = TableScan::default();
+    deprecated_ann_scan.set_deprecated_ann_query(AnnQueryInfo::default());
+
+    let mut columnar_index_scan = TableScan::default();
+    columnar_index_scan.set_used_columnar_indexes(vec![ColumnarIndexInfo::default()].into());
+
+    let mut pushed_down_filter_scan = TableScan::default();
+    pushed_down_filter_scan.set_pushed_down_filter_conditions(vec![Expr::default()].into());
+
+    for (feature, mut descriptor) in [
+        ("deprecated ANN query", deprecated_ann_scan),
+        ("used columnar indexes", columnar_index_scan),
+        ("pushed-down filter conditions", pushed_down_filter_scan),
+    ] {
+        descriptor.mut_columns().push(commit_ts_column.clone());
+
+        let error = BatchTableScanExecutor::check_supported(&descriptor).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "TableScan cannot output _tidb_commit_ts with CSE columnar-only features"
+            ),
+            "feature: {}, error: {}",
+            feature,
+            error
+        );
+
+        for allow_columnar_scanner in [false, true] {
+            let result = BatchTableScanExecutor::<_, ApiV1>::new(
+                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                Arc::new(EvalConfig::default()),
+                descriptor.clone(),
+                vec![],
+                None,
+                allow_columnar_scanner,
+                0,
+            );
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!(
+                    "TableScan unexpectedly accepted _tidb_commit_ts with {}; \
+                     allow_columnar_scanner: {}",
+                    feature, allow_columnar_scanner
+                ),
+            };
+            assert!(
+                error.to_string().contains(
+                    "TableScan cannot output _tidb_commit_ts with CSE columnar-only features"
+                ),
+                "feature: {}, allow_columnar_scanner: {}, error: {}",
+                feature,
+                allow_columnar_scanner,
+                error
+            );
+        }
     }
 }
 
