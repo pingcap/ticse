@@ -9,7 +9,6 @@ use std::{
 };
 
 use collections::{HashMap, HashSet};
-use engine_rocks::RocksEngine;
 use engine_traits::CF_DEFAULT;
 use file_system::IoRateLimiter;
 use futures::executor::block_on;
@@ -24,7 +23,7 @@ use pd_client::PdClient;
 use raftstore::{Error, Result, store::*};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, TestPdClient};
-use tikv::server::Result as ServerResult;
+use tikv::{server::Result as ServerResult, storage::RocksEngine};
 use tikv_util::{
     HandyRwLock,
     time::{Instant, ThreadReadId},

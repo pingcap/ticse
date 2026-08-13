@@ -1179,8 +1179,6 @@ fn find_extra_cf_conflict(
 pub mod tests {
     #[cfg(test)]
     use std::borrow::Cow;
-    #[cfg(test)]
-    use std::sync::Arc;
 
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::Context;
@@ -2306,7 +2304,7 @@ pub mod tests {
     }
 
     #[cfg(test)]
-    pub type OldValueRandomTest = Box<dyn Fn(Arc<RocksSnapshot>, TimeStamp) -> Result<OldValue>>;
+    pub type OldValueRandomTest = Box<dyn Fn(RocksSnapshot, TimeStamp) -> Result<OldValue>>;
     #[cfg(test)]
     pub fn old_value_random(
         key: &[u8],

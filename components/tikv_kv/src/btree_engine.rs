@@ -1,6 +1,8 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#[cfg(any(test, feature = "testexport"))]
+use std::sync::OnceLock;
 use std::{
     collections::{
         BTreeMap,
@@ -9,14 +11,19 @@ use std::{
     default::Default,
     fmt::{self, Debug, Display, Formatter},
     ops::RangeBounds,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
-use futures::{Future, Stream, future, stream};
+use futures::{Future, Stream, stream};
 use kvproto::kvrpcpb::Context;
-use txn_types::{Key, Value};
+#[cfg(any(test, feature = "testexport"))]
+use txn_types::LockType;
+use txn_types::{Key, Value, WriteRef, WriteType};
 
 use super::SnapContext;
 use crate::{
@@ -26,14 +33,14 @@ use crate::{
 
 type RwLockTree = RwLock<BTreeMap<Key, Value>>;
 
-/// The BTreeEngine(based on `BTreeMap`) is in memory and only used in tests and
-/// benchmarks. Note: The `snapshot()` and `async_snapshot()` methods are fake,
-/// the returned snapshot is not isolated, they will be affected by the later
-/// modifies.
+/// The `BTreeEngine` is an in-memory engine used by logic tests and benchmarks.
+/// It deliberately provides no persistence or physical-SST behavior.
 #[derive(Clone)]
 pub struct BTreeEngine {
     cf_names: Vec<CfName>,
     cf_contents: Vec<Arc<RwLockTree>>,
+    raft_extension: crate::FakeExtension,
+    not_leader: Arc<AtomicBool>,
 }
 
 impl BTreeEngine {
@@ -55,6 +62,8 @@ impl BTreeEngine {
         Self {
             cf_names,
             cf_contents,
+            raft_extension: crate::FakeExtension,
+            not_leader: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -65,6 +74,12 @@ impl BTreeEngine {
             .position(|&c| c == cf)
             .expect("CF not exist!");
         self.cf_contents[index].clone()
+    }
+
+    /// Makes subsequent request prechecks return a not-leader error. This is a
+    /// lightweight error-injection hook used by request-routing tests.
+    pub fn trigger_not_leader(&self) {
+        self.not_leader.store(true, Ordering::SeqCst);
     }
 }
 
@@ -80,11 +95,26 @@ impl Engine for BTreeEngine {
     type Local = BTreeEngine;
 
     fn kv_engine(&self) -> Option<BTreeEngine> {
-        unimplemented!();
+        Some(self.clone())
     }
 
-    fn modify_on_kv_engine(&self, _: HashMap<u64, Vec<Modify>>) -> EngineResult<()> {
-        unimplemented!();
+    type RaftExtension = crate::FakeExtension;
+
+    fn raft_extension(&self) -> &Self::RaftExtension {
+        &self.raft_extension
+    }
+
+    fn modify_on_kv_engine(&self, region_modifies: HashMap<u64, Vec<Modify>>) -> EngineResult<()> {
+        write_modifies(self, region_modifies.into_values().flatten().collect())
+    }
+
+    fn precheck_write_with_ctx(&self, _ctx: &Context) -> EngineResult<()> {
+        if !self.not_leader.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut error = kvproto::errorpb::Error::default();
+        error.mut_not_leader().set_region_id(100);
+        Err(EngineError::from(EngineErrorInner::Request(error)))
     }
 
     type WriteRes = impl Stream<Item = WriteEvent> + Send;
@@ -92,22 +122,32 @@ impl Engine for BTreeEngine {
         &self,
         _ctx: &Context,
         batch: WriteData,
-        _subscribed: u8,
-        _on_applied: Option<OnAppliedCb>,
+        subscribed: u8,
+        on_applied: Option<OnAppliedCb>,
         _tracker: Option<TrackerToken>,
     ) -> Self::WriteRes {
-        let res = if batch.modifies.is_empty() {
+        let is_empty = batch.modifies.is_empty();
+        let mut result = if is_empty {
             Err(EngineError::from(EngineErrorInner::EmptyRequest))
         } else {
             write_modifies(self, batch.modifies)
         };
+        if let Some(callback) = on_applied {
+            callback(&mut result);
+        }
 
-        stream::once(future::ready(WriteEvent::Finished(res)))
+        let mut events = Vec::with_capacity(WriteEvent::event_capacity(subscribed));
+        if !is_empty && WriteEvent::subscribed_proposed(subscribed) {
+            events.push(WriteEvent::Proposed);
+        }
+        if !is_empty && WriteEvent::subscribed_committed(subscribed) {
+            events.push(WriteEvent::Committed);
+        }
+        events.push(WriteEvent::Finished(result));
+        stream::iter(events)
     }
 
     type SnapshotRes = impl Future<Output = EngineResult<Self::Snap>> + Send;
-    /// warning: It returns a fake snapshot whose content will be affected by
-    /// the later modifies!
     fn async_snapshot(&mut self, _ctx: SnapContext<'_>) -> Self::SnapshotRes {
         futures::future::ready(Ok(BTreeEngineSnapshot::new(self)))
     }
@@ -259,38 +299,214 @@ impl Snapshot for BTreeEngineSnapshot {
     fn ext(&self) -> DummySnapshotExt {
         DummySnapshotExt
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        Some(&self.kvengine.get_or_init(|| self.build_kvengine()).snap)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct BTreeEngineSnapshot {
     inner_engine: Arc<BTreeEngine>,
+    #[cfg(any(test, feature = "testexport"))]
+    kvengine: Arc<OnceLock<KvEngineBacking>>,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+struct KvEngineBacking {
+    // Fields are dropped in declaration order. Keep the snapshot before its
+    // owning engine so no snapshot outlives the engine during teardown.
+    snap: kvengine::SnapAccess,
+    _engine: kvengine::test_engine::TestEngine,
+}
+
+#[cfg(any(test, feature = "testexport"))]
+impl Debug for KvEngineBacking {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KvEngineBacking").finish_non_exhaustive()
+    }
 }
 
 impl BTreeEngineSnapshot {
     pub fn new(engine: &BTreeEngine) -> Self {
+        // Writes acquire every CF lock before changing any of them. Reading the
+        // locks in the same order therefore produces one cross-CF point-in-time
+        // view rather than a collection affected by later writes.
+        let trees = engine
+            .cf_contents
+            .iter()
+            .map(|tree| tree.read().unwrap())
+            .collect::<Vec<_>>();
+        let cf_contents = trees
+            .iter()
+            .map(|tree| Arc::new(RwLock::new((*tree).clone())))
+            .collect();
         Self {
-            inner_engine: Arc::new(engine.clone()),
+            inner_engine: Arc::new(BTreeEngine {
+                cf_names: engine.cf_names.clone(),
+                cf_contents,
+                raft_extension: crate::FakeExtension,
+                not_leader: engine.not_leader.clone(),
+            }),
+            #[cfg(any(test, feature = "testexport"))]
+            kvengine: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Projects the generic test state into the current production MVCC
+    /// layout. Most BTree tests never call this: it is built lazily only for
+    /// code paths which explicitly request a `kvengine::SnapAccess`.
+    #[cfg(any(test, feature = "testexport"))]
+    fn build_kvengine(&self) -> KvEngineBacking {
+        use kvengine::{
+            EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, WriteBatch,
+            test_engine::{ApplyTask, new_test_engine_api_v2},
+        };
+
+        let (engine, apply_tx) = new_test_engine_api_v2();
+        let mut batch = WriteBatch::default();
+        batch.reset(1);
+
+        let default_values = self
+            .inner_engine
+            .get_cf(CF_DEFAULT)
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, value)| {
+                let start_ts = key.decode_ts().ok()?;
+                let raw_key = key.clone().truncate_ts().ok()?.into_raw().ok()?;
+                Some(((raw_key, start_ts.into_inner()), value.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+
+        for (key, value) in self.inner_engine.get_cf(CF_LOCK).read().unwrap().iter() {
+            let raw_key = key.to_raw().unwrap();
+            let value = match txn_types::parse_lock(value).unwrap() {
+                tikv_util::Either::Left(mut lock) => {
+                    if lock.lock_type == LockType::Put && lock.short_value.is_none() {
+                        lock.short_value = default_values
+                            .get(&(raw_key.clone(), lock.ts.into_inner()))
+                            .cloned();
+                    }
+                    lock.to_bytes()
+                }
+                tikv_util::Either::Right(shared_locks) => shared_locks.to_bytes(),
+            };
+            batch.put(LOCK_CF, &raw_key, &value, 0, &[], 0);
+        }
+
+        for (key, value) in self.inner_engine.get_cf(CF_WRITE).read().unwrap().iter() {
+            let commit_ts = key.decode_ts().unwrap().into_inner();
+            let raw_key = key.clone().truncate_ts().unwrap().into_raw().unwrap();
+            let write = WriteRef::parse(value).unwrap();
+            let start_ts = write.start_ts.into_inner();
+            let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+            match write.write_type {
+                WriteType::Put => {
+                    let value = write.short_value.map_or_else(
+                        || {
+                            default_values
+                                .get(&(raw_key.clone(), start_ts))
+                                .cloned()
+                                .expect("put write must have a value")
+                        },
+                        <[u8]>::to_vec,
+                    );
+                    batch.put(WRITE_CF, &raw_key, &value, 0, &user_meta, commit_ts);
+                }
+                WriteType::Delete => {
+                    batch.put(WRITE_CF, &raw_key, &[], 0, &user_meta, commit_ts);
+                }
+                WriteType::Lock => {
+                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &user_meta, commit_ts);
+                }
+                WriteType::Rollback => {
+                    let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+                    let rollback_meta = UserMeta::new(start_ts, 0).to_array();
+                    batch.put(EXTRA_CF, &extra_key, &[0], 0, &rollback_meta, start_ts);
+                }
+            }
+        }
+
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
+        apply_tx.send(ApplyTask::new_wb(batch, result_tx)).unwrap();
+        result_rx.recv().unwrap().unwrap();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        KvEngineBacking {
+            snap,
+            _engine: engine,
         }
     }
 }
 
 fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<()> {
-    for rev in modifies {
-        match rev {
+    // Acquire every CF in a stable order before applying anything. Readers can
+    // therefore observe either the old batch or the new batch, never a partial
+    // cross-CF write.
+    let mut trees = engine
+        .cf_contents
+        .iter()
+        .map(|tree| tree.write().unwrap())
+        .collect::<Vec<_>>();
+
+    let cf_index = |cf: CfName| {
+        engine
+            .cf_names
+            .iter()
+            .position(|name| *name == cf)
+            .unwrap_or_else(|| panic!("CF {} does not exist", cf))
+    };
+
+    for modify in modifies {
+        match modify {
             Modify::Delete(cf, k) => {
-                let cf_tree = engine.get_cf(cf);
-                cf_tree.write().unwrap().remove(&k);
+                trees[cf_index(cf)].remove(&k);
             }
-            Modify::Put(cf, k, v) => {
-                let cf_tree = engine.get_cf(cf);
-                cf_tree.write().unwrap().insert(k, v);
+            Modify::Put(cf, k, mut v) => {
+                // The production commit log consumes the lock while applying
+                // the commit. Preserve its inline value in this generic test
+                // representation before the following lock deletion removes
+                // the only other copy.
+                if cf == CF_WRITE {
+                    if let Ok(write) = WriteRef::parse(&v) {
+                        if write.write_type == WriteType::Put && write.short_value.is_none() {
+                            let lock_key = k.clone().truncate_ts().unwrap();
+                            if let Some(lock_value) = trees[cf_index(CF_LOCK)].get(&lock_key) {
+                                if let tikv_util::Either::Left(lock) =
+                                    txn_types::parse_lock(lock_value).unwrap()
+                                {
+                                    if let Some(short_value) = lock.short_value {
+                                        let mut write = write.to_owned();
+                                        write.short_value = Some(short_value);
+                                        v = write.as_ref().to_bytes();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                trees[cf_index(cf)].insert(k, v);
             }
             Modify::PessimisticLock(k, lock) => {
-                let cf_tree = engine.get_cf(CF_LOCK);
                 let v = lock.into_lock().to_bytes();
-                cf_tree.write().unwrap().insert(k, v);
+                trees[cf_index(CF_LOCK)].insert(k, v);
             }
-            Modify::DeleteRange(_cf, _start_key, _end_key, _notify_only) => unimplemented!(),
+            Modify::DeleteRange(cf, start_key, end_key, notify_only) => {
+                if notify_only {
+                    continue;
+                }
+                let tree = &mut trees[cf_index(cf)];
+                let keys = tree
+                    .range((Included(start_key), Excluded(end_key)))
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    tree.remove(&key);
+                }
+            }
         };
     }
     Ok(())

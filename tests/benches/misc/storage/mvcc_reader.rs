@@ -23,11 +23,6 @@ fn prepare_mvcc_data(key: &Key, n: u64) -> SyncTestStorageApiV1<RocksEngine> {
             .commit(Context::default(), vec![key.clone()], ts, ts + 1)
             .unwrap();
     }
-    let engine = store.get_engine();
-    let db = engine.get_rocksdb().get_sync_db();
-    db.compact_range_cf(db.cf_handle("write").unwrap(), None, None);
-    db.compact_range_cf(db.cf_handle("default").unwrap(), None, None);
-    db.compact_range_cf(db.cf_handle("lock").unwrap(), None, None);
     store
 }
 

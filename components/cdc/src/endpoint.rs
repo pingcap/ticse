@@ -1514,7 +1514,6 @@ pub mod tests {
         sync::{Arc, Mutex},
     };
 
-    use engine_rocks::RocksEngine;
     use futures::executor::block_on;
     use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
@@ -1529,6 +1528,7 @@ pub mod tests {
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
+    use tikv_kv::RocksEngine;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
         worker::{ReceiverWrapper, dummy_scheduler},

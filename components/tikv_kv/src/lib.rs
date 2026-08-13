@@ -2,8 +2,8 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! There are multiple [`Engine`](kv::Engine) implementations,
 //! [`RaftKv`](crate::server::raftkv::RaftKv) is used by the
-//! [`Server`](crate::server::Server). The [`BTreeEngine`](kv::BTreeEngine) and
-//! [`RocksEngine`](RocksEngine) are used for testing only.
+//! [`Server`](crate::server::Server). [`BTreeEngine`](BTreeEngine) is used for
+//! lightweight logic tests.
 
 #![feature(min_specialization)]
 #![feature(type_alias_impl_trait)]
@@ -20,9 +20,7 @@ mod cursor;
 pub mod metrics;
 mod mock_engine;
 mod raft_extension;
-mod raftstore_impls;
 mod rfstore_impls;
-mod rocksdb_engine;
 mod stats;
 
 use std::{
@@ -54,7 +52,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
-use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{deadline::Deadline, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 pub use tracker::TrackerToken;
 use tracker::with_tls_tracker;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
@@ -64,12 +62,17 @@ pub use self::{
     cursor::{Cursor, CursorBuilder},
     mock_engine::{ExpectedWrite, MockEngine, MockEngineBuilder},
     raft_extension::{FakeExtension, RaftExtension},
-    rocksdb_engine::{RocksEngine, RocksSnapshot},
     stats::{
         CfStatistics, FlowStatistics, FlowStatsReporter, RAW_VALUE_TOMBSTONE, StageLatencyStats,
         Statistics, StatisticsSummary,
     },
 };
+
+/// Compatibility name for tests that previously used the RocksDB-backed
+/// engine. It now resolves to the pure in-memory implementation.
+pub type RocksEngine = BTreeEngine;
+/// Compatibility name for the corresponding in-memory snapshot.
+pub type RocksSnapshot = BTreeEngineSnapshot;
 
 // Global probe for old_value testing: enables capture + collects results for
 // inspection
@@ -200,9 +203,8 @@ impl From<Modify> for raft_cmdpb::Request {
     }
 }
 
-// For test purpose only.
-// It's used to simulate observer actions in `rocksdb_engine`. See
-// `RocksEngine::async_write()`.
+// For test purpose only. It converts raft requests back into the generic
+// in-memory engine's modifications.
 impl From<raft_cmdpb::Request> for Modify {
     fn from(mut req: raft_cmdpb::Request) -> Modify {
         let name_to_cf = |name: &str| -> Option<CfName> {
@@ -398,7 +400,7 @@ pub trait Engine: Send + Clone + 'static {
     /// Local storage engine.
     ///
     /// If local engine can't be accessed directly, `None` is returned.
-    /// Currently, only multi-rocksdb version will return `None`.
+    /// Engines without a local handle return `None`.
     fn kv_engine(&self) -> Option<Self::Local>;
 
     type RaftExtension: raft_extension::RaftExtension = FakeExtension;
@@ -789,60 +791,6 @@ pub fn write<E: Engine>(
             }
         }
     }
-}
-
-/// Write modifications into a `BaseRocksEngine` instance.
-pub fn write_modifies(kv_engine: &engine_rocks::RocksEngine, modifies: Vec<Modify>) -> Result<()> {
-    fail_point!("rockskv_write_modifies", |_| Err(box_err!("write failed")));
-
-    let mut wb = kv_engine.write_batch();
-    for rev in modifies {
-        let res = match rev {
-            Modify::Delete(cf, k) => {
-                if cf == CF_DEFAULT {
-                    trace!("RocksEngine: delete"; "key" => %k);
-                    wb.delete(k.as_encoded())
-                } else {
-                    trace!("RocksEngine: delete_cf"; "cf" => cf, "key" => %k);
-                    wb.delete_cf(cf, k.as_encoded())
-                }
-            }
-            Modify::Put(cf, k, v) => {
-                if cf == CF_DEFAULT {
-                    trace!("RocksEngine: put"; "key" => %k, "value" => escape(&v));
-                    wb.put(k.as_encoded(), &v)
-                } else {
-                    trace!("RocksEngine: put_cf"; "cf" => cf, "key" => %k, "value" => escape(&v));
-                    wb.put_cf(cf, k.as_encoded(), &v)
-                }
-            }
-            Modify::PessimisticLock(k, lock) => {
-                let v = lock.into_lock().to_bytes();
-                trace!("RocksEngine: put lock"; "key" => %k, "values" => escape(&v));
-                wb.put_cf(CF_LOCK, k.as_encoded(), &v)
-            }
-            Modify::DeleteRange(cf, start_key, end_key, notify_only) => {
-                trace!(
-                    "RocksEngine: delete_range_cf";
-                    "cf" => cf,
-                    "start_key" => %start_key,
-                    "end_key" => %end_key,
-                    "notify_only" => notify_only,
-                );
-                if !notify_only {
-                    wb.delete_range_cf(cf, start_key.as_encoded(), end_key.as_encoded())
-                } else {
-                    Ok(())
-                }
-            }
-        };
-        // TODO: turn the error into an engine error.
-        if let Err(msg) = res {
-            return Err(box_err!("{}", msg));
-        }
-    }
-    wb.write()?;
-    Ok(())
 }
 
 pub const TEST_ENGINE_CFS: &[CfName] = &[CF_DEFAULT, "cf"];

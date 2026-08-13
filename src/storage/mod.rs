@@ -110,8 +110,9 @@ use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
-        CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics, FlowStatsReporter, Iterator,
-        RocksEngine, ScanMode, Snapshot, StageLatencyStats, Statistics, TestEngineBuilder,
+        BTreeEngine, CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics,
+        FlowStatsReporter, Iterator, RocksEngine, ScanMode, Snapshot, StageLatencyStats,
+        Statistics, TestEngineBuilder,
     },
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
@@ -2000,8 +2001,8 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
 /// To be convenience for test cases unrelated to RawKV.
 pub type TestStorageBuilderApiV1<E, L> = TestStorageBuilder<E, L, ApiV1>;
 
-impl<F: KvFormat> TestStorageBuilder<RocksEngine, MockLockManager, F> {
-    /// Build `Storage<RocksEngine>`.
+impl<F: KvFormat> TestStorageBuilder<BTreeEngine, MockLockManager, F> {
+    /// Builds storage backed by the in-memory test engine.
     pub fn new(lock_mgr: MockLockManager) -> Self {
         let engine = TestEngineBuilder::new()
             .api_version(F::TAG)
@@ -2646,7 +2647,7 @@ mod tests {
     use api_version::ApiV2;
     use collections::HashMap;
     use cpu_time::ThreadTime;
-    use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
+    use engine_traits::CF_DEFAULT;
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
     use futures::executor::block_on;
@@ -2674,10 +2675,8 @@ mod tests {
         *,
     };
     use crate::{
-        config::TitanDbConfig,
         server::lock_manager::waiter_manager,
         storage::{
-            config::BlockCacheConfig,
             kv::{
                 Error as KvError, ErrorInner as EngineErrorInner, ExpectedWrite, MockEngineBuilder,
             },
@@ -3417,37 +3416,7 @@ mod tests {
 
     #[test]
     fn test_scan_with_key_only() {
-        let db_config = crate::config::DbConfig {
-            titan: TitanDbConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let engine = {
-            let path = "".to_owned();
-            let cfg_rocksdb = db_config;
-            let cache = BlockCacheConfig::default().build_shared_cache();
-            let cfs_opts = vec![
-                (
-                    CF_DEFAULT,
-                    cfg_rocksdb
-                        .defaultcf
-                        .build_opt(&cache, None, ApiVersion::V1),
-                ),
-                (CF_LOCK, cfg_rocksdb.lockcf.build_opt(&cache)),
-                (CF_WRITE, cfg_rocksdb.writecf.build_opt(&cache, None)),
-                (CF_RAFT, cfg_rocksdb.raftcf.build_opt(&cache)),
-            ];
-            RocksEngine::new(
-                &path,
-                None,
-                cfs_opts,
-                cache.is_some(),
-                None, // io_rate_limiter
-            )
-        }
-        .unwrap();
+        let engine = TestEngineBuilder::new().build().unwrap();
         let storage =
             TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
                 .build()
