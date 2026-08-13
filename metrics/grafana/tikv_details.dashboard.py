@@ -631,6 +631,37 @@ def Cluster() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Leader data size",
+                description=(
+                    "Physical sizes summed over region-leader shards "
+                    "(unique when summed across stores). "
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                fill=1,
+                fill_gradient=1,
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        # row_size (all peers on this store, hidden by default)
+                        # is included in store used_size (all_used).
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type="row_size"'],
+                        ),
+                        legend_format=r"{{instance}}-row",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type=~"leader_.*_size"'],
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"{{instance}}-{{type}}",
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Uptime",
                 description="TiKV uptime since the last restart",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
@@ -647,60 +678,6 @@ def Cluster() -> RowPanel:
                             ),
                         ),
                         legend_format=r"{{instance}}",
-                    ),
-                ],
-            )
-        ]
-    )
-    layout.half_row(
-        [
-            graph_panel(
-                title="Leader data size",
-                description=(
-                    "Physical sizes summed over region-leader shards "
-                    "(unique when summed across stores). "
-                ),
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                fill=1,
-                fill_gradient=1,
-                legend=graph_legend(max=False),
-                targets=[
-                    target(
-                        # row_size (all peers on this store, hidden by default) is included in store used_size (all_used).
-                        expr=expr_sum(
-                            "tikv_store_size_bytes",
-                            label_selectors=['type="row_size"'],
-                        ),
-                        legend_format=r"{{instance}}-row",
-                        hide=True,
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_store_size_bytes",
-                            label_selectors=['type="leader_row_size"'],
-                        ),
-                        legend_format=r"{{instance}}-leader-row",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_store_size_bytes",
-                            label_selectors=['type="leader_columnar_size"'],
-                        ),
-                        legend_format=r"{{instance}}-leader-columnar",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_store_size_bytes",
-                            label_selectors=['type="leader_fts_size"'],
-                        ),
-                        legend_format=r"{{instance}}-leader-fts",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_store_size_bytes",
-                            label_selectors=['type="leader_vector_size"'],
-                        ),
-                        legend_format=r"{{instance}}-leader-vector",
                     ),
                 ],
             ),
