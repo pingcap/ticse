@@ -39285,7 +39285,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Each series is one table or transaction-chunk startup load path from Engine::open. The panels show successful loads; error and cancellation results remain available in the raw metrics. The legend shows instance, source, and file type. A DFS fetch followed by a local open for the same file appears once under each source, so do not sum sources as a unique-file count. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
+          "description": "Number of table and transaction-chunk load calls completed while starting KV Engine, split by result. Error and cancelled series appear only when they occur. A DFS fetch followed by a local open is counted once under each source, so this is not a unique-file count. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -39355,30 +39355,30 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\"}\n    \n)) by (instance, source, file_type, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} {{file_type}} table",
+              "legendFormat": "{{instance}} {{source}} {{file_type}} table {{result}}",
               "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\"}\n    \n)) by (instance, source, file_type, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} txn chunk",
+              "legendFormat": "{{instance}} {{source}} txn chunk {{result}}",
               "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(sum((\n    kv_engine_startup_load_operations_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -39387,7 +39387,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Table / Txn Chunk Load Count",
+          "title": "Load Operations (Process Total)",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -39433,7 +39433,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Each series is one table or transaction-chunk startup load path from Engine::open. The panels show successful loads; error and cancellation results remain available in the raw metrics. The legend shows instance, source, and file type. A DFS fetch followed by a local open for the same file appears once under each source, so do not sum sources as a unique-file count. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added. Local values are full file lengths; DFS values are returned payload bytes. They are logical attribution, not device bytes.",
+          "description": "OS-reported process read bytes attributed to the measured KV Engine startup scopes. This excludes RFEngine work before KV Engine opens, asynchronous work that does not inherit the thread-local I/O type, and reads after the server is ready. It is not per-device or EBS volume bytes. A missing series means the collector is unavailable, not zero I/O. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -39503,30 +39503,15 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance)  and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} {{file_type}} table",
+              "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            },
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} txn chunk",
-              "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance)  and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -39535,7 +39520,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Table / Txn Chunk Logical Bytes",
+          "title": "Process Read Bytes (Process Total)",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -39581,7 +39566,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Sum of the individual local add_file and DFS read call wall times recorded by Engine::open. Calls run concurrently, so this can exceed elapsed startup time; it is not the process startup duration. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
+          "description": "Elapsed wall time of the non-overlapping Txn Chunk Scan, Metadata Load, and Shard Recovery stages. Shard Recovery already includes concurrent Raft replay; per-shard replay time is not added again. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -39651,30 +39636,45 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_duration_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"txn_chunk_scan\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} {{file_type}} table",
+              "legendFormat": "{{instance}} Txn Chunk Scan {{result}}",
               "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_duration_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"table_open\",result=\"success\"}\n    \n)) by (instance, source, file_type) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"txn_chunk_scan\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    kv_engine_startup_load_duration_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"meta\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{source}} txn chunk",
+              "legendFormat": "{{instance}} Metadata Load {{result}}",
               "metric": "",
-              "query": "(sum((\n    kv_engine_startup_load_duration_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",activity=\"txn_chunk_open\",result=\"success\",file_type=\"txn_chunk\"}\n    \n)) by (instance, source) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"meta\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"shard_recovery\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} Shard Recovery {{result}}",
+              "metric": "",
+              "query": "(sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=\"shard_recovery\"}\n    \n)) by (instance, result) ) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -39683,7 +39683,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Table / Txn Chunk Load Time (Cumulative)",
+          "title": "Duration by Startup Stage",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -39729,7 +39729,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "OS-reported disk read bytes caused by explicitly tagged kvengine startup work, summed per TiKV instance. This cannot be split by activity, file type, RFEngine component, or device, and is not EBS volume bytes. Do not divide it by logical file bytes as a cache-hit ratio. A missing series means the collector is unavailable, not zero I/O. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
+          "description": "Process read bytes attributed to the measured startup scopes divided by the combined successful duration of Txn Chunk Scan, Metadata Load, and Shard Recovery. The value is shown only when all three stages completed successfully. It is an average over these software scopes, not peak, per-device, EBS, or complete process throughput. A short gap separates TiKV process lifetimes after a restart; counters from different lifetimes are not added.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -39799,7 +39799,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance)  and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "expr": "(((sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance) ) / on(instance) (sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=~\"txn_chunk_scan|meta|shard_recovery\",result=\"success\"}\n    \n)) by (instance) )) and on(instance) (sum((\n    kv_engine_startup_stage_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=~\"txn_chunk_scan|meta|shard_recovery\",result=\"success\"}\n    \n)) by (instance)  == 3) and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -39807,7 +39807,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "(sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance)  and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
+              "query": "(((sum((\n    tikv_io_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",type=\"kv_engine_startup\",op=\"read\"}\n    \n)) by (instance) ) / on(instance) (sum((\n    kv_engine_startup_stage_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=~\"txn_chunk_scan|meta|shard_recovery\",result=\"success\"}\n    \n)) by (instance) )) and on(instance) (sum((\n    kv_engine_startup_stage_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",stage=~\"txn_chunk_scan|meta|shard_recovery\",result=\"success\"}\n    \n)) by (instance)  == 3) and on(instance) (((\n    tikv_io_stats_collector_available\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))   == 1)) and on(instance) ((max(changes(\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance)  == 0) and on(instance) (((\n    tikv_engine_size_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\"}\n    \n))  ))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -39816,7 +39816,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Startup Disk Read Bytes",
+          "title": "Average Process Read Throughput",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -39835,7 +39835,7 @@
           "yaxes": [
             {
               "decimals": null,
-              "format": "bytes",
+              "format": "binBps",
               "label": null,
               "logBase": 1,
               "max": null,

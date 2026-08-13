@@ -6584,18 +6584,39 @@ def KvEngineStartup() -> RowPanel:
     def separate_process_lifetimes(expr):
         return f"({expr}) and on(instance) ({stable_process})"
 
-    def startup_load_target(metric, activity, by_labels, legend, file_type=None):
+    outer_startup_stages = "txn_chunk_scan|meta|shard_recovery"
+    successful_outer_stage_duration = expr_sum(
+        "kv_engine_startup_stage_duration_seconds_sum",
+        label_selectors=[
+            *instance_selector,
+            f'stage=~"{outer_startup_stages}"',
+            'result="success"',
+        ],
+        by_labels=["instance"],
+        skip_default_instance=True,
+    )
+    successful_outer_stage_count = expr_sum(
+        "kv_engine_startup_stage_duration_seconds_count",
+        label_selectors=[
+            *instance_selector,
+            f'stage=~"{outer_startup_stages}"',
+            'result="success"',
+        ],
+        by_labels=["instance"],
+        skip_default_instance=True,
+    )
+
+    def startup_load_target(activity, by_labels, legend, file_type=None):
         selectors = [
             *instance_selector,
             f'activity="{activity}"',
-            'result="success"',
         ]
         if file_type is not None:
             selectors.append(f'file_type="{file_type}"')
         return target(
             expr=separate_process_lifetimes(
                 expr_sum(
-                    metric,
+                    "kv_engine_startup_load_operations_total",
                     label_selectors=selectors,
                     by_labels=by_labels,
                     skip_default_instance=True,
@@ -6604,31 +6625,21 @@ def KvEngineStartup() -> RowPanel:
             legend_format=legend,
         )
 
-    def logical_targets(metric: str):
+    def startup_load_targets():
         return [
             startup_load_target(
-                metric,
                 "table_open",
-                ["instance", "source", "file_type"],
-                "{{instance}} {{source}} {{file_type}} table",
+                ["instance", "source", "file_type", "result"],
+                "{{instance}} {{source}} {{file_type}} table {{result}}",
             ),
             startup_load_target(
-                metric,
                 "txn_chunk_open",
-                ["instance", "source"],
-                "{{instance}} {{source}} txn chunk",
+                ["instance", "source", "result"],
+                "{{instance}} {{source}} txn chunk {{result}}",
                 file_type="txn_chunk",
             ),
         ]
 
-    load_phase_description = (
-        "Each series is one table or transaction-chunk startup load path from Engine::open. "
-        "The panels show successful loads; error and cancellation results remain available in "
-        "the raw metrics. The legend shows instance, source, and file type. A DFS fetch followed "
-        "by a local open for the same file appears once under each source, so do not sum sources "
-        "as a unique-file count. A short gap separates TiKV process lifetimes after a restart; "
-        "counters from different lifetimes are not added."
-    )
     process_gap_description = (
         "A short gap separates TiKV process lifetimes after a restart; counters from different "
         "lifetimes are not added."
@@ -6636,49 +6647,26 @@ def KvEngineStartup() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Table / Txn Chunk Load Count",
-                description=load_phase_description,
+                title="Load Operations (Process Total)",
+                description=(
+                    "Number of table and transaction-chunk load calls completed while starting "
+                    "KV Engine, split by result. Error and cancelled series appear only when they "
+                    "occur. A DFS fetch followed by a local open is counted once under each source, "
+                    "so this is not a unique-file count. "
+                    f"{process_gap_description}"
+                ),
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 legend=graph_legend(max=False),
-                targets=logical_targets("kv_engine_startup_load_operations_total"),
+                targets=startup_load_targets(),
                 null_point_mode=NULL_AS_NULL,
             ),
             graph_panel(
-                title="Table / Txn Chunk Logical Bytes",
+                title="Process Read Bytes (Process Total)",
                 description=(
-                    f"{load_phase_description} Local values are full file lengths; DFS values "
-                    "are returned payload bytes. They are logical attribution, not device bytes."
-                ),
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                legend=graph_legend(max=False),
-                targets=logical_targets("kv_engine_startup_load_bytes_total"),
-                null_point_mode=NULL_AS_NULL,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Table / Txn Chunk Load Time (Cumulative)",
-                description=(
-                    "Sum of the individual local add_file and DFS read call wall times recorded "
-                    "by Engine::open. Calls run concurrently, so this can exceed elapsed startup "
-                    f"time; it is not the process startup duration. {process_gap_description}"
-                ),
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                legend=graph_legend(max=False),
-                targets=logical_targets(
-                    "kv_engine_startup_load_duration_seconds_total"
-                ),
-                null_point_mode=NULL_AS_NULL,
-            ),
-            graph_panel(
-                title="Startup Disk Read Bytes",
-                description=(
-                    "OS-reported disk read bytes caused by explicitly tagged kvengine startup "
-                    "work, summed per TiKV instance. This cannot be split by activity, file type, "
-                    "RFEngine component, or device, and is not EBS volume bytes. Do not divide it "
-                    "by logical file bytes as a cache-hit ratio. A missing series means the "
+                    "OS-reported process read bytes attributed to the measured KV Engine startup "
+                    "scopes. This excludes RFEngine work before KV Engine opens, asynchronous work "
+                    "that does not inherit the thread-local I/O type, and reads after the server is "
+                    "ready. It is not per-device or EBS volume bytes. A missing series means the "
                     f"collector is unavailable, not zero I/O. {process_gap_description}"
                 ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
@@ -6688,6 +6676,89 @@ def KvEngineStartup() -> RowPanel:
                         expr=separate_process_lifetimes(
                             f"{startup_disk_reads} and on(instance) "
                             f"({io_collector_available} == 1)"
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+                null_point_mode=NULL_AS_NULL,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Duration by Startup Stage",
+                description=(
+                    "Elapsed wall time of the non-overlapping Txn Chunk Scan, Metadata Load, and "
+                    "Shard Recovery stages. Shard Recovery already includes concurrent Raft replay; "
+                    f"per-shard replay time is not added again. {process_gap_description}"
+                ),
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                "kv_engine_startup_stage_duration_seconds_sum",
+                                label_selectors=[
+                                    *instance_selector,
+                                    'stage="txn_chunk_scan"',
+                                ],
+                                by_labels=["instance", "result"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Txn Chunk Scan {{result}}",
+                    ),
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                "kv_engine_startup_stage_duration_seconds_sum",
+                                label_selectors=[
+                                    *instance_selector,
+                                    'stage="meta"',
+                                ],
+                                by_labels=["instance", "result"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Metadata Load {{result}}",
+                    ),
+                    target(
+                        expr=separate_process_lifetimes(
+                            expr_sum(
+                                "kv_engine_startup_stage_duration_seconds_sum",
+                                label_selectors=[
+                                    *instance_selector,
+                                    'stage="shard_recovery"',
+                                ],
+                                by_labels=["instance", "result"],
+                                skip_default_instance=True,
+                            )
+                        ),
+                        legend_format="{{instance}} Shard Recovery {{result}}",
+                    ),
+                ],
+                null_point_mode=NULL_AS_NULL,
+            ),
+            graph_panel(
+                title="Average Process Read Throughput",
+                description=(
+                    "Process read bytes attributed to the measured startup scopes divided by the "
+                    "combined successful duration of Txn Chunk Scan, Metadata Load, and Shard "
+                    "Recovery. The value is shown only when all three stages completed successfully. "
+                    "It is an average over these software scopes, not peak, per-device, EBS, or "
+                    f"complete process throughput. {process_gap_description}"
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=separate_process_lifetimes(
+                            f"(({startup_disk_reads}) / on(instance) "
+                            f"({successful_outer_stage_duration})) "
+                            f"and on(instance) ({successful_outer_stage_count} == 3) "
+                            f"and on(instance) ({io_collector_available} == 1)"
                         ),
                         legend_format="{{instance}}",
                     ),
