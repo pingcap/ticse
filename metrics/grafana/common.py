@@ -910,7 +910,7 @@ def timeseries_panel(
     )
 
 
-def yaxis(format: str, log_base=1) -> YAxis:
+def yaxis(format: str, log_base=1, decimals: Optional[int] = None) -> YAxis:
     assert format not in [
         UNITS.BYTES,
         UNITS.BITS,
@@ -926,7 +926,7 @@ def yaxis(format: str, log_base=1) -> YAxis:
         UNITS.TERA_BYTES_SEC,
         UNITS.PETA_BYTES_SEC,
     ], "Must not use SI bytes"
-    return YAxis(format=format, logBase=log_base)
+    return YAxis(format=format, logBase=log_base, decimals=decimals)
 
 
 def yaxes(left_format: str, right_format: Optional[str] = None, log_base=1) -> YAxes:
@@ -1101,16 +1101,19 @@ def heatmap_panel(
     metric: str,
     description=None,
     label_selectors: list[str] = [],
-    yaxis=yaxis(UNITS.NO_FORMAT),
+    y_axis=None,
     tooltip=Tooltip(shared=True, valueType="individual"),
     color=heatmap_color(),
-    decimals=1,
     data_source=DATASOURCE,
     skip_default_instance=False,
 ) -> Panel:
     assert metric.endswith(
         "_bucket"
     ), f"'{metric}' should be a histogram metric with '_bucket' suffix"
+    # Build a fresh YAxis per call. A shared default object would be mutated across
+    # panels (e.g. via decimals), so later heatmaps would inherit earlier settings.
+    if y_axis is None:
+        y_axis = yaxis(UNITS.NO_FORMAT, decimals=1)
     t = target(
         expr=expr_sum_increase(
             metric,
@@ -1123,14 +1126,12 @@ def heatmap_panel(
     t.format = "heatmap"
     # Heatmap target legendFormat should be "{{le}}"
     t.legendFormat = "{{le}}"
-    # Overrides yaxis decimal places.
-    yaxis.decimals = decimals
     return Heatmap(
         title=title,
         dataSource=data_source,
         description=description,
         targets=[t],
-        yAxis=yaxis,
+        yAxis=y_axis,
         color=color,
         dataFormat="tsbuckets",
         yBucketBound="upper",
@@ -1303,7 +1304,7 @@ def heatmap_panel_graph_panel_histogram_quantile_pairs(
         heatmap_panel(
             title=heatmap_title,
             description=heatmap_description,
-            yaxis=yaxis(format=yaxis_format),
+            y_axis=yaxis(format=yaxis_format, decimals=1),
             metric=f"{metric}_bucket",
             label_selectors=label_selectors,
             skip_default_instance=skip_default_instance,
