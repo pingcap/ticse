@@ -2533,9 +2533,13 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(wals.len(), 1);
-                    assert_eq!(wals[0].0, get_wal_epoch(store_id));
+                    let (epoch, mut wal_chunks) = wals.into_iter().next().unwrap();
+                    assert_eq!(epoch, get_wal_epoch(store_id));
                     let mut buffer = Vec::new();
-                    let mut local_obj = wals[0].1[0].must_into_local_file_without_meta();
+                    let mut local_obj = wal_chunks
+                        .pop()
+                        .unwrap()
+                        .must_into_local_file_without_meta();
                     local_obj
                         .file(true)
                         .unwrap()
