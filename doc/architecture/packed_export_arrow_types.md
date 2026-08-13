@@ -77,7 +77,7 @@ trait, registry, or parallel type enum.
 
 `PackedArrowBatch` is removed. `RecordBatch` crosses the scan-to-sink boundary
 directly. `ScannedDataBatch` remains a transport envelope for executor
-statistics and memory reservations.
+statistics and timing.
 
 The existing Iceberg publication code is not reorganized further as part of
 this change. A second sink can be added as a sibling Arrow consumer when it is
@@ -245,18 +245,16 @@ writing begins. A table uses one schema for all batches and files.
 - Codecs and the Iceberg write schema are built once per table.
 - Compatible values are not recoded; nested wrappers may be rebuilt to attach
   field IDs while retaining their Arrow buffers.
-- Narrow integer arrays reduce scan-batch memory.
+- Narrow integer arrays keep the canonical representation compact.
 - Field metadata is parsed during schema construction, never per row.
-- Dictionary and nested builders account for their buffers in the existing
-  Arrow memory reservation.
 
 ## Refactor status
 
-The refactor is complete: `Schemas` builds canonical Arrow directly;
-`RecordBatch` crosses the scan/write boundary; the Iceberg writer owns schema
-lowering, field IDs, and Iceberg derivation; empty tables use the same write
-schema. JSON and vector codecs are enabled. Types unsupported by
-the executor are rejected before scanning.
+The refactor is complete: `Schemas` builds canonical Arrow directly; each shard
+task carries its `RecordBatch` from scanning into Iceberg lowering and writing;
+the Iceberg writer owns schema lowering, field IDs, and Iceberg derivation;
+empty tables use the same write schema. JSON and vector codecs are enabled.
+Types unsupported by the executor are rejected before scanning.
 
 The initial refactor does not change public export APIs. A standalone Arrow or
 Parquet sink can be added without changing the scan pipeline.

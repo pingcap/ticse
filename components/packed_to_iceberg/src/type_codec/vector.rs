@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::builder::{ArrayBuilder, FixedSizeListBuilder, Float32Builder};
+use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, FieldRef};
 use tidb_query_datatype::{FieldTypeAccessor, codec::data_type::VectorFloat32Ref};
 
@@ -57,17 +57,6 @@ impl ArrowKernel for VectorKernel {
             builder.values().append_value(0.0);
         }
         builder.append(false);
-    }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        std::mem::size_of::<Self::Builder>()
-            .saturating_add(
-                builder
-                    .len()
-                    .saturating_mul(self.dimension as usize)
-                    .saturating_mul(std::mem::size_of::<f32>()),
-            )
-            .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
     }
 }
 

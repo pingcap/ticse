@@ -30,9 +30,9 @@ pub use context::{
     PackedExportTablePublishedEvent,
 };
 pub use data::{
-    DataFileEncodedEvent, DataFilePipelineEvent, DataFileScannedBatchEvent, DataFileWrittenEvent,
-    FileStat, IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-    PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
+    DataFilePipelineEvent, FileStat, IcebergMetadataFileFacts, IcebergSnapshotManifestFacts,
+    IcebergTableMetadataExt, PackedExportTableStatistics, PublishedIcebergTableFacts,
+    ShardExportedEvent, WrittenIcebergObject,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};

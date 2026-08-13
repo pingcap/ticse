@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,14 +20,10 @@ use iceberg::{
         UNASSIGNED_SEQUENCE_NUMBER as ICEBERG_UNASSIGNED_SEQUENCE_NUMBER,
     },
 };
-use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 
-use super::{
-    DataFileEncodedEvent, DataFileWrittenEvent, FileStat, scan::ScannedShardBatch,
-    write::WriteStageEvent,
-};
+use super::{FileStat, ShardExportedEvent, scan::ScannedShard};
 use crate::{
     ErrorKind, Result, ResultContext,
     context::{PackedExportIo, PackedExportTablePublishedEvent},
@@ -270,15 +265,6 @@ fn checked_data_file_sum(
     })
 }
 
-fn send_write_event(
-    sender: &mpsc::UnboundedSender<Result<WriteStageEvent>>,
-    event: WriteStageEvent,
-) -> Result<()> {
-    sender.send(Ok(event)).map_err(|_| {
-        ErrorKind::RawMessage("data file write event receiver closed".to_owned()).into()
-    })
-}
-
 async fn read_staged_iceberg_bytes(
     file_io: &iceberg::io::FileIO,
     staged_location: &str,
@@ -300,18 +286,25 @@ struct WrittenManifestFile {
     manifest_file: IcebergSpecManifestFile,
 }
 
-/// Object writer for Iceberg Parquet data files and metadata artifacts.
-///
-/// This type owns the object-location rules and the mutable table metadata.
-/// Callers use it through the small write/publish API rather than reading its
-/// fields directly.
-pub(super) struct IcebergParquetWriter {
+/// Immutable data-file dependencies shared by complete shard export tasks.
+#[derive(Clone)]
+pub(super) struct IcebergDataFileWriter {
     io: Arc<PackedExportIo>,
     cluster_id: u64,
     table_root: IcebergTableLocation,
     iceberg_schema: Arc<IcebergSinkSchema>,
     database_name: Arc<str>,
     table_name: Arc<str>,
+}
+
+pub(super) struct ExportedShard {
+    pub(super) descriptor: IcebergSpecDataFile,
+    pub(super) event: ShardExportedEvent,
+}
+
+/// Publisher for one Iceberg table's data-file descriptors and metadata.
+pub(super) struct IcebergParquetWriter {
+    data_file_writer: IcebergDataFileWriter,
     metadata: IcebergSpecTableMetadata,
     data_files: Vec<IcebergSpecDataFile>,
 }
@@ -328,118 +321,38 @@ impl IcebergParquetWriter {
         metadata: IcebergSpecTableMetadata,
     ) -> Self {
         Self {
-            io,
-            cluster_id,
-            table_root: IcebergTableLocation::new(table_root),
-            iceberg_schema,
-            database_name: database_name.into(),
-            table_name: table_name.into(),
+            data_file_writer: IcebergDataFileWriter {
+                io,
+                cluster_id,
+                table_root: IcebergTableLocation::new(table_root),
+                iceberg_schema,
+                database_name: database_name.into(),
+                table_name: table_name.into(),
+            },
             metadata,
             data_files: Vec::new(),
         }
     }
 
-    /// Return an owned write task for one scanned shard batch.
-    ///
-    /// The returned future captures only object-write state, so spawning it
-    /// cannot borrow or mutate the metadata owned by this writer.
-    pub(super) fn put_data_file(
-        &self,
-        sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
-        scanned: ScannedShardBatch,
-    ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let data_location = self.table_root.data_location_for_shard_data(
-            self.cluster_id,
-            scanned.shard_id,
-            scanned.shard_data_sequence,
-            scanned.batch_idx,
-        );
-        let io = self.io.clone();
-        let iceberg_schema = self.iceberg_schema.clone();
-        let database_name = self.database_name.clone();
-        let table_name = self.table_name.clone();
-
-        async move {
-            Self::put_data_file_at_location(
-                io,
-                iceberg_schema,
-                &database_name,
-                &table_name,
-                sender,
-                data_location,
-                scanned,
-            )
-            .await
-        }
-    }
-
-    async fn put_data_file_at_location(
-        io: Arc<PackedExportIo>,
-        iceberg_schema: Arc<IcebergSinkSchema>,
-        database_name: &str,
-        table_name: &str,
-        sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
-        data_location: ObjectLocation,
-        scanned: ScannedShardBatch,
-    ) -> Result<()> {
-        let ScannedShardBatch {
-            shard_id,
-            batch_idx,
-            scanned,
-            ..
-        } = scanned;
-        let encode_started = Instant::now();
-        let record_batch = iceberg_schema.lower_batch(&scanned.record_batch)?;
-        let parquet =
-            encode_record_batch_as_parquet_bytes(&record_batch, database_name, table_name)?;
-        let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-            "failed to report encoded parquet size for shard {shard_id} batch {batch_idx}"
-        ))?;
-        send_write_event(
-            &sender,
-            WriteStageEvent::DataFileEncoded(DataFileEncodedEvent {
-                shard_id,
-                batch_index: batch_idx,
-                bytes: parquet_bytes,
-                parquet_encode_elapsed: encode_started.elapsed(),
-            }),
-        )?;
-        let object_write_started = Instant::now();
-        let parquet_facts = io
-            .write_parquet_object(&parquet, data_location.key())
-            .await?;
-        let object_write_elapsed = object_write_started.elapsed();
-
-        let stat = FileStat {
-            shard_id,
-            batch_index: batch_idx,
-            row_count: scanned.row_count,
-            bytes: parquet_facts.file_size_bytes,
-        };
-        send_write_event(
-            &sender,
-            WriteStageEvent::DataFileWritten {
-                descriptor: parquet_facts.describe_at_location(data_location.location())?,
-                event: DataFileWrittenEvent {
-                    stat,
-                    object_write_elapsed,
-                },
-            },
-        )?;
-        Ok(())
+    /// Clone only immutable state needed by a complete shard export task.
+    pub(super) fn data_file_writer(&self) -> IcebergDataFileWriter {
+        self.data_file_writer.clone()
     }
 
     async fn put_empty_data_file(&self) -> Result<IcebergSpecDataFile> {
         let data_location = self
+            .data_file_writer
             .table_root
-            .data_location_for_placeholder(self.cluster_id);
-        let record_batch = RecordBatch::new_empty(self.iceberg_schema.write_arrow_schema());
+            .data_location_for_placeholder(self.data_file_writer.cluster_id);
+        let record_batch =
+            RecordBatch::new_empty(self.data_file_writer.iceberg_schema.write_arrow_schema());
         let parquet = encode_record_batch_as_parquet_bytes(
             &record_batch,
-            &self.database_name,
-            &self.table_name,
+            &self.data_file_writer.database_name,
+            &self.data_file_writer.table_name,
         )?;
         let parquet_facts = self
+            .data_file_writer
             .io
             .write_parquet_object(&parquet, data_location.key())
             .await?;
@@ -493,9 +406,12 @@ impl IcebergParquetWriter {
         &self,
         metadata: &IcebergSpecTableMetadata,
     ) -> Result<IcebergMetadataFileFacts> {
-        let metadata_location =
-            IcebergTableLocation::new(self.io.object_location_from_location(metadata.location())?)
-                .metadata_location();
+        let metadata_location = IcebergTableLocation::new(
+            self.data_file_writer
+                .io
+                .object_location_from_location(metadata.location())?,
+        )
+        .metadata_location();
         let json_bytes =
             serde_json::to_vec(metadata)
                 .map(Bytes::from)
@@ -551,9 +467,12 @@ impl IcebergParquetWriter {
         snapshot: &IcebergSpecSnapshot,
         added_data_files: &[IcebergSpecDataFile],
     ) -> Result<WrittenManifestFile> {
-        let manifest_location =
-            IcebergTableLocation::new(self.io.object_location_from_location(metadata.location())?)
-                .manifest_location();
+        let manifest_location = IcebergTableLocation::new(
+            self.data_file_writer
+                .io
+                .object_location_from_location(metadata.location())?,
+        )
+        .manifest_location();
         let manifest_location_string = manifest_location.location();
         let (manifest_bytes, manifest_file) = self
             .stage_manifest_avro(
@@ -580,6 +499,7 @@ impl IcebergParquetWriter {
         manifest_file: IcebergSpecManifestFile,
     ) -> Result<WrittenIcebergObject> {
         let manifest_list_location = self
+            .data_file_writer
             .io
             .object_location_from_location(snapshot.manifest_list())?;
         let manifest_list_bytes = self
@@ -600,7 +520,10 @@ impl IcebergParquetWriter {
         let file_size_bytes = u64::try_from(bytes.len()).with_context(format_args!(
             "failed to report size for iceberg {object_kind} object {object_key}"
         ))?;
-        self.io.put_object(object_key.clone(), bytes).await?;
+        self.data_file_writer
+            .io
+            .put_object(object_key.clone(), bytes)
+            .await?;
 
         Ok(WrittenIcebergObject {
             object_key,
@@ -724,6 +647,60 @@ impl IcebergParquetWriter {
 
     fn iceberg_memory_file_io(&self) -> IcebergFileIO {
         IcebergFileIO::new_with_memory()
+    }
+}
+
+impl IcebergDataFileWriter {
+    /// Encode and persist one scanned shard without yielding its concurrency
+    /// slot to another shard.
+    pub(super) async fn write_shard(&self, scanned: ScannedShard) -> Result<ExportedShard> {
+        let ScannedShard {
+            shard_id,
+            shard_data_sequence,
+            record_batch,
+            row_count,
+            executor_stats,
+            scan_decode_elapsed,
+        } = scanned;
+        let data_location = self.table_root.data_location_for_shard_data(
+            self.cluster_id,
+            shard_id,
+            shard_data_sequence,
+        );
+
+        let encode_started = Instant::now();
+        let lowered_batch = self.iceberg_schema.lower_batch(&record_batch)?;
+        drop(record_batch);
+        let parquet = encode_record_batch_as_parquet_bytes(
+            &lowered_batch,
+            &self.database_name,
+            &self.table_name,
+        )?;
+        drop(lowered_batch);
+        let parquet_encode_elapsed = encode_started.elapsed();
+
+        let object_write_started = Instant::now();
+        let parquet_facts = self
+            .io
+            .write_parquet_object(&parquet, data_location.key())
+            .await?;
+        let object_write_elapsed = object_write_started.elapsed();
+        let descriptor = parquet_facts.describe_at_location(data_location.location())?;
+
+        Ok(ExportedShard {
+            descriptor,
+            event: ShardExportedEvent {
+                stat: FileStat {
+                    shard_id,
+                    row_count,
+                    bytes: parquet_facts.file_size_bytes,
+                },
+                executor_stats,
+                scan_decode_elapsed,
+                parquet_encode_elapsed,
+                object_write_elapsed,
+            },
+        })
     }
 }
 
@@ -928,13 +905,10 @@ impl IcebergTableLocation {
         cluster_id: u64,
         shard_id: u64,
         shard_data_sequence: u64,
-        batch_index: usize,
     ) -> ObjectLocation {
         self.child_location(
             "data",
-            &format!(
-                "C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}B{batch_index:016X}.parquet"
-            ),
+            &format!("C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}.parquet"),
         )
     }
 

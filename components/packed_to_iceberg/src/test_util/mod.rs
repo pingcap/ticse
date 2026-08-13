@@ -29,9 +29,9 @@ use iceberg::spec::{
 use kvengine::dfs::Dfs;
 #[cfg(test)]
 use kvengine::{
-    ShardMeta, UserMeta, WRITE_CF, WriteBatch,
+    IdVer, ShardMeta, UserMeta, WRITE_CF, WriteBatch,
     dfs::{self, Options},
-    test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
+    test_engine::{ApplyTask, KEYSPACE_ID, Splitter, new_test_engine_api_v2},
 };
 #[cfg(test)]
 use kvenginepb::{ChangeSet, PackedBackup};
@@ -291,6 +291,23 @@ impl SnapshotOrdersFixture {
     }
 
     pub(crate) fn with_order_rows(order_rows: &[(i64, &[u8])], include_other_table: bool) -> Self {
+        Self::with_order_rows_and_pipeline(order_rows, include_other_table, None, None)
+    }
+
+    pub(crate) fn with_order_rows_in_two_shards(
+        order_rows: &[(i64, &[u8])],
+        split_handle: i64,
+        concurrency: usize,
+    ) -> Self {
+        Self::with_order_rows_and_pipeline(order_rows, false, Some(split_handle), Some(concurrency))
+    }
+
+    fn with_order_rows_and_pipeline(
+        order_rows: &[(i64, &[u8])],
+        include_other_table: bool,
+        split_handle: Option<i64>,
+        concurrency: Option<usize>,
+    ) -> Self {
         let read_ts = TimeStamp::new(1);
         let export_table = Self::orders_table(42, "Orders");
         let mut tables = vec![export_table];
@@ -313,21 +330,40 @@ impl SnapshotOrdersFixture {
         }
         write_data(wb, &applier_tx);
 
-        let shard = engine.get_shard(1).unwrap();
-        let snap = shard.new_snap_access();
-        let meta = ShardMeta::new(1, &snap.display());
+        let shard_ids = if let Some(split_handle) = split_handle {
+            let mut split_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+            append_row_key(&mut split_key, 42, split_handle).unwrap();
+            Splitter::new(Vec::new(), IdVer::new(1, 1), 1, applier_tx.clone())
+                .split(split_key, vec![2, 1]);
+            vec![2, 1]
+        } else {
+            vec![1]
+        };
+        let entries = shard_ids
+            .into_iter()
+            .map(|shard_id| {
+                let shard = engine.get_shard(shard_id).unwrap();
+                let snap = shard.new_snap_access();
+                let meta = ShardMeta::new(1, &snap.display());
+                (meta, snap)
+            })
+            .collect();
         let object_dfs = Arc::new(MockObjectDfs::new());
+        let mut config = PackedExportContextConfig {
+            read_ts,
+            master_key: MasterKey::new(&[7u8; 32]),
+            warehouse_root_object_key: "warehouse".to_owned(),
+            ..Default::default()
+        };
+        if let Some(concurrency) = concurrency {
+            config.concurrency = concurrency;
+        }
         Self {
             ctx: PackedExportContext::from_snap_accesses(
                 KEYSPACE_ID,
                 object_dfs.clone(),
-                PackedExportContextConfig {
-                    read_ts,
-                    master_key: MasterKey::new(&[7u8; 32]),
-                    warehouse_root_object_key: "warehouse".to_owned(),
-                    ..Default::default()
-                },
-                vec![(meta, snap)],
+                config,
+                entries,
             )
             .unwrap(),
             object_dfs,

@@ -7,7 +7,6 @@ use tidb_query_common::execute_stats::{BatchExecType, ExecuteStats};
 use tidb_query_datatype::codec::batch::LazyBatchColumnVec;
 use tidb_query_executors::interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor};
 
-use super::{DataFileMemoryBudget, DataFileMemoryReservation};
 use crate::{
     ErrorKind, Result, ResultContext, Schemas,
     type_codec::{DynColumnCodec, NewCodec},
@@ -16,25 +15,18 @@ use crate::{
 pub(super) struct ToArrowBatch {
     pub(super) record_batch: RecordBatch,
     pub(super) executor_stats: ExecuteStats,
-    pub(super) memory: Vec<DataFileMemoryReservation>,
 }
 
 /// Terminal adapter that pulls decoded coprocessor columns into Arrow batches.
 ///
-/// One output batch may combine multiple executor batches. The adapter flushes
-/// after reaching `max_record_batch_size_bytes` or draining the executor.
+/// One output batch combines executor batches until the executor drains.
 pub(super) struct ToArrow<E> {
     executor: E,
     schemas: Arc<Schemas>,
     builder: ArrowRecordBatchBuilder,
     decode_batch_rows: usize,
-    max_record_batch_size_bytes: usize,
     drained: bool,
     pending_executor_stats: ExecuteStats,
-    memory_budget: DataFileMemoryBudget,
-    memory: Vec<DataFileMemoryReservation>,
-    reserved_memory_bytes: usize,
-    current_memory_bytes: usize,
 }
 
 impl<E: BatchExecutor> ToArrow<E> {
@@ -42,8 +34,6 @@ impl<E: BatchExecutor> ToArrow<E> {
         executor: E,
         schemas: Arc<Schemas>,
         decode_batch_rows: usize,
-        max_record_batch_size_bytes: usize,
-        memory_budget: DataFileMemoryBudget,
     ) -> Result<Self> {
         if decode_batch_rows == 0 {
             return Err(ErrorKind::RawMessage(
@@ -51,13 +41,6 @@ impl<E: BatchExecutor> ToArrow<E> {
             )
             .into());
         }
-        if max_record_batch_size_bytes == 0 {
-            return Err(ErrorKind::RawMessage(
-                "ToArrow record batch size limit must be positive".to_owned(),
-            )
-            .into());
-        }
-
         schemas.validate_cop_output_schema(executor.schema())?;
         let builder = ArrowRecordBatchBuilder::new(
             schemas.clone(),
@@ -69,13 +52,8 @@ impl<E: BatchExecutor> ToArrow<E> {
             schemas,
             builder,
             decode_batch_rows,
-            max_record_batch_size_bytes,
             drained: false,
             pending_executor_stats: new_execute_stats(),
-            memory_budget,
-            memory: Vec::new(),
-            reserved_memory_bytes: 0,
-            current_memory_bytes: 0,
         })
     }
 
@@ -114,15 +92,12 @@ impl<E: BatchExecutor> ToArrow<E> {
             if !logical_rows.is_empty() {
                 self.builder
                     .append_columns(physical_columns, &logical_rows)?;
-                self.reserve_builder_memory();
             }
             if status == BatchExecIsDrain::Drain {
                 self.drained = true;
             }
 
-            if !self.builder.is_empty()
-                && (self.current_memory_bytes >= self.max_record_batch_size_bytes || self.drained)
-            {
+            if !self.builder.is_empty() && self.drained {
                 return self.finish_record_batch().map(Some);
             }
             if self.drained {
@@ -137,24 +112,7 @@ impl<E: BatchExecutor> ToArrow<E> {
         merge_execute_stats(&mut self.pending_executor_stats, stats);
     }
 
-    fn reserve_builder_memory(&mut self) {
-        self.reserve_memory_bytes(self.builder.estimated_memory_bytes());
-    }
-
-    fn reserve_memory_bytes(&mut self, current_bytes: usize) {
-        self.current_memory_bytes = current_bytes;
-        if current_bytes <= self.reserved_memory_bytes {
-            return;
-        }
-        self.memory.push(
-            self.memory_budget
-                .reserve(current_bytes - self.reserved_memory_bytes),
-        );
-        self.reserved_memory_bytes = current_bytes;
-    }
-
     fn finish_record_batch(&mut self) -> Result<ToArrowBatch> {
-        self.reserve_builder_memory();
         let builder = std::mem::replace(
             &mut self.builder,
             ArrowRecordBatchBuilder::new(
@@ -164,18 +122,13 @@ impl<E: BatchExecutor> ToArrow<E> {
             ),
         );
         let record_batch = builder.finish()?;
-        self.reserve_memory_bytes(record_batch.get_array_memory_size());
-        let output = ToArrowBatch {
+        Ok(ToArrowBatch {
             record_batch,
             executor_stats: std::mem::replace(
                 &mut self.pending_executor_stats,
                 new_execute_stats(),
             ),
-            memory: std::mem::take(&mut self.memory),
-        };
-        self.reserved_memory_bytes = 0;
-        self.current_memory_bytes = 0;
-        Ok(output)
+        })
     }
 }
 
@@ -273,13 +226,6 @@ impl ArrowRecordBatchBuilder {
             self.schemas.database_name(),
             self.schemas.table_name()
         ))
-    }
-
-    fn estimated_memory_bytes(&self) -> usize {
-        self.builders
-            .iter()
-            .map(|builder| builder.memory_bytes())
-            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -459,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn to_arrow_pulls_until_output_and_preserves_logical_rows_across_flushes() {
+    fn to_arrow_pulls_until_drain_and_preserves_logical_rows() {
         let schemas = test_schemas();
         let requested_rows = Arc::new(Mutex::new(Vec::new()));
         let executor = TestExecutor {
@@ -481,18 +427,15 @@ mod tests {
             ]),
             requested_rows: requested_rows.clone(),
         };
-        let memory_budget = DataFileMemoryBudget::for_standalone_scan();
-        let mut to_arrow = ToArrow::new(executor, schemas, 2, 1, memory_budget.clone()).unwrap();
+        let mut to_arrow = ToArrow::new(executor, schemas, 2).unwrap();
 
-        let first = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
-        assert_record_batch(&first.record_batch, &[30, 10], &["carol", "alice"]);
-        let second = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
-        assert_record_batch(&second.record_batch, &[40], &["dave"]);
+        let output = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
+        assert_record_batch(
+            &output.record_batch,
+            &[30, 10, 40],
+            &["carol", "alice", "dave"],
+        );
         assert!(block_on(to_arrow.next_record_batch()).unwrap().is_none());
         assert_eq!(*requested_rows.lock().unwrap(), vec![2, 2, 2]);
-
-        drop(first);
-        drop(second);
-        assert_eq!(memory_budget.in_use_bytes(), 0);
     }
 }

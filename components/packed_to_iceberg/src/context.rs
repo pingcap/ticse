@@ -26,7 +26,6 @@ use schema::{
     KvScanner, load_schema,
     schema::{DbInfo, TableInfo},
 };
-use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
 #[cfg(test)]
@@ -69,13 +68,9 @@ pub struct PackedExportContextConfig {
     /// Object-store key used by [`PackedExportContext::export_table`] as the
     /// warehouse root.
     pub warehouse_root_object_key: String,
-    /// Bytes counted as the packed export memory budget.
-    pub memory_budget_bytes: usize,
-    /// Stop spawning new read tasks once budget usage is above this ratio.
-    pub read_task_spawn_threshold: f64,
-    /// Maximum approximate in-memory Arrow batch bytes before starting another
-    /// Parquet data file for the same shard scan.
-    pub max_arrow_batch_size_bytes: usize,
+    /// Maximum number of shards concurrently executing their complete scan,
+    /// encode, and object-write pipeline.
+    pub concurrency: usize,
     /// Observer called as the table export flow makes progress.
     ///
     /// This hook is observational: it runs from the packed export pipeline's
@@ -90,42 +85,23 @@ impl Default for PackedExportContextConfig {
             read_ts: TimeStamp::zero(),
             master_key: MasterKey::new(&[]),
             warehouse_root_object_key: String::new(),
-            memory_budget_bytes: default_memory_budget_bytes(),
-            read_task_spawn_threshold: 0.35,
-            max_arrow_batch_size_bytes: default_max_arrow_batch_size_bytes(),
+            concurrency: DEFAULT_PACKED_EXPORT_CONCURRENCY,
             export_progress_observer: nop_export_progress_observer(),
         }
     }
 }
 
 impl PackedExportContextConfig {
-    /// Validate memory and batching controls before constructing an export
-    /// context.
+    /// Validate pipeline controls before constructing an export context.
     pub fn validate(&self) -> Result<()> {
-        if self.memory_budget_bytes == 0 {
-            return Err(invalid_config(
-                "memory_budget_bytes",
-                "must be greater than zero",
-            ));
-        }
-        if !(0.0..=1.0).contains(&self.read_task_spawn_threshold) {
-            return Err(invalid_config(
-                "read_task_spawn_threshold",
-                format!(
-                    "must be in [0.0, 1.0], got {}",
-                    self.read_task_spawn_threshold
-                ),
-            ));
-        }
-        if self.max_arrow_batch_size_bytes == 0 {
-            return Err(invalid_config(
-                "max_arrow_batch_size_bytes",
-                "must be greater than zero",
-            ));
+        if self.concurrency == 0 {
+            return Err(invalid_config("concurrency", "must be greater than zero"));
         }
         Ok(())
     }
 }
+
+const DEFAULT_PACKED_EXPORT_CONCURRENCY: usize = 3;
 
 fn invalid_config(name: &'static str, reason: impl Into<String>) -> crate::Error {
     ErrorKind::InvalidPackedExportConfig {
@@ -133,16 +109,6 @@ fn invalid_config(name: &'static str, reason: impl Into<String>) -> crate::Error
         reason: reason.into(),
     }
     .into()
-}
-
-const fn default_max_arrow_batch_size_bytes() -> usize {
-    128 * 1024 * 1024
-}
-
-fn default_memory_budget_bytes() -> usize {
-    usize::try_from(SysQuota::memory_limit_in_bytes() / 2)
-        .unwrap_or(usize::MAX)
-        .max(1)
 }
 
 /// Event emitted after one Iceberg table has been fully published.
@@ -627,35 +593,15 @@ mod tests {
     use crate::{snapshot_reader::PackedSnapshotReader, test_util::*, utils::Range};
 
     #[test]
-    fn packed_export_context_config_rejects_invalid_memory_limits() {
+    fn packed_export_context_config_rejects_zero_concurrency() {
         PackedExportContextConfig::default().validate().unwrap();
 
-        let mut zero_memory_budget = PackedExportContextConfig::default();
-        zero_memory_budget.memory_budget_bytes = 0;
+        let mut config = PackedExportContextConfig::default();
+        config.concurrency = 0;
         assert!(matches!(
-            zero_memory_budget.validate().unwrap_err().kind(),
+            config.validate().unwrap_err().kind(),
             ErrorKind::InvalidPackedExportConfig {
-                name: "memory_budget_bytes",
-                ..
-            }
-        ));
-
-        let mut invalid_spawn_threshold = PackedExportContextConfig::default();
-        invalid_spawn_threshold.read_task_spawn_threshold = 1.1;
-        assert!(matches!(
-            invalid_spawn_threshold.validate().unwrap_err().kind(),
-            ErrorKind::InvalidPackedExportConfig {
-                name: "read_task_spawn_threshold",
-                ..
-            }
-        ));
-
-        let mut zero_arrow_batch = PackedExportContextConfig::default();
-        zero_arrow_batch.max_arrow_batch_size_bytes = 0;
-        assert!(matches!(
-            zero_arrow_batch.validate().unwrap_err().kind(),
-            ErrorKind::InvalidPackedExportConfig {
-                name: "max_arrow_batch_size_bytes",
+                name: "concurrency",
                 ..
             }
         ));
@@ -863,21 +809,21 @@ mod tests {
     }
 
     #[test]
-    fn export_iceberg_table_from_packed_export_context() {
-        let mut fixture = SnapshotOrdersFixture::new(false);
-        let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
-        let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
-        let observed_metadata_files = Arc::new(Mutex::new(Vec::new()));
-        fixture.ctx.replace_export_progress_observer_for_test({
-            let observed_file_stats = observed_file_stats.clone();
-            let observed_executor_rows = observed_executor_rows.clone();
-            let observed_metadata_files = observed_metadata_files.clone();
-            move |event| {
-                if let Some(stat) = event.data_file_stat() {
-                    observed_file_stats.lock().unwrap().push(stat.clone());
-                }
-                match event {
-                    DataFilePipelineEvent::ScannedBatch(event) => {
+    fn export_iceberg_table_from_multiple_shards_at_each_concurrency() {
+        for concurrency in [1, 2] {
+            let rows = [(1, b"alice".as_ref()), (10, b"bob".as_ref())];
+            let mut fixture =
+                SnapshotOrdersFixture::with_order_rows_in_two_shards(&rows, 5, concurrency);
+            let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
+            let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
+            let observed_metadata_files = Arc::new(Mutex::new(Vec::new()));
+            fixture.ctx.replace_export_progress_observer_for_test({
+                let observed_file_stats = observed_file_stats.clone();
+                let observed_executor_rows = observed_executor_rows.clone();
+                let observed_metadata_files = observed_metadata_files.clone();
+                move |event| match event {
+                    DataFilePipelineEvent::ShardExported(event) => {
+                        observed_file_stats.lock().unwrap().push(event.stat.clone());
                         observed_executor_rows
                             .lock()
                             .unwrap()
@@ -889,40 +835,56 @@ mod tests {
                             .unwrap()
                             .push(event.metadata_file.clone());
                     }
-                    _ => {}
                 }
-            }
-        });
-        let table = fixture.resolve_orders();
-        let exported = fixture.export_orders_under("warehouse");
-        fixture.ctx.reset_export_progress_observer_for_test();
-        let observed_file_stats = observed_file_stats.lock().unwrap().clone();
-        let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
-        let observed_metadata_files = observed_metadata_files.lock().unwrap().clone();
+            });
+            let table = fixture.resolve_orders();
+            let exported = fixture.export_orders_under("warehouse");
+            fixture.ctx.reset_export_progress_observer_for_test();
+            let observed_file_stats = observed_file_stats.lock().unwrap().clone();
+            let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
+            let observed_metadata_files = observed_metadata_files.lock().unwrap().clone();
 
-        assert_exported_parquet_matches_rows(
-            fixture.object_dfs.as_ref(),
-            &exported.metadata_file.object_key,
-            &table.table_info,
-            &[vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]],
-        );
-        assert_eq!(observed_file_stats.len(), 1);
-        assert_eq!(observed_file_stats[0].row_count, 1);
-        assert_eq!(observed_executor_rows, vec![1]);
-        assert_eq!(
-            observed_metadata_files,
-            vec![exported.metadata_file.clone()]
-        );
-        assert!(
-            exported
-                .metadata_file
-                .object_key
-                .starts_with("warehouse/analytics/orders/metadata/00000-")
-        );
-        assert_eq!(
-            exported.metadata_file.location,
-            format!("s3://mock-bucket/{}", exported.metadata_file.object_key)
-        );
+            // Descriptor order follows shard completion order, which can differ
+            // when both shard tasks run concurrently.
+            let expected_rows = observed_file_stats
+                .iter()
+                .map(|stat| match stat.shard_id {
+                    2 => vec![Datum::I64(1), Datum::Bytes(b"alice".to_vec())],
+                    1 => vec![Datum::I64(10), Datum::Bytes(b"bob".to_vec())],
+                    shard_id => panic!("unexpected exported shard {shard_id}"),
+                })
+                .collect::<Vec<_>>();
+            assert_exported_parquet_matches_rows(
+                fixture.object_dfs.as_ref(),
+                &exported.metadata_file.object_key,
+                &table.table_info,
+                &expected_rows,
+            );
+            let mut observed_shard_ids = observed_file_stats
+                .iter()
+                .map(|stat| stat.shard_id)
+                .collect::<Vec<_>>();
+            observed_shard_ids.sort_unstable();
+            assert_eq!(observed_shard_ids, vec![1, 2]);
+            assert!(observed_file_stats.iter().all(|stat| stat.row_count == 1));
+            assert_eq!(observed_executor_rows, vec![1, 1]);
+            assert_eq!(exported.statistics.parquet_files, 2);
+            assert_eq!(exported.statistics.row_count, 2);
+            assert_eq!(
+                observed_metadata_files,
+                vec![exported.metadata_file.clone()]
+            );
+            assert!(
+                exported
+                    .metadata_file
+                    .object_key
+                    .starts_with("warehouse/analytics/orders/metadata/00000-")
+            );
+            assert_eq!(
+                exported.metadata_file.location,
+                format!("s3://mock-bucket/{}", exported.metadata_file.object_key)
+            );
+        }
     }
 
     #[test]
@@ -953,21 +915,5 @@ mod tests {
             &expected_table,
             &[vec![Datum::Bytes(b"alice".to_vec())]],
         );
-    }
-
-    #[test]
-    fn export_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
-        let rows = (0..=crate::data::DATA_FILE_DECODE_BATCH_ROWS)
-            .map(|idx| ((idx + 1) as i64, b"x".as_ref()))
-            .collect::<Vec<_>>();
-        let mut fixture = SnapshotOrdersFixture::with_order_rows(&rows, false);
-        fixture.ctx.config.max_arrow_batch_size_bytes = 1;
-
-        let facts = fixture.export_orders_under("warehouse");
-        let exported = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
-
-        exported.assert_manifest_counts(1, 2);
-        exported
-            .assert_manifest_record_counts(&[crate::data::DATA_FILE_DECODE_BATCH_ROWS as u64, 1]);
     }
 }

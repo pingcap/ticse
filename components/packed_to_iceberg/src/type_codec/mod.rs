@@ -24,11 +24,10 @@ use std::{collections::HashMap, sync::Arc};
 use ::schema::schema::ColumnInfo as TiDbColumnInfo;
 use arrow_array::{
     ArrayRef,
-    builder::{ArrayBuilder, FixedSizeBinaryBuilder, GenericByteBuilder},
+    builder::ArrayBuilder,
     types::{
-        ByteArrayType, Date32Type, DurationNanosecondType as DurationNsType, Float32Type,
-        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
-        UInt64Type,
+        Date32Type, DurationNanosecondType as DurationNsType, Float32Type, Float64Type, Int8Type,
+        Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, FieldRef};
@@ -140,7 +139,6 @@ trait ArrowKernel: Send + Sync + 'static {
         column_name: &str,
     ) -> Result<()>;
     fn append_null(&self, builder: &mut Self::Builder);
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize;
 }
 
 struct ColumnCodec<K: ArrowKernel> {
@@ -152,7 +150,6 @@ struct ColumnCodec<K: ArrowKernel> {
 pub(crate) trait DynColumnCodec: Send {
     fn append(&mut self, rows: &[usize], values: &VectorValue) -> Result<()>;
     fn finish(&mut self) -> ArrayRef;
-    fn memory_bytes(&self) -> usize;
 }
 
 impl<K: ArrowKernel> DynColumnCodec for ColumnCodec<K> {
@@ -173,10 +170,6 @@ impl<K: ArrowKernel> DynColumnCodec for ColumnCodec<K> {
 
     fn finish(&mut self) -> ArrayRef {
         self.builder.finish()
-    }
-
-    fn memory_bytes(&self) -> usize {
-        self.kernel.memory_bytes(&self.builder)
     }
 }
 
@@ -203,28 +196,6 @@ fn column_with_metadata<K: ArrowKernel>(
 
 fn plain_column<K: ArrowKernel>(c: ColumnMeta<'_>, kernel: K) -> CompiledColumn {
     column_with_metadata(c, HashMap::new(), kernel)
-}
-
-fn byte_builder_memory<T: ByteArrayType>(builder: &GenericByteBuilder<T>) -> usize {
-    std::mem::size_of::<GenericByteBuilder<T>>()
-        .saturating_add(builder.values_slice().len())
-        .saturating_add(
-            builder
-                .offsets_slice()
-                .len()
-                .saturating_mul(std::mem::size_of::<T::Offset>()),
-        )
-        .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
-}
-
-fn fixed_binary_memory(builder: &FixedSizeBinaryBuilder, byte_width: i32) -> usize {
-    std::mem::size_of::<FixedSizeBinaryBuilder>()
-        .saturating_add(
-            builder
-                .len()
-                .saturating_mul(usize::try_from(byte_width).unwrap_or_default()),
-        )
-        .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
 }
 
 fn required_field_null(column_name: &str) -> crate::Error {

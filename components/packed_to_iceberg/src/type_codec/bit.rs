@@ -8,7 +8,7 @@ use tidb_query_datatype::{FieldTypeAccessor, UNSPECIFIED_LENGTH, codec::data_typ
 
 use super::{
     ArrowKernel, ColumnMeta, CompiledColumn, Result, TIDB_BIT_WIDTH_META_KEY, arrow_builder_error,
-    column_with_metadata, fixed_binary_memory, invalid, source::IntSource,
+    column_with_metadata, invalid, source::IntSource,
 };
 
 struct BooleanBitKernel;
@@ -41,12 +41,6 @@ impl ArrowKernel for BooleanBitKernel {
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
     }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        std::mem::size_of::<BooleanBuilder>()
-            .saturating_add(builder.values_slice().len())
-            .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
-    }
 }
 
 struct FixedBitKernel {
@@ -75,10 +69,6 @@ impl ArrowKernel for FixedBitKernel {
 
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
-    }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        fixed_binary_memory(builder, self.byte_width)
     }
 }
 

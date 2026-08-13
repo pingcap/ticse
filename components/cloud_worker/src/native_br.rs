@@ -1647,7 +1647,6 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 pub mod v1x {
     use std::{
         collections::HashMap,
-        convert::TryFrom,
         fmt::{Debug, Display},
         marker::PhantomData,
         ops::Add,
@@ -2564,11 +2563,7 @@ pub mod v1x {
         #[serde(default)]
         table_filter: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        memory_budget_bytes: Option<ReadableSize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        read_task_spawn_threshold: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_arrow_batch_size_bytes: Option<ReadableSize>,
+        concurrency: Option<usize>,
     }
 
     #[derive(Deserialize)]
@@ -2590,9 +2585,7 @@ pub mod v1x {
                 warehouse_root: body.warehouse_root,
                 case_sensitive: body.case_sensitive,
                 table_filter: body.filter,
-                memory_budget_bytes: body.memory_budget_bytes,
-                read_task_spawn_threshold: body.read_task_spawn_threshold,
-                max_arrow_batch_size_bytes: body.max_arrow_batch_size_bytes,
+                concurrency: body.concurrency,
             }
         }
     }
@@ -2609,33 +2602,14 @@ pub mod v1x {
                 warehouse_root_object_key: warehouse_root.into(),
                 ..Default::default()
             };
-            if let Some(memory_budget_bytes) = self.memory_budget_bytes {
-                config.memory_budget_bytes =
-                    readable_size_to_usize("memory_budget_bytes", memory_budget_bytes)?;
-            }
-            if let Some(read_task_spawn_threshold) = self.read_task_spawn_threshold {
-                config.read_task_spawn_threshold = read_task_spawn_threshold;
-            }
-            if let Some(max_arrow_batch_size_bytes) = self.max_arrow_batch_size_bytes {
-                config.max_arrow_batch_size_bytes = readable_size_to_usize(
-                    "max_arrow_batch_size_bytes",
-                    max_arrow_batch_size_bytes,
-                )?;
+            if let Some(concurrency) = self.concurrency {
+                config.concurrency = concurrency;
             }
             config
                 .validate()
                 .map_err(|err| Error::CheckError(err.to_string()))?;
             Ok(config)
         }
-    }
-
-    fn readable_size_to_usize(name: &str, size: ReadableSize) -> Result<usize> {
-        usize::try_from(size.0).map_err(|_| {
-            Error::CheckError(format!(
-                "{name} {} exceeds the maximum supported size",
-                size.0
-            ))
-        })
     }
 
     #[derive(Deserialize)]
@@ -2647,11 +2621,7 @@ pub mod v1x {
         #[serde(default, with = "serde_with::rust::display_fromstr")]
         case_sensitive: bool,
         #[serde(default)]
-        memory_budget_bytes: Option<ReadableSize>,
-        #[serde(default)]
-        read_task_spawn_threshold: Option<f64>,
-        #[serde(default)]
-        max_arrow_batch_size_bytes: Option<ReadableSize>,
+        concurrency: Option<usize>,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -3223,14 +3193,10 @@ pub mod v1x {
             let mut progress = progress.lock().unwrap();
             if let Some(current) = progress.current_table.as_mut() {
                 match event {
-                    DataFilePipelineEvent::ScannedBatch(event) => {
+                    DataFilePipelineEvent::ShardExported(event) => {
                         current.scan_decode_seconds += event.scan_decode_elapsed.as_secs_f64();
-                    }
-                    DataFilePipelineEvent::DataFileEncoded(event) => {
                         current.parquet_encode_seconds +=
                             event.parquet_encode_elapsed.as_secs_f64();
-                    }
-                    DataFilePipelineEvent::DataFileWritten(event) => {
                         let stat = &event.stat;
                         current.data_files_written += 1;
                         current.row_count += stat.row_count;

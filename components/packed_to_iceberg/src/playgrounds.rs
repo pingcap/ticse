@@ -33,8 +33,8 @@ fn playground_context_config(
         warehouse_root_object_key: warehouse_root.to_owned(),
         ..Default::default()
     };
-    if let Ok(value) = env::var("PACKED_TO_ICEBERG_PLAYGROUND_MAX_ARROW_BATCH_SIZE_BYTES") {
-        config.max_arrow_batch_size_bytes = value.parse().unwrap();
+    if let Ok(value) = env::var("PACKED_TO_ICEBERG_PLAYGROUND_CONCURRENCY") {
+        config.concurrency = value.parse().unwrap();
     }
     config
 }
@@ -91,44 +91,6 @@ struct PlaygroundPublishedManifestStats {
     parquet_bytes: u64,
     max_parquet_file_rows: u64,
     max_parquet_file_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct PlaygroundProcessMemory {
-    rss_kib: u64,
-    hwm_kib: u64,
-    size_kib: u64,
-    peak_kib: u64,
-}
-
-fn playground_process_memory() -> PlaygroundProcessMemory {
-    fs::read_to_string("/proc/self/status")
-        .map(|status| playground_process_memory_from_status(&status))
-        .unwrap_or_default()
-}
-
-fn playground_process_memory_from_status(status: &str) -> PlaygroundProcessMemory {
-    let mut memory = PlaygroundProcessMemory::default();
-    for line in status.lines() {
-        if let Some(value) = playground_status_kib(line, "VmRSS:") {
-            memory.rss_kib = value;
-        } else if let Some(value) = playground_status_kib(line, "VmHWM:") {
-            memory.hwm_kib = value;
-        } else if let Some(value) = playground_status_kib(line, "VmSize:") {
-            memory.size_kib = value;
-        } else if let Some(value) = playground_status_kib(line, "VmPeak:") {
-            memory.peak_kib = value;
-        }
-    }
-    memory
-}
-
-fn playground_status_kib(line: &str, label: &str) -> Option<u64> {
-    line.strip_prefix(label)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
 }
 
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
@@ -261,26 +223,20 @@ fn publish_playground_tpcc_table(
                 return;
             };
             data_file_stats.lock().unwrap().push(stat.clone());
-            let memory = playground_process_memory();
             eprintln!(
-                "Playground live_shard_batch table={} elapsed_seconds={:.3} shard={} batch={} rows={} parquet_bytes={} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
+                "Playground live_shard table={} elapsed_seconds={:.3} shard={} rows={} parquet_bytes={}",
                 table_name,
                 started.elapsed().as_secs_f64(),
                 stat.shard_id,
-                stat.batch_index,
                 stat.row_count,
                 stat.bytes,
-                memory.rss_kib,
-                memory.hwm_kib,
-                memory.size_kib,
-                memory.peak_kib,
             );
         }
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
     ctx.reset_export_progress_observer_for_test();
     let mut data_file_stats = data_file_stats.lock().unwrap().clone();
-    data_file_stats.sort_by_key(|stat| (stat.shard_id, stat.batch_index));
+    data_file_stats.sort_by_key(|stat| stat.shard_id);
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
     let stats = playground_published_manifest_stats(&published);
@@ -346,9 +302,8 @@ fn publish_playground_tpcc_table_with_cpu_profile(
 }
 
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
-    let memory = playground_process_memory();
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} data_file_stats={} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} data_file_stats={} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
@@ -358,16 +313,12 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         report.max_parquet_file_bytes,
         report.elapsed.as_secs_f64(),
         report.data_file_stats.len(),
-        memory.rss_kib,
-        memory.hwm_kib,
-        memory.size_kib,
-        memory.peak_kib,
         report.metadata_location,
     );
     for stat in &report.data_file_stats {
         eprintln!(
-            "Playground shard_batch table={} shard={} batch={} rows={} parquet_bytes={}",
-            report.table_name, stat.shard_id, stat.batch_index, stat.row_count, stat.bytes,
+            "Playground shard table={} shard={} rows={} parquet_bytes={}",
+            report.table_name, stat.shard_id, stat.row_count, stat.bytes,
         );
     }
 }
@@ -612,7 +563,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
     assert_eq!(report.data_file_stats.len(), report.parquet_files);
     assert!(
         report.data_file_stats.iter().all(|stat| stat.row_count > 0),
-        "customer file stat report should describe non-empty shard batches"
+        "customer file stat report should describe non-empty shards"
     );
     assert!(report.max_parquet_file_rows > 0);
 }
@@ -666,7 +617,7 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_
     assert_eq!(report.data_file_stats.len(), report.parquet_files);
     assert!(
         report.data_file_stats.iter().all(|stat| stat.row_count > 0),
-        "selected TPCC file stat report should describe non-empty shard batches"
+        "selected TPCC file stat report should describe non-empty shards"
     );
 }
 
@@ -777,9 +728,8 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
         .iter()
         .max_by_key(|report| report.elapsed)
         .expect("at least one TPCC table should have a report");
-    let memory = playground_process_memory();
     eprintln!(
-        "Playground tpcc300 all-table parquet export: exported_tables={} target_tables={} rows={} parquet_files={} parquet_bytes={} elapsed_seconds={:.3} budget_seconds={} budget_met={} slowest_table={} slowest_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} warehouse_root={}",
+        "Playground tpcc300 all-table parquet export: exported_tables={} target_tables={} rows={} parquet_files={} parquet_bytes={} elapsed_seconds={:.3} budget_seconds={} budget_met={} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
         reports.len(),
         target_count,
         total_rows,
@@ -790,10 +740,6 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
         reports.len() == target_count && total_elapsed <= budget,
         slowest.table_name,
         slowest.elapsed.as_secs_f64(),
-        memory.rss_kib,
-        memory.hwm_kib,
-        memory.size_kib,
-        memory.peak_kib,
         warehouse_root,
     );
 

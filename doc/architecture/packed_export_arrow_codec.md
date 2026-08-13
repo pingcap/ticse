@@ -22,7 +22,6 @@ trait ArrowKernel<S: TiDbSource>: Send + Sync + 'static {
     fn new_builder(&self, capacity: usize) -> Self::Builder;
     fn append_value(&self, builder: &mut Self::Builder, value: S::Item<'_>) -> Result<()>;
     fn append_null(&self, builder: &mut Self::Builder);
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize;
 }
 
 struct ColumnCodec<S, K>
@@ -39,7 +38,6 @@ where
 trait DynColumnCodec: Send {
     fn append(&mut self, rows: &[usize], values: &VectorValue) -> Result<()>;
     fn finish(&mut self) -> ArrayRef;
-    fn memory_bytes(&self) -> usize;
 }
 
 impl<S, K> ColumnCodec<S, K>
@@ -73,10 +71,6 @@ where
 
     fn finish(&mut self) -> ArrayRef {
         self.builder.finish()
-    }
-
-    fn memory_bytes(&self) -> usize {
-        self.kernel.memory_bytes(&self.builder)
     }
 }
 ```

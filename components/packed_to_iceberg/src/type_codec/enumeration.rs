@@ -2,10 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::{
-    builder::{ArrayBuilder, StringDictionaryBuilder},
-    types::UInt16Type,
-};
+use arrow_array::{builder::StringDictionaryBuilder, types::UInt16Type};
 use arrow_schema::DataType as ArrowDataType;
 use tidb_query_datatype::{Charset, codec::data_type::EnumRef};
 
@@ -52,24 +49,6 @@ impl ArrowKernel for EnumKernel {
 
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
-    }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        let dictionary_bytes = self
-            .domain
-            .iter()
-            .map(String::len)
-            .fold(0usize, usize::saturating_add);
-        std::mem::size_of::<Self::Builder>()
-            .saturating_add(builder.len().saturating_mul(std::mem::size_of::<u16>()))
-            .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
-            .saturating_add(dictionary_bytes)
-            .saturating_add(
-                self.domain
-                    .len()
-                    .saturating_add(1)
-                    .saturating_mul(std::mem::size_of::<i32>()),
-            )
     }
 }
 

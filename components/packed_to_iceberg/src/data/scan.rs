@@ -1,14 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
-#[cfg(test)]
 use arrow_array::RecordBatch;
-use kvengine::{ShardMeta, SnapAccess, dfs::FileType};
+use kvengine::{ShardMeta, SnapAccess};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
-use tidb_query_common::storage::Storage;
+use tidb_query_common::{execute_stats::ExecuteStats, storage::Storage};
 use tidb_query_datatype::{codec::table::decode_record_key_handle_range, expr::EvalConfig};
 use tidb_query_executors::{
     BatchEnsureDecodedExecutor, BatchProjectionExecutor, BatchTableScanExecutor, ColumnarScanner,
@@ -16,14 +18,9 @@ use tidb_query_executors::{
 };
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use tikv_util::codec::number::NumberEncoder;
-use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
-use super::{
-    DATA_FILE_DECODE_BATCH_ROWS, DataFileMemoryBudget, DataFilePipelineConfig, ScannedDataBatch,
-    data_file_scan_join_error,
-    to_arrow::{ToArrow, ToArrowBatch},
-};
+use super::{DATA_FILE_DECODE_BATCH_ROWS, to_arrow::ToArrow};
 #[cfg(test)]
 use crate::ResolvedExportTable;
 use crate::{
@@ -32,9 +29,6 @@ use crate::{
     snapshot_reader::PackedSnapshotRange,
     utils::{Range, RangeRef},
 };
-
-// Same estimate as native_br: 16MB / (16MB - typical 360KB table meta).
-const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 
 fn new_snapshot_tikv_storage(
     read_ts: TimeStamp,
@@ -179,24 +173,11 @@ pub(crate) async fn scan_table_arrow_batches(
     shard_ranges: Vec<(ShardMeta, Range)>,
 ) -> Result<Vec<RecordBatch>> {
     let schema = Arc::new(Schemas::new(&table)?);
-    let config = DataFilePipelineConfig {
-        read_ts,
-        cluster_id: 0,
-        memory_budget_bytes: usize::MAX,
-        read_task_spawn_threshold: 1.0,
-        max_arrow_batch_size_bytes: usize::MAX,
-    };
-    let mut scan = DataFileScanStage::new(io, config, schema);
-    scan.set_tasks(
-        shard_ranges
-            .into_iter()
-            .map(|(meta, range)| ShardScanTask { meta, range })
-            .collect(),
-    );
+    let scanner = ShardScanner::new(io, read_ts, schema);
     let mut batches = Vec::new();
-    while scan.has_pending_work() {
-        if let Some(scanned) = scan.next_event().await? {
-            batches.push(scanned.scanned.record_batch);
+    for (meta, range) in shard_ranges {
+        if let Some(scanned) = scanner.scan_shard(ShardScanTask { meta, range }).await? {
+            batches.push(scanned.record_batch);
         }
     }
     Ok(batches)
@@ -207,255 +188,78 @@ pub(super) struct ShardScanTask {
     pub(super) range: Range,
 }
 
-pub(super) struct ScannedShardBatch {
+pub(super) struct ScannedShard {
     pub(super) shard_id: u64,
     pub(super) shard_data_sequence: u64,
-    pub(super) batch_idx: usize,
-    pub(super) scanned: ScannedDataBatch,
+    pub(super) record_batch: RecordBatch,
+    pub(super) row_count: u64,
+    pub(super) executor_stats: ExecuteStats,
+    pub(super) scan_decode_elapsed: Duration,
 }
 
-fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
-    meta.all_files()
-        .values()
-        .map(|file| match file.file_type {
-            FileType::Sst if file.is_l0_sst_with_size() => file.l0_size as usize,
-            FileType::Sst => (file.table_meta_off as f64 * TABLE_SIZE_MULTIPLIER) as usize,
-            FileType::Blob => file.table_meta_off as usize,
-            _ => 0,
-        })
-        .fold(0usize, usize::saturating_add)
-}
-
-/// Shared scan dependencies cloned as one unit into each shard worker.
+/// Shared scan dependencies cloned into each complete shard export task.
 #[derive(Clone)]
-struct ShardScanContext {
+pub(super) struct ShardScanner {
     io: Arc<PackedExportIo>,
     read_ts: TimeStamp,
     schemas: Arc<Schemas>,
-    memory_budget: DataFileMemoryBudget,
-    max_arrow_batch_size_bytes: usize,
-    /// The stage clears its copy after spawning all tasks. Worker clones keep
-    /// the receiver alive until their buffered events have been sent.
-    sender: Option<mpsc::UnboundedSender<Result<ScannedShardBatch>>>,
 }
 
-impl ShardScanContext {
-    fn sender(&self) -> &mpsc::UnboundedSender<Result<ScannedShardBatch>> {
-        self.sender
-            .as_ref()
-            .expect("scan sender is available while a scan context is active")
+impl ShardScanner {
+    pub(super) fn new(io: Arc<PackedExportIo>, read_ts: TimeStamp, schemas: Arc<Schemas>) -> Self {
+        Self {
+            io,
+            read_ts,
+            schemas,
+        }
     }
 
-    fn close(&mut self) {
-        self.sender = None;
-    }
-
-    async fn scan_task(&self, task: ShardScanTask) -> Result<()> {
+    /// Scan and decode one complete shard into at most one Arrow batch.
+    ///
+    /// Snapshot and executor state is scoped to the inner block, so it is
+    /// released before the returned batch enters Parquet encoding.
+    pub(super) async fn scan_shard(&self, task: ShardScanTask) -> Result<Option<ScannedShard>> {
+        let started = Instant::now();
         let shard_id = task.meta.id;
         let shard_data_sequence = task.meta.data_persisted_log_index();
         let ShardScanTask { meta, range } = task;
-        let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
-        let PackedSnapshotRange { snap, range } = snapshot_range;
-        let range = key_range_from(range.as_range_ref());
-        tikv_util::init_task_local(async {
-            let storage = new_snapshot_tikv_storage(self.read_ts, snap.clone());
-            let executor =
-                build_packed_export_executor::<ApiV2, _>(&self.schemas, storage, &range, &snap)?;
-            let to_arrow = ToArrow::new(
-                executor,
-                self.schemas.clone(),
-                DATA_FILE_DECODE_BATCH_ROWS,
-                self.max_arrow_batch_size_bytes,
-                self.memory_budget.clone(),
-            )?;
-            self.send_arrow_batches(to_arrow, shard_id, shard_data_sequence)
-                .await
-        })
-        .await
-    }
-
-    async fn send_arrow_batches<E: BatchExecutor>(
-        &self,
-        mut to_arrow: ToArrow<E>,
-        shard_id: u64,
-        shard_data_sequence: u64,
-    ) -> Result<()> {
-        let mut batch_idx = 0;
-        loop {
-            let started = Instant::now();
-            let Some(output) = to_arrow.next_record_batch().await? else {
-                return Ok(());
-            };
-            let ToArrowBatch {
-                record_batch,
-                executor_stats,
-                memory,
-            } = output;
-            let row_count = u64::try_from(record_batch.num_rows()).with_context(format_args!(
-                "failed to report row count for {}.{} data file shard batch",
-                self.schemas.database_name(),
-                self.schemas.table_name()
-            ))?;
-            let scanned = ScannedDataBatch {
-                record_batch,
-                row_count,
-                executor_stats,
-                scan_decode_elapsed: started.elapsed(),
-                _memory: memory,
-            };
-            if self
-                .sender()
-                .send(Ok(ScannedShardBatch {
-                    shard_id,
-                    shard_data_sequence,
-                    batch_idx,
-                    scanned,
-                }))
-                .is_err()
-            {
-                return Ok(());
-            }
-            batch_idx += 1;
-        }
-    }
-}
-
-pub(super) struct DataFileScanStage {
-    scan_context: ShardScanContext,
-    tasks: VecDeque<ShardScanTask>,
-    receiver: mpsc::UnboundedReceiver<Result<ScannedShardBatch>>,
-    receiver_drained: bool,
-    join_set: tokio::task::JoinSet<Result<()>>,
-}
-
-impl DataFileScanStage {
-    pub(super) fn new(
-        io: Arc<PackedExportIo>,
-        config: DataFilePipelineConfig,
-        schema: Arc<Schemas>,
-    ) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let memory_budget = DataFileMemoryBudget::new(&config);
-        let scan_context = ShardScanContext {
-            io,
-            read_ts: config.read_ts,
-            schemas: schema,
-            memory_budget,
-            max_arrow_batch_size_bytes: config.max_arrow_batch_size_bytes,
-            sender: Some(sender),
+        let output = {
+            let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
+            let PackedSnapshotRange { snap, range } = snapshot_range;
+            let range = key_range_from(range.as_range_ref());
+            tikv_util::init_task_local(async {
+                let storage = new_snapshot_tikv_storage(self.read_ts, snap.clone());
+                let executor = build_packed_export_executor::<ApiV2, _>(
+                    &self.schemas,
+                    storage,
+                    &range,
+                    &snap,
+                )?;
+                let mut to_arrow =
+                    ToArrow::new(executor, self.schemas.clone(), DATA_FILE_DECODE_BATCH_ROWS)?;
+                to_arrow.next_record_batch().await
+            })
+            .await?
         };
-        Self {
-            scan_context,
-            tasks: VecDeque::new(),
-            receiver,
-            receiver_drained: false,
-            join_set: tokio::task::JoinSet::new(),
-        }
-    }
-
-    /// Return whether the scan stage can still affect the pipeline.
-    ///
-    /// A receiver that has not reached `None` counts as pending work because
-    /// buffered scan events must be drained even after all scan tasks finish.
-    pub(super) fn has_pending_work(&self) -> bool {
-        self.has_pending_tasks() || !self.receiver_drained
-    }
-
-    /// Return whether a scan task is queued or still needs to be joined.
-    ///
-    /// A task in the `JoinSet` may already be finished but still needs its
-    /// result observed. When this is false, no scan worker can send more
-    /// events, but buffered events may still remain in `receiver`.
-    fn has_pending_tasks(&self) -> bool {
-        self.has_queued_tasks() || !self.join_set.is_empty()
-    }
-
-    /// Return whether any scan task has not been spawned yet.
-    ///
-    /// Once this is false, the scan stage no longer needs its seed sender:
-    /// already-spawned scan workers hold their own sender clones.
-    fn has_queued_tasks(&self) -> bool {
-        !self.tasks.is_empty()
-    }
-
-    /// Close the scan stage after all scan tasks are spawned.
-    ///
-    /// This drops only the seed sender. Worker tasks hold their own cloned
-    /// senders, so the receiver terminates naturally after buffered events are
-    /// consumed and those clones are dropped.
-    fn close(&mut self) {
-        self.scan_context.close();
-    }
-
-    pub(super) fn set_tasks(&mut self, tasks: VecDeque<ShardScanTask>) {
-        self.tasks = tasks;
-    }
-
-    pub(super) async fn next_event(&mut self) -> Result<Option<ScannedShardBatch>> {
-        self.spawn_ready_tasks();
-        self.close_if_all_tasks_spawned();
-        tokio::select! {
-            joined = self.join_set.join_next(), if !self.join_set.is_empty() => {
-                joined
-                    .expect("scan join set is non-empty")
-                    .map_err(data_file_scan_join_error)??;
-                self.spawn_ready_tasks();
-                self.close_if_all_tasks_spawned();
-                Ok(None)
-            }
-            scanned = self.receiver.recv(), if !self.receiver_drained => {
-                match scanned {
-                    Some(Ok(event)) => Ok(Some(event)),
-                    Some(Err(err)) => Err(err),
-                    None => {
-                        self.receiver_drained = true;
-                        Ok(None)
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn join_next_task_for_test(&mut self) -> Result<()> {
-        self.spawn_ready_tasks();
-        self.close_if_all_tasks_spawned();
-        self.join_set
-            .join_next()
-            .await
-            .expect("scan task should be spawned")
-            .map_err(data_file_scan_join_error)?
-    }
-
-    fn close_if_all_tasks_spawned(&mut self) {
-        if !self.has_queued_tasks() {
-            self.close();
-        }
-    }
-
-    fn spawn_ready_tasks(&mut self) {
-        while !self.tasks.is_empty() && self.scan_context.memory_budget.can_spawn_read_task() {
-            self.spawn_next_task();
-        }
-    }
-
-    fn spawn_next_task(&mut self) {
-        let Some(task) = self.tasks.pop_front() else {
-            return;
+        let Some(super::to_arrow::ToArrowBatch {
+            record_batch,
+            executor_stats,
+        }) = output
+        else {
+            return Ok(None);
         };
-
-        let scan_context = self.scan_context.clone();
-        let snap_memory = scan_context
-            .memory_budget
-            .reserve(estimated_shard_memory_bytes(&task.meta));
-
-        self.join_set.spawn(async move {
-            let _snap_memory = snap_memory;
-            let scan_result = scan_context.scan_task(task).await;
-            if let Err(err) = scan_result {
-                let _ = scan_context.sender().send(Err(err));
-            }
-            Ok(())
-        });
+        let row_count = u64::try_from(record_batch.num_rows()).with_context(format_args!(
+            "failed to report row count for {}.{} data file shard",
+            self.schemas.database_name(),
+            self.schemas.table_name()
+        ))?;
+        Ok(Some(ScannedShard {
+            shard_id,
+            shard_data_sequence,
+            record_batch,
+            row_count,
+            executor_stats,
+            scan_decode_elapsed: started.elapsed(),
+        }))
     }
 }

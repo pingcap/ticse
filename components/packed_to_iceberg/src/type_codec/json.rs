@@ -7,8 +7,8 @@ use arrow_schema::DataType as ArrowDataType;
 use tidb_query_datatype::codec::{convert::ToStringValue, data_type::JsonRef};
 
 use super::{
-    ArrowKernel, ColumnMeta, CompiledColumn, Result, TIDB_LOGICAL_TYPE_META_KEY,
-    byte_builder_memory, column_charset, column_with_metadata, source::JsonSource,
+    ArrowKernel, ColumnMeta, CompiledColumn, Result, TIDB_LOGICAL_TYPE_META_KEY, column_charset,
+    column_with_metadata, source::JsonSource,
 };
 
 struct JsonKernel;
@@ -32,10 +32,6 @@ impl ArrowKernel for JsonKernel {
 
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
-    }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        byte_builder_memory(builder)
     }
 }
 

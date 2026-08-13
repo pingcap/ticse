@@ -53,10 +53,6 @@ impl ArrowKernel for NullKernel {
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
     }
-
-    fn memory_bytes(&self, _: &Self::Builder) -> usize {
-        std::mem::size_of::<NullBuilder>()
-    }
 }
 
 fn scalar_is_null(value: ScalarValueRef<'_>) -> bool {

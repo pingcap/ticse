@@ -19,9 +19,8 @@ use tidb_query_datatype::{
 };
 
 use super::{
-    ArrowKernel, ColumnMeta, CompiledColumn, Result, arrow_builder_error, byte_builder_memory,
-    column_charset, fixed_binary_memory, invalid_text_error, plain_column, required_positive_i32,
-    source::BytesSource,
+    ArrowKernel, ColumnMeta, CompiledColumn, Result, arrow_builder_error, column_charset,
+    invalid_text_error, plain_column, required_positive_i32, source::BytesSource,
 };
 
 struct Utf8Kernel<T> {
@@ -59,10 +58,6 @@ where
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
     }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        byte_builder_memory(builder)
-    }
 }
 
 struct BinaryKernel<T>(PhantomData<fn() -> T>);
@@ -95,10 +90,6 @@ where
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
     }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        byte_builder_memory(builder)
-    }
 }
 
 struct FixedBinaryKernel {
@@ -130,10 +121,6 @@ impl ArrowKernel for FixedBinaryKernel {
 
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
-    }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        fixed_binary_memory(builder, self.byte_width)
     }
 }
 

@@ -10,7 +10,11 @@ Unless explicitly requested and this guide is updated in the same change, TiDB t
 
 ## Coprocessor to Arrow boundary
 
-`data::to_arrow::ToArrow<E>` is the internal terminal adapter for a `BatchExecutor`. It does not implement `BatchExecutor`. It pulls decoded column batches, applies `logical_rows`, and emits Arrow record batches while carrying executor statistics and Arrow memory reservations to the scan pipeline. Keep this path pull-based; do not reintroduce decoder visitors or scan callbacks.
+`data::to_arrow::ToArrow<E>` is the internal terminal adapter for a `BatchExecutor`. It does not implement `BatchExecutor`. It pulls decoded column batches, applies `logical_rows`, and emits Arrow record batches with executor statistics to the scan pipeline. Keep this path pull-based; do not reintroduce decoder visitors or scan callbacks.
+
+## Pipeline flow control
+
+`PackedExportContextConfig::concurrency` is the only pipeline concurrency control. One slot covers one shard's complete scan/decode, Arrow, Parquet encode, and object-write lifetime. The pipeline uses one task queue and one `JoinSet`; do not split scanning and writing into independently scheduled stages or buffer Arrow batches between them. Snapshot/executor state must be released before Parquet encoding, and Arrow batches must be released before awaiting the object write.
 
 The executor's output `FieldType` schema is authoritative for interpreting decoded vectors. `ToArrow` validates it once against `Schemas` using TiDB type metadata; it does not retain a second schema copy or compare Iceberg types.
 
@@ -18,7 +22,7 @@ The executor's output `FieldType` schema is authoritative for interpreting decod
 
 Full visible TiDB/TiPB scan columns, projected export columns, the canonical Arrow schema, and Arrow value codecs live in the read-only `Schemas`. Do not trim the TableScan schema for export column filtering; keep the full visible table shape for coprocessor scanning and apply export filtering through a coprocessor Projection executor.
 
-The authoritative TiDB-to-Arrow mapping table lives in `src/type_codec.rs`. Mapping changes must update its module-level documentation. The shared scan/write boundary carries Arrow `RecordBatch` directly; do not add a parallel column-plan or logical-type representation.
+The authoritative TiDB-to-Arrow mapping table lives in `src/type_codec.rs`. Mapping changes must update its module-level documentation. Each complete shard task carries its Arrow `RecordBatch` directly from scanning into Iceberg lowering; do not add a parallel column-plan or logical-type representation.
 
 ## Iceberg sink boundary
 

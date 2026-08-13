@@ -71,17 +71,6 @@ where
     fn append_null(&self, builder: &mut Self::Builder) {
         builder.append_null();
     }
-
-    fn memory_bytes(&self, builder: &Self::Builder) -> usize {
-        std::mem::size_of::<Self::Builder>()
-            .saturating_add(
-                builder
-                    .values_slice()
-                    .len()
-                    .saturating_mul(std::mem::size_of::<T::Native>()),
-            )
-            .saturating_add(builder.validity_slice().map_or(0, <[u8]>::len))
-    }
 }
 
 pub(super) fn column<T, C>(c: ColumnMeta<'_>, convert: C) -> CompiledColumn
