@@ -414,7 +414,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
@@ -705,10 +704,6 @@ impl Config {
                 "store-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
-        }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
             if size == 0 || size > 10240 {

@@ -12,8 +12,6 @@ pub struct Config {
     pub pool_size: usize,
     #[online_config(skip)]
     pub reschedule_duration: ReadableDuration,
-    #[online_config(skip)]
-    pub low_priority_pool_size: usize,
 }
 
 impl Config {
@@ -29,7 +27,6 @@ impl Default for Config {
             max_batch_size: None,
             pool_size: 1,
             reschedule_duration: ReadableDuration::secs(5),
-            low_priority_pool_size: 1,
         }
     }
 }
