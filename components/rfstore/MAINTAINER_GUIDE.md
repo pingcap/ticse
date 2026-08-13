@@ -1085,6 +1085,9 @@ rfstore contains explicit error types for common failure modes.
 Notable error categories.
 - `NotLeader` and `RegionNotFound` for stale routing.
 - `EpochNotMatch` for stale region metadata.
+- `MismatchPeerId` for requests routed to a replaced peer; converted to
+  structured `errorpb.MismatchPeerId` so clients can invalidate region cache
+  immediately.
 - `ReadIndexNotReady` for safe read preconditions.
 - `IngestOverlap` for ingest conflicts (tagged by `INGEST_OVERLAP_ERROR_TAG`).
 - `Transport` with `DiscardReason` for message drop causes.
