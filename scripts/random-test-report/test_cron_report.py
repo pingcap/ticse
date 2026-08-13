@@ -306,20 +306,25 @@ class CronReportEndToEndTest(CronReportTestCase):
             self.assertIn("`2026-08-09 00:00:00` ~ `2026-08-09 23:59:59`", report)
         self.assert_no_transients()
 
-    def test_no_matching_runs_stops_before_delivery(self) -> None:
+    def test_no_matching_runs_sends_notification_card(self) -> None:
         # Given
         _ = self.create_run("outside-window", "20260810-120000")
-        with webhook([SUCCESS]) as (url, received):
+        with webhook([SUCCESS, SUCCESS]) as (url, received):
             # When
             result = self.run_exported(url, *BOUNDS)
 
             # Then
-            self.assertNotEqual(0, result.returncode)
+            cards = decode_cards(received)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["Summary", "No Runs Found"], [card.section for card in cards])
+            self.assertEqual([(1, 1), (1, 1)], [(card.part, card.total) for card in cards])
             self.assertIn("no matching run directories", result.stderr)
-            self.assertEqual([], received)
+            self.assertIn("sending notification", result.stderr)
             self.assertEqual([], self.reports())
+            self.assertNotIn(url, result.stdout + result.stderr)
         self.assertEqual(1, self.hostname_lookups())
-        self.emit("no-matching-runs", [])
+        self.assert_no_transients()
+        self.emit("no-matching-runs", cards)
 
     def test_invalid_hostname_stops_before_generation_or_delivery(self) -> None:
         # Given

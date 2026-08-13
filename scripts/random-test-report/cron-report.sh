@@ -72,8 +72,12 @@ fi
 
 payload_dir="$(mktemp -d "${TMPDIR:-/tmp}/random-test-feishu-payloads.XXXXXX")"
 active_child_pid=""
+synthetic_report=""
 cleanup() {
     rm -rf -- "${payload_dir}"
+    if [[ -n "${synthetic_report}" ]]; then
+        rm -f -- "${synthetic_report}"
+    fi
 }
 forward_signal() {
     local signal_name="$1"
@@ -89,7 +93,36 @@ trap 'forward_signal HUP' HUP
 trap 'forward_signal TERM' INT
 trap 'forward_signal TERM' TERM
 
-report_path="$("${script_dir}/generate_report.sh" "$@")"
+generate_stderr_file="$(mktemp "${TMPDIR:-/tmp}/random-test-generate-stderr.XXXXXX")"
+if report_path="$("${script_dir}/generate_report.sh" "$@" 2>"${generate_stderr_file}")"; then
+    rm -f "${generate_stderr_file}"
+else
+    generate_status=$?
+    generate_stderr="$(<"${generate_stderr_file}")"
+    rm -f "${generate_stderr_file}"
+    if [[ "${generate_stderr}" == *"no matching run directories found"* ]]; then
+        # Empty time window is expected for some cron runs. Skip the silent
+        # abort and deliver a notification card so operators can see the job
+        # is alive but had nothing to report.
+        synthetic_report="$(mktemp "${TMPDIR:-/tmp}/random-test-no-runs.XXXXXX.md")"
+        report_path="${synthetic_report}"
+        {
+            printf '# Random Test Fatal Report\n\n'
+            printf -- '- Generated at: `%s`\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+            printf -- '- Notice: No matching run directories found under the configured logs root and time window.\n\n'
+            printf '### Test Case `No Runs Found`\n\n'
+            printf 'The cron job ran successfully but no random test run directories matched the requested time window.\n\n'
+            printf 'Verify the cron schedule and the random-test pipeline:\n'
+            printf -- '- `RANDOM_TEST_LOGS_PATH` points at the active logs root\n'
+            printf -- '- The scheduled window covers actual test runs\n'
+            printf -- '- Random tests are scheduled and producing logs\n'
+        } > "${report_path}"
+        printf 'notice: no matching run directories found; sending notification\n' >&2
+    else
+        printf '%s\n' "${generate_stderr}" >&2
+        exit "${generate_status}"
+    fi
+fi
 python3 "${script_dir}/build_feishu_payloads.py" --hostname "${local_hostname}" "${report_path}" "${payload_dir}"
 "${script_dir}/send_to_feishu.sh" "${payload_dir}" &
 active_child_pid=$!

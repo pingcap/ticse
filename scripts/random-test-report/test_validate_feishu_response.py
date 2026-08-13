@@ -130,6 +130,41 @@ class ValidateFeishuResponseTest(unittest.TestCase):
         self.assertNotIn(MAILTO_SECRET, output)
         self.assertNotIn(CUSTOM_SCHEME_SECRET, output)
 
+    def test_rate_limit_responses_exit_two_to_signal_retryable(self) -> None:
+        # Given: observed production reply (code 11232 with `frequency limited`
+        # msg), the same code without a msg, and an unknown code whose msg still
+        # clearly indicates rate limiting.
+        cases = (
+            (b'{"code":11232,"msg":"frequency limited psm[lark.oapi.app_platform_runtime]appID[1500]"}', "error: http_status=200 code=11232 msg=frequency limited psm[lark.oapi.app_platform_runtime]appID[1500]\n"),
+            (b'{"code":11232}', "error: http_status=200 code=11232\n"),
+            (b'{"code":99999,"msg":"request rate limit exceeded"}', "error: http_status=200 code=99999 msg=request rate limit exceeded\n"),
+        )
+
+        # When / Then
+        for response, expected_stderr in cases:
+            with self.subTest(response=response):
+                result = run_cli(200, response)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual("", result.stdout)
+                self.assertEqual(expected_stderr, result.stderr)
+
+    def test_non_rate_limit_failures_still_exit_one(self) -> None:
+        # Given: 19024 with `Key Words Not Found` is Feishu's keyword-not-found
+        # rejection, NOT rate limiting; 9499 is a generic bad request; non-2xx
+        # statuses are never retryable.
+        cases = (
+            (200, b'{"code":19024,"msg":"Key Words Not Found"}'),
+            (200, b'{"code":9499,"msg":"Bad Request"}'),
+            (500, b'{"code":11232,"msg":"frequency limited"}'),
+            (200, b"not json"),
+        )
+
+        # When / Then
+        for http_status, response in cases:
+            with self.subTest(http_status=http_status, response=response):
+                result = run_cli(http_status, response)
+                self.assertEqual(1, result.returncode)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

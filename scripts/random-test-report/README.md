@@ -85,10 +85,13 @@ scripts/random-test-report/cron-report.sh --since '2026-08-09'
 - Bounds are inclusive and match run directories named
   `<test-case>-logs-<YYYYMMDD>-<HHMMSS>-<git-hash>` by their start time.
 - A reversed window fails with
-  `error: --since must be earlier than or equal to --until`. A window with no
-  matching runs fails with
-  `error: no matching run directories found under the provided logs root and time span`.
-  Both exit nonzero, write no report, and send nothing.
+  `error: --since must be earlier than or equal to --until` and exits nonzero
+  before any card is sent. A window with no matching runs is treated as a
+  successful cron tick: the entrypoint synthesizes a `No Runs Found`
+  notification card (Summary + one Test Case named `No Runs Found`) and
+  delivers it like any other report, then exits 0. The original
+  `error: no matching run directories found...` line is still printed to
+  stderr for log continuity.
 - Unknown options or missing option values exit 2 with a usage line.
   `generate_report.sh --help` prints the same usage line; it still requires
   `RANDOM_TEST_LOGS_PATH` to be set.
@@ -123,11 +126,18 @@ files, on success and on failure.
   limit. Oversized sections are split into multiple parts.
 - Successful requests are paced 0.7 seconds apart, including the transition
   between Test Cases.
-- On the first transport or validation failure, the run exits nonzero before
-  sending the next request, whether that request is another part or another
-  Test Case. Cards already sent stay delivered. There are no retries, so a
-  failed run leaves partial delivery; rerunning the same window sends the
-  whole report again.
+- Feishu rate-limit responses are retried in place with exponential backoff
+  (2s, 4s, 8s, 16s, 32s; 5 retries). A `rate limited on request i/N ...;
+  retry k/5 after Ns` line is written to stderr per retry. The observed
+  production reply carries `code=11232 msg=frequency limited`; any response
+  whose `msg` mentions `frequency limited` or `rate limit` is also treated
+  as retryable. Other failures (transport, non-2xx HTTP, other nonzero
+  Feishu codes such as 9499 or 19024) are not retried.
+- On the first non-retryable transport or validation failure (or after the
+  rate-limit retries are exhausted), the run exits nonzero before sending
+  the next request, whether that request is another part or another Test
+  Case. Cards already sent stay delivered; rerunning the same window sends
+  the whole report again.
 - Each request allows 10 seconds to connect and 30 seconds in total.
 
 ## Cron
@@ -166,8 +176,10 @@ printed on either stream; inspect it in `.env` if you need to check it.
   character, or more than 253 bytes. Both hostname failures abort before any
   report is generated or sent.
 - `error: no matching run directories found under the provided logs root and time span`:
-  the window matched nothing. The exit code is nonzero by design; decide per
-  deployment whether that should page anyone.
+  the window matched nothing. The entrypoint converts this into a
+  `No Runs Found` notification card and exits 0 on successful delivery; the
+  stderr line is kept for log continuity. A nonzero exit at this point means
+  the notification itself failed to deliver (see the request errors below).
 - `error: request i/N stream=... part=i/N transport=failed`: curl could not
   complete the request (DNS, connection, or the 10/30 second timeouts).
   Earlier requests were delivered; later ones were not attempted. Fix
@@ -176,8 +188,12 @@ printed on either stream; inspect it in `.env` if you need to check it.
   the webhook answered but was rejected. An `http_status` outside 200-299 is
   an HTTP-level failure. A nonzero `code` is Feishu's answer: 19021 means
   the bot has signature verification enabled (unsupported, see below), 9499
-  is a bad request, 19024 is rate limiting. The `msg` field is sanitized and
-  dropped if it looks like it contains a URL or secret.
+  is a bad request, 19024 is the keyword-not-found rejection (the bot is
+  configured with required keywords and the message matched none). The
+  observed Feishu rate-limit reply is `code=11232 msg=frequency limited`;
+  rate-limit responses are retried in place (see Delivery contract) and only
+  surface here once the retries are exhausted. The `msg` field is sanitized
+  and dropped if it looks like it contains a URL or secret.
 
 ## Unsupported
 
@@ -187,7 +203,8 @@ This pipeline deliberately does not provide:
   POSTs, and such bots reject them with code 19021
 - locking or single-instance protection
 - deduplication across runs
-- retries or resume after a failed request
+- resume after a failed request from the failure point. Rate-limit replies
+  are retried in place; any other failure exits and the next run starts over
 - hosting of reports or any web UI
 - exactly-once delivery. Partial delivery is possible on failure, and
   already-delivered cards are not rolled back

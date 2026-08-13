@@ -22,6 +22,17 @@ _UNSAFE_MESSAGE: Final = re.compile(
 _MAX_MESSAGE_CHARS: Final = 256
 _MAX_DISPLAYED_INTEGER: Final = 10**32 - 1
 
+# Feishu rate-limit responses. The observed `frequency limited` reply carries
+# code 11232 from `app_platform_runtime`; messages mentioning "frequency
+# limited" or "rate limit" are also treated as retryable regardless of code,
+# because Feishu surfaces several rate-limit codes depending on the path.
+RETRYABLE_CODES: Final = frozenset({11232})
+RETRYABLE_MESSAGE_MARKERS: Final = ("frequency limited", "rate limit")
+
+EXIT_ACCEPTED: Final = 0
+EXIT_FAILURE: Final = 1
+EXIT_RATE_LIMITED: Final = 2
+
 
 class Arguments(NamedTuple):
     http_status: int
@@ -116,13 +127,29 @@ def _failure_diagnostic(http_status: int, response: Response | None) -> str | No
     return " ".join(parts)
 
 
+def _is_retryable_rate_limit(http_status: int, response: Response | None) -> bool:
+    if response is None or not (200 <= http_status < 300):
+        return False
+    try:
+        if int(response.code) in RETRYABLE_CODES:
+            return True
+    except ValueError:
+        pass
+    if response.message:
+        lowered = response.message.lower()
+        if any(marker in lowered for marker in RETRYABLE_MESSAGE_MARKERS):
+            return True
+    return False
+
+
 def main() -> int:
     arguments = _parse_args()
-    diagnostic = _failure_diagnostic(arguments.http_status, _parse_response(arguments.response_path))
-    if diagnostic is not None:
-        print(diagnostic, file=sys.stderr)
-        return 1
-    return 0
+    response = _parse_response(arguments.response_path)
+    diagnostic = _failure_diagnostic(arguments.http_status, response)
+    if diagnostic is None:
+        return EXIT_ACCEPTED
+    print(diagnostic, file=sys.stderr)
+    return EXIT_RATE_LIMITED if _is_retryable_rate_limit(arguments.http_status, response) else EXIT_FAILURE
 
 
 if __name__ == "__main__":

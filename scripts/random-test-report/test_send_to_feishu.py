@@ -136,6 +136,68 @@ class SendToFeishuTest(unittest.TestCase):
                 self.assertIn("request 2/3 stream=Test Case part=1/1", result.stderr)
                 self.assertNotIn(url, result.stdout + result.stderr)
 
+    def test_retries_rate_limited_payload_with_exponential_backoff_then_continues(self) -> None:
+        # Given: payload 1 is rate-limited twice, then succeeds; payloads 2 and 3
+        # succeed on the first attempt.
+        rate_limited = (200, b'{"code":11232,"msg":"frequency limited psm[lark.oapi.app_platform_runtime]appID[1500]"}')
+        responses = [rate_limited, rate_limited, (200, b'{"code":0}'), (200, b'{"code":0}'), (200, b'{"code":0}')]
+        with tempfile.TemporaryDirectory() as temp_dir, webhook(responses) as (url, received):
+            sleep_log = Path(temp_dir) / "sleep.log"
+            fake_sleep = Path(temp_dir) / "sleep"
+            _ = fake_sleep.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1" >> "$SLEEP_LOG"\n', encoding="utf-8")
+            fake_sleep.chmod(0o755)
+
+            # When
+            result = run_cli(payload_files(), url, Path(temp_dir), {"SLEEP_LOG": str(sleep_log)})
+
+            # Then
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(5, len(received))
+            files = payload_files()
+            summary_payload = files["message-0001-part-0001.json"]
+            expected_received = [
+                summary_payload,
+                summary_payload,
+                summary_payload,
+                files["message-0002-part-0001.json"],
+                files["message-0003-part-0001.json"],
+            ]
+            self.assertEqual(expected_received, received)
+            self.assertEqual(["2", "4", "0.7", "0.7"], sleep_log.read_text(encoding="utf-8").splitlines())
+            self.assertIn("rate limited on request 1/3 stream=Summary part=1/1; retry 1/5 after 2s", result.stderr)
+            self.assertIn("rate limited on request 1/3 stream=Summary part=1/1; retry 2/5 after 4s", result.stderr)
+            self.assertEqual(
+                "sent request 1/3 stream=Summary part=1/1\n"
+                +
+                "sent request 2/3 stream=Test Case part=1/1\n"
+                +
+                "sent request 3/3 stream=Test Case part=1/1\n",
+                result.stdout,
+            )
+            self.assertNotIn(url, result.stdout + result.stderr)
+
+    def test_rate_limit_retries_exhausted_aborts_after_five_backoffs(self) -> None:
+        # Given: every response rate-limits. The first payload burns all 5
+        # retries (6 attempts total) and the script aborts.
+        rate_limited = (200, b'{"code":11232,"msg":"frequency limited"}')
+        with tempfile.TemporaryDirectory() as temp_dir, webhook([rate_limited] * 6) as (url, received):
+            sleep_log = Path(temp_dir) / "sleep.log"
+            fake_sleep = Path(temp_dir) / "sleep"
+            _ = fake_sleep.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1" >> "$SLEEP_LOG"\n', encoding="utf-8")
+            fake_sleep.chmod(0o755)
+
+            # When
+            result = run_cli(payload_files(), url, Path(temp_dir), {"SLEEP_LOG": str(sleep_log)})
+
+            # Then
+            self.assertEqual(1, result.returncode)
+            self.assertEqual(6, len(received))
+            self.assertEqual(["2", "4", "8", "16", "32"], sleep_log.read_text(encoding="utf-8").splitlines())
+            self.assertIn("retry 5/5 after 32s", result.stderr)
+            self.assertIn("error: request 1/3 stream=Summary part=1/1", result.stderr)
+            self.assertIn("code=11232", result.stderr)
+            self.assertNotIn(url, result.stdout + result.stderr)
+
     def test_sends_summary_named_test_case_in_message_order(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, webhook([(200, b'{"code":0}')] * 3) as (url, received):
             sleep_log = Path(temp_dir) / "sleep.log"

@@ -174,39 +174,69 @@ umask 077
 printf 'url = "%s"\n' "${escaped_url}" > "${curl_config}"
 chmod 600 "${curl_config}"
 
+# Validator exit codes (see validate_feishu_response.py): 0 accepted, 1 failure,
+# 2 retryable rate-limit. We retry rate-limit responses with exponential backoff
+# so a busy Feishu tenant recovers instead of leaving the delivery half-done.
+validation_accepted=0
+validation_failure=1
+validation_rate_limited=2
+max_rate_limit_retries=5
+rate_limit_base_backoff=2
+
 total="${#payloads[@]}"
 for payload_index in "${!payloads[@]}"; do
     request_index=$((payload_index + 1))
     payload="${payloads[payload_index]}"
     payload_identity="${payload_identities[payload_index]}"
 
-    curl \
-        --config "${curl_config}" \
-        --header 'Content-Type: application/json' \
-        --data-binary "@${payload}" \
-        --silent \
-        --show-error \
-        --retry 0 \
-        --connect-timeout 10 \
-        --max-time 30 \
-        --output "${response_file}" \
-        --write-out '%{http_code}' > "${status_file}" 2> "${curl_stderr}" &
-    active_request_pid=$!
-    if wait "${active_request_pid}"; then
-        request_status=0
-    else
-        request_status=$?
-    fi
-    active_request_pid=""
-    if [[ ${request_status} -ne 0 ]]; then
-        printf 'error: request %d/%d %s transport=failed\n' "${request_index}" "${total}" "${payload_identity}" >&2
-        exit 1
-    fi
-    http_status="$(<"${status_file}")"
-    if ! validation_output="$(python3 "${validator}" --http-status "${http_status}" "${response_file}" 2>&1)"; then
+    attempt=0
+    while true; do
+        attempt=$((attempt + 1))
+
+        curl \
+            --config "${curl_config}" \
+            --header 'Content-Type: application/json' \
+            --data-binary "@${payload}" \
+            --silent \
+            --show-error \
+            --retry 0 \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --output "${response_file}" \
+            --write-out '%{http_code}' > "${status_file}" 2> "${curl_stderr}" &
+        active_request_pid=$!
+        if wait "${active_request_pid}"; then
+            request_status=0
+        else
+            request_status=$?
+        fi
+        active_request_pid=""
+        if [[ ${request_status} -ne 0 ]]; then
+            printf 'error: request %d/%d %s transport=failed\n' "${request_index}" "${total}" "${payload_identity}" >&2
+            exit 1
+        fi
+        http_status="$(<"${status_file}")"
+        if validation_output="$(python3 "${validator}" --http-status "${http_status}" "${response_file}" 2>&1)"; then
+            validation_status=${validation_accepted}
+        else
+            validation_status=$?
+        fi
+
+        if [[ ${validation_status} -eq ${validation_accepted} ]]; then
+            break
+        fi
+
+        if [[ ${validation_status} -eq ${validation_rate_limited} && ${attempt} -le ${max_rate_limit_retries} ]]; then
+            backoff=$((rate_limit_base_backoff * (1 << (attempt - 1))))
+            printf 'rate limited on request %d/%d %s; retry %d/%d after %ds\n' \
+                "${request_index}" "${total}" "${payload_identity}" "${attempt}" "${max_rate_limit_retries}" "${backoff}" >&2
+            sleep "${backoff}"
+            continue
+        fi
+
         printf 'error: request %d/%d %s %s\n' "${request_index}" "${total}" "${payload_identity}" "${validation_output}" >&2
         exit 1
-    fi
+    done
 
     printf 'sent request %d/%d %s\n' "${request_index}" "${total}" "${payload_identity}"
     if [[ ${request_index} -lt ${total} ]]; then
