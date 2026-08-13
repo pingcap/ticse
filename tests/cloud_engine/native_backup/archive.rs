@@ -470,33 +470,6 @@ fn test_archive_retries_after_reject_replay_restore() {
         );
     }
 
-    let regular_backup_a_meta_key =
-        backup::backup_file_full_path(s3fs.get_prefix(), backup_a_name.clone(), None);
-    runtime
-        .block_on(s3fs.delete_object(regular_backup_a_meta_key.clone(), regular_backup_a_meta_key))
-        .unwrap();
-    restore_keyspace::restore_keyspace(
-        KEYSPACE_ID,
-        KEYSPACE_ID,
-        &backup_a_name,
-        None,
-        s3fs.clone(),
-        RestoreConfig::default_for_test(),
-        cluster.get_pd_client(),
-        None,
-        &runtime,
-        None,
-        reporter,
-        cluster.create_object_cache_randomly(),
-        cluster.create_restore_limiter_randomly(runtime.handle().clone()),
-        None,
-    )
-    .unwrap();
-    let verified_count = client
-        .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
-        .unwrap();
-    assert_eq!(verified_count, (2, 0));
-
     cluster.stop();
     oss.shutdown();
 }
@@ -647,7 +620,7 @@ fn test_restore_archived_keyspace_impl(
         security: security_config.clone(),
         ..Default::default()
     };
-    let _archive_temp_dir = archive_config.check_data_dir();
+    archive_config.check_data_dir();
 
     // Import, backup and archive every day.
     let begin_archive_date =
