@@ -20,7 +20,7 @@ use std::{
 use collections::HashMap;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
 use futures::{Future, Stream, stream};
-use kvproto::kvrpcpb::Context;
+use kvproto::kvrpcpb::{ApiVersion, Context};
 #[cfg(any(test, feature = "testexport"))]
 use txn_types::LockType;
 use txn_types::{Key, Value, WriteRef, WriteType};
@@ -41,10 +41,17 @@ pub struct BTreeEngine {
     cf_contents: Vec<Arc<RwLockTree>>,
     raft_extension: crate::FakeExtension,
     not_leader: Arc<AtomicBool>,
+    api_version: ApiVersion,
 }
 
 impl BTreeEngine {
     pub fn new(cfs: &[CfName]) -> Self {
+        Self::new_with_api_version(cfs, ApiVersion::V1)
+    }
+
+    /// Creates an in-memory engine whose projected kvengine snapshot uses the
+    /// requested API key layout.
+    pub fn new_with_api_version(cfs: &[CfName], api_version: ApiVersion) -> Self {
         let mut cf_names = vec![];
         let mut cf_contents = vec![];
 
@@ -64,6 +71,7 @@ impl BTreeEngine {
             cf_contents,
             raft_extension: crate::FakeExtension,
             not_leader: Arc::new(AtomicBool::new(false)),
+            api_version,
         }
     }
 
@@ -80,6 +88,12 @@ impl BTreeEngine {
     /// lightweight error-injection hook used by request-routing tests.
     pub fn trigger_not_leader(&self) {
         self.not_leader.store(true, Ordering::SeqCst);
+    }
+
+    fn not_leader_error(&self) -> EngineError {
+        let mut error = kvproto::errorpb::Error::default();
+        error.mut_not_leader().set_region_id(100);
+        EngineError::from(EngineErrorInner::Request(error))
     }
 }
 
@@ -112,9 +126,7 @@ impl Engine for BTreeEngine {
         if !self.not_leader.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut error = kvproto::errorpb::Error::default();
-        error.mut_not_leader().set_region_id(100);
-        Err(EngineError::from(EngineErrorInner::Request(error)))
+        Err(self.not_leader_error())
     }
 
     type WriteRes = impl Stream<Item = WriteEvent> + Send;
@@ -149,7 +161,12 @@ impl Engine for BTreeEngine {
 
     type SnapshotRes = impl Future<Output = EngineResult<Self::Snap>> + Send;
     fn async_snapshot(&mut self, _ctx: SnapContext<'_>) -> Self::SnapshotRes {
-        futures::future::ready(Ok(BTreeEngineSnapshot::new(self)))
+        let result = if self.not_leader.load(Ordering::SeqCst) {
+            Err(self.not_leader_error())
+        } else {
+            Ok(BTreeEngineSnapshot::new(self))
+        };
+        futures::future::ready(result)
     }
 }
 
@@ -348,6 +365,7 @@ impl BTreeEngineSnapshot {
                 cf_contents,
                 raft_extension: crate::FakeExtension,
                 not_leader: engine.not_leader.clone(),
+                api_version: engine.api_version,
             }),
             #[cfg(any(test, feature = "testexport"))]
             kvengine: Arc::new(OnceLock::new()),
@@ -361,10 +379,13 @@ impl BTreeEngineSnapshot {
     fn build_kvengine(&self) -> KvEngineBacking {
         use kvengine::{
             EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, WriteBatch,
-            test_engine::{ApplyTask, new_test_engine_api_v2},
+            test_engine::{ApplyTask, new_test_engine, new_test_engine_api_v2},
         };
 
-        let (engine, apply_tx) = new_test_engine_api_v2();
+        let (engine, apply_tx) = match self.inner_engine.api_version {
+            ApiVersion::V1 | ApiVersion::V1ttl => new_test_engine(),
+            ApiVersion::V2 => new_test_engine_api_v2(),
+        };
         let mut batch = WriteBatch::default();
         batch.reset(1);
 
@@ -514,7 +535,8 @@ fn write_modifies(engine: &BTreeEngine, modifies: Vec<Modify>) -> EngineResult<(
 
 #[cfg(test)]
 pub mod tests {
-    use engine_traits::IterOptions;
+    use engine_traits::{ALL_CFS, IterOptions};
+    use txn_types::Write;
 
     use super::{
         super::{CfStatistics, TEST_ENGINE_CFS, tests::*},
@@ -647,5 +669,52 @@ pub mod tests {
     fn test_get_not_exist_cf() {
         let engine = BTreeEngine::new(&[]);
         ::panic_hook::recover_safe(|| engine.get_cf("not_exist_cf")).unwrap_err();
+    }
+
+    #[test]
+    fn test_projected_kvengine_uses_api_key_layout() {
+        fn check(api_version: ApiVersion, raw_key: &[u8]) {
+            let mut engine = BTreeEngine::new_with_api_version(ALL_CFS, api_version);
+            let commit_ts = 2.into();
+            let value = b"value".to_vec();
+            write_modifies(
+                &engine,
+                vec![Modify::Put(
+                    CF_WRITE,
+                    Key::from_raw(raw_key).append_ts(commit_ts),
+                    Write::new(WriteType::Put, 1.into(), Some(value.clone()))
+                        .as_ref()
+                        .to_bytes(),
+                )],
+            )
+            .unwrap();
+
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let item = snapshot.get_kvengine_snap().unwrap().core.get(
+                kvengine::WRITE_CF,
+                raw_key,
+                commit_ts.into_inner(),
+            );
+            assert_eq!(item.get_value(), value);
+        }
+
+        check(ApiVersion::V1, b"key");
+        check(ApiVersion::V1ttl, b"key");
+
+        let mut api_v2_key = vec![b'x', 0, 0, 1];
+        api_v2_key.extend_from_slice(b"key");
+        check(ApiVersion::V2, &api_v2_key);
+    }
+
+    #[test]
+    fn test_trigger_not_leader_rejects_snapshot() {
+        let mut engine = BTreeEngine::default();
+        engine.trigger_not_leader();
+
+        let error = engine.snapshot(Default::default()).unwrap_err();
+        assert!(matches!(
+            *error.0,
+            EngineErrorInner::Request(ref request) if request.has_not_leader()
+        ));
     }
 }

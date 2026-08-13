@@ -17,11 +17,15 @@ use crate::storage::kv::{BTreeEngine, Result};
 #[must_use]
 pub struct TestEngineBuilder {
     cfs: Option<Vec<CfName>>,
+    api_version: ApiVersion,
 }
 
 impl TestEngineBuilder {
     pub fn new() -> Self {
-        Self { cfs: None }
+        Self {
+            cfs: None,
+            api_version: ApiVersion::V1,
+        }
     }
 
     /// Retained for source compatibility. An in-memory engine has no path.
@@ -35,9 +39,9 @@ impl TestEngineBuilder {
         self
     }
 
-    /// Retained for source compatibility. Key encoding is tested above the
-    /// engine boundary and does not change the in-memory representation.
-    pub fn api_version(self, _api_version: ApiVersion) -> Self {
+    /// Selects the API key layout used by projected kvengine snapshots.
+    pub fn api_version(mut self, api_version: ApiVersion) -> Self {
+        self.api_version = api_version;
         self
     }
 
@@ -48,7 +52,10 @@ impl TestEngineBuilder {
     }
 
     pub fn build(self) -> Result<BTreeEngine> {
-        Ok(BTreeEngine::new(self.cfs.as_deref().unwrap_or(ALL_CFS)))
+        Ok(BTreeEngine::new_with_api_version(
+            self.cfs.as_deref().unwrap_or(ALL_CFS),
+            self.api_version,
+        ))
     }
 
     /// RocksDB configuration is deliberately ignored by the memory backend.

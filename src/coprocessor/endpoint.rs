@@ -7738,10 +7738,9 @@ mod tests {
         }
 
         // normal case
-        let result = test_ctx.get_local_region_storage_with_check();
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert!(err.to_string().contains("unexpected snapshot"));
+        test_ctx
+            .get_local_region_storage_with_check()
+            .expect("should succeed");
 
         // if set_not_fill_cache, it should work
         {
@@ -7750,10 +7749,9 @@ mod tests {
             assert!(!req_ctx.context.get_not_fill_cache());
             req_ctx.context.set_not_fill_cache(true);
         }
-        let result = test_ctx.get_local_region_storage_with_check();
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert!(err.to_string().contains("unexpected snapshot"));
+        test_ctx
+            .get_local_region_storage_with_check()
+            .expect("should succeed");
 
         // cannot find peer
         {
