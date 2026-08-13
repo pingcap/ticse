@@ -655,11 +655,12 @@ def Cluster() -> RowPanel:
     layout.half_row(
         [
             graph_panel(
-                title="Catalog size",
+                title="Leader Catalog size",
                 description=(
-                    "Catalog physical sizes per TiKV instance. "
-                    "catalog_row_size is included in store used_size (all_used); "
-                    "columnar / FTS / vector sizes are excluded."
+                    "Catalog physical sizes summed over region-leader shards "
+                    "(unique when summed across stores). "
+                    "catalog_row_size (all peers on this store, hidden by default) "
+                    "is included in store used_size (all_used)."
                 ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 fill=1,
@@ -672,27 +673,35 @@ def Cluster() -> RowPanel:
                             label_selectors=['type="catalog_row_size"'],
                         ),
                         legend_format=r"{{instance}}-row",
+                        hide=True,
                     ),
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",
-                            label_selectors=['type="catalog_columnar_size"'],
+                            label_selectors=['type="leader_catalog_row_size"'],
                         ),
-                        legend_format=r"{{instance}}-columnar",
+                        legend_format=r"{{instance}}-leader-row",
                     ),
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",
-                            label_selectors=['type="catalog_fts_size"'],
+                            label_selectors=['type="leader_catalog_columnar_size"'],
                         ),
-                        legend_format=r"{{instance}}-fts",
+                        legend_format=r"{{instance}}-leader-columnar",
                     ),
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",
-                            label_selectors=['type="catalog_vector_size"'],
+                            label_selectors=['type="leader_catalog_fts_size"'],
                         ),
-                        legend_format=r"{{instance}}-vector",
+                        legend_format=r"{{instance}}-leader-fts",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type="leader_catalog_vector_size"'],
+                        ),
+                        legend_format=r"{{instance}}-leader-vector",
                     ),
                 ],
             ),
