@@ -866,9 +866,17 @@ fn test_native_br_service_x(
 fn test_on_demand_backup_restores_disabled_period_writes() {
     const SOURCE_KEYSPACE_ID: u32 = 1;
     const RESTORE_KEYSPACE_ID: u32 = 2;
-    const RESTORE_TASK_ID: u64 = 1;
+    const PACK_TASK_ID: u64 = 1;
+    const RESTORE_TASK_ID: u64 = 2;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
+
+    let mock_get_keyspace = "pd_ctl::mock_get_keyspace_by_name";
+    let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
+    let mock_offline_keyspace = "offline_pd::mock_get_keyspace_by_name";
+    fail::cfg(mock_get_keyspace, "return").unwrap();
+    fail::cfg(mock_no_tiflash, "return").unwrap();
+    fail::cfg(mock_offline_keyspace, "return").unwrap();
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -938,36 +946,48 @@ fn test_on_demand_backup_restores_disabled_period_writes() {
     assert!(block_on(all_dfs_workers_match(&cluster, |status| {
         !status.enabled && !status.running
     })));
-    let backup_file = backup::IncrementalBackupFile::try_from_full_path(&format!(
-        "/backup/{}",
-        backup.backup_name
-    ))
-    .unwrap();
-    let backup_item = BackupItem::from(backup_file);
 
-    // Restore into a separate keyspace so the result must come from the backup
-    // rather than the still-running source cluster.
-    block_on(br_client.restore_keyspace_to_backup(
+    // Pack the backup before restore. Offline packing requires complete WAL
+    // chunks in DFS, so the test cannot pass via the online WAL fallback.
+    block_on(br_client.pack_backup(PACK_TASK_ID, &backup.backup_name, &source_keyspace)).unwrap();
+    TryWaiter::timeout(60).interval(1).must_wait(
+        || {
+            let task = block_on(br_client.get_task_status(PACK_TASK_ID)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "packing on-demand backup failed: {:?}",
+                task.state()
+            );
+            task.state().is_done()
+        },
+        || "packing on-demand backup did not finish".to_string(),
+    );
+    let pack_task = block_on(br_client.get_task_status(PACK_TASK_ID)).unwrap();
+    let TaskState::Done { info } = pack_task.state() else {
+        unreachable!()
+    };
+    let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
+
+    // Restore the packed backup into a separate keyspace. This path only uses
+    // the WAL materialized by packing and cannot read the source stores' WAL.
+    block_on(br_client.restore_packed_backup(
         RESTORE_TASK_ID,
-        restore_keyspace.clone(),
-        Some(source_keyspace),
-        &backup_item,
+        &packed_backup.path,
+        &restore_keyspace,
+        None,
     ))
     .unwrap();
     TryWaiter::timeout(60).interval(1).must_wait(
         || {
-            let progress =
-                block_on(br_client.get_restore_progress(RESTORE_TASK_ID, restore_keyspace.clone()))
-                    .unwrap();
-            assert_ne!(
-                progress.status,
-                RestoreState::Error,
-                "restore from on-demand backup failed: {:?}",
-                progress
+            let task = block_on(br_client.get_task_status(RESTORE_TASK_ID)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "restore from packed on-demand backup failed: {:?}",
+                task.state()
             );
-            progress.status == RestoreState::Succeed
+            task.state().is_done()
         },
-        || "restore from on-demand backup did not finish".to_string(),
+        || "restore from packed on-demand backup did not finish".to_string(),
     );
 
     let (existed, deleted) = client
@@ -979,6 +999,9 @@ fn test_on_demand_backup_restores_disabled_period_writes() {
         !status.enabled && !status.running
     })));
 
+    fail::remove(mock_get_keyspace);
+    fail::remove(mock_no_tiflash);
+    fail::remove(mock_offline_keyspace);
     cluster.stop();
     oss.shutdown();
 }
