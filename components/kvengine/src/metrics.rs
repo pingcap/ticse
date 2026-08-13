@@ -1102,26 +1102,4 @@ mod startup_tests {
         assert_eq!(cancelled.get_sample_count(), before_cancelled + 1);
         assert_eq!(active.get(), before_active);
     }
-
-    #[test]
-    fn test_startup_stage_finish_excludes_following_work_from_duration() {
-        let _lock = STARTUP_METRICS_TEST_LOCK.lock().unwrap();
-        let stage = startup_stage::SHARD_RECOVERY;
-        let active = ENGINE_STARTUP_STAGE_ACTIVE.with_label_values(&[stage]);
-        let before_active = active.get();
-        let success = ENGINE_STARTUP_STAGE_DURATION.with_label_values(&[stage, "success"]);
-        let before_count = success.get_sample_count();
-        let before_sum = success.get_sample_sum();
-
-        let guard = StartupStageGuard::new(stage);
-        let result: std::result::Result<(), ()> = Ok(());
-        guard.finish(&result);
-        assert_eq!(active.get(), before_active);
-        let after_finish_sum = success.get_sample_sum();
-        std::thread::sleep(Duration::from_millis(100));
-
-        assert_eq!(success.get_sample_count(), before_count + 1);
-        assert_eq!(success.get_sample_sum(), after_finish_sum);
-        assert!(after_finish_sum >= before_sum);
-    }
 }

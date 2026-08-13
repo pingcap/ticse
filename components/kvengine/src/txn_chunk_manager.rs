@@ -660,7 +660,7 @@ impl TxnChunkManagerCore {
         )
     }
 
-    pub fn load_txn_files_from_refs_for_engine_startup(
+    pub(crate) fn load_txn_files_from_refs_for_engine_startup(
         &self,
         shard_id: u64,
         shard_ver: u64,

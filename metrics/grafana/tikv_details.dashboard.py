@@ -6584,54 +6584,50 @@ def KvEngineStartup() -> RowPanel:
     def separate_process_lifetimes(expr):
         return f"({expr}) and on(instance) ({stable_process})"
 
+    def startup_load_target(metric, activity, by_labels, legend, file_type=None):
+        selectors = [
+            *instance_selector,
+            f'activity="{activity}"',
+            'result="success"',
+        ]
+        if file_type is not None:
+            selectors.append(f'file_type="{file_type}"')
+        return target(
+            expr=separate_process_lifetimes(
+                expr_sum(
+                    metric,
+                    label_selectors=selectors,
+                    by_labels=by_labels,
+                    skip_default_instance=True,
+                )
+            ),
+            legend_format=legend,
+        )
+
     def logical_targets(metric: str):
-        targets = []
-        for activity, file_type, by_labels, legend in [
-            (
+        return [
+            startup_load_target(
+                metric,
                 "table_open",
-                None,
                 ["instance", "source", "file_type"],
                 "{{instance}} {{source}} {{file_type}} table",
             ),
-            (
+            startup_load_target(
+                metric,
                 "txn_chunk_open",
-                "txn_chunk",
                 ["instance", "source"],
                 "{{instance}} {{source}} txn chunk",
+                file_type="txn_chunk",
             ),
-        ]:
-            selectors = [*instance_selector, f'activity="{activity}"']
-            if file_type is not None:
-                selectors.append(f'file_type="{file_type}"')
-            for result, legend_suffix in [
-                ('result="success"', ""),
-                ('result=~"error|cancelled"', " ({{result}})"),
-            ]:
-                targets.append(
-                    target(
-                        expr=separate_process_lifetimes(
-                            expr_sum(
-                                metric,
-                                label_selectors=[*selectors, result],
-                                by_labels=(
-                                    by_labels
-                                    if not legend_suffix
-                                    else [*by_labels, "result"]
-                                ),
-                                skip_default_instance=True,
-                            )
-                        ),
-                        legend_format=f"{legend}{legend_suffix}",
-                    )
-                )
-        return targets
+        ]
 
     load_phase_description = (
         "Each series is one table or transaction-chunk startup load path from Engine::open. "
-        "The legend shows instance, source, and file type; error or cancellation is shown only "
-        "when it occurs. A DFS fetch followed by a local open for the same file appears once "
-        "under each source, so do not sum sources as a unique-file count. A short gap separates "
-        "TiKV process lifetimes after a restart; counters from different lifetimes are not added."
+        "The panels show successful loads; error and cancellation results remain available in "
+        "the raw metrics. The legend shows instance, source, and file type. A DFS fetch followed "
+        "by a local open for the same file appears once under each source, so do not sum sources "
+        "as a unique-file count. A short gap separates TiKV process lifetimes after a restart; "
+        "counters from different lifetimes are not added."
     )
     process_gap_description = (
         "A short gap separates TiKV process lifetimes after a restart; counters from different "

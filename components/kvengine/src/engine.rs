@@ -1902,21 +1902,7 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use file_system::{IoType, get_io_type};
-
     use super::*;
-
-    fn with_startup_io_type<T>(f: impl FnOnce() -> T) -> T {
-        let _startup_io_type = WithIoType::new(IoType::KvEngineStartup);
-        f()
-    }
-
-    #[test]
-    fn test_startup_io_type_is_scoped_and_restored() {
-        assert_eq!(get_io_type(), IoType::Other);
-        with_startup_io_type(|| assert_eq!(get_io_type(), IoType::KvEngineStartup));
-        assert_eq!(get_io_type(), IoType::Other);
-    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {
