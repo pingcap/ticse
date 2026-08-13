@@ -698,6 +698,14 @@ impl EncryptionConfChangeManager {
                 } else {
                     pd_before.current_file_id
                 };
+                // PD keyspace config carries no data key id, so this no-op path
+                // cannot report one. Switching the CMEK never generates a data
+                // key, so leave `new_data_key_generated` unset rather than
+                // deriving it from a pending rollout.
+                let new_data_key_generated = match &mode {
+                    EncryptionMetaGenMode::SwitchCmek { .. } => None,
+                    _ => Some(pd_before.next_file_id != 0),
+                };
                 return Ok(GenMetaResult {
                     keyspace_id,
                     pd_before,
@@ -706,7 +714,7 @@ impl EncryptionConfChangeManager {
                     gen_meta: EncryptionMetaGenResponse {
                         file_id,
                         data_key_id: 0,
-                        new_data_key_generated: Some(pd_before.next_file_id != 0),
+                        new_data_key_generated,
                     },
                     pd_updated: false,
                 });

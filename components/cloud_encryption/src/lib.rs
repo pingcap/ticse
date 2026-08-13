@@ -1902,6 +1902,15 @@ impl KeyspaceEncryptionEntry {
             self.is_rotated_config(incoming) && incoming_file_id > cached_file_id;
         let prefer_due_to_restore =
             self.is_restored_config(incoming) && self.is_initial_config(cached);
+        // Switching the CMEK re-wraps the master key but keeps `data_keys`
+        // untouched, so a keyspace that never rotated still has a single data
+        // key and does not look "rotated". Advance the cache on any newer meta
+        // of this keyspace whose master key changed, otherwise the cached meta
+        // (and the master key cache and health check derived from it) would
+        // keep pointing at the previous CMEK until the process restarts.
+        let prefer_due_to_master_key_switch = incoming.get_keyspace_id() == self.keyspace_id
+            && incoming_file_id > cached_file_id
+            && master_key_changed;
         // Handle the special case where a keyspace is restored from another
         // keyspace. The target keyspace is expected to be empty, but it may
         // already have its own initial encryption config from keyspace
@@ -1912,9 +1921,9 @@ impl KeyspaceEncryptionEntry {
         // That restored-config override is the only special case. After it
         // happens, later metas are expected to belong to the target keyspace
         // again, so matching metas should advance this cache by file id.
-        if prefer_due_to_rotation || prefer_due_to_restore {
+        if prefer_due_to_rotation || prefer_due_to_restore || prefer_due_to_master_key_switch {
             log::info!(
-                "[CMEK] update cached encryption meta: keyspace_id={}, cached_meta_file_id={}, incoming_meta_file_id={}, cached_meta_keyspace_id={}, incoming_keyspace_id={}, cached_data_key_count={}, incoming_data_key_count={}, prefer_due_to_rotation={}, prefer_due_to_restore={}, master_key_changed={}",
+                "[CMEK] update cached encryption meta: keyspace_id={}, cached_meta_file_id={}, incoming_meta_file_id={}, cached_meta_keyspace_id={}, incoming_keyspace_id={}, cached_data_key_count={}, incoming_data_key_count={}, prefer_due_to_rotation={}, prefer_due_to_restore={}, prefer_due_to_master_key_switch={}, master_key_changed={}",
                 self.keyspace_id,
                 cached_file_id,
                 incoming_file_id,
@@ -1924,6 +1933,7 @@ impl KeyspaceEncryptionEntry {
                 incoming.get_data_keys().len(),
                 prefer_due_to_rotation,
                 prefer_due_to_restore,
+                prefer_due_to_master_key_switch,
                 master_key_changed,
             );
             *g = Arc::new(incoming.clone());
@@ -3434,6 +3444,46 @@ mod tests {
         entry.update_cached_meta_if_preferred(&new_meta);
 
         assert!(mgr.keyspace_active_shard_counts.contains_key(&keyspace_id));
+        assert!(entry.master_key_cache.get(&retry_cache_key).is_none());
+    }
+
+    /// Switching the CMEK re-wraps the master key but keeps `data_keys`
+    /// untouched, so the incoming meta never looks "rotated". The cache must
+    /// still advance, otherwise the master key cache and the health check keep
+    /// pointing at the CMEK that was just switched away from.
+    #[test]
+    fn test_cached_meta_advances_on_cmek_switch_with_single_data_key() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let keyspace_id = 46;
+        let data_key_id = 11;
+        let shard_id = 14;
+        let (mgr, retry_cache_key, data_key, mut switched_meta) =
+            start_retrying_master_key_cache(keyspace_id, data_key_id);
+        mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id))
+            .expect("failed to register active shard");
+
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        assert_eq!(entry.encryption_meta().get_current().get_file_id(), 0);
+        assert_eq!(entry.encryption_meta().get_data_keys().len(), 1);
+
+        // Only the master key envelope and the file id change; `data_keys`
+        // stays at a single key, exactly as `derive_switch_cmek` produces it.
+        switched_meta.mut_current().set_file_id(1);
+        switched_meta
+            .mut_master_key()
+            .set_cmek_id("new-cmek".to_owned());
+        set_master_key_encryption_context(
+            switched_meta.mut_master_key(),
+            &BTreeMap::from([("ExternalId".to_owned(), "switched".to_owned())]),
+        );
+        entry.update_cached_meta_if_preferred(&switched_meta);
+
+        let cached = entry.encryption_meta();
+        assert_eq!(cached.get_current().get_file_id(), 1);
+        assert_eq!(cached.get_data_keys().len(), 1);
+        assert_eq!(cached.get_master_key().get_cmek_id(), "new-cmek");
         assert!(entry.master_key_cache.get(&retry_cache_key).is_none());
     }
 
