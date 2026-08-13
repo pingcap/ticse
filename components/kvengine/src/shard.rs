@@ -942,15 +942,15 @@ impl Shard {
 
         // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
         // excluded from store used_size and tracked in separate fields.
-        store_usage_stats.catalog_row_size = l0_stats.data_size;
+        store_usage_stats.row_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {
-                store_usage_stats.catalog_row_size += store_usage_stats.cf_level_sizes[cf][level];
+                store_usage_stats.row_size += store_usage_stats.cf_level_sizes[cf][level];
             }
         }
-        store_usage_stats.catalog_columnar_size = lv_stats.columnar_size;
-        store_usage_stats.catalog_fts_size = fts_size;
-        store_usage_stats.catalog_vector_size = vector_index_size;
+        store_usage_stats.columnar_size = lv_stats.columnar_size;
+        store_usage_stats.fts_size = fts_size;
+        store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());

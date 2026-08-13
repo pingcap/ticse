@@ -344,7 +344,7 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let old_stats = engine.collect_store_usage_stats();
     assert!(
-        old_stats.catalog_row_size > 0,
+        old_stats.row_size > 0,
         "expected persisted data before cloning shard version: {:?}",
         old_stats
     );
@@ -359,23 +359,14 @@ fn test_new_shard_version_keeps_store_usage_stats() {
         new_stats.mem_tables_memory_usage,
         old_stats.mem_tables_memory_usage
     );
-    assert_eq!(new_stats.catalog_row_size, old_stats.catalog_row_size);
+    assert_eq!(new_stats.row_size, old_stats.row_size);
+    assert_eq!(new_stats.leader_row_size, old_stats.leader_row_size);
     assert_eq!(
-        new_stats.leader_catalog_row_size,
-        old_stats.leader_catalog_row_size
+        new_stats.leader_columnar_size,
+        old_stats.leader_columnar_size
     );
-    assert_eq!(
-        new_stats.leader_catalog_columnar_size,
-        old_stats.leader_catalog_columnar_size
-    );
-    assert_eq!(
-        new_stats.leader_catalog_fts_size,
-        old_stats.leader_catalog_fts_size
-    );
-    assert_eq!(
-        new_stats.leader_catalog_vector_size,
-        old_stats.leader_catalog_vector_size
-    );
+    assert_eq!(new_stats.leader_fts_size, old_stats.leader_fts_size);
+    assert_eq!(new_stats.leader_vector_size, old_stats.leader_vector_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -447,7 +438,7 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
-                && store_usage_stats.catalog_row_size
+                && store_usage_stats.row_size
                     + engine_stats
                         .columnar_levels
                         .iter()
@@ -460,10 +451,10 @@ fn test_collect_store_usage_stats_matches_full_stats() {
                         .sum::<u64>()
                     + engine_stats.vector_indexes.data_size
                     == engine_stats.total_data_size
-                && store_usage_stats.leader_catalog_row_size == leader_row
-                && store_usage_stats.leader_catalog_columnar_size == leader_columnar
-                && store_usage_stats.leader_catalog_fts_size == leader_fts
-                && store_usage_stats.leader_catalog_vector_size == leader_vector
+                && store_usage_stats.leader_row_size == leader_row
+                && store_usage_stats.leader_columnar_size == leader_columnar
+                && store_usage_stats.leader_fts_size == leader_fts
+                && store_usage_stats.leader_vector_size == leader_vector
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]

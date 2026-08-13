@@ -624,7 +624,7 @@ impl RaftBatchSystem {
         last_available: &mut u64,
     ) {
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
-        let kv_size = kv_store_usage_stats.catalog_row_size;
+        let kv_size = kv_store_usage_stats.row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
         // Store used_size approximates durable local data: row SST catalog + raft.
         // Columnar/FTS/vector catalog physical size lives on S3 (FilePrepareType::Ia)
@@ -714,25 +714,25 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
-        // Row catalog size (local SST, all peers). Part of all_used together with raft.
+        // Row size (local SST, all peers). Part of all_used together with raft.
         metric
-            .with_label_values(&["catalog_row_size", "", "", ""])
-            .set(kv_store_usage_stats.catalog_row_size as i64);
-        // Leader-only catalog physical sizes (S3-unique when summed across stores).
+            .with_label_values(&["row_size", "", "", ""])
+            .set(kv_store_usage_stats.row_size as i64);
+        // Leader-only physical sizes (S3-unique when summed across stores).
         // Columnar/FTS/vector are excluded from all_used; local cache is tracked
         // separately via the IA path.
         metric
-            .with_label_values(&["leader_catalog_row_size", "", "", ""])
-            .set(kv_store_usage_stats.leader_catalog_row_size as i64);
+            .with_label_values(&["leader_row_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_row_size as i64);
         metric
-            .with_label_values(&["leader_catalog_columnar_size", "", "", ""])
-            .set(kv_store_usage_stats.leader_catalog_columnar_size as i64);
+            .with_label_values(&["leader_columnar_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_columnar_size as i64);
         metric
-            .with_label_values(&["leader_catalog_fts_size", "", "", ""])
-            .set(kv_store_usage_stats.leader_catalog_fts_size as i64);
+            .with_label_values(&["leader_fts_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_fts_size as i64);
         metric
-            .with_label_values(&["leader_catalog_vector_size", "", "", ""])
-            .set(kv_store_usage_stats.leader_catalog_vector_size as i64);
+            .with_label_values(&["leader_vector_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
