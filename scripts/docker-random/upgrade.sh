@@ -88,9 +88,10 @@ source "$HOME/.cargo/env"
 
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
+source "$CWD/common.sh"
 
 if [ "$GIT_UPDATE" -eq 1 ]; then
-    git pull
+    git_pull_retry
     git merge origin/cloud-engine --signoff --no-edit
 fi
 ./make-bin.sh "$MAKE_BIN_ARGS"
