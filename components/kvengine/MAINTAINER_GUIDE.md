@@ -187,10 +187,10 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
+- Extra CF txn-status keys use TiKV-style descending timestamp encoding
   `raw_key + BigEndian(!start_ts)`.
-- Readers remain backward-compatible with the legacy `reverse_bits` format
-  for historical data written before the encoding switch.
+- Prefix scans validate the physical timestamp suffix against `UserMeta` and
+  ignore non-canonical status keys.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:

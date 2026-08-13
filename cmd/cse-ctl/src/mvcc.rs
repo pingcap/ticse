@@ -7,6 +7,7 @@ use clap::Args;
 use kvengine::{
     EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF,
     dfs::{DFSConfig, new_dfs_from_config},
+    is_extra_txn_status_key,
 };
 use native_br::{
     common::create_pd_client,
@@ -155,8 +156,8 @@ pub fn execute_mvcc(args: MvccArgs) {
             }
 
             let mut extra_iter = snap.new_iterator(EXTRA_CF, false, true, None, false);
-            // EXTRA_CF keys are `raw_key + ts_suffix`, so seeking by `raw_key`
-            // works regardless of the ts suffix encoding.
+            // Seek by `raw_key` to scan status candidates, then validate the
+            // descending timestamp suffix against each record's user meta.
             extra_iter.seek(key);
             while extra_iter.valid() && extra_iter.key().starts_with(key) {
                 // Protective check: warn if we find a key prefixed by raw_key with wrong
@@ -175,6 +176,10 @@ pub fn execute_mvcc(args: MvccArgs) {
                 }
 
                 let um = UserMeta::from_slice(extra_iter.user_meta());
+                if !is_extra_txn_status_key(extra_iter.key(), key, um.start_ts) {
+                    extra_iter.next();
+                    continue;
+                }
                 println!(
                     "extra key: {}, start_ts: {}, commit_ts: {}",
                     hex::encode(key),

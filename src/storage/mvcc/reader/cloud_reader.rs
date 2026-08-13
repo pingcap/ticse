@@ -449,33 +449,15 @@ impl CloudReader {
         Ok(result)
     }
 
-    // Backward-compatible point-get for EXTRA_CF.
-    //
-    // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
-    // To avoid missing historical records, try the alternative encoding when
-    // the primary lookup misses.
     fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
-        let start_ts_u64 = start_ts.into_inner();
-        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
+        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
-        if item.exists() {
-            return Some(UserMeta::from_slice(item.user_meta()));
+        if !item.exists() {
+            return None;
         }
 
-        let candidates = [
-            kvengine::encode_extra_txn_status_key_revbits(raw_key, start_ts_u64),
-            kvengine::encode_extra_txn_status_key_desc(raw_key, start_ts_u64),
-        ];
-        for candidate in candidates {
-            if candidate.as_ref() == extra_key.as_ref() {
-                continue;
-            }
-            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
-            if item.exists() {
-                return Some(UserMeta::from_slice(item.user_meta()));
-            }
-        }
-        None
+        let user_meta = UserMeta::from_slice(item.user_meta());
+        (user_meta.start_ts == start_ts.into_inner()).then_some(user_meta)
     }
 
     /// Check for self-rollback using point lookup optimization.
@@ -521,6 +503,10 @@ impl CloudReader {
             }
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
+            if !kvengine::is_extra_txn_status_key(extra_iter.key(), raw_key, um.start_ts) {
+                extra_iter.next();
+                continue;
+            }
             if let Some(self_start_ts) = params.detect_self_rollback {
                 if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
                     result = Some(um);
@@ -578,6 +564,14 @@ impl CloudReader {
             }
 
             let um = UserMeta::from_slice(extra_iter.value().user_meta());
+            if !kvengine::is_extra_txn_status_key(
+                extra_iter.key().deref(),
+                raw_inner_key.deref(),
+                um.start_ts,
+            ) {
+                extra_iter.next();
+                continue;
+            }
 
             if let Some(self_start_ts) = params.detect_self_rollback {
                 if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
@@ -1053,6 +1047,10 @@ impl CloudReader {
             validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
+            if !kvengine::is_extra_txn_status_key(extra_iter.key(), &raw_key, um.start_ts) {
+                extra_iter.next();
+                continue;
+            }
             let (ts, write_type) = if um.is_rollback() {
                 (um.start_ts, WriteType::Rollback)
             } else {

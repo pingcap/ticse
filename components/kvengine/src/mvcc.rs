@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use tikv_util::codec::number::NumberEncoder;
 
 pub const WRITE_CF: usize = 0;
@@ -54,32 +54,11 @@ impl UserMeta {
     }
 }
 
-/// Encode EXTRA_CF key using the default write-path encoding.
+/// Encode an EXTRA_CF transaction status key.
 ///
-/// Uses TiKV-style descending timestamp encoding (`!start_ts` as big-endian).
-/// Read path remains backward-compatible with the legacy `reverse_bits` format.
+/// The suffix is the TiKV-style descending timestamp encoding
+/// (`BigEndian(!start_ts)`).
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
-    encode_extra_txn_status_key_desc(key, start_ts)
-}
-
-/// Encode EXTRA_CF key using the legacy (pre-#3484) format.
-///
-/// The suffix is `start_ts.reverse_bits()` stored as big-endian u64.
-pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
-    let mut buf = BytesMut::with_capacity(key.len() + 8);
-    buf.extend_from_slice(key);
-    buf.put_u64(start_ts.reverse_bits());
-    buf.freeze()
-}
-
-/// Encode EXTRA_CF key using TiKV-style descending timestamp encoding.
-///
-/// The suffix is `<BigEndian>::(!start_ts)` (see `encode_u64_desc`).
-///
-/// NOTE: This function must be used in write path only after every TiKV server
-/// in the cluster has been upgraded to a version that can decode both legacy
-/// and new EXTRA_CF encodings.
-pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
     // Attention: make the encoding format of txn key consistent with the
     // implementation in TiKV, the format should be `[raw_key +
     // <BigEndian>::(!ts)]`.
@@ -89,6 +68,16 @@ pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
     buf.extend_from_slice(key);
     buf.encode_u64_desc(start_ts).unwrap();
     buf.into()
+}
+
+/// Returns whether `key` is an EXTRA_CF transaction status key for `raw_key`
+/// and `start_ts` using the current encoding.
+#[inline]
+pub fn is_extra_txn_status_key(key: &[u8], raw_key: &[u8], start_ts: u64) -> bool {
+    let Some(suffix) = key.strip_prefix(raw_key) else {
+        return false;
+    };
+    suffix == (!start_ts).to_be_bytes().as_slice()
 }
 
 #[cfg(test)]
@@ -103,7 +92,12 @@ mod tests {
         let raw_key = b"test_tidb_123";
 
         let ts = Instant::now();
-        let encoded_key = encode_extra_txn_status_key_desc(raw_key, ts.second() as u64);
+        let encoded_key = encode_extra_txn_status_key(raw_key, ts.second() as u64);
+        assert!(is_extra_txn_status_key(
+            &encoded_key,
+            raw_key,
+            ts.second() as u64
+        ));
         let len = encoded_key.len();
         let mut decoded_key = &encoded_key[(len - 8)..];
         let decoded_ts = decode_u64_desc(&mut decoded_key).unwrap();
