@@ -296,8 +296,22 @@ impl ArchiveBackup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveCandidateErrorClass {
+    SkipCandidate,
+    Fatal,
+}
+
+fn classify_archive_candidate_error(error: &Error) -> ArchiveCandidateErrorClass {
+    match error {
+        Error::RejectReplayRestore => ArchiveCandidateErrorClass::SkipCandidate,
+        _ => ArchiveCandidateErrorClass::Fatal,
+    }
+}
+
 struct ArchiveState {
     current_date: NaiveDate,
+    current_backup_name: String,
     end_date: NaiveDate,
     previous_backup: Option<ArchiveBackup>,
     done: bool,
@@ -331,6 +345,7 @@ impl ArchiveState {
     fn new(current_date: NaiveDate, end_date: NaiveDate) -> Self {
         Self {
             current_date,
+            current_backup_name: String::new(),
             end_date,
             previous_backup: None,
             done: false,
@@ -364,6 +379,7 @@ impl ArchiveState {
             Error::ArchiveError(format!("failed to get first backup meta from {start_date}"))
         })?;
         self.current_date = start_date.max(backup_file.created_at().date_naive());
+        self.current_backup_name = backup_file.name().to_string();
         Ok(())
     }
 
@@ -411,12 +427,13 @@ impl ArchiveState {
             }
         }
         self.current_date = next_backup_date;
+        self.current_backup_name = next_backup.name().to_string();
         Ok(())
     }
 
     fn advance<F>(&mut self, dfs: &dyn Dfs, archive_current_backup: F) -> Result<bool>
     where
-        F: FnOnce(NaiveDate, Option<ArchiveBackup>) -> Result<ArchiveBackup>,
+        F: for<'a> FnOnce(NaiveDate, Option<&'a ArchiveBackup>) -> Result<ArchiveBackup>,
     {
         if !self.should_continue() {
             return Ok(false);
@@ -432,7 +449,37 @@ impl ArchiveState {
             }
         }
 
-        let archive_backup = archive_current_backup(backup_date, self.previous_backup.take())?;
+        let archive_backup = match archive_current_backup(
+            backup_date,
+            self.previous_backup.as_ref(),
+        ) {
+            Ok(archive_backup) => archive_backup,
+            Err(error) => match classify_archive_candidate_error(&error) {
+                ArchiveCandidateErrorClass::SkipCandidate => {
+                    warn!(
+                        "archive backup candidate rejected during replay; skipping candidate date and trying next backup date";
+                        "candidate_backup_date" => %backup_date,
+                        "candidate_backup" => if self.current_backup_name.is_empty() {
+                            "<unknown>"
+                        } else {
+                            self.current_backup_name.as_str()
+                        },
+                        "previous_backup" => self
+                            .previous_backup
+                            .as_ref()
+                            .map_or("<none>", |backup| backup.backup_name.as_str()),
+                        "previous_date" => self
+                            .previous_backup
+                            .as_ref()
+                            .map_or_else(|| "<none>".to_string(), |backup| backup.date.to_string()),
+                        "end_date" => %self.end_date,
+                    );
+                    self.move_to_next_backup(dfs)?;
+                    return Ok(true);
+                }
+                ArchiveCandidateErrorClass::Fatal => return Err(error),
+            },
+        };
         let archive_date = archive_backup.date;
         self.previous_backup = Some(archive_backup);
         if archive_date > self.end_date {
@@ -503,21 +550,20 @@ pub fn archive_cluster_backup(
     );
 
     let path = PathBuf::from(&config.data_dir).join("stores");
-    let archive_current_backup = |backup_date, old| {
-        remove_dir_if_exists(&path).unwrap();
-        archive_backup_files(
-            config.clone(),
-            pd_client.clone(),
-            dfs.clone(),
-            cluster_id,
-            path.clone(),
-            backup_date,
-            skip_keyspace_ids.clone(),
-            old,
-        )
-    };
     loop {
-        if !state.advance(dfs.as_ref(), archive_current_backup)? {
+        if !state.advance(dfs.as_ref(), |backup_date, old| {
+            remove_dir_if_exists(&path).unwrap();
+            archive_backup_files(
+                config.clone(),
+                pd_client.clone(),
+                dfs.clone(),
+                cluster_id,
+                path.clone(),
+                backup_date,
+                skip_keyspace_ids.clone(),
+                old,
+            )
+        })? {
             break;
         }
     }
@@ -541,7 +587,7 @@ fn archive_backup_files(
     path: PathBuf,
     backup_date: NaiveDate,
     skip_keyspace_ids: Option<HashSet<u32>>,
-    old: Option<ArchiveBackup>,
+    old: Option<&ArchiveBackup>,
 ) -> Result<ArchiveBackup> {
     let runtime = dfs.get_runtime();
     let (backups, _) =
@@ -586,7 +632,7 @@ fn write_archive_packages_and_index(
     config: ArchiveConfig,
     pd_client: &Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
-    archive_backup: ArchiveBackup,
+    archive_backup: &ArchiveBackup,
     next_day_files: &HashMap<u64, (FileType, u64)>,
 ) -> Result<()> {
     let deleted = get_sorted_deleted_files(
@@ -618,7 +664,7 @@ fn write_archive_packages_and_index(
             config.concurrency,
             dfs.clone(),
             format_date.clone(),
-            archive_backup.meta_data,
+            archive_backup.meta_data.clone(),
             config.max_throughput,
         );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_backup.stores.len());
@@ -1929,11 +1975,207 @@ mod tests {
     use std::{fs, io::Read};
 
     use bytes::Bytes;
+    use chrono::{DateTime, NaiveTime, Utc};
     use protobuf::Message;
     use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+
+    fn add_backup_listing(dfs: &dyn Dfs, date: NaiveDate, hour: u32) -> String {
+        let datetime = DateTime::<Utc>::from_utc(
+            date.and_time(NaiveTime::from_hms_opt(hour, 0, 0).unwrap()),
+            Utc,
+        );
+        let backup = IncrementalBackupFile::from_datetime(datetime);
+        let key = backup.full_path(&dfs.get_prefix());
+        dfs.get_runtime()
+            .block_on(dfs.put_object(key.clone(), Bytes::new(), key))
+            .unwrap();
+        backup.name().to_string()
+    }
+
+    fn state_backup(date: NaiveDate, name: &str) -> ArchiveBackup {
+        let mut files = HashMap::default();
+        files.insert(1, (FileType::Sst, 1));
+        ArchiveBackup::new(date, name.to_string(), Bytes::new(), files)
+    }
+
+    #[test]
+    fn test_classify_archive_candidate_error() {
+        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 3] = [
+            (
+                "reject replay restore",
+                || Error::RejectReplayRestore,
+                ArchiveCandidateErrorClass::SkipCandidate,
+            ),
+            (
+                "archive error",
+                || Error::ArchiveError("archive failed".to_string()),
+                ArchiveCandidateErrorClass::Fatal,
+            ),
+            (
+                "restore error",
+                || Error::BackupEmptyForKeyspace(1),
+                ArchiveCandidateErrorClass::Fatal,
+            ),
+        ];
+
+        for (name, make_error, expected) in cases {
+            let error = make_error();
+            let message = error.to_string();
+            assert_eq!(classify_archive_candidate_error(&error), expected, "{name}");
+            assert_eq!(error.to_string(), message, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_archive_state_skips_rejected_candidate_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_rejected_candidate_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let _same_day_name = add_backup_listing(dfs.as_ref(), date_b, 1);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let previous = state_backup(date_a, "A");
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(previous);
+
+        let mut evaluated = Vec::new();
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    evaluated.push((date, old.unwrap().backup_name.clone()));
+                    Err(Error::RejectReplayRestore)
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, vec![(date_b, "A".to_string())]);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_c);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    Ok(state_backup(date, &name_c))
+                })
+                .unwrap()
+        );
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+        assert!(state.done);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_consecutive_rejected_candidates() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_consecutive_rejected_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        let date_d = date_c + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        add_backup_listing(dfs.as_ref(), date_c, 0);
+        let name_d = add_backup_listing(dfs.as_ref(), date_d, 0);
+        let mut state = ArchiveState::new(date_b, date_d);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+
+        for expected_date in [date_b, date_c] {
+            assert!(
+                state
+                    .advance(dfs.as_ref(), |date, old| {
+                        assert_eq!(date, expected_date);
+                        assert_eq!(old.unwrap().backup_name, "A");
+                        Err(Error::RejectReplayRestore)
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(state.current_date, date_d);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_d);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_d))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_d);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_keeps_other_errors_fatal() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_keeps_other_errors_fatal_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let mut state = ArchiveState::new(date_b, date_b);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+
+        let error = state
+            .advance(dfs.as_ref(), |_date, _old| {
+                Err(Error::ArchiveError("fatal".to_string()))
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::ArchiveError(message) if message == "fatal"));
+        assert_eq!(state.current_date, date_b);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_rejected_first_backup_at_end_terminates() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_rejected_first_backup_at_end_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        add_backup_listing(dfs.as_ref(), date, 0);
+        let mut state = ArchiveState::new(date, date);
+        let mut evaluated = 0;
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |_date, _old| {
+                    evaluated += 1;
+                    Err(Error::RejectReplayRestore)
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, 1);
+        assert!(state.done);
+        assert!(
+            !state
+                .advance(dfs.as_ref(), |_date, _old| {
+                    evaluated += 1;
+                    Ok(state_backup(date, "unexpected"))
+                })
+                .unwrap()
+        );
+        assert_eq!(evaluated, 1);
+
+        oss.shutdown();
+    }
 
     #[test]
     fn test_archive_deleted_files_exclude_derived_types() {
