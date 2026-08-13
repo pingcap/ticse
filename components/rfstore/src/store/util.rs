@@ -162,11 +162,10 @@ pub fn check_peer_id(req: &RaftCmdRequest, peer_id: u64) -> Result<()> {
     if header.get_peer().get_id() == peer_id {
         Ok(())
     } else {
-        Err(box_err!(
-            "mismatch peer id {} != {}",
-            header.get_peer().get_id(),
-            peer_id
-        ))
+        Err(Error::MismatchPeerId {
+            request_peer_id: header.get_peer().get_id(),
+            store_peer_id: peer_id,
+        })
     }
 }
 
@@ -682,5 +681,22 @@ mod tests {
             decoded.get(&22).unwrap().write_to_bytes().unwrap(),
             meta2.write_to_bytes().unwrap()
         );
+    }
+
+    #[test]
+    fn test_peer_id_mismatch() {
+        use kvproto::errorpb::{Error as RegionError, MismatchPeerId};
+
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().mut_peer().set_id(1);
+        check_peer_id(&req, 1).unwrap();
+
+        let err = check_peer_id(&req, 2).unwrap_err();
+        let region_err: RegionError = err.into();
+        assert!(region_err.has_mismatch_peer_id());
+        let mut mismatch_err = MismatchPeerId::default();
+        mismatch_err.set_request_peer_id(1);
+        mismatch_err.set_store_peer_id(2);
+        assert_eq!(region_err.get_mismatch_peer_id(), &mismatch_err);
     }
 }
