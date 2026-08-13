@@ -714,21 +714,25 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
-        // Row catalog size (local SST). Part of all_used together with raft.
+        // Row catalog size (local SST, all peers). Part of all_used together with raft.
         metric
             .with_label_values(&["catalog_row_size", "", "", ""])
             .set(kv_store_usage_stats.catalog_row_size as i64);
-        // Columnar/FTS/vector catalog physical sizes (S3-backed). Excluded from
-        // all_used; local cache is tracked separately via the IA path.
+        // Leader-only catalog physical sizes (S3-unique when summed across stores).
+        // Columnar/FTS/vector are excluded from all_used; local cache is tracked
+        // separately via the IA path.
         metric
-            .with_label_values(&["catalog_columnar_size", "", "", ""])
-            .set(kv_store_usage_stats.catalog_columnar_size as i64);
+            .with_label_values(&["leader_catalog_row_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_catalog_row_size as i64);
         metric
-            .with_label_values(&["catalog_fts_size", "", "", ""])
-            .set(kv_store_usage_stats.catalog_fts_size as i64);
+            .with_label_values(&["leader_catalog_columnar_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_catalog_columnar_size as i64);
         metric
-            .with_label_values(&["catalog_vector_size", "", "", ""])
-            .set(kv_store_usage_stats.catalog_vector_size as i64);
+            .with_label_values(&["leader_catalog_fts_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_catalog_fts_size as i64);
+        metric
+            .with_label_values(&["leader_catalog_vector_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_catalog_vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])

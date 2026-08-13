@@ -361,11 +361,21 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     );
     assert_eq!(new_stats.catalog_row_size, old_stats.catalog_row_size);
     assert_eq!(
-        new_stats.catalog_columnar_size,
-        old_stats.catalog_columnar_size
+        new_stats.leader_catalog_row_size,
+        old_stats.leader_catalog_row_size
     );
-    assert_eq!(new_stats.catalog_fts_size, old_stats.catalog_fts_size);
-    assert_eq!(new_stats.catalog_vector_size, old_stats.catalog_vector_size);
+    assert_eq!(
+        new_stats.leader_catalog_columnar_size,
+        old_stats.leader_catalog_columnar_size
+    );
+    assert_eq!(
+        new_stats.leader_catalog_fts_size,
+        old_stats.leader_catalog_fts_size
+    );
+    assert_eq!(
+        new_stats.leader_catalog_vector_size,
+        old_stats.leader_catalog_vector_size
+    );
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -413,26 +423,47 @@ fn test_collect_store_usage_stats_matches_full_stats() {
         || {
             let store_usage_stats = engine.collect_store_usage_stats();
             let all_shard_stats = engine.get_all_shard_stats();
+            let mut leader_row = 0u64;
+            let mut leader_columnar = 0u64;
+            let mut leader_fts = 0u64;
+            let mut leader_vector = 0u64;
+            for shard in &all_shard_stats {
+                if !shard.active {
+                    continue;
+                }
+                leader_row += shard.l0_table_size;
+                for cf in &shard.cfs {
+                    for level in &cf.levels {
+                        leader_row += level.data_size;
+                    }
+                }
+                leader_columnar += shard
+                    .columnar_levels
+                    .iter()
+                    .map(|l| l.data_size)
+                    .sum::<u64>();
+                leader_fts += shard.fts_levels.iter().map(|l| l.data_size).sum::<u64>();
+                leader_vector += shard.vector_indexes.data_size;
+            }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
                 && store_usage_stats.catalog_row_size
-                    + store_usage_stats.catalog_columnar_size
-                    + store_usage_stats.catalog_fts_size
-                    + store_usage_stats.catalog_vector_size
-                    == engine_stats.total_data_size
-                && store_usage_stats.catalog_columnar_size
-                    == engine_stats
+                    + engine_stats
                         .columnar_levels
                         .iter()
                         .map(|l| l.data_size)
                         .sum::<u64>()
-                && store_usage_stats.catalog_fts_size
-                    == engine_stats
+                    + engine_stats
                         .fts_levels
                         .iter()
                         .map(|l| l.data_size)
                         .sum::<u64>()
-                && store_usage_stats.catalog_vector_size == engine_stats.vector_indexes.data_size
+                    + engine_stats.vector_indexes.data_size
+                    == engine_stats.total_data_size
+                && store_usage_stats.leader_catalog_row_size == leader_row
+                && store_usage_stats.leader_catalog_columnar_size == leader_columnar
+                && store_usage_stats.leader_catalog_fts_size == leader_fts
+                && store_usage_stats.leader_catalog_vector_size == leader_vector
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]

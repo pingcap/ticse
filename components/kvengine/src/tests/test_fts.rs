@@ -3909,6 +3909,7 @@ fn test_store_usage_stats_excludes_fts_from_catalog_row_size() {
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_fts_levels(levels);
     shard.set_data(builder.build());
+    shard.set_active(true);
     shard.refresh_estimated_size_and_entries();
 
     let after = engine.collect_store_usage_stats();
@@ -3916,26 +3917,42 @@ fn test_store_usage_stats_excludes_fts_from_catalog_row_size() {
         after.catalog_row_size, before.catalog_row_size,
         "catalog_row_size must stay row-only when FTS files are added"
     );
-    assert_eq!(after.catalog_fts_size, before.catalog_fts_size + fts_size);
-    assert_eq!(after.catalog_columnar_size, before.catalog_columnar_size);
-    assert_eq!(after.catalog_vector_size, before.catalog_vector_size);
+    assert_eq!(
+        after.leader_catalog_fts_size,
+        before.leader_catalog_fts_size + fts_size
+    );
+    assert_eq!(
+        after.leader_catalog_columnar_size,
+        before.leader_catalog_columnar_size
+    );
+    assert_eq!(
+        after.leader_catalog_vector_size,
+        before.leader_catalog_vector_size
+    );
+    assert_eq!(after.leader_catalog_row_size, after.catalog_row_size);
 
     let engine_stats = engine.get_engine_stats(engine.get_all_shard_stats());
     assert_eq!(
         after.catalog_row_size
-            + after.catalog_columnar_size
-            + after.catalog_fts_size
-            + after.catalog_vector_size,
+            + after.leader_catalog_columnar_size
+            + after.leader_catalog_fts_size
+            + after.leader_catalog_vector_size,
         engine_stats.total_data_size
     );
     assert_eq!(
-        after.catalog_fts_size,
+        after.leader_catalog_fts_size,
         engine_stats
             .fts_levels
             .iter()
             .map(|l| l.data_size)
             .sum::<u64>()
     );
+
+    shard.set_active(false);
+    let inactive = engine.collect_store_usage_stats();
+    assert_eq!(inactive.catalog_row_size, after.catalog_row_size);
+    assert_eq!(inactive.leader_catalog_row_size, 0);
+    assert_eq!(inactive.leader_catalog_fts_size, 0);
 }
 
 fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {

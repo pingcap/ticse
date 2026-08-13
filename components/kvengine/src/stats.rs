@@ -164,15 +164,21 @@ pub struct StoreUsageStats {
     pub mem_tables_size: u64,
     /// Estimated bytes charged to memtable memory limiters.
     pub mem_tables_memory_usage: u64,
-    /// Row-format catalog size only (L0 + CF SST).
-    /// Store `used_size` / PD used is this value plus raft disk size.
+    /// Row-format catalog size (L0 + CF SST), summed over all peers on this
+    /// store. Store `used_size` / PD used is this value plus raft disk size.
     pub catalog_row_size: u64,
-    /// Catalog physical size of columnar files.
-    pub catalog_columnar_size: u64,
-    /// Catalog physical size of FTS files.
-    pub catalog_fts_size: u64,
-    /// Catalog physical size of vector index files.
-    pub catalog_vector_size: u64,
+    /// Row catalog size summed over active (region leader) shards only.
+    /// Unique when summed across stores.
+    pub leader_catalog_row_size: u64,
+    /// Columnar catalog physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_catalog_columnar_size: u64,
+    /// FTS catalog physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_catalog_fts_size: u64,
+    /// Vector catalog physical size summed over active shards only.
+    /// Unique when summed across stores.
+    pub leader_catalog_vector_size: u64,
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
@@ -366,9 +372,12 @@ impl super::Engine {
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.catalog_row_size += cached_stats.catalog_row_size;
-            store_stats.catalog_columnar_size += cached_stats.catalog_columnar_size;
-            store_stats.catalog_fts_size += cached_stats.catalog_fts_size;
-            store_stats.catalog_vector_size += cached_stats.catalog_vector_size;
+            if shard.is_active() {
+                store_stats.leader_catalog_row_size += cached_stats.catalog_row_size;
+                store_stats.leader_catalog_columnar_size += cached_stats.catalog_columnar_size;
+                store_stats.leader_catalog_fts_size += cached_stats.catalog_fts_size;
+                store_stats.leader_catalog_vector_size += cached_stats.catalog_vector_size;
+            }
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {

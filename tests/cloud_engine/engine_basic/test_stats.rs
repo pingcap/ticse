@@ -126,9 +126,9 @@ fn test_shard_stats() {
                 let engine_stats = engine.get_engine_stats(all_shard_stats);
                 store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
                     && store_usage_stats.catalog_row_size
-                        + store_usage_stats.catalog_columnar_size
-                        + store_usage_stats.catalog_fts_size
-                        + store_usage_stats.catalog_vector_size
+                        + store_usage_stats.leader_catalog_columnar_size
+                        + store_usage_stats.leader_catalog_fts_size
+                        + store_usage_stats.leader_catalog_vector_size
                         == engine_stats.total_data_size
                     && store_usage_stats.ia.data_size == engine_stats.ia.data_size
                     && store_usage_stats.ia.kv_size == engine_stats.ia.kv_size
