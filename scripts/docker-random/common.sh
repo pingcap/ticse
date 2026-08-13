@@ -16,12 +16,14 @@ GIT_PULL_RETRY_BASE_INTERVAL=${GIT_PULL_RETRY_BASE_INTERVAL:-5}
 # index-pack write errors, ...).
 #
 # Behavior:
-#   - Retries up to GIT_PULL_RETRY_MAX times (default 10).
+#   - Makes GIT_PULL_RETRY_MAX attempts in total (default 10).
 #   - Sleeps with exponential backoff between attempts.
 #   - On success, returns 0.
-#   - If every attempt fails, prints a warning to stderr and returns 0 so
-#     that the calling script (typically under `set -e`) continues with the
-#     current local checkout instead of aborting the whole run.
+#   - If every attempt fails, prints a warning to stderr and returns 1 so
+#     the caller can skip downstream steps that depend on a fresh pull
+#     (e.g. `git merge`). When invoked from an `if` condition the non-zero
+#     status does NOT trigger `set -e`, so the calling script still continues
+#     with the current local checkout instead of aborting the whole run.
 #
 # Globals read (overridable via environment):
 #   GIT_PULL_RETRY_MAX           - total number of attempts (default 10)
@@ -35,18 +37,20 @@ git_pull_retry() {
 		if git pull; then
 			return 0
 		fi
-		echo "[git_pull_retry] attempt $attempt/$max failed; retrying in ${interval}s..." >&2
-		sleep "$interval"
-		attempt=$((attempt + 1))
-		# Exponential backoff, capped at one minute between attempts.
-		if [ "$interval" -lt 60 ]; then
-			interval=$((interval * 2))
-			if [ "$interval" -gt 60 ]; then
-				interval=60
+		if [ "$attempt" -lt "$max" ]; then
+			echo "[git_pull_retry] attempt $attempt/$max failed; retrying in ${interval}s..." >&2
+			sleep "$interval"
+			# Exponential backoff, capped at one minute between attempts.
+			if [ "$interval" -lt 60 ]; then
+				interval=$((interval * 2))
+				if [ "$interval" -gt 60 ]; then
+					interval=60
+				fi
 			fi
 		fi
+		attempt=$((attempt + 1))
 	done
 
 	echo "[git_pull_retry] WARNING: git pull failed $max times; continuing with the current checkout." >&2
-	return 0
+	return 1
 }
