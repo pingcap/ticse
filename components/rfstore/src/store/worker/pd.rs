@@ -77,6 +77,7 @@ use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
+    config::Tracker,
     debug, defer, error, info,
     logger::get_log_level,
     metrics::ThreadInfoStatistics,
@@ -99,10 +100,10 @@ use yatp::Remote;
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
-        PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
+        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -1105,12 +1106,17 @@ pub struct PdRunner {
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
+    cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
+    cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+    cold_store_down_grace_period: Option<Duration>,
+    last_cold_store_liveness_refresh: Option<Instant>,
+    cold_store_liveness_refreshing: Arc<AtomicBool>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
     is_hb_receiver_scheduled: bool,
@@ -1153,8 +1159,6 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
-
-    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1162,6 +1166,7 @@ const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
 const HOTSPOT_REPORT_METRICS: usize = 5;
+const MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
 // `sched-worker-*` and `sched-*` thread families.
@@ -1391,11 +1396,13 @@ impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
 
-    pub fn new(
+    pub(crate) fn new(
         cfg: &RfStoreConfig,
+        cold_region_cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
+        cold_store_liveness: Arc<ColdStoreLiveness>,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -1443,7 +1450,13 @@ impl PdRunner {
             store_id,
             pd_client,
             router,
+            cold_store_liveness,
             store_heartbeat_interval,
+            cold_region_cfg_tracker,
+            cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0),
+            last_cold_store_liveness_refresh: None,
+            cold_store_liveness_refreshing: Arc::new(AtomicBool::new(false)),
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
             region_storage_size_metrics: HashMap::default(),
@@ -1475,8 +1488,6 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator,
-
-            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
@@ -1744,6 +1755,8 @@ impl PdRunner {
             }
         }
 
+        // For tiflash replica created through tiflash-write, there must be at least one
+        // tiflash peer. TODO: remove this after we totally sunset tiflash-write.
         let has_tiflash_replicas = region.get_peers().iter().any(|p| {
             let store_id = p.get_store_id();
             self.store_map
@@ -1766,8 +1779,14 @@ impl PdRunner {
         } else {
             false
         };
-        // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+            // If a region has tiflash replica created through placement-rule, the Region
+            // key range contains only row data, not index data.
+            // Therefore, we can set `approximate_columnar_kv_size` equal to
+            // `approximate_kv_size` to accurately record the region’s uncompressed columnar
+            // KV size.
+            // If a region has columnar file and its key range contains only one table_id
+            // data bound, we also use the kv size as the columnar kv size.
             Some(region_stat.approximate_kv_size)
         // TODO: uncomment after columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
@@ -1777,15 +1796,12 @@ impl PdRunner {
         } else {
             None
         };
+
+        // For Starter/Essential, update the storage_size metrics for metering
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         if !skip_storage_size_metric {
-            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA".
-            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
-                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
-            }
 
             self.update_region_storage_size_metric(
                 region.id,
@@ -2179,6 +2195,17 @@ impl PdRunner {
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
+            (
+                self.pd_client.clone(),
+                self.cold_store_liveness.clone(),
+                self.store_id,
+                grace_period,
+            )
+        });
+        let liveness_refreshing = liveness_refresh
+            .as_ref()
+            .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
@@ -2196,13 +2223,49 @@ impl PdRunner {
                         // Log when the server readiness condition changes.
                         info!("ServerReadiness: connected to PD");
                     }
+                    if let Some((pd_client, liveness, store_id, grace_period)) = liveness_refresh {
+                        match pd_client.get_all_stores_async(true).await {
+                            Ok(stores) => liveness.update(store_id, grace_period, &stores),
+                            Err(err) => warn!(
+                                "failed to refresh cold store liveness";
+                                "store_id" => store_id,
+                                "err" => ?err,
+                            ),
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
                 }
             }
+            if let Some(refreshing) = liveness_refreshing {
+                refreshing.store(false, Ordering::Release);
+            }
         };
         self.remote.spawn(f);
+    }
+
+    fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
+        if let Some(cfg) = self.cold_region_cfg_tracker.any_new() {
+            self.cold_store_down_grace_period = (cfg.cold_region.policy
+                != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0);
+        }
+        let grace_period = self.cold_store_down_grace_period?;
+        let refresh_interval = cmp::min(MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL, grace_period);
+        let now = Instant::now();
+        if self
+            .last_cold_store_liveness_refresh
+            .is_some_and(|last| now.saturating_duration_since(last) < refresh_interval)
+            || self
+                .cold_store_liveness_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+        self.last_cold_store_liveness_refresh = Some(now);
+        Some(grace_period)
     }
 
     /// Force to send a special heartbeat to pd when current store is hung on

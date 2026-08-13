@@ -43,8 +43,8 @@ use parking_lot::RwLockUpgradableReadGuard;
 use pd_client::{BucketMeta, BucketStat, new_bucket_write_stats, simple_merge_bucket_write_stats};
 use protobuf::Message;
 use raft::{
-    self, Changer, INVALID_ID, INVALID_INDEX, LightReady, ProgressState, ProgressTracker, RawNode,
-    Ready, SnapshotStatus, StateRole, Storage,
+    self, Changer, INVALID_ID, INVALID_INDEX, LightReady, Progress, ProgressState, ProgressTracker,
+    RawNode, Ready, SnapshotStatus, StateRole, Storage,
 };
 use raft_proto::{
     eraftpb::{ConfChangeType, Entry, MessageType},
@@ -82,8 +82,9 @@ use crate::{
     RaftRouter,
     errors::*,
     store::metrics::{
-        ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
-        STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
+        COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        record_txn_file_split_denied,
     },
 };
 
@@ -109,6 +110,19 @@ pub(crate) enum StaleState {
     Valid,
     ToValidate,
     LeaderMissing,
+}
+
+/// Runtime scheduling state of a peer managed by the cold-region feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColdPeerState {
+    /// Run the complete regular peer tick behavior.
+    Regular,
+    /// The shard is still a cold-data candidate, but the peer temporarily
+    /// needs regular scheduling to finish outstanding progress or expire its
+    /// Raft vote lease without starting an election.
+    TempRegular,
+    /// Skip regular peer ticks and use only cold-specific scheduling.
+    Cold,
 }
 
 pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
@@ -570,6 +584,11 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
+    /// Runtime-only state used by the cold-region scheduling policy.
+    cold_state: ColdPeerState,
+    /// Whether current Region metadata needs one more PD heartbeat attempt
+    /// before this peer can enter Cold.
+    region_meta_heartbeat_pending: bool,
 
     pub(crate) peer_stat: PeerStat,
 
@@ -721,6 +740,8 @@ impl Peer {
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
+            cold_state: ColdPeerState::Regular,
+            region_meta_heartbeat_pending: false,
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
@@ -945,6 +966,9 @@ impl Peer {
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
+        if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
+            self.mark_region_meta_heartbeat_pending();
+        }
         if self.region().get_region_epoch().get_version() < region.get_region_epoch().get_version()
         {
             // Epoch version changed, disable read on the localreader for this region.
@@ -979,6 +1003,18 @@ impl Peer {
                 self.get_role(),
             );
         }
+    }
+
+    pub(crate) fn mark_region_meta_heartbeat_pending(&mut self) {
+        self.region_meta_heartbeat_pending = true;
+    }
+
+    pub(crate) fn take_region_meta_heartbeat_pending(&mut self) -> bool {
+        std::mem::take(&mut self.region_meta_heartbeat_pending)
+    }
+
+    pub(crate) fn clear_region_meta_heartbeat_pending(&mut self) {
+        self.region_meta_heartbeat_pending = false;
     }
 
     #[inline]
@@ -1026,6 +1062,219 @@ impl Peer {
         if let Some(paused_index) = paused_index {
             self.set_encryption_paused_index(Some(paused_index));
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_cold(&self) -> bool {
+        self.cold_state == ColdPeerState::Cold
+    }
+
+    #[inline]
+    pub(crate) fn cold_state(&self) -> ColdPeerState {
+        self.cold_state
+    }
+
+    #[inline]
+    pub(crate) fn is_temp_regular(&self) -> bool {
+        self.cold_state == ColdPeerState::TempRegular
+    }
+
+    pub(crate) fn set_cold_state(&mut self, state: ColdPeerState, reason: &'static str) {
+        debug_assert!(state != ColdPeerState::Cold || self.is_election_elapsed_saturated());
+        if self.cold_state == state {
+            return;
+        }
+        let previous_state = self.cold_state;
+        self.cold_state = state;
+        if previous_state == ColdPeerState::Cold {
+            COLD_REGION_COUNT.dec();
+        }
+        match state {
+            ColdPeerState::Regular => COLD_REGION_STATE_TRANSITION_COUNTER_VEC.regular.inc(),
+            ColdPeerState::TempRegular => {
+                COLD_REGION_STATE_TRANSITION_COUNTER_VEC.temp_regular.inc();
+            }
+            ColdPeerState::Cold => {
+                COLD_REGION_COUNT.inc();
+                COLD_REGION_STATE_TRANSITION_COUNTER_VEC.cold.inc();
+            }
+        }
+        debug!(
+            "update cold peer state";
+            "tag" => self.tag(),
+            "peer_id" => self.peer_id(),
+            "state" => ?state,
+            "reason" => reason,
+        );
+    }
+
+    /// Stops tracking this peer as cold without recording a runtime state
+    /// transition when the peer is removed or the worker shuts down.
+    pub(crate) fn clear_cold_state_for_removal(&mut self) {
+        if self.cold_state == ColdPeerState::Cold {
+            COLD_REGION_COUNT.dec();
+        }
+        self.cold_state = ColdPeerState::Regular;
+    }
+
+    #[inline]
+    pub(crate) fn is_election_elapsed_saturated(&self) -> bool {
+        let raft = &self.raft_group.raft;
+        raft.election_elapsed >= raft.election_timeout()
+    }
+
+    /// Whether raft-rs would reject a higher-term vote because this peer has
+    /// heard from a leader within the base election timeout.
+    pub(crate) fn has_unexpired_vote_lease(&self) -> bool {
+        let raft = &self.raft_group.raft;
+        raft.check_quorum
+            && raft.leader_id != INVALID_ID
+            && raft.election_elapsed < raft.election_timeout()
+    }
+
+    /// Advances the Raft vote-lease clock without running `RawNode::tick()`.
+    /// This suppresses heartbeats for a quiescing leader and timeout-driven
+    /// campaigns for non-leaders.
+    pub(crate) fn advance_election_elapsed_without_raft_tick(&mut self) {
+        debug_assert!(self.is_temp_regular());
+        let raft = &mut self.raft_group.raft;
+        let election_timeout = raft.election_timeout();
+        if raft.election_elapsed < election_timeout {
+            raft.election_elapsed += 1;
+        }
+    }
+
+    /// Forces the Raft vote-lease clock to the base election timeout without
+    /// generating a timeout campaign.
+    pub(crate) fn saturate_election_elapsed(&mut self) {
+        let raft = &mut self.raft_group.raft;
+        raft.election_elapsed = cmp::max(raft.election_elapsed, raft.election_timeout());
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_reads(&self) -> bool {
+        self.pending_reads.has_unresolved()
+    }
+
+    pub(crate) fn pending_read_timeout_after(&self, timeout: Duration) -> Option<Duration> {
+        self.pending_reads
+            .next_unresolved_timeout_after(monotonic_raw_now(), timeout)
+    }
+
+    pub(crate) fn cold_campaign_allowed(&self) -> bool {
+        self.raft_group.raft.promotable() && !self.peer.get_is_witness()
+    }
+
+    fn lagging_replica_progresses(&self) -> impl Iterator<Item = &Progress> {
+        let raft = &self.raft_group.raft;
+        let last_index = raft.raft_log.last_index();
+        let committed_index = raft.raft_log.committed;
+        let local_peer_id = self.peer_id();
+        raft.prs().iter().filter_map(move |(&peer_id, progress)| {
+            (peer_id != local_peer_id
+                && (progress.matched < last_index || progress.committed_index < committed_index))
+                .then_some(progress)
+        })
+    }
+
+    pub(crate) fn has_lagging_replica(&self) -> bool {
+        self.lagging_replica_progresses().next().is_some()
+    }
+
+    fn has_active_lagging_replica(&self) -> bool {
+        // An inactive replica must not keep every region on a permanently
+        // unavailable store out of Cold. An in-flight snapshot remains an
+        // obligation until its existing timeout path resolves it.
+        self.lagging_replica_progresses()
+            .any(|progress| progress.recent_active || progress.state == ProgressState::Snapshot)
+    }
+
+    pub(crate) fn has_cold_tick_obligation(&self) -> bool {
+        self.pending_merge_state.is_some()
+            || self.encryption_paused_index.is_some()
+            || !self.pending_snapshot_acks.is_empty()
+            || (self.is_leader()
+                && (self.has_pending_reads()
+                    || self.raft_group.raft.lead_transferee.is_some()
+                    || self.has_active_lagging_replica()))
+    }
+
+    /// Starts a campaign for a cold peer. `None` means the local peer is not a
+    /// promotable non-witness voter and must not campaign.
+    pub(crate) fn cold_campaign(&mut self) -> Option<raft::Result<()>> {
+        if !self.is_cold() || !self.cold_campaign_allowed() {
+            return None;
+        }
+        Some(self.raft_group.campaign())
+    }
+
+    pub(crate) fn send_cold_leader_probe(&mut self, ctx: &mut RaftContext) -> Option<Uuid> {
+        let id = Uuid::new_v4();
+        let payload = ReadIndexContext {
+            id,
+            request: None,
+            locked: None,
+        }
+        .to_bytes();
+        let mut targets = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|peer| {
+                peer.get_id() != self.peer_id()
+                    && peer.get_role() != PeerRole::Learner
+                    && !peer.get_is_witness()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        targets.sort_by_key(|peer| (peer.get_store_id(), peer.get_id()));
+        targets.truncate(2);
+
+        let mut messages = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut entry = Entry::default();
+            entry.set_data(payload.clone().into());
+            let mut msg = eraftpb::Message::default();
+            msg.set_msg_type(MessageType::MsgReadIndex);
+            msg.set_from(self.peer_id());
+            msg.set_to(target.get_id());
+            msg.mut_entries().push(entry);
+            if let Some(mut raft_msg) = self.build_raft_message(msg) {
+                raft_msg.set_to_peer(target);
+                messages.push(raft_msg);
+            }
+        }
+        if messages.is_empty() {
+            return None;
+        }
+
+        self.send_raft_messages(ctx, messages);
+        Some(id)
+    }
+
+    pub(crate) fn restore_cold_leader_from_probe(
+        &mut self,
+        leader_id: u64,
+        response_term: u64,
+    ) -> bool {
+        if leader_id == raft::INVALID_ID
+            || !self.is_cold()
+            || self.is_leader()
+            || response_term != self.term()
+        {
+            return false;
+        }
+        if self.raft_group.raft.leader_id != leader_id {
+            if self.get_role() == raft::StateRole::Follower {
+                self.raft_group.raft.leader_id = leader_id;
+            } else {
+                self.raft_group
+                    .raft
+                    .become_follower(response_term, leader_id);
+            }
+            self.on_leader_changed(leader_id, self.term());
+        }
+        true
     }
 
     #[inline]
@@ -1491,6 +1740,30 @@ impl Peer {
         down_peers
     }
 
+    fn collect_cold_down_peers(&mut self, liveness: &ColdStoreLiveness) -> Vec<PeerStats> {
+        let snapshot = liveness.snapshot();
+        let mut down_peers = Vec::new();
+        let mut down_peer_ids = Vec::new();
+        for peer in self.region().get_peers() {
+            if peer.get_id() == self.peer.get_id() {
+                continue;
+            }
+            let Ok(index) = snapshot
+                .down
+                .binary_search_by_key(&peer.get_store_id(), |(store_id, _)| *store_id)
+            else {
+                continue;
+            };
+            let mut stats = PeerStats::new();
+            stats.set_peer(peer.clone());
+            stats.set_down_seconds(snapshot.down[index].1.down_seconds);
+            down_peers.push(stats);
+            down_peer_ids.push(peer.get_id());
+        }
+        self.down_peer_ids = down_peer_ids;
+        down_peers
+    }
+
     /// Collects all pending peers and update `peers_start_pending_time`.
     pub fn collect_pending_peers(&mut self) -> Vec<metapb::Peer> {
         let mut pending_peers = Vec::with_capacity(self.region().get_peers().len());
@@ -1939,11 +2212,16 @@ impl Peer {
                 }
             })
             .unwrap_or(self.peer_stat.approximate_keys);
+        let down_peers = if self.cold_state() != ColdPeerState::Regular {
+            self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
+        } else {
+            self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
+        };
         let task = PdTask::Heartbeat(HeartbeatTask {
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
-            down_peers: self.collect_down_peers(ctx.cfg.max_peer_down_duration.0),
+            down_peers,
             pending_peers: self.collect_pending_peers(),
             written_bytes: self.peer_stat.written_bytes,
             written_keys: self.peer_stat.written_keys,
@@ -2517,8 +2795,9 @@ impl PreprocessRef<'_> {
         } else if cs.has_ingest_files()
             && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
         {
-            // It is not necessary to check overlap for legacy ingest.
-            // See `Ingest::convert_sst` & `ShardMeta::get_ingest_level`.
+            // Legacy BR instead uses the conservative all-CF topmost-level
+            // placement in `ShardMeta::get_ingest_level_legacy`; see
+            // `Ingest::convert_sst`.
             if let Some((existed_file_id, ingest_file_id)) =
                 shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
             {
@@ -3298,7 +3577,7 @@ impl Peer {
             simple_merge_bucket_write_stats(buckets, delta);
         }
         if !self.is_leader() {
-            // TODO(x) post_pending_read_index_on_replica
+            self.post_pending_read_index_on_replica(ctx);
         } else if self.ready_to_handle_read() {
             while let Some(mut read) = self.pending_reads.pop_front() {
                 self.response_read(&mut read, ctx, false);
@@ -3510,7 +3789,7 @@ impl Peer {
         if !self.is_leader() {
             // NOTE: there could still be some pending reads proposed by the peer when it
             // was leader. They will be cleared in
-            // `clear_uncommitted_on_role_change` later in the function.
+            // `clear_uncommitted` later in the function.
             self.pending_reads.advance_replica_reads(states);
             self.post_pending_read_index_on_replica(ctx);
         } else {
@@ -3528,7 +3807,7 @@ impl Peer {
         if ready.ss().is_some() {
             let term = self.term();
             // all uncommitted reads will be dropped silently in raft.
-            self.pending_reads.clear_uncommitted_on_role_change(term);
+            self.pending_reads.clear_uncommitted(term, "role change");
         }
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
@@ -3569,8 +3848,7 @@ impl Peer {
         // stale value, which violates linearizability.
         self.get_store().applied_index() >= read_index
             // If it is in pending merge state(i.e. applied PrepareMerge), the data may be stale.
-            // TODO: Add a test to cover this case
-            // TODO(x) && self.pending_merge_state.is_none()
+            && self.pending_merge_state.is_none()
             // a peer which is applying snapshot will clean up its data and ingest a snapshot file,
             // during between the two operations a replica read could read empty data.
             && !self.is_applying_snapshot()
@@ -4043,7 +4321,8 @@ impl Peer {
         cb.invoke_read(self.handle_read(ctx, req, false, Some(self.get_store().commit_index())))
     }
 
-    fn pre_read_index(&self) -> Result<()> {
+    /// Verifies that proposing a read index is safe for the current peer state.
+    pub(crate) fn pre_read_index(&self) -> Result<()> {
         fail_point!(
             "before_propose_readindex",
             |s| if s.is_none_or(|s| s.parse().unwrap_or(true)) {
@@ -4167,6 +4446,7 @@ impl Peer {
         // which would cause a long time waiting for a read response. Then we
         // should return an error directly in this situation.
         if !self.is_leader() && self.leader_id() == INVALID_ID {
+            // PeerMsgHandler owns the request-driven cold campaign lifecycle.
             ctx.raft_metrics.invalid_proposal.read_index_no_leader.inc();
             cmd_resp::bind_error(&mut err_resp, Error::NotLeader(self.region_id, None));
             cb.invoke_with_response(err_resp);
@@ -5564,6 +5844,7 @@ impl<'a> PreprocessContext<'a> {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        self.clear_cold_state_for_removal();
         self.set_encryption_paused_index(None);
     }
 }

@@ -90,6 +90,60 @@ async fn test_engine() {
     check_iterator(begin, end, &engine).await;
 }
 
+#[maybe_async::test]
+async fn test_large_value_survives_memtable_flush() {
+    const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
+
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = true;
+        });
+    let initial_mem_table_count = engine.get_shard_stat(1).mem_table_count;
+    let key = b"large-value";
+    let value = vec![b'x'; OLD_ARENA_LIMIT + 1];
+
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, key, &value, 0, &[], 1);
+    write_data(batch, &applier_tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+    {
+        let snap = shard.new_snap_access();
+        let item = snap.get(WRITE_CF, key, u64::MAX).await;
+        assert_eq!(item.get_value(), value);
+    }
+
+    switch_mem_table(&applier_tx);
+    assert!(try_wait(
+        || engine.get_shard_stat(1).mem_table_count == initial_mem_table_count,
+        10,
+    ));
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Crossbeam
+    );
+
+    let snap = shard.new_snap_access();
+    let item = snap.get(WRITE_CF, key, u64::MAX).await;
+    assert_eq!(item.get_value(), value);
+}
+
+#[test]
+fn test_default_engine_uses_arena_memtable() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(
+        shard.get_writable_mem_table().implementation(),
+        crate::table::memtable::MemTableImplementation::Arena
+    );
+}
+
 #[test]
 fn test_destroy_range() {
     ::test_util::init_log_for_test();
@@ -301,9 +355,31 @@ fn test_new_shard_version_keeps_store_usage_stats() {
 
     let new_stats = engine.collect_store_usage_stats();
     assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
+    assert_eq!(
+        new_stats.mem_tables_memory_usage,
+        old_stats.mem_tables_memory_usage
+    );
     assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_shard_registry_reclaims_single_replaced_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let old_shard = engine.get_shard(1).unwrap();
+    let old_shard_ref = Arc::downgrade(&old_shard);
+    let new_shard = engine.new_shard_version(&old_shard, old_shard.get_write_sequence() + 1);
+
+    let replaced_shard = engine.insert_shard(Arc::new(new_shard));
+    drop(old_shard);
+    drop(replaced_shard);
+
+    assert!(
+        old_shard_ref.upgrade().is_none(),
+        "a replaced shard should not wait for another registry retirement"
+    );
 }
 
 #[test]

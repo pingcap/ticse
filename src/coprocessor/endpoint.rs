@@ -547,16 +547,16 @@ impl<E: Engine> Endpoint<E> {
         let is_low_priority_dag =
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
-            read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {
-            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
         };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
@@ -566,13 +566,13 @@ impl<E: Engine> Endpoint<E> {
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
@@ -689,9 +689,8 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let retry_at = read_limiter
-                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
-                        .unwrap_or(request_deadline)
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
                         .min(request_deadline);
                     let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
@@ -753,6 +752,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -779,12 +784,32 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares storage's online read-reschedule settings with local
     /// coprocessor requests.
     pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
         self.read_reschedule_config = config;
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -996,7 +1021,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
-                            read_reschedule_options.range_scan_reschedule_check_keys,
+                            read_reschedule_options.range_scan(),
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -2334,7 +2359,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
+                ReadRescheduleOptions::default().range_scan(),
             )
             .data_version(data_version)
             .build::<F>()?
@@ -5424,8 +5449,7 @@ mod tests {
         resource_control_config.enabled = true;
         let mut controller = ResourceController::new(resource_control_config.clone());
         controller.set_read_limiter(ReadLimiter::new(resource_control_config));
-        copr.set_resource_controller(controller);
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        let kvengine_config = Arc::new(VersionTrack::new(KvEngineConfig {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
@@ -5437,11 +5461,10 @@ mod tests {
             remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
-        })));
-        copr.remote_ctx
-            .as_ref()
-            .unwrap()
-            .set_total_cpu_ratio_for_test(0.20);
+        }));
+        let total_cpu_monitor = controller.total_cpu_monitor();
+        copr.configure_remote_coprocessor(kvengine_config, controller);
+        total_cpu_monitor.set_ratio(0.20);
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);

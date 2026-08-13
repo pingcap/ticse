@@ -12516,6 +12516,7 @@ pub struct PackedBackup {
     pub content_file_refs: ::protobuf::RepeatedField<FileRef>,
     pub unpacked: bool,
     pub unpacked_from: ::std::string::String,
+    pub keyspace_meta: ::std::vec::Vec<u8>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -12779,6 +12780,32 @@ impl PackedBackup {
     pub fn take_unpacked_from(&mut self) -> ::std::string::String {
         ::std::mem::replace(&mut self.unpacked_from, ::std::string::String::new())
     }
+
+    // bytes keyspace_meta = 14;
+
+
+    pub fn get_keyspace_meta(&self) -> &[u8] {
+        &self.keyspace_meta
+    }
+    pub fn clear_keyspace_meta(&mut self) {
+        self.keyspace_meta.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_keyspace_meta(&mut self, v: ::std::vec::Vec<u8>) {
+        self.keyspace_meta = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_keyspace_meta(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.keyspace_meta
+    }
+
+    // Take field
+    pub fn take_keyspace_meta(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.keyspace_meta, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for PackedBackup {
@@ -12871,6 +12898,9 @@ impl ::protobuf::Message for PackedBackup {
                 13 => {
                     ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.unpacked_from)?;
                 },
+                14 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.keyspace_meta)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -12924,6 +12954,9 @@ impl ::protobuf::Message for PackedBackup {
         if !self.unpacked_from.is_empty() {
             my_size += ::protobuf::rt::string_size(13, &self.unpacked_from);
         }
+        if !self.keyspace_meta.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(14, &self.keyspace_meta);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -12972,6 +13005,9 @@ impl ::protobuf::Message for PackedBackup {
         }
         if !self.unpacked_from.is_empty() {
             os.write_string(13, &self.unpacked_from)?;
+        }
+        if !self.keyspace_meta.is_empty() {
+            os.write_bytes(14, &self.keyspace_meta)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -13080,6 +13116,11 @@ impl ::protobuf::Message for PackedBackup {
                     |m: &PackedBackup| { &m.unpacked_from },
                     |m: &mut PackedBackup| { &mut m.unpacked_from },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "keyspace_meta",
+                    |m: &PackedBackup| { &m.keyspace_meta },
+                    |m: &mut PackedBackup| { &mut m.keyspace_meta },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedBackup>(
                     "PackedBackup",
                     fields,
@@ -13115,6 +13156,7 @@ impl ::protobuf::Clear for PackedBackup {
         self.content_file_refs.clear();
         self.unpacked = false;
         self.unpacked_from.clear();
+        self.keyspace_meta.clear();
         self.unknown_fields.clear();
     }
 }
@@ -13137,6 +13179,7 @@ impl ::protobuf::PbPrint for PackedBackup {
         ::protobuf::PbPrint::fmt(&self.content_file_refs, "content_file_refs", buf);
         ::protobuf::PbPrint::fmt(&self.unpacked, "unpacked", buf);
         ::protobuf::PbPrint::fmt(&self.unpacked_from, "unpacked_from", buf);
+        ::protobuf::PbPrint::fmt(&self.keyspace_meta, "keyspace_meta", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -13160,6 +13203,7 @@ impl ::std::fmt::Debug for PackedBackup {
         ::protobuf::PbPrint::fmt(&self.content_file_refs, "content_file_refs", &mut s);
         ::protobuf::PbPrint::fmt(&self.unpacked, "unpacked", &mut s);
         ::protobuf::PbPrint::fmt(&self.unpacked_from, "unpacked_from", &mut s);
+        ::protobuf::PbPrint::fmt(&self.keyspace_meta, "keyspace_meta", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -14802,7 +14846,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x17add_tracked_index_metas\x18\x0c\x20\x03(\x0b2\x1d.enginepb.FtsTrac\
     kedIndexMetaB\0:\0\",\n\rClearColumnar\x12\x19\n\x0frestore_version\x18\
     \x01\x20\x01(\x04B\0:\0\"%\n\x0eMetaPackHeader\x12\x11\n\x07version\x18\
-    \x01\x20\x01(\rB\0:\0\"\xe3\x02\n\x0cPackedBackup\x12%\n\x06shards\x18\
+    \x01\x20\x01(\rB\0:\0\"\xfc\x02\n\x0cPackedBackup\x12%\n\x06shards\x18\
     \x01\x20\x03(\x0b2\x13.enginepb.ChangeSetB\0\x12\x14\n\ncluster_id\x18\
     \x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\
     \x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0\x12\x15\n\x0bkeyspace_id\x18\
@@ -14811,26 +14855,27 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x18\x07\x20\x01(\tB\0\x12\x17\n\rkeyspace_name\x18\x0b\x20\x01(\tB\0\
     \x12\x17\n\rkeyspace_size\x18\n\x20\x01(\x04B\0\x12.\n\x11content_file_r\
     efs\x18\x06\x20\x03(\x0b2\x11.enginepb.FileRefB\0\x12\x12\n\x08unpacked\
-    \x18\x0c\x20\x01(\x08B\0\x12\x17\n\runpacked_from\x18\r\x20\x01(\tB\0:\0\
-    \"L\n\x07FileRef\x12\x13\n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\
-    \x07file_id\x18\x02\x20\x01(\x04B\0\x12\x17\n\rfile_abs_path\x18\x03\x20\
-    \x01(\tB\0:\0\"\xb7\x02\n\x0eEncryptionMeta\x12\x15\n\x0bkeyspace_id\x18\
-    \x01\x20\x01(\rB\0\x12,\n\x07current\x18\x02\x20\x01(\x0b2\x19.enginepb.\
-    EncryptionEpochB\0\x12)\n\nmaster_key\x18\x03\x20\x01(\x0b2\x13.enginepb\
-    .MasterKeyB\0\x12@\n\tdata_keys\x18\x04\x20\x03(\x0b2+.enginepb.Encrypti\
-    onMeta.data_keys_MapEntryB\0\x12,\n\x07history\x18\x05\x20\x03(\x0b2\x19\
-    .enginepb.EncryptionEpochB\0\x1aC\n\x12data_keys_MapEntry\x12\t\n\x03key\
-    \x18\x01(\r\x12\x1e\n\x05value\x18\x02(\x0b2\x11.enginepb.DataKey:\x028\
-    \x01:\0\"S\n\x0fEncryptionEpoch\x12\x11\n\x07file_id\x18\x01\x20\x01(\
-    \x04B\0\x12\x15\n\x0bdata_key_id\x18\x02\x20\x01(\rB\0\x12\x14\n\ncreate\
-    d_at\x18\x03\x20\x01(\x04B\0:\0\"\xf8\x01\n\tMasterKey\x12\x10\n\x06vend\
-    or\x18\x01\x20\x01(\tB\0\x12\x11\n\x07cmek_id\x18\x02\x20\x01(\tB\0\x12\
-    \x10\n\x06region\x18\x03\x20\x01(\tB\0\x12\x12\n\x08endpoint\x18\x04\x20\
-    \x01(\tB\0\x12\x14\n\nciphertext\x18\x05\x20\x01(\x0cB\0\x12M\n\x12encry\
-    ption_context\x18\x06\x20\x03(\x0b2/.enginepb.MasterKey.encryption_conte\
-    xt_MapEntryB\0\x1a9\n\x1bencryption_context_MapEntry\x12\t\n\x03key\x18\
-    \x01(\t\x12\x0b\n\x05value\x18\x02(\t:\x028\x01:\0\"!\n\x07DataKey\x12\
-    \x14\n\nciphertext\x18\x01\x20\x01(\x0cB\0:\0B\0b\x06proto3\
+    \x18\x0c\x20\x01(\x08B\0\x12\x17\n\runpacked_from\x18\r\x20\x01(\tB\0\
+    \x12\x17\n\rkeyspace_meta\x18\x0e\x20\x01(\x0cB\0:\0\"L\n\x07FileRef\x12\
+    \x13\n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\
+    \x01(\x04B\0\x12\x17\n\rfile_abs_path\x18\x03\x20\x01(\tB\0:\0\"\xb7\x02\
+    \n\x0eEncryptionMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12,\
+    \n\x07current\x18\x02\x20\x01(\x0b2\x19.enginepb.EncryptionEpochB\0\x12)\
+    \n\nmaster_key\x18\x03\x20\x01(\x0b2\x13.enginepb.MasterKeyB\0\x12@\n\td\
+    ata_keys\x18\x04\x20\x03(\x0b2+.enginepb.EncryptionMeta.data_keys_MapEnt\
+    ryB\0\x12,\n\x07history\x18\x05\x20\x03(\x0b2\x19.enginepb.EncryptionEpo\
+    chB\0\x1aC\n\x12data_keys_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x1e\n\
+    \x05value\x18\x02(\x0b2\x11.enginepb.DataKey:\x028\x01:\0\"S\n\x0fEncryp\
+    tionEpoch\x12\x11\n\x07file_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bdata\
+    _key_id\x18\x02\x20\x01(\rB\0\x12\x14\n\ncreated_at\x18\x03\x20\x01(\x04\
+    B\0:\0\"\xf8\x01\n\tMasterKey\x12\x10\n\x06vendor\x18\x01\x20\x01(\tB\0\
+    \x12\x11\n\x07cmek_id\x18\x02\x20\x01(\tB\0\x12\x10\n\x06region\x18\x03\
+    \x20\x01(\tB\0\x12\x12\n\x08endpoint\x18\x04\x20\x01(\tB\0\x12\x14\n\nci\
+    phertext\x18\x05\x20\x01(\x0cB\0\x12M\n\x12encryption_context\x18\x06\
+    \x20\x03(\x0b2/.enginepb.MasterKey.encryption_context_MapEntryB\0\x1a9\n\
+    \x1bencryption_context_MapEntry\x12\t\n\x03key\x18\x01(\t\x12\x0b\n\x05v\
+    alue\x18\x02(\t:\x028\x01:\0\"!\n\x07DataKey\x12\x14\n\nciphertext\x18\
+    \x01\x20\x01(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
