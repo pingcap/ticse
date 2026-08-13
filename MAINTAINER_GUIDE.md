@@ -758,6 +758,12 @@ Key reasons for the design:
 - If such an entry appears in the preprocessing range, restore fails fast and
   the caller must retry with another backup rather than risking empty restore
   snapshots.
+- Archive candidate selection handles this typed rejection separately: it
+  keeps the previous usable backup borrowed in state, skips the rejected
+  candidate's calendar date, and evaluates the next real daily backup. The
+  rejected candidate cannot become an archive comparison base, and no archive
+  package or index is published for it. Other archive candidate errors remain
+  fatal.
 
 ### 13.5 Error tolerance and missing stores
 
