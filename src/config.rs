@@ -51,6 +51,7 @@ use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::SysQuota,
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -1423,6 +1424,14 @@ impl Default for MetricConfig {
 pub struct FairnessConfig {
     #[online_config(skip)]
     pub enabled: bool,
+    /// Online override for the fair global CPU gate's read CPU ratio.
+    ///
+    /// `0` inherits the startup-only
+    /// `resource-control.max-read-cpu-ratio`. A positive value affects only
+    /// the keyspace-fair YATP read pool; the legacy admission path continues
+    /// to use the resource-control value. It has no runtime effect unless
+    /// keyspace fairness and its global CPU gate are active.
+    pub max_read_cpu_ratio: f64,
     /// Virtual time charged before polling one task.
     ///
     /// It is recommended to keep this much smaller than the YATP keyspace fair
@@ -1433,21 +1442,34 @@ pub struct FairnessConfig {
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
     pub max_tasks_per_keyspace: usize,
+    /// Wall-time slice a read-pool task may poll before it cooperatively
+    /// reschedules.
+    ///
+    /// A shorter slice lets a keyspace that is behind on virtual time reach the
+    /// worker sooner, which bounds the latency a bursting keyspace can add to
+    /// the others. It also reschedules long tasks more often, so the scheduling
+    /// overhead a task pays grows as the slice shrinks.
+    pub max_time_slice_us: u64,
 }
 
 impl Default for FairnessConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            max_read_cpu_ratio: 0.0,
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
         }
     }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
+const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1517,6 +1539,17 @@ impl UnifiedReadPoolConfig {
         if self.use_tokio && self.keyspace_fairness.enabled {
             return Err("enable_keyspace_fairness is not supported when tokio is used".into());
         }
+        let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
+        if fairness_max_read_cpu_ratio != 0.0
+            && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
+                .contains(&fairness_max_read_cpu_ratio)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-read-cpu-ratio must be 0 (inherit) or a float in the range [{}, 1.0)",
+                MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO
+            )
+            .into());
+        }
         if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
             return Err(format!(
                 "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
@@ -1528,6 +1561,15 @@ impl UnifiedReadPoolConfig {
             return Err(
                 "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
             );
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.keyspace_fairness.max_time_slice_us)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1547,7 +1589,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
-            use_tokio: true,
+            use_tokio: false,
             enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
@@ -1557,6 +1599,27 @@ impl Default for UnifiedReadPoolConfig {
 #[cfg(test)]
 mod unified_read_pool_tests {
     use super::*;
+
+    #[test]
+    fn test_default_uses_yatp() {
+        assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
+
+    #[test]
+    fn test_fairness_max_read_cpu_ratio_is_online_config() {
+        let config = FairnessConfig::default();
+        assert_eq!(config.max_read_cpu_ratio, 0.0);
+
+        let parsed: FairnessConfig = toml::from_str("max-read-cpu-ratio = 0.3").unwrap();
+        assert_eq!(parsed.max_read_cpu_ratio, 0.3);
+
+        let mut changed = config;
+        changed.max_read_cpu_ratio = 0.3;
+        assert_eq!(
+            config.diff(&changed).get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.3))
+        );
+    }
 
     #[test]
     fn test_validate() {
@@ -1668,6 +1731,57 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+
+        for max_read_cpu_ratio in [0.0, MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO, 0.999] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_read_cpu_ratio in [-0.1, 0.001, 1.0] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_time_slice_us in [
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+        ] {
+            let cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            cfg.validate().unwrap();
+        }
+
+        for max_time_slice_us in [
+            0,
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US - 1,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US + 1,
+        ] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
     }
 }
 
@@ -2280,12 +2394,21 @@ pub struct CdcConfig {
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
-    // The number of scan tasks that is allowed to run concurrently.
+    /// Number of normal slots shared by low- and high-priority incremental
+    /// scans.
     pub incremental_scan_concurrency: usize,
-    // The number of scan tasks that is allowed to be created. In other words,
-    // there will be at most `incremental_scan_concurrency_limit - incremental_scan_concurrency`
-    // number of scan tasks that is waitting to run.
+    /// Base admission limit for queued and running incremental scans.
+    ///
+    /// High-priority scans may use the additional admission capacity provided
+    /// by `emergency_high_slots`.
     pub incremental_scan_concurrency_limit: usize,
+    /// Additional slots reserved for high-priority scans after normal slots are
+    /// full.
+    ///
+    /// The scheduler gives high-priority scans strict priority for normal
+    /// slots. Its maximum running concurrency is
+    /// `incremental_scan_concurrency` plus `emergency_high_slots`.
+    pub emergency_high_slots: usize,
     /// Limit scan speed based on disk I/O traffic.
     pub incremental_scan_speed_limit: ReadableSize,
     /// Limit scan speed based on memory accesing traffic.
@@ -2326,6 +2449,7 @@ impl Default for CdcConfig {
             incremental_scan_concurrency: 6,
             // At most 10000 tasks can exist simultaneously.
             incremental_scan_concurrency_limit: 10000,
+            emergency_high_slots: 1,
             // TiCDC requires a SSD, the typical write speed of SSD
             // is more than 500MB/s, so 128MB/s is enough.
             incremental_scan_speed_limit: ReadableSize::mb(128),
@@ -3041,6 +3165,12 @@ impl TikvConfig {
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
+        // Keep disabled load-split settings upgrade-compatible. Cross-field
+        // constraints are validated when the feature is enabled, including
+        // through online config.
+        if self.split.enable_load_based_split {
+            self.split.validate()?;
+        }
         self.security.validate()?;
         self.import.validate()?;
         self.backup.validate()?;
@@ -3052,6 +3182,13 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.enable_crossbeam_memtable
+            && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
+        {
+            return Err("raftstore.raft-entry-max-size above 16MiB requires \
+                 kvengine.enable-crossbeam-memtable = true"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3272,6 +3409,13 @@ impl TikvConfig {
                 self.coprocessor.region_split_size = self.raft_store.region_split_size;
             }
             self.raft_store.region_split_size = default_raft_store.region_split_size;
+        }
+        if self.raft_store.ia_kv_size_discount != default_raft_store.ia_kv_size_discount {
+            warn!(
+                "deprecated configuration, {} is no longer used and ignored.",
+                "raftstore.ia-kv-size-discount",
+            );
+            self.raft_store.ia_kv_size_discount = default_raft_store.ia_kv_size_discount;
         }
         if self.server.end_point_concurrency.is_some() {
             warn!(
@@ -4074,7 +4218,7 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{convert::TryInto, sync::Arc};
 
     use api_version::KvFormat;
     use case_macros::*;
@@ -4082,7 +4226,6 @@ mod tests {
     use itertools::Itertools;
     use slog::Level;
     use tempfile::Builder;
-    use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
@@ -4093,8 +4236,8 @@ mod tests {
     use crate::{
         server::config::ServerConfigManager,
         storage::{
-            Storage, TestStorageBuilder, lock_manager::MockLockManager,
-            txn::flow_controller::FlowController,
+            BTreeEngine, Storage, TestEngineBuilder, TestStorageBuilder,
+            lock_manager::MockLockManager, txn::flow_controller::FlowController,
         },
     };
 
@@ -4368,6 +4511,14 @@ mod tests {
             to_change_value("10000", &ConfigValue::U64(0)).unwrap(),
             ConfigValue::from(10000u64)
         );
+        assert_eq!(
+            to_change_value(
+                "42%",
+                &ConfigValue::from(config::AbsoluteOrPercentSize::Percent(70.0))
+            )
+            .unwrap(),
+            ConfigValue::from(config::AbsoluteOrPercentSize::Percent(42.0))
+        );
 
         let old = TikvConfig::default();
         let mut incoming = TikvConfig::default();
@@ -4392,6 +4543,20 @@ mod tests {
         );
         let res = to_config_change(change).unwrap();
         assert_eq!(diff, res);
+
+        let mut change = HashMap::new();
+        change.insert("kvengine.ia.mem-cap".to_owned(), "256MB".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
+        let mut updated = TikvConfig::default();
+        updated.update(to_config_change(change).unwrap()).unwrap();
+        assert_eq!(
+            updated.kvengine.ia.mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::mb(256))
+        );
+        assert_eq!(
+            updated.kvengine.ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(42.0)
+        );
 
         // illegal cases
         let cases = vec![
@@ -4421,6 +4586,23 @@ mod tests {
             change.insert(name, value);
             to_config_change(change).unwrap_err();
         }
+
+        let mut change = HashMap::new();
+        change.insert(
+            "resource-control.max-read-cpu-ratio".to_owned(),
+            "0.9".to_owned(),
+        );
+        assert_eq!(
+            to_config_change(change).unwrap_err().to_string(),
+            "config max_read_cpu_ratio can not be changed"
+        );
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.keyspace-fairness.max-read-cpu-ratio".to_owned(),
+            "0.3".to_owned(),
+        );
+        to_config_change(change).unwrap();
     }
 
     #[test]
@@ -4441,6 +4623,7 @@ mod tests {
         );
         change.insert("raftstore.apply_pool_size".to_owned(), "7".to_owned());
         change.insert("raftstore.store-pool-size".to_owned(), "17".to_owned());
+        change.insert("kvengine.ia.disk-cap".to_owned(), "42%".to_owned());
         let res = to_toml_encode(change).unwrap();
         assert_eq!(
             res.get("raftstore.pd-heartbeat-tick-interval"),
@@ -4460,28 +4643,21 @@ mod tests {
         );
         assert_eq!(res.get("raftstore.apply-pool-size"), Some(&"7".to_owned()));
         assert_eq!(res.get("raftstore.store-pool-size"), Some(&"17".to_owned()));
+        assert_eq!(res.get("kvengine.ia.disk-cap"), Some(&"\"42%\"".to_owned()));
     }
 
     #[allow(clippy::type_complexity, dead_code)]
     fn new_engines<F: KvFormat>(
         cfg: TikvConfig,
     ) -> (
-        Storage<RocksDBEngine, MockLockManager, F>,
+        Storage<BTreeEngine, MockLockManager, F>,
         Arc<FlowController>,
     ) {
         assert_eq!(F::TAG, cfg.storage.api_version());
-        let engine = RocksDBEngine::new(
-            &cfg.storage.data_dir,
-            Some(cfg.rocksdb.build_opt()),
-            cfg.rocksdb.build_cf_opts(
-                &cfg.storage.block_cache.build_shared_cache(),
-                None,
-                cfg.storage.api_version(),
-            ),
-            true,
-            None,
-        )
-        .unwrap();
+        let engine = TestEngineBuilder::new()
+            .api_version(F::TAG)
+            .build()
+            .unwrap();
         let storage =
             TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(engine, MockLockManager::new())
                 .config(cfg.storage.clone())
@@ -4613,7 +4789,38 @@ mod tests {
 
         cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
-            .unwrap_err();
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let mem_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("mem_cap")
+            .expect("expect mem_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            mem_cap,
+            config::AbsoluteOrPercentSize::Abs(ReadableSize::gb(1))
+        );
+
+        cfg_controller
+            .update_config("kvengine.ia.disk-cap", "42%")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let disk_cap: config::AbsoluteOrPercentSize = ia_change
+            .get("disk_cap")
+            .expect("expect disk_cap")
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(disk_cap, config::AbsoluteOrPercentSize::Percent(42.0));
     }
 
     #[test]
@@ -4782,6 +4989,55 @@ mod tests {
     }
 
     #[test]
+    fn test_split_config_is_validated_on_startup() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.split.qps_threshold = 10;
+        cfg.split.sample_num = 10;
+
+        // Legacy cross-field combinations remain accepted while the feature is
+        // disabled.
+        cfg.validate().unwrap();
+
+        cfg.split.enable_load_based_split = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("sample_num should be less than qps_threshold"));
+
+        cfg.split.qps_threshold = 0;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_split_config_is_validated_on_online_update() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.split.qps_threshold = 10;
+        cfg.split.sample_num = 1;
+        cfg.validate().unwrap();
+
+        let cfg_controller = ConfigController::new(cfg.clone());
+        cfg_controller
+            .update_config("split.sample-num", "10")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().split.sample_num, 10);
+
+        let err = cfg_controller
+            .update_config("split.enable-load-based-split", "true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sample_num should be less than qps_threshold"));
+        assert!(!cfg_controller.get_current().split.enable_load_based_split);
+
+        cfg_controller
+            .update_config("split.qps-threshold", "0")
+            .unwrap();
+        assert_eq!(cfg_controller.get_current().split.qps_threshold, 0);
+
+        cfg_controller
+            .update_config("split.enable-load-based-split", "true")
+            .unwrap();
+        assert!(cfg_controller.get_current().split.enable_load_based_split);
+    }
+
+    #[test]
     fn test_adjust_cpu_limited_worker_counts() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         let cpu_quota = SysQuota::cpu_cores_quota();
@@ -4914,6 +5170,34 @@ mod tests {
         assert_eq!(cfg.server.end_point_max_concurrency, Some(32));
         cfg.compatible_adjust();
         assert_eq!(cfg.server.end_point_max_concurrency, None);
+    }
+
+    #[test]
+    fn test_deprecated_ia_kv_size_discount_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [raftstore]
+                    ia-kv-size-discount = 0.5
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.5);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("ia-kv-size-discount"));
+
+        cfg.compatible_adjust();
+        assert_eq!(cfg.raft_store.ia_kv_size_discount, 0.0);
     }
 
     #[test]
@@ -5778,6 +6062,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            enable-crossbeam-memtable = true
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -5785,6 +6070,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.kvengine.enable_crossbeam_memtable);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
@@ -5794,5 +6080,37 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].keyspace, 2);
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
+    }
+
+    #[test]
+    fn test_large_raft_entry_requires_crossbeam_memtable() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.enable-crossbeam-memtable = true")
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        assert!(
+            controller
+                .update_config("raftstore.raft-entry-max-size", "17MiB")
+                .is_err()
+        );
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = true;
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg);
+        controller
+            .update_config("raftstore.raft-entry-max-size", "128MiB")
+            .unwrap();
+        assert_eq!(
+            controller.get_current().raft_store.raft_entry_max_size,
+            ReadableSize::mb(128)
+        );
     }
 }

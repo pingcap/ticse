@@ -9,7 +9,7 @@ use kvproto::{
 use test_raftstore::{Cluster, ServerCluster, SimulateEngine};
 use tikv::storage::{
     self, Engine, Error as StorageError, ErrorInner as StorageErrorInner, TxnStatus,
-    kv::{Error as KvError, ErrorInner as KvErrorInner, RocksEngine},
+    kv::{BTreeEngine, Error as KvError, ErrorInner as KvErrorInner},
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MAX_TXN_WRITE_SIZE},
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
 };
@@ -26,7 +26,7 @@ pub struct AssertionStorage<E: Engine, F: KvFormat> {
 
 pub type AssertionStorageApiV1<E> = AssertionStorage<E, ApiV1>;
 
-impl Default for AssertionStorage<RocksEngine, ApiV1> {
+impl Default for AssertionStorage<BTreeEngine, ApiV1> {
     fn default() -> Self {
         AssertionStorage {
             ctx: Context::default(),
@@ -35,7 +35,7 @@ impl Default for AssertionStorage<RocksEngine, ApiV1> {
     }
 }
 
-impl<F: KvFormat> AssertionStorage<RocksEngine, F> {
+impl<F: KvFormat> AssertionStorage<BTreeEngine, F> {
     pub fn new() -> Self {
         AssertionStorage {
             ctx: Context::default(),

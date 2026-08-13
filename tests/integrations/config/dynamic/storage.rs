@@ -27,6 +27,12 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     .build()
     .unwrap();
     let scheduler = storage.get_scheduler();
+    let read_reschedule_config = storage.get_read_reschedule_config();
+    let options = read_reschedule_config.snapshot();
+    assert_eq!(options.range_scan_reschedule_check_keys, 32);
+    assert_eq!(options.range_scan_max_time_slice_us, 3000);
+    assert_eq!(options.batch_get_fairness_checkpoint_keys, 32);
+    assert_eq!(options.cloud_store_fair_cpu_checkpoint_entries, 512);
     assert_eq!(scheduler.get_max_txn_file_locks_per_region(), 1);
     assert_eq!(
         scheduler.get_async_resolve_lock_batch_interval(),
@@ -41,6 +47,7 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
+            read_reschedule_config.clone(),
             use_separated_scheduler_pool,
         )),
     );
@@ -82,5 +89,38 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             .storage
             .scheduler_async_resolve_lock_batch_interval,
         ReadableDuration::ZERO
+    );
+
+    cfg_controller
+        .update_config("storage.range-scan-reschedule-check-keys", "64")
+        .unwrap();
+    cfg_controller
+        .update_config("storage.range-scan-max-time-slice-us", "1000")
+        .unwrap();
+    cfg_controller
+        .update_config("storage.batch-get-fairness-checkpoint-keys", "96")
+        .unwrap();
+    cfg_controller
+        .update_config("storage.cloud-store-fair-cpu-checkpoint-entries", "1024")
+        .unwrap();
+    let options = read_reschedule_config.snapshot();
+    assert_eq!(options.range_scan_reschedule_check_keys, 64);
+    assert_eq!(options.range_scan_max_time_slice_us, 1000);
+    assert_eq!(options.batch_get_fairness_checkpoint_keys, 96);
+    assert_eq!(options.cloud_store_fair_cpu_checkpoint_entries, 1024);
+    assert_eq!(
+        options.range_scan().max_time_slice,
+        std::time::Duration::from_micros(1000)
+    );
+
+    // Out-of-range updates are rejected and leave the running value alone.
+    cfg_controller
+        .update_config("storage.range-scan-max-time-slice-us", "0")
+        .unwrap_err();
+    assert_eq!(
+        read_reschedule_config
+            .snapshot()
+            .range_scan_max_time_slice_us,
+        1000
     );
 }

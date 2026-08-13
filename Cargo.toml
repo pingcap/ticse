@@ -29,7 +29,7 @@ failpoints = [
 cloud-aws = ["encryption_export/cloud-aws", "sst_importer/cloud-aws"]
 cloud-gcp = ["encryption_export/cloud-gcp", "sst_importer/cloud-gcp"]
 cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
-testexport = ["raftstore/testexport", "api_version/testexport"]
+testexport = ["raftstore/testexport", "api_version/testexport", "tikv_kv/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
 
@@ -200,6 +200,7 @@ rstest = { workspace = true }
 test_coprocessor = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
+tikv_kv = { workspace = true, features = ["testexport"] }
 tokio = { workspace = true }
 zipf = { workspace = true }
 
@@ -443,7 +444,7 @@ slog = { version = "2.3", features = [
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "b41e86365ce0e0fba482005c0dfa5e2ca967d74c" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "683dad8fa3689deb243f2ff8ab5847c97af53e38" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
@@ -687,6 +688,7 @@ rustls = { version = "0.23", features = [
 rustls-pemfile = { version = "2.2.0", default-features = true }
 safemem = { version = "0.3", default-features = false }
 seahash = { version = "4.1.0", default-features = true }
+seize = { version = "0.5", default-features = true }
 semver = { version = "1.0", default-features = true }
 serde = { version = "1.0.194", features = ["derive"], default-features = true }
 serde_derive = { version = "1.0", default-features = true }

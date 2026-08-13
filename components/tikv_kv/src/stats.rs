@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 
-use engine_rocks::PerfContext;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::{ScanDetail, ScanDetailV2, ScanInfo};
 pub use raftstore::store::{FlowStatistics, FlowStatsReporter};
@@ -39,7 +38,6 @@ pub struct StatsCollector<'a> {
     stats: &'a mut CfStatistics,
     kind: StatsKind,
 
-    internal_tombstone: usize,
     raw_value_tombstone: usize,
 }
 
@@ -48,7 +46,6 @@ impl<'a> StatsCollector<'a> {
         StatsCollector {
             stats,
             kind,
-            internal_tombstone: PerfContext::get().internal_delete_skipped_count() as usize,
             raw_value_tombstone: RAW_VALUE_TOMBSTONE.with(|m| *m.borrow()),
         }
     }
@@ -58,24 +55,18 @@ impl Drop for StatsCollector<'_> {
     fn drop(&mut self) {
         self.stats.raw_value_tombstone +=
             RAW_VALUE_TOMBSTONE.with(|m| *m.borrow()) - self.raw_value_tombstone;
-        let internal_tombstone =
-            PerfContext::get().internal_delete_skipped_count() as usize - self.internal_tombstone;
         match self.kind {
             StatsKind::Next => {
                 self.stats.next += 1;
-                self.stats.next_tombstone += internal_tombstone;
             }
             StatsKind::Prev => {
                 self.stats.prev += 1;
-                self.stats.prev_tombstone += internal_tombstone;
             }
             StatsKind::Seek => {
                 self.stats.seek += 1;
-                self.stats.seek_tombstone += internal_tombstone;
             }
             StatsKind::SeekForPrev => {
                 self.stats.seek_for_prev += 1;
-                self.stats.seek_for_prev_tombstone += internal_tombstone;
             }
         }
     }

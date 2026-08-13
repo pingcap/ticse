@@ -190,6 +190,10 @@ Worker loops and schedulers.
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
 - The choice is made during init_servers and affects storage reads.
+- `storage.enable-get-in-read-pool` additionally routes the value-read stage of
+  synchronous transactional point gets to that pool. This restart-only option
+  protects gRPC threads when point reads may block on disk or object-store IO;
+  snapshot acquisition remains on the request executor.
 
 Design rationale.
 - Keep admin and debug work off the data plane.
@@ -241,6 +245,8 @@ Key steps.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.
+- For either active cold-region policy, record the lease guard timestamp before
+  engine recovery and wait out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
@@ -362,10 +368,23 @@ Key wiring steps.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
+- Start CDC after Node. Before requesting a snapshot, each incremental scan
+  records a deadline equal to two thirds of the startup value of
+  `raftstore.local-file-gc-timeout`. The scan checks it before its initial
+  snapshot access and before each delta-scan batch; an expired scan truncates
+  pending events and returns `Congested` instead of reading another batch.
+  Resolver lock scans are covered by the initial check and are expected to be
+  short.
+  Compaction refreshes the mtime of retired local files, so the deadline leaves
+  one third of the configured lifetime for an in-flight batch. CDC does not
+  track online changes to the GC timeout; rfstore preserves the same safety
+  bound by rejecting online decreases below the process startup value.
 
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
 - The coprocessor endpoint needs the read pool and resource control.
+- Install the coprocessor resource controller before building its remote context, because
+  load-aware remote dispatch captures the controller's total CPU monitor at construction.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.
@@ -478,6 +497,16 @@ It registers subscribers for read and transfer leader tasks.
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
+- CPU throttling separates burst capacity (`burst-window`) from refill cadence
+  (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
+  legacy request admission, and runtime token allocation retry at the exact
+  absolute deadline of the bucket that blocked them.
+- The `100ms` burst-window default preserves the effective bucket capacity from
+  before this separation. Raising it to `300ms` or `500ms` would allow three or
+  five times as many cached tokens and therefore requires explicit burst/cap
+  validation instead of being treated as a refill-cadence optimization.
+- `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
+  read-pool keyspace fairness switch.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
@@ -725,6 +754,8 @@ Failure handling.
 - Resolve failure clears pending messages and increments metrics.
 - Tombstone errors remove the connection and mark store as tombstoned.
 - Connection timeouts broadcast unreachable to rfstore.
+- Cold-region store-down recovery does not consume connection reachability;
+  it uses PD Store heartbeat metadata instead.
 - Disconnection triggers backoff and stream rebuild.
 
 Why fallback exists.

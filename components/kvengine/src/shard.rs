@@ -45,7 +45,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -130,9 +130,12 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
+    // Logical KV payload size of all row-format SSTables (L0 + CF levels).
     pub(crate) estimated_kv_size: AtomicU64,
     pub(crate) estimated_ia_kv_size: AtomicU64,
+    // Physical file size of all columnar files (L0/L1/L2).
     pub(crate) estimated_columnar_size: AtomicU64,
+    // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
@@ -270,6 +273,33 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+fn is_same_pending_encryption_state(
+    current: &EncryptionState,
+    resolved_from: &EncryptionState,
+) -> bool {
+    match (current, resolved_from) {
+        (
+            EncryptionState::Pending {
+                keyspace_id: current_keyspace_id,
+                data_key_id: current_data_key_id,
+                encryption_meta: current_meta,
+                ..
+            },
+            EncryptionState::Pending {
+                keyspace_id,
+                data_key_id,
+                encryption_meta,
+                ..
+            },
+        ) => {
+            current_keyspace_id == keyspace_id
+                && current_data_key_id == data_key_id
+                && Arc::ptr_eq(current_meta, encryption_meta)
+        }
+        _ => false,
+    }
+}
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -301,6 +331,8 @@ impl Shard {
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
+        let memtable_implementation =
+            MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -309,7 +341,12 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty(range, inner_key_off, limiter)),
+            data: RwLock::new(ShardData::new_empty(
+                range,
+                inner_key_off,
+                limiter,
+                memtable_implementation,
+            )),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -453,6 +490,9 @@ impl Shard {
         ids
     }
 
+    /// Constructs a shard from a prepared change set without resolving pending
+    /// encryption keys. Use a key-ready snapshot entry point before accessing
+    /// encrypted data.
     pub async fn from_change_set(
         tag: &str,
         ctx: &SnapCtx,
@@ -1190,7 +1230,7 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
-        let mut new_mem_tbls = vec![CfTable::new()];
+        let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -1515,6 +1555,11 @@ impl Shard {
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
@@ -2855,12 +2900,11 @@ impl Shard {
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
-        let encryption_key = key_state.resolve_ready_key().map_err(|err| {
+        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,
-                self.tag(),
-                err
+                self.tag()
             ))
         })?;
         if matches!(key_state, EncryptionState::Pending { .. }) {
@@ -2868,7 +2912,7 @@ impl Shard {
                 return Ok(None);
             };
             let mut guard = self.encryption_state.write().unwrap();
-            if guard.matches_key_identity(&key_state) {
+            if is_same_pending_encryption_state(&guard, &key_state) {
                 *guard = EncryptionState::Ready(encryption_key.clone());
             }
         }
@@ -3336,11 +3380,12 @@ impl ShardData {
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
+        memtable_implementation: MemTableImplementation,
     ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::new()],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -3665,6 +3710,10 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
+    fn get_mem_table_memory_usage(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
+    }
+
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
     }
@@ -3677,6 +3726,8 @@ impl ShardDataCore {
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
             } else {
+                // If the L0 table is not fully contained in the shard data bound, count half
+                // of its size, entries, and kv_size as a split-boundary estimate.
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
@@ -3868,11 +3919,11 @@ impl ShardDataCore {
     }
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
-        let mem_table_size = self.get_mem_table_size();
+        let mem_table_memory_usage = self.get_mem_table_memory_usage();
         let l0_table_size = self.get_l0_total_size();
         self.limiter.update_usage(
             tag,
-            mem_table_size,
+            mem_table_memory_usage,
             l0_table_size,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
@@ -4720,6 +4771,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -5085,8 +5147,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

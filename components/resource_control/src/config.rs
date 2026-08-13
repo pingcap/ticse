@@ -7,6 +7,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
 };
 
 use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
@@ -24,10 +25,22 @@ pub struct CpuThrottleSettings {
     pub low_priority_dag_global_ratio: f64,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
+    /// Token refill cadence. This controls how frequently new CPU budget
+    /// becomes available, independently of bucket capacity.
     pub refill_interval: ReadableDuration,
+    /// Maximum duration of CPU tokens retained by a bucket. The 100ms default
+    /// preserves the effective bucket capacity from before refill cadence and
+    /// capacity were decoupled; increasing it permits proportionally larger
+    /// bursts.
+    pub burst_window: ReadableDuration,
+    /// Enable dynamic refill-rate adjustment for the legacy admission path.
+    /// The keyspace-fair global CPU gate disables this to avoid applying a
+    /// second feedback controller to the same global bucket.
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,
+    /// Enable proportional burst-share enforcement in the legacy throttle
+    /// path. This is independent of keyspace fairness in the read pool.
     pub enable_fair_allocation: bool,
     pub fair_allocation_threshold: f64,
     pub enable_burst: bool,
@@ -59,7 +72,8 @@ impl Default for CpuThrottleSettings {
             low_priority_dag_global_ratio: 0.6,
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
-            refill_interval: ReadableDuration::millis(100),
+            refill_interval: ReadableDuration::millis(10),
+            burst_window: ReadableDuration::millis(100),
             enable_dynamic_adjustment: false,
             high_watermark: 0.8,
             low_watermark: 0.5,
@@ -133,6 +147,13 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip_serializing)]
     pub read_enabled: bool,
+    /// Startup-only maximum CPU ratio for read operations.
+    ///
+    /// This sizes the global CPU token bucket and is therefore excluded from
+    /// online updates. Change it in the static configuration and restart the
+    /// process. The keyspace-fair read pool can override it online through
+    /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
+    #[online_config(skip)]
     pub max_read_cpu_ratio: f64,
     #[online_config(skip)]
     #[doc(hidden)]
@@ -190,6 +211,22 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Startup global CPU budget in microseconds per refill interval.
+    ///
+    /// This is the token-space budget the global bucket is built from. It is
+    /// intentionally derived from `max_read_cpu_ratio` only: the keyspace-fair
+    /// read-pool override never resizes the bucket, it scales each charge.
+    pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
+        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
+    }
+
+    /// Shared formula used by both startup and online paths so they cannot
+    /// drift apart.
+    pub fn global_cpu_us_per_interval_for(ratio: f64, refill_interval_ms: u64) -> u64 {
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        (cpu_cores * ratio * refill_interval_ms as f64 * 1000.0) as u64
+    }
+
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.window_size.0 < Duration::from_millis(1) {
@@ -230,6 +267,11 @@ impl Config {
             if self.cpu_throttle.refill_interval.0 < Duration::from_millis(1) {
                 return Err(
                     "cpu-throttle.refill-interval cannot be less than 1 milliseconds".into(),
+                );
+            }
+            if self.cpu_throttle.burst_window.0 < self.cpu_throttle.refill_interval.0 {
+                return Err(
+                    "cpu-throttle.burst-window cannot be shorter than refill-interval".into(),
                 );
             }
             if self.cpu_throttle.high_watermark <= self.cpu_throttle.low_watermark {
@@ -382,6 +424,7 @@ impl Config {
                 .enable_adaptive_estimated_cpu_per_request_us,
             stats_interval_ms: self.stats_interval.as_millis(),
             refill_interval_ms: self.cpu_throttle.refill_interval.as_millis(),
+            burst_window_ms: self.cpu_throttle.burst_window.as_millis(),
             enable_dynamic_adjustment: self.cpu_throttle.enable_dynamic_adjustment,
             high_watermark: self.cpu_throttle.high_watermark,
             low_watermark: self.cpu_throttle.low_watermark,
@@ -443,7 +486,23 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use online_config::ConfigValue;
+
     use super::*;
+
+    #[test]
+    fn test_max_read_cpu_ratio_online_config_metadata() {
+        let config = Config::default();
+        let mut changed = config.clone();
+        changed.max_read_cpu_ratio = 0.9;
+
+        let diff = config.diff(&changed);
+        assert!(!diff.contains_key("max_read_cpu_ratio"));
+        assert_eq!(
+            config.typed().get("max_read_cpu_ratio"),
+            Some(&ConfigValue::Skip)
+        );
+    }
 
     #[test]
     fn test_deprecated_read_limiter_config_is_parse_only() {

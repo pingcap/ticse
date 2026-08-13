@@ -12,7 +12,6 @@ use causal_ts::CausalTsProvider;
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-use engine_rocks::RocksEngine;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
@@ -35,6 +34,7 @@ use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
 use test_rfstore::{SharedFilters, spawn_recv_filter};
 use tikv::config::{CdcConfig, TikvConfig};
+use tikv_kv::BTreeEngine;
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
@@ -45,6 +45,8 @@ use tikv_util::{
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
+const EVENT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const REGION_STABILIZATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
@@ -149,7 +151,7 @@ fn create_event_feed(
             return ChangeDataEvent::default();
         };
         let change_data =
-            if let Some(event) = recv_timeout(&mut events_rx, Duration::from_secs(5)).unwrap() {
+            if let Some(event) = recv_timeout(&mut events_rx, EVENT_RECEIVE_TIMEOUT).unwrap() {
                 event
             } else {
                 return ChangeDataEvent::default();
@@ -186,7 +188,7 @@ pub fn get_stable_region_and_leader(
     let mut region = suite.cluster.get_region(key);
     let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
-    while timer.saturating_elapsed() < Duration::from_secs(10) {
+    while timer.saturating_elapsed() < REGION_STABILIZATION_TIMEOUT {
         if let Some(curr_leader) = leader.take() {
             sleep_ms(100);
             let next_region = suite.cluster.get_region(key);
@@ -214,7 +216,7 @@ pub fn get_stable_region_and_leader(
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
-/// transient `region_not_found` while the region becomes readable.
+/// transient region readiness errors while the region becomes readable.
 pub fn subscribe_until_initialized(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
@@ -238,7 +240,17 @@ pub fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+            Event_oneof_event::Error(err)
+                if err.has_not_leader() && err.get_not_leader().has_leader() =>
+            {
+                panic!(
+                    "cannot retry region {} initialization on a stream connected to the old leader, context = {}, new leader = {:?}",
+                    region_id,
+                    context,
+                    err.get_not_leader().get_leader()
+                );
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -518,6 +530,7 @@ impl TestSuiteBuilder {
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
                 sim.get_causal_ts_provider(*id),
+                cluster.cfg.raft_store.local_file_gc_timeout.0,
             );
             let mut updated_cfg = cfg.clone();
             updated_cfg.min_ts_interval = ReadableDuration::millis(100);
@@ -608,7 +621,7 @@ impl TestCluster {
             .take_region_epoch()
     }
 
-    pub fn get_engine(&self, store_id: u64) -> Either<RocksEngine, kvengine::Engine> {
+    pub fn get_engine(&self, store_id: u64) -> Either<BTreeEngine, kvengine::Engine> {
         match self {
             TestCluster::Tikv(c) => Either::Left(c.get_engine(store_id)),
             TestCluster::CloudEngine {

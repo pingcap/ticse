@@ -217,12 +217,40 @@ Rationale for this layout.
 - IO batching improves throughput and reduces sync overhead.
 - Idle peers should not wake busy threads for heartbeats.
 
-Idle peer offloading criteria.
-- A peer is considered idle after `peer_idle_duration` with no activity.
-- It must not be pending removal and must be initialized.
-- It must not be applying a snapshot (`SnapState::Relax` only).
-- It must have applied to `last_index` and have no pending persist ready.
-- Idle peers are moved to the idle worker and woken only by non heartbeat messages.
+Idle and cold peer criteria.
+- The idle worker remains available under every cold-region policy for
+  `Regular` and `TempRegular` peers. `Cold` peers stay in the main raft worker;
+  an idle peer that becomes `Cold` returns through the normal single-peer
+  wake-up path.
+- `cold_region.policy` controls role eligibility only: `disabled` permits no
+  peer, `enable-follower` permits followers, and `enabled` permits both leaders
+  and followers.
+- `ColdPeerState` has three runtime-only states: `Regular` runs normal ticks,
+  `TempRegular` retains scheduling while safety or progress work drains, and
+  `Cold` skips regular Raft ticks. Eligibility requires an initialized,
+  persisted full-keyspace or multi-keyspace shard with no data or an old
+  `max_ts` and no outstanding progress. Partial single-keyspace shards stay
+  active even when empty so restore and ingest can use pre-split ranges. The
+  unsplit bootstrap full-range shard also stays active until it is split.
+- `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
+  Raft ticks only while active replication or other progress requires them.
+- `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
+  cold recovery campaign uses normal Raft election retries until it resolves.
+- Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
+  on the nominal five-minute sweep and send standard Raft heartbeats on a
+  distributed nominal thirty-minute cadence driven by completed sweep count.
+  Cold followers use the same sweep for stale-peer checks and for leader
+  discovery when the leader is unknown or its Store is confirmed down by PD.
+- A leader whose Region epoch changes retains one runtime-only PD heartbeat
+  retry. Newly split children on the parent leader's Store do the same. The
+  retry is cleared by a scheduled heartbeat or consumed before entering `Cold`.
+- Foreground reads recover leadership on demand. Probe and read-index timeouts
+  can start one campaign for a promotable voter; learners never campaign.
+- Startup waits out any pre-restart leader lease. An eligible peer can then
+  enter `Cold` immediately and satisfies startup-batch connectivity without a
+  leader connection.
+- Detailed behavior and invariants are documented in
+  `doc/features/cold-region-on-demand-raft.md`.
 
 ## Batching, fairness, and backpressure
 rfstore batches work to balance throughput and latency.
@@ -235,7 +263,11 @@ Batching in the raft worker.
 
 Tick segmentation.
 - Peer ticks are segmented by region id hash.
-- This spreads tick work over multiple loops.
+- Base tick delivery is spread over multiple loops. The initial PD heartbeat,
+  maintenance, and long-check schedules are additionally placed at a stable
+  region-id-hashed offset across their own intervals; interval changes
+  recompute the offset without postponing an existing earlier deadline, while
+  subsequent runs retain the regular cadence.
 - Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as
@@ -245,6 +277,9 @@ Tick segmentation.
   step them before their startup batch is activated.
 - A startup batch only begins its connectivity wait timeout after every peer in
   the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- An initialized `Cold` peer immediately satisfies the batch connectivity
+  condition because it intentionally has no leader connection; its passive
+  recovery is delegated to the cold ticker.
 - Once the wait begins, the batch can advance after all peers connect, once the
   connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
   when the wait timeout expires.
@@ -867,6 +902,11 @@ Dependency mechanics.
 - rfengine stores dependent relationships between region ids.
 - `remove_dependent` is called after preprocess is persisted.
 - When dependents drop to zero, `StoreMsg::DependentsEmpty` is emitted.
+- The long-check tick only garbage-collects versioned region/raft state after
+  the current shard has completed initial flush and the dependent set is
+  strictly empty. It writes tombstones for at most 4096 distinct old versions
+  through the normal rfengine write batch, retaining the current version and
+  retrying any remainder on later ticks.
 
 Truncation and destroy gates.
 - Raft log truncation checks `has_dependents` before truncating.
@@ -1038,6 +1078,23 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Read statistics carry the wall-clock interval covered by each TLS reporting
+  window. Load-based split normalizes query counts and read bytes to per-second
+  rates, while PD heartbeat accounting keeps the original cumulative counters.
+- Synchronous point gets collect query and flow data on the same execution TLS
+  and report directly through `FlowStatsReporter`; they must not be merged into
+  a read-pool TLS observation with a different reporting window.
+- When load-based split is enabled, cloud reads defer query samples until their
+  final async read, next to flow accounting and without another yield, so both
+  parts enter the same read-pool TLS window. When it is disabled, producers use
+  the original direct accounting path and do not construct the deferred guard.
+- Point gets create the deferred guard only when their actual read task starts
+  and borrow the request key until recording, so queued or in-flight reads do
+  not retain another encoded point range. Snapshot errors are recorded directly;
+  tasks rejected before execution do not enter load-split sampling.
+- The producer enable check is a lock-free projection published by
+  `SplitConfigManager`; read requests capture it once and never lock the split
+  config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
   it drains the same local-peer scoped counters as read bytes, read keys, and
@@ -1045,6 +1102,28 @@ Flow stats reporting.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
+- The same always-on resource-metering collector feeds heartbeat observability
+  and load-based split. Load split must not register or toggle a second
+  collector. Its region and hottest-range calculations use unified-read CPU
+  time, and disabling or semantically reconfiguring detection discards queued
+  samples and prior recorder history.
+- A load-split config or read-pool-size change drains observations already in
+  the bounded channels, primes a new thread-CPU baseline, and skips that
+  detection tick. A TLS or resource-metering window already in progress can
+  still arrive after the drain; the boundary is best effort until producers
+  carry a configuration generation.
+- Normal load-split candidates carry only the Region id and split key. The PD
+  worker refreshes the Region epoch, then routes the request through the
+  current local peer FSM; that peer revalidates leadership, epoch, key range,
+  and supplies its current peer identity before asking PD for split ids.
+- Candidate dispatch is store local. A hotspot observed only through follower
+  reads is rejected by the local leadership check; forwarding such candidates
+  to the Region leader is not implemented. Region refreshes are also performed
+  sequentially within one candidate batch, so one slow PD lookup delays later
+  candidates in that batch.
+- CPU-range half split candidates are not emitted by this path. They are added
+  together with the load split checker that consumes the recorded hottest key
+  range.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1056,6 +1135,9 @@ rfstore contains explicit error types for common failure modes.
 Notable error categories.
 - `NotLeader` and `RegionNotFound` for stale routing.
 - `EpochNotMatch` for stale region metadata.
+- `MismatchPeerId` for requests routed to a replaced peer; converted to
+  structured `errorpb.MismatchPeerId` so clients can invalidate region cache
+  immediately.
 - `ReadIndexNotReady` for safe read preconditions.
 - `IngestOverlap` for ingest conflicts (tagged by `INGEST_OVERLAP_ERROR_TAG`).
 - `Transport` with `DiscardReason` for message drop causes.
@@ -1115,6 +1197,17 @@ Worker pools and batching.
   rfstore's outer defaults. Omitting one of these keys must not fall back to the
   independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
+- `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
+  Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
+  account for normal and custom proposals, including idle-peer inboxes, and do
+  not receive another message after the current batch exceeds its target.
+  `RaftCommand` caches its protobuf size when constructed because the same
+  message can be accounted by idle and main worker batching before proposal.
+- Startup and online validation require `max(raft_entry_max_size,
+  raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
+  three target-sized allowances cover idle-worker wake-up aggregation, main
+  Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
+  below rfengine's `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
 Metadata persistence.
@@ -1122,7 +1215,9 @@ Metadata persistence.
 - `kv_engine_meta_diff_rewrite_percent` controls when diffs are compacted.
 
 Split and merge behavior.
-- `split_region_check_tick_interval` controls periodic split checks.
+- `split_region_check_tick_interval` controls periodic split checks. In cold
+  mode it also bounds how long a temporarily active peer waits before it can
+  return to `Cold`, so it must be nonzero. The default is three seconds.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
 - `maintenance_tick_interval` is the retry cadence for best-effort active
@@ -1134,9 +1229,24 @@ Split and merge behavior.
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
 
-Peer idling.
-- `peer_idle_duration` determines when peers move to the idle worker.
-- `idle_worker_tick_slow` reduces heartbeat overhead for idle peers.
+Peer idling and cold regions.
+- `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
+  Online activation must proceed on every Store as
+  `disabled -> enable-follower -> enabled`; direct enable is rejected.
+  `enabled -> enable-follower` is allowed as preparation for a binary rollback,
+  but `enable-follower -> disabled` is rejected. Wait more than ten minutes
+  after the downgrade propagates before replacing binaries. The tick structures
+  and idle worker remain available under all policies; policy changes do not
+  scan or wake peers in bulk.
+- Other `cold_region` fields require restart. The defaults are a 24-hour
+  `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
+  nominal `region_heartbeat_interval`, and 30-minute nominal
+  `leader_heartbeat_interval`.
+- `split_region_check_tick_interval` must be nonzero in cold-region mode, and
+  `region_heartbeat_interval` must not be shorter than
+  `raft_base_tick_interval`. When leaders may enter `Cold`, the configured
+  leader heartbeat rounded up to a whole cold sweep must remain shorter than
+  `max_leader_missing_duration`.
 
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.
@@ -1144,6 +1254,10 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
+- `local_file_gc_timeout` may be increased online and later decreased, but it
+  cannot be reduced below the value configured at process startup. CDC derives
+  its incremental-scan deadline from that startup value, so this floor keeps
+  the deadline conservative for every accepted online update.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
@@ -1155,12 +1269,22 @@ rfstore uses metrics to capture performance and health.
 Key rfstore specific metrics.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
+- `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
+- `rfstore_cold_region_state_transitions_total` counts cold-region state
+  transitions by destination `state` (`regular`, `temp_regular`, or `cold`).
+- `rfstore_cold_leader_probe_pending_count` tracks live pending leader probes.
+- `rfstore_cold_campaign_events_total` counts actual campaign attempts by
+  `reason` (`read_index`, `leader_unknown`, or `store_down`).
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
+- IA storage-size samples always report the full IA KV size. The deprecated
+  `raftstore.ia-kv-size-discount` key remains parseable for configuration
+  compatibility, but its value is ignored and it is omitted from serialized
+  configuration.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.

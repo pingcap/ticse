@@ -32,6 +32,7 @@ pub struct ReadLimiter {
 
 pub struct ReadLimiterCore {
     pub(crate) dry_run: AtomicBool,
+    startup_max_read_cpu_ratio: f64,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
     pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
 }
@@ -48,6 +49,7 @@ impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
         Self {
             dry_run: AtomicBool::from(config.dry_run),
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
         }
@@ -72,6 +74,7 @@ impl ReadLimiter {
 
     pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
         info!("set cpu throttle manager");
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         let mut guard = self.cpu_throttle_manager.write().unwrap();
         *guard = Some(manager);
     }
@@ -99,6 +102,19 @@ impl ReadLimiter {
             .unwrap()
             .as_ref()
             .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
+    /// Returns the exact refill deadline relevant to a failed CPU allocation.
+    pub fn cpu_throttle_allocation_retry_at(
+        &self,
+        keyspace_id: u32,
+        error: &ThrottleError,
+    ) -> Option<Instant> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.allocation_retry_at(keyspace_id, error))
     }
 
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
@@ -157,7 +173,7 @@ impl ReadLimiter {
                 )),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
+                keyspace_inflight_state: None,
                 low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 low_priority_inflight_allocated_us: None,
                 is_burst: std::sync::atomic::AtomicBool::new(false),

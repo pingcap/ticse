@@ -12,7 +12,7 @@ use tidb_query_common::{
     Result,
     execute_stats::{BatchExecType, ExecSummary},
     metrics::*,
-    storage::{IntervalRange, RegionStorageAccessor, Storage},
+    storage::{IntervalRange, RegionStorageAccessor, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -384,6 +384,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
     allow_columnar_scanner: bool,
+    reschedule: ScanRescheduleOptions,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -416,6 +417,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     ranges,
                     snap,
                     allow_columnar_scanner,
+                    reschedule,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -449,6 +451,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
+                    reschedule,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -696,6 +699,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
+                    reschedule,
                 };
 
                 if is_common_handle {
@@ -757,6 +761,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         snap: Option<kvengine::SnapAccess>,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
@@ -783,6 +788,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             config.clone(),
             snap,
             paging_size_bytes.is_none(),
+            reschedule,
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -1572,6 +1578,7 @@ mod tests {
             paging_size_bytes,
             u64::MAX,
             None,
+            ScanRescheduleOptions::default(),
         )
     }
 
@@ -1821,6 +1828,7 @@ mod tests {
                 Arc::new(cfg.clone()),
                 None,
                 true,
+                ScanRescheduleOptions::default(),
             )?;
             Ok(executor)
         }
