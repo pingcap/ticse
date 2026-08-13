@@ -1133,6 +1133,13 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
+- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
+  core reserved for sidecar components before applying their original
+  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+  without promoting arbitrary fractional CPU quotas to the next tier.
+- The flattened `apply-*` and `store-*` sections merge explicit values into
+  rfstore's outer defaults. Omitting one of these keys must not fall back to the
+  independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
   Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
