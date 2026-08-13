@@ -13,7 +13,7 @@ use collections::HashMap;
 use kvproto::kvrpcpb::Context;
 pub use raft_extension::RaftRouterWrap;
 use raftstore::{RegionInfoAccessor, router::RaftStoreRouter};
-use tikv_kv::{Modify, OnAppliedCb, RocksEngine, RocksSnapshot, TrackerToken};
+use tikv_kv::{BTreeEngine, BTreeEngineSnapshot, Modify, OnAppliedCb, TrackerToken};
 use txn_types::{TxnExtra, TxnExtraScheduler};
 
 use crate::storage::{
@@ -28,7 +28,7 @@ where
     S: RaftStoreRouter + 'static,
 {
     router: RaftRouterWrap<S>,
-    engine: RocksEngine,
+    engine: BTreeEngine,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
 }
 
@@ -37,7 +37,7 @@ where
     S: RaftStoreRouter + 'static,
 {
     /// Create a RaftKv using specified configuration.
-    pub fn new(router: S, engine: RocksEngine, _: RegionInfoAccessor) -> RaftKv<S> {
+    pub fn new(router: S, engine: BTreeEngine, _: RegionInfoAccessor) -> RaftKv<S> {
         RaftKv {
             router: RaftRouterWrap::new(router),
             engine,
@@ -72,8 +72,8 @@ impl<S> Engine for RaftKv<S>
 where
     S: RaftStoreRouter + 'static,
 {
-    type Snap = RocksSnapshot;
-    type Local = RocksEngine;
+    type Snap = BTreeEngineSnapshot;
+    type Local = BTreeEngine;
 
     fn kv_engine(&self) -> Option<Self::Local> {
         Some(self.engine.clone())
@@ -93,7 +93,7 @@ where
         self.engine.precheck_write_with_ctx(ctx)
     }
 
-    type WriteRes = <RocksEngine as Engine>::WriteRes;
+    type WriteRes = <BTreeEngine as Engine>::WriteRes;
     fn async_write(
         &self,
         ctx: &Context,
@@ -106,7 +106,7 @@ where
             .async_write(ctx, batch, subscribed, on_applied, tracker)
     }
 
-    type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
+    type SnapshotRes = <BTreeEngine as Engine>::SnapshotRes;
     fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
         self.engine.async_snapshot(ctx)
     }

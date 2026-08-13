@@ -68,12 +68,6 @@ pub use self::{
     },
 };
 
-/// Compatibility name for tests that previously used the RocksDB-backed
-/// engine. It now resolves to the pure in-memory implementation.
-pub type RocksEngine = BTreeEngine;
-/// Compatibility name for the corresponding in-memory snapshot.
-pub type RocksSnapshot = BTreeEngineSnapshot;
-
 // Global probe for old_value testing: enables capture + collects results for
 // inspection
 pub static PROBE_OLD_VALUES_IN_TEST: AtomicBool = AtomicBool::new(false);

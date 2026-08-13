@@ -986,7 +986,7 @@ pub mod tests {
     use raft::StateRole;
     use raftstore::coprocessor::{RegionCollector, Result as CopResult, SeekRegionCallback};
     use tempfile::TempDir;
-    use tikv::storage::{RocksEngine, TestEngineBuilder};
+    use tikv::storage::{BTreeEngine, TestEngineBuilder};
     use tikv_util::{config::ReadableSize, store::new_peer};
     use tokio::time;
 
@@ -1046,16 +1046,16 @@ pub mod tests {
         }
     }
 
-    pub fn new_endpoint() -> (TempDir, Endpoint<RocksEngine, MockRegionInfoProvider>) {
+    pub fn new_endpoint() -> (TempDir, Endpoint<BTreeEngine, MockRegionInfoProvider>) {
         new_endpoint_with_limiter(None, ApiVersion::V1)
     }
 
     pub fn new_endpoint_with_limiter(
         limiter: Option<Arc<IoRateLimiter>>,
         api_version: ApiVersion,
-    ) -> (TempDir, Endpoint<RocksEngine, MockRegionInfoProvider>) {
+    ) -> (TempDir, Endpoint<BTreeEngine, MockRegionInfoProvider>) {
         let temp = TempDir::new().unwrap();
-        let rocks = TestEngineBuilder::new()
+        let engine = TestEngineBuilder::new()
             .path(temp.path())
             .cfs([
                 engine_traits::CF_DEFAULT,
@@ -1071,7 +1071,7 @@ pub mod tests {
             temp,
             Endpoint::new(
                 1,
-                rocks,
+                engine,
                 MockRegionInfoProvider::new(true),
                 BackupConfig {
                     num_threads: 4,

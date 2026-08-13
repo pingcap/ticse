@@ -923,7 +923,7 @@ pub mod tests {
         kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*},
         metapb::{Peer, Region},
     };
-    use tikv_kv::{BTreeEngineSnapshot, RocksEngine};
+    use tikv_kv::{BTreeEngine, BTreeEngineSnapshot};
     use txn_types::{LockType, Mutation};
 
     use super::*;
@@ -938,11 +938,11 @@ pub mod tests {
     };
 
     pub struct RegionEngine {
-        db: RocksEngine,
+        db: BTreeEngine,
     }
 
     impl RegionEngine {
-        pub fn new(db: &RocksEngine, _region: &Region) -> RegionEngine {
+        pub fn new(db: &BTreeEngine, _region: &Region) -> RegionEngine {
             RegionEngine { db: db.clone() }
         }
 
@@ -1119,14 +1119,14 @@ pub mod tests {
         }
     }
 
-    pub fn open_db(_path: &str, _with_properties: bool) -> RocksEngine {
+    pub fn open_db(_path: &str, _with_properties: bool) -> BTreeEngine {
         TestEngineBuilder::new().build().unwrap()
     }
 
     struct RegionSnapshot;
 
     impl RegionSnapshot {
-        fn from_raw(mut db: RocksEngine, _region: Region) -> BTreeEngineSnapshot {
+        fn from_raw(mut db: BTreeEngine, _region: Region) -> BTreeEngineSnapshot {
             db.snapshot(Default::default()).unwrap()
         }
     }

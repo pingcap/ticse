@@ -30,7 +30,7 @@ use raftstore::{Result, store::*};
 use test_pd_client::TestPdClient;
 use tikv::{
     config::*,
-    storage::{Engine, RocksEngine, Snapshot, point_key_range},
+    storage::{BTreeEngine, Engine, Snapshot, point_key_range},
 };
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
 use tikv_util::{HandyRwLock, config::*, escape, time::ThreadReadId};
@@ -38,7 +38,7 @@ use txn_types::Key;
 
 use crate::{Cluster, Config, ServerCluster, Simulator};
 
-pub fn must_get(engine: &RocksEngine, cf: CfName, key: &[u8], value: Option<&[u8]>) {
+pub fn must_get(engine: &BTreeEngine, cf: CfName, key: &[u8], value: Option<&[u8]>) {
     for _ in 1..300 {
         let mut engine = engine.clone();
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -72,19 +72,19 @@ pub fn must_get(engine: &RocksEngine, cf: CfName, key: &[u8], value: Option<&[u8
     )
 }
 
-pub fn must_get_equal(engine: &RocksEngine, key: &[u8], value: &[u8]) {
+pub fn must_get_equal(engine: &BTreeEngine, key: &[u8], value: &[u8]) {
     must_get(engine, "default", key, Some(value));
 }
 
-pub fn must_get_none(engine: &RocksEngine, key: &[u8]) {
+pub fn must_get_none(engine: &BTreeEngine, key: &[u8]) {
     must_get(engine, "default", key, None);
 }
 
-pub fn must_get_cf_equal(engine: &RocksEngine, cf: CfName, key: &[u8], value: &[u8]) {
+pub fn must_get_cf_equal(engine: &BTreeEngine, cf: CfName, key: &[u8], value: &[u8]) {
     must_get(engine, cf, key, Some(value));
 }
 
-pub fn must_get_cf_none(engine: &RocksEngine, cf: CfName, key: &[u8]) {
+pub fn must_get_cf_none(engine: &BTreeEngine, cf: CfName, key: &[u8]) {
     must_get(engine, cf, key, None);
 }
 

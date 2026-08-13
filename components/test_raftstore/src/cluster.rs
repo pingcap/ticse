@@ -23,7 +23,7 @@ use pd_client::PdClient;
 use raftstore::{Error, Result, store::*};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, TestPdClient};
-use tikv::{server::Result as ServerResult, storage::RocksEngine};
+use tikv::{server::Result as ServerResult, storage::BTreeEngine};
 use tikv_util::{
     HandyRwLock,
     time::{Instant, ThreadReadId},
@@ -110,9 +110,9 @@ pub struct Cluster<T: Simulator> {
     pub count: usize,
 
     pub paths: Vec<TempDir>,
-    pub dbs: Vec<(RocksEngine, RocksEngine)>,
+    pub dbs: Vec<(BTreeEngine, BTreeEngine)>,
     pub io_rate_limiter: Option<Arc<IoRateLimiter>>,
-    pub engines: HashMap<u64, (RocksEngine, RocksEngine)>,
+    pub engines: HashMap<u64, (BTreeEngine, BTreeEngine)>,
     pub labels: HashMap<u64, HashMap<String, String>>,
     pub sst_workers: Vec<LazyWorker<String>>,
     pub sst_workers_map: HashMap<u64, usize>,
@@ -183,15 +183,15 @@ impl<T: Simulator> Cluster<T> {
         unimplemented!()
     }
 
-    pub fn get_engine(&self, node_id: u64) -> RocksEngine {
+    pub fn get_engine(&self, node_id: u64) -> BTreeEngine {
         self.engines[&node_id].0.clone()
     }
 
-    pub fn get_raft_engine(&self, node_id: u64) -> RocksEngine {
+    pub fn get_raft_engine(&self, node_id: u64) -> BTreeEngine {
         self.engines[&node_id].1.clone()
     }
 
-    pub fn get_all_engines(&self, node_id: u64) -> (RocksEngine, RocksEngine) {
+    pub fn get_all_engines(&self, node_id: u64) -> (BTreeEngine, BTreeEngine) {
         self.engines[&node_id].clone()
     }
 

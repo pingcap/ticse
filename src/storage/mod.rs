@@ -111,8 +111,8 @@ pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
         BTreeEngine, CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics,
-        FlowStatsReporter, Iterator, RocksEngine, ScanMode, Snapshot, StageLatencyStats,
-        Statistics, TestEngineBuilder,
+        FlowStatsReporter, Iterator, ScanMode, Snapshot, StageLatencyStats, Statistics,
+        TestEngineBuilder,
     },
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
@@ -4600,7 +4600,7 @@ mod tests {
         ]);
         // TODO: refactor to use `Api` parameter.
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             true
         );
 
@@ -4610,7 +4610,7 @@ mod tests {
             (b"c".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             true
         );
 
@@ -4620,7 +4620,7 @@ mod tests {
             (b"c3".to_vec(), b"c".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             false
         );
 
@@ -4632,7 +4632,7 @@ mod tests {
             (b"a".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, false,),
             false
         );
 
@@ -4642,7 +4642,7 @@ mod tests {
             (b"c3".to_vec(), b"c".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             true
         );
 
@@ -4652,7 +4652,7 @@ mod tests {
             (b"a3".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             true
         );
 
@@ -4662,7 +4662,7 @@ mod tests {
             (b"c".to_vec(), b"c3".to_vec()),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             false
         );
 
@@ -4672,7 +4672,7 @@ mod tests {
             (b"c3".to_vec(), vec![]),
         ]);
         assert_eq!(
-            <StorageApiV1<RocksEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
+            <StorageApiV1<BTreeEngine, MockLockManager>>::check_key_ranges(&ranges, true,),
             false
         );
     }
@@ -6608,7 +6608,7 @@ mod tests {
         let key_2 = key_in_keyspace(keyspace_2, b"k2");
         let tidb_key = b"t_a".to_vec();
 
-        let storage = TestStorageBuilder::<RocksEngine, _, ApiV2>::from_engine_and_lock_mgr(
+        let storage = TestStorageBuilder::<BTreeEngine, _, ApiV2>::from_engine_and_lock_mgr(
             TestEngineBuilder::new()
                 .api_version(ApiVersion::V2)
                 .build()
@@ -6669,7 +6669,7 @@ mod tests {
             make_wait_for_entry(30, 3, tidb_key.clone()),
         ];
 
-        let storage_v1 = TestStorageBuilder::<RocksEngine, _, ApiV1>::from_engine_and_lock_mgr(
+        let storage_v1 = TestStorageBuilder::<BTreeEngine, _, ApiV1>::from_engine_and_lock_mgr(
             TestEngineBuilder::new()
                 .api_version(ApiVersion::V1)
                 .build()
@@ -7595,7 +7595,7 @@ mod tests {
         impl<T: 'static + StorageCallbackType + Send> Case<T> {
             fn run(self) {
                 let mut builder =
-                    MockEngineBuilder::from_rocks_engine(TestEngineBuilder::new().build().unwrap());
+                    MockEngineBuilder::from_engine(TestEngineBuilder::new().build().unwrap());
                 for expected_write in self.expected_writes {
                     builder = builder.add_expected_write(expected_write)
                 }
@@ -8096,7 +8096,7 @@ mod tests {
             test_data.into_iter().enumerate()
         {
             // TODO: refactor to use `Api` parameter.
-            let res = StorageApiV1::<RocksEngine, MockLockManager>::check_api_version(
+            let res = StorageApiV1::<BTreeEngine, MockLockManager>::check_api_version(
                 storage_api_version,
                 req_api_version,
                 cmd,
@@ -8152,7 +8152,7 @@ mod tests {
                          range: &[(Option<&[u8]>, Option<&[u8]>)],
                          err| {
             // TODO: refactor to use `Api` parameter.
-            let res = StorageApiV1::<RocksEngine, MockLockManager>::check_api_version_ranges(
+            let res = StorageApiV1::<BTreeEngine, MockLockManager>::check_api_version_ranges(
                 storage_api_version,
                 req_api_version,
                 cmd,

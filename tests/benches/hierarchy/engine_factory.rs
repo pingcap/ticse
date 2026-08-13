@@ -3,10 +3,7 @@
 
 use std::fmt;
 
-use tikv::storage::{
-    Engine, TestEngineBuilder,
-    kv::{BTreeEngine, RocksEngine},
-};
+use tikv::storage::{Engine, TestEngineBuilder, kv::BTreeEngine};
 
 pub trait EngineFactory<E: Engine>: Clone + Copy + fmt::Debug + 'static {
     fn build(&self) -> E;
@@ -28,16 +25,16 @@ impl fmt::Debug for BTreeEngineFactory {
 }
 
 #[derive(Clone, Copy)]
-pub struct RocksEngineFactory {}
+pub struct StorageBTreeEngineFactory {}
 
-impl EngineFactory<RocksEngine> for RocksEngineFactory {
-    fn build(&self) -> RocksEngine {
+impl EngineFactory<BTreeEngine> for StorageBTreeEngineFactory {
+    fn build(&self) -> BTreeEngine {
         TestEngineBuilder::new().build().unwrap()
     }
 }
 
-impl fmt::Debug for RocksEngineFactory {
+impl fmt::Debug for StorageBTreeEngineFactory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Rocks")
+        write!(f, "StorageBTree")
     }
 }
