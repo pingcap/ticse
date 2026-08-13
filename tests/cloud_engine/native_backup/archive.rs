@@ -284,8 +284,10 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
     );
 }
 
-#[test]
-fn test_archive_retries_after_reject_replay_restore() {
+#[rstest]
+#[case::lower_memory(true)]
+#[case::normal_memory(false)]
+fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) {
     test_util::init_log_for_test();
 
     const KEYSPACE_ID: u32 = 1;
@@ -481,7 +483,10 @@ fn test_archive_retries_after_reject_replay_restore() {
         &backup_a_name,
         None,
         s3fs.clone(),
-        RestoreConfig::default_for_test(),
+        RestoreConfig {
+            lower_memory,
+            ..RestoreConfig::default_for_test()
+        },
         cluster.get_pd_client(),
         None,
         &runtime,
