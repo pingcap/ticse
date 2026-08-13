@@ -847,7 +847,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
                 .flatten()
                 .unwrap_or(region.is_leader());
-                if is_leader {
+                // Let Snap trigger a cold-follower probe or campaign.
+                if is_leader || region.is_cold_peer {
                     return Ok(());
                 }
                 let mut not_leader_err = kvproto::errorpb::Error::default();

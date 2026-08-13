@@ -4766,6 +4766,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -5131,8 +5142,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }
