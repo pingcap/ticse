@@ -324,7 +324,6 @@ mod tests {
 
     use kvproto::encryptionpb;
     use tempfile::TempDir;
-    use tikv::storage::TestEngineBuilder;
     use tikv_util::store::new_peer;
     use txn_types::OldValue;
 
@@ -334,12 +333,11 @@ mod tests {
 
     fn check_sst(ssts: &[(engine_traits::CfName, &Path)], kvs: &[CfKvs<'_>]) {
         let temp = TempDir::new().unwrap();
-        let rocks = TestEngineBuilder::new()
-            .path(temp.path())
-            .cfs([engine_traits::CF_DEFAULT, engine_traits::CF_WRITE])
-            .build()
-            .unwrap();
-        let db = rocks.get_rocksdb();
+        let db = engine_rocks::util::new_engine(
+            temp.path().to_str().unwrap(),
+            &[engine_traits::CF_DEFAULT, engine_traits::CF_WRITE],
+        )
+        .unwrap();
 
         let opt = engine_rocks::raw::IngestExternalFileOptions::new();
         for (cf, sst) in ssts {
