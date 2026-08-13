@@ -1,7 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use native_br::{
     packing::ReportPackBackupStepTrait,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
@@ -56,11 +54,6 @@ fn gen_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
         key.extend(i_to_key(i));
         key
     }
-}
-
-fn generate_backup_name() -> String {
-    static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
-    format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 fn wait_all_dfs_workers_healthy(cluster: &ServerCluster, msg: &str) {
