@@ -3383,6 +3383,7 @@ mod tests {
     use ::tracker::{
         GLOBAL_TRACKERS, RequestInfo, RequestType, clear_tls_tracker_token, set_tls_tracker_token,
     };
+    use api_version::ApiV2;
     use cloud_server::mock_kv_engine::TestKvEngine;
     use futures::executor::{block_on, block_on_stream};
     use kvproto::{
@@ -3402,10 +3403,15 @@ mod tests {
         store::{ReadStats, WriteStats},
     };
     use resource_control::CpuThrottleManager;
+    use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
+    use tidb_query_datatype::{
+        codec::{Datum, table},
+        expr::EvalContext,
+    };
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
     use tikv_util::config::ReadableSize;
-    use tipb::{Executor, Expr};
+    use tipb::{AnalyzeColumnsReq, AnalyzeColumnsResp, AnalyzeReq, AnalyzeType, Executor, Expr};
     use txn_types::{Key, LockType};
 
     use super::*;
@@ -4087,6 +4093,93 @@ mod tests {
             ConcurrencyManager::new(1.into()),
             Some(region_info_accessor),
         )
+    }
+
+    #[test]
+    fn test_batched_full_sampling_responses_are_separate_by_default() {
+        let product = ProductTable::new();
+        let mut engine = TestKvEngine::new().unwrap();
+        let column_ids: Vec<_> = product
+            .columns
+            .iter()
+            .map(|(_, column)| column.id)
+            .collect();
+        for (offset, id) in [1, 4, 5, 9, 10, 11].iter().copied().enumerate() {
+            let key = table::encode_row_key(product.id, id);
+            let value = table::encode_row(
+                &mut EvalContext::default(),
+                vec![
+                    Datum::I64(id),
+                    Datum::Bytes(format!("name:{id}").into_bytes()),
+                    Datum::I64(id),
+                ],
+                &column_ids,
+            )
+            .unwrap();
+            let start_ts = 10 + offset as u64 * 2;
+            put_db9_committed_row(&mut engine, key, value, start_ts, start_ts + 1);
+        }
+        let copr = build_db9_test_endpoint(engine);
+
+        let mut columns_req = AnalyzeColumnsReq::default();
+        columns_req.set_columns_info(product.columns_info().into());
+        columns_req.set_sample_rate(1.0);
+        columns_req.set_sketch_size(1_000);
+        let mut analyze_req = AnalyzeReq::default();
+        analyze_req.set_tp(AnalyzeType::TypeFullSampling);
+        analyze_req.set_col_req(columns_req);
+
+        let peer = metapb::Peer {
+            id: DB9_TEST_PEER_ID,
+            store_id: DB9_TEST_STORE_ID,
+            ..Default::default()
+        };
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_ANALYZE);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        req.set_start_ts(100);
+        req.mut_context().set_api_version(ApiVersion::V2);
+        req.mut_context().set_keyspace_id(1);
+        req.mut_context().set_region_id(DB9_TEST_REGION_ID);
+        req.mut_context().set_peer(peer.clone());
+
+        let add_keyspace_prefix = |mut range: coppb::KeyRange| {
+            let prefix = ApiV2::get_txn_keyspace_prefix(1);
+            range.set_start([prefix.as_slice(), range.get_start()].concat());
+            range.set_end([prefix.as_slice(), range.get_end()].concat());
+            range
+        };
+        req.set_ranges(vec![add_keyspace_prefix(product.get_record_range(1, 1))].into());
+        for (task_id, (start, end)) in [(1, (4, 5)), (2, (9, 11))] {
+            let mut task = coppb::StoreBatchTask::default();
+            task.set_task_id(task_id);
+            task.set_region_id(DB9_TEST_REGION_ID);
+            task.set_peer(peer.clone());
+            task.set_ranges(vec![add_keyspace_prefix(product.get_record_range(start, end))].into());
+            req.tasks.push(task);
+        }
+        let parse_collector = |data: &[u8]| {
+            let mut response = AnalyzeColumnsResp::default();
+            response.merge_from_bytes(data).unwrap();
+            response.take_row_collector()
+        };
+
+        let mut response = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert_eq!(parse_collector(response.get_data()).get_count(), 1);
+        let batch_responses = response.take_batch_responses();
+        assert_eq!(batch_responses.len(), 2);
+        for (batch_response, (task_id, expected_count)) in
+            batch_responses.iter().zip([(1, 2), (2, 3)])
+        {
+            assert_eq!(batch_response.get_task_id(), task_id);
+            assert!(!batch_response.get_data_merged_into_response());
+            assert_eq!(
+                parse_collector(batch_response.get_data()).get_count(),
+                expected_count
+            );
+        }
     }
 
     fn build_db9_test_endpoint_with_config<E: crate::storage::Engine>(
