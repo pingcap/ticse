@@ -1783,9 +1783,7 @@ where
                 ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
-                reschedule_check_keys: self
-                    .read_reschedule_options
-                    .range_scan_reschedule_check_keys,
+                reschedule: self.read_reschedule_options.range_scan(),
             }));
         }
         Ok(self.scanner.as_mut().unwrap())

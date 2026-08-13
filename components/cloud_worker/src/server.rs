@@ -68,6 +68,7 @@ use tracker::{
 
 use crate::{
     Config,
+    encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
@@ -93,6 +94,7 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+    pub keyspace_encryption_info_cache: KeyspaceEncryptionInfoCache,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,

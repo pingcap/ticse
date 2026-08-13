@@ -51,6 +51,7 @@ use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::SysQuota,
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -1423,6 +1424,14 @@ impl Default for MetricConfig {
 pub struct FairnessConfig {
     #[online_config(skip)]
     pub enabled: bool,
+    /// Online override for the fair global CPU gate's read CPU ratio.
+    ///
+    /// `0` inherits the startup-only
+    /// `resource-control.max-read-cpu-ratio`. A positive value affects only
+    /// the keyspace-fair YATP read pool; the legacy admission path continues
+    /// to use the resource-control value. It has no runtime effect unless
+    /// keyspace fairness and its global CPU gate are active.
+    pub max_read_cpu_ratio: f64,
     /// Virtual time charged before polling one task.
     ///
     /// It is recommended to keep this much smaller than the YATP keyspace fair
@@ -1433,21 +1442,34 @@ pub struct FairnessConfig {
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
     pub max_tasks_per_keyspace: usize,
+    /// Wall-time slice a read-pool task may poll before it cooperatively
+    /// reschedules.
+    ///
+    /// A shorter slice lets a keyspace that is behind on virtual time reach the
+    /// worker sooner, which bounds the latency a bursting keyspace can add to
+    /// the others. It also reschedules long tasks more often, so the scheduling
+    /// overhead a task pays grows as the slice shrinks.
+    pub max_time_slice_us: u64,
 }
 
 impl Default for FairnessConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            max_read_cpu_ratio: 0.0,
             slice_precharge_us: 0,
             use_wall_time: true,
             max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
+            max_time_slice_us: DEFAULT_MAX_TIME_SLICE_US,
         }
     }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
+const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1517,6 +1539,17 @@ impl UnifiedReadPoolConfig {
         if self.use_tokio && self.keyspace_fairness.enabled {
             return Err("enable_keyspace_fairness is not supported when tokio is used".into());
         }
+        let fairness_max_read_cpu_ratio = self.keyspace_fairness.max_read_cpu_ratio;
+        if fairness_max_read_cpu_ratio != 0.0
+            && !(MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO..1.0)
+                .contains(&fairness_max_read_cpu_ratio)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-read-cpu-ratio must be 0 (inherit) or a float in the range [{}, 1.0)",
+                MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO
+            )
+            .into());
+        }
         if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
             return Err(format!(
                 "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
@@ -1528,6 +1561,15 @@ impl UnifiedReadPoolConfig {
             return Err(
                 "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
             );
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.keyspace_fairness.max_time_slice_us)
+        {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1561,6 +1603,22 @@ mod unified_read_pool_tests {
     #[test]
     fn test_default_uses_yatp() {
         assert!(!UnifiedReadPoolConfig::default().use_tokio);
+    }
+
+    #[test]
+    fn test_fairness_max_read_cpu_ratio_is_online_config() {
+        let config = FairnessConfig::default();
+        assert_eq!(config.max_read_cpu_ratio, 0.0);
+
+        let parsed: FairnessConfig = toml::from_str("max-read-cpu-ratio = 0.3").unwrap();
+        assert_eq!(parsed.max_read_cpu_ratio, 0.3);
+
+        let mut changed = config;
+        changed.max_read_cpu_ratio = 0.3;
+        assert_eq!(
+            config.diff(&changed).get("max_read_cpu_ratio"),
+            Some(&ConfigValue::F64(0.3))
+        );
     }
 
     #[test]
@@ -1673,6 +1731,57 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+
+        for max_read_cpu_ratio in [0.0, MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO, 0.999] {
+            let valid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            valid_cfg.validate().unwrap();
+        }
+
+        for max_read_cpu_ratio in [-0.1, 0.001, 1.0] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_read_cpu_ratio,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
+
+        for max_time_slice_us in [
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US,
+        ] {
+            let cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            cfg.validate().unwrap();
+        }
+
+        for max_time_slice_us in [
+            0,
+            MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US - 1,
+            MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US + 1,
+        ] {
+            let invalid_cfg = UnifiedReadPoolConfig {
+                keyspace_fairness: FairnessConfig {
+                    max_time_slice_us,
+                    ..cfg.keyspace_fairness
+                },
+                ..cfg
+            };
+            invalid_cfg.validate().unwrap_err();
+        }
     }
 }
 
@@ -4478,6 +4587,23 @@ mod tests {
             change.insert(name, value);
             to_config_change(change).unwrap_err();
         }
+
+        let mut change = HashMap::new();
+        change.insert(
+            "resource-control.max-read-cpu-ratio".to_owned(),
+            "0.9".to_owned(),
+        );
+        assert_eq!(
+            to_config_change(change).unwrap_err().to_string(),
+            "config max_read_cpu_ratio can not be changed"
+        );
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.keyspace-fairness.max-read-cpu-ratio".to_owned(),
+            "0.3".to_owned(),
+        );
+        to_config_change(change).unwrap();
     }
 
     #[test]
