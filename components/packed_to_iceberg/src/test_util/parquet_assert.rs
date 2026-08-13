@@ -327,16 +327,7 @@ fn expected_parquet_field(
                 Datum::U64(value) => i128::from(*value),
                 other => unexpected_expected_parquet_value(column, row_idx, other),
             };
-            let field_type = tipb_column(column);
-            match (field_type.tp(), field_type.is_unsigned()) {
-                (FieldTypeTp::Tiny, false) => {
-                    ParquetRecordField::Byte(i8::try_from(value).unwrap())
-                }
-                (FieldTypeTp::Short, false) => {
-                    ParquetRecordField::Short(i16::try_from(value).unwrap())
-                }
-                _ => ParquetRecordField::Int(i32::try_from(value).unwrap()),
-            }
+            ParquetRecordField::Int(i32::try_from(value).unwrap())
         }
         IcebergSpecPrimitiveType::Long => match value {
             Datum::I64(value) => ParquetRecordField::Long(*value),

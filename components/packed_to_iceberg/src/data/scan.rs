@@ -1,16 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
+#[cfg(test)]
 use arrow_array::RecordBatch;
 use kvengine::{ShardMeta, SnapAccess};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
-use tidb_query_common::{execute_stats::ExecuteStats, storage::Storage};
+use tidb_query_common::storage::Storage;
 use tidb_query_datatype::{codec::table::decode_record_key_handle_range, expr::EvalConfig};
 use tidb_query_executors::{
     BatchEnsureDecodedExecutor, BatchProjectionExecutor, BatchTableScanExecutor, ColumnarScanner,
@@ -24,7 +22,7 @@ use super::{DATA_FILE_DECODE_BATCH_ROWS, to_arrow::ToArrow};
 #[cfg(test)]
 use crate::ResolvedExportTable;
 use crate::{
-    ErrorKind, Result, ResultContext, Schemas,
+    ErrorKind, Result, Schemas,
     context::PackedExportIo,
     snapshot_reader::PackedSnapshotRange,
     utils::{Range, RangeRef},
@@ -176,8 +174,9 @@ pub(crate) async fn scan_table_arrow_batches(
     let scanner = ShardScanner::new(io, read_ts, schema);
     let mut batches = Vec::new();
     for (meta, range) in shard_ranges {
-        if let Some(scanned) = scanner.scan_shard(ShardScanTask { meta, range }).await? {
-            batches.push(scanned.record_batch);
+        let mut scanned = scanner.open_shard(ShardScanTask { meta, range }).await?;
+        while let Some(batch) = scanned.next_record_batch().await? {
+            batches.push(batch.record_batch);
         }
     }
     Ok(batches)
@@ -188,13 +187,32 @@ pub(super) struct ShardScanTask {
     pub(super) range: Range,
 }
 
-pub(super) struct ScannedShard {
+pub(super) struct ShardBatchScanner {
     pub(super) shard_id: u64,
-    pub(super) shard_data_sequence: u64,
-    pub(super) record_batch: RecordBatch,
-    pub(super) row_count: u64,
-    pub(super) executor_stats: ExecuteStats,
-    pub(super) scan_decode_elapsed: Duration,
+    to_arrow: Box<dyn NextArrowBatch>,
+}
+
+#[async_trait::async_trait]
+trait NextArrowBatch: Send {
+    async fn next_record_batch(&mut self) -> Result<Option<super::to_arrow::ToArrowBatch>>;
+}
+
+#[async_trait::async_trait]
+impl<E> NextArrowBatch for ToArrow<E>
+where
+    E: BatchExecutor + Send,
+{
+    async fn next_record_batch(&mut self) -> Result<Option<super::to_arrow::ToArrowBatch>> {
+        ToArrow::next_record_batch(self).await
+    }
+}
+
+impl ShardBatchScanner {
+    pub(super) async fn next_record_batch(
+        &mut self,
+    ) -> Result<Option<super::to_arrow::ToArrowBatch>> {
+        self.to_arrow.next_record_batch().await
+    }
 }
 
 /// Shared scan dependencies cloned into each complete shard export task.
@@ -214,52 +232,20 @@ impl ShardScanner {
         }
     }
 
-    /// Scan and decode one complete shard into at most one Arrow batch.
-    ///
-    /// Snapshot and executor state is scoped to the inner block, so it is
-    /// released before the returned batch enters Parquet encoding.
-    pub(super) async fn scan_shard(&self, task: ShardScanTask) -> Result<Option<ScannedShard>> {
-        let started = Instant::now();
+    /// Open one shard as a pull-based sequence of bounded Arrow batches.
+    pub(super) async fn open_shard(&self, task: ShardScanTask) -> Result<ShardBatchScanner> {
         let shard_id = task.meta.id;
-        let shard_data_sequence = task.meta.data_persisted_log_index();
         let ShardScanTask { meta, range } = task;
-        let output = {
-            let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
-            let PackedSnapshotRange { snap, range } = snapshot_range;
-            let range = key_range_from(range.as_range_ref());
-            tikv_util::init_task_local(async {
-                let storage = new_snapshot_tikv_storage(self.read_ts, snap.clone());
-                let executor = build_packed_export_executor::<ApiV2, _>(
-                    &self.schemas,
-                    storage,
-                    &range,
-                    &snap,
-                )?;
-                let mut to_arrow =
-                    ToArrow::new(executor, self.schemas.clone(), DATA_FILE_DECODE_BATCH_ROWS)?;
-                to_arrow.next_record_batch().await
-            })
-            .await?
-        };
-        let Some(super::to_arrow::ToArrowBatch {
-            record_batch,
-            executor_stats,
-        }) = output
-        else {
-            return Ok(None);
-        };
-        let row_count = u64::try_from(record_batch.num_rows()).with_context(format_args!(
-            "failed to report row count for {}.{} data file shard",
-            self.schemas.database_name(),
-            self.schemas.table_name()
-        ))?;
-        Ok(Some(ScannedShard {
+        let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
+        let PackedSnapshotRange { snap, range } = snapshot_range;
+        let range = key_range_from(range.as_range_ref());
+        let storage = new_snapshot_tikv_storage(self.read_ts, snap.clone());
+        let executor =
+            build_packed_export_executor::<ApiV2, _>(&self.schemas, storage, &range, &snap)?;
+        let to_arrow = ToArrow::new(executor, self.schemas.clone(), DATA_FILE_DECODE_BATCH_ROWS)?;
+        Ok(ShardBatchScanner {
             shard_id,
-            shard_data_sequence,
-            record_batch,
-            row_count,
-            executor_stats,
-            scan_decode_elapsed: started.elapsed(),
-        }))
+            to_arrow: Box::new(to_arrow),
+        })
     }
 }

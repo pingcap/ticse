@@ -2,13 +2,11 @@
 
 #[cfg(test)]
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::{Arc, Mutex},
 };
 
-#[cfg(test)]
-use ::parquet::file::reader::{FileReader, SerializedFileReader};
 use api_version::ApiV2;
 #[cfg(test)]
 use arrow_array::RecordBatch;
@@ -18,11 +16,6 @@ use bytes::Bytes;
 #[cfg(test)]
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
-#[cfg(test)]
-use iceberg::spec::{
-    DataFileFormat as IcebergSpecDataFileFormat, Manifest as IcebergSpecManifest,
-    ManifestStatus as IcebergSpecManifestStatus,
-};
 use iceberg::spec::{
     ManifestList as IcebergSpecManifestList, TableMetadata as IcebergSpecTableMetadata,
 };
@@ -30,11 +23,11 @@ use kvengine::dfs::Dfs;
 #[cfg(test)]
 use kvengine::{
     IdVer, ShardMeta, UserMeta, WRITE_CF, WriteBatch,
-    dfs::{self, Options},
+    dfs::{self, MultipartUploadPart, Options},
     test_engine::{ApplyTask, KEYSPACE_ID, Splitter, new_test_engine_api_v2},
 };
 #[cfg(test)]
-use kvenginepb::{ChangeSet, PackedBackup};
+use kvenginepb::ChangeSet;
 use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, TableInfo};
 use tidb_query_datatype::FieldTypeTp;
 #[cfg(test)]
@@ -55,9 +48,8 @@ use txn_types::TimeStamp;
 use crate::data::ObjectLocation;
 #[cfg(test)]
 use crate::{
-    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedExportContext,
-    PackedExportContextConfig, PublishedIcebergTableFacts, ResolvedExportTable,
-    data::scan_table_arrow_batches, utils::Range,
+    PackedExportContext, PackedExportContextConfig, PublishedIcebergTableFacts,
+    ResolvedExportTable, data::scan_table_arrow_batches, utils::Range,
 };
 
 mod all_types;
@@ -152,6 +144,14 @@ pub(crate) struct MockObjectDfs {
     runtime: tokio::runtime::Runtime,
     storage_name: String,
     objects: Mutex<HashMap<String, Bytes>>,
+    uploads: Mutex<HashMap<String, MockMultipartUpload>>,
+    next_upload_id: Mutex<u64>,
+}
+
+#[cfg(test)]
+struct MockMultipartUpload {
+    key: String,
+    parts: BTreeMap<u64, Bytes>,
 }
 
 #[cfg(test)]
@@ -168,29 +168,14 @@ impl MockObjectDfs {
                 .unwrap(),
             storage_name: storage_name.to_owned(),
             objects: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            next_upload_id: Mutex::new(0),
         }
     }
 
     pub(crate) fn insert_object(&self, key: &str, data: Bytes) {
         self.objects.lock().unwrap().insert(key.to_owned(), data);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
-    let mut packed = PackedBackup::new();
-    packed.backup_ts = 1;
-    PackedExportContext::new(
-        &packed,
-        dfs,
-        PackedExportContextConfig {
-            read_ts: TimeStamp::new(packed.backup_ts),
-            master_key: MasterKey::new(&[7u8; 32]),
-            warehouse_root_object_key: "warehouse".to_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
 }
 
 #[cfg(test)]
@@ -264,6 +249,11 @@ impl Dfs for MockObjectDfs {
         Ok(())
     }
 
+    async fn delete_object(&self, key: String, _file_name: String) -> dfs::Result<()> {
+        self.objects.lock().unwrap().remove(&key);
+        Ok(())
+    }
+
     async fn exist(&self, key: String, _file_name: String) -> dfs::Result<bool> {
         Ok(self.objects.lock().unwrap().contains_key(&key))
     }
@@ -275,6 +265,105 @@ impl Dfs for MockObjectDfs {
             .get(&key)
             .map(|data| data.len() as u64)
             .ok_or_else(|| dfs::Error::NoSuchKey(format!("file {key} not exist,")))
+    }
+
+    async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        let upload_id = {
+            let mut next_upload_id = self.next_upload_id.lock().unwrap();
+            *next_upload_id += 1;
+            format!("mock-upload-{next_upload_id}")
+        };
+        self.uploads.lock().unwrap().insert(
+            upload_id.clone(),
+            MockMultipartUpload {
+                key: key.to_owned(),
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(upload_id)
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<MultipartUploadPart, String> {
+        let mut uploads = self.uploads.lock().unwrap();
+        let upload = uploads
+            .get_mut(upload_id)
+            .ok_or_else(|| format!("unknown multipart upload {upload_id}"))?;
+        if upload.key != key {
+            return Err(format!(
+                "multipart upload {upload_id} targets {}, not {key}",
+                upload.key
+            ));
+        }
+        upload.parts.insert(part_number, data);
+        Ok(MultipartUploadPart {
+            part_number,
+            e_tag: format!("mock-etag-{part_number}"),
+            checksum_crc32: None,
+        })
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<MultipartUploadPart>,
+    ) -> std::result::Result<(), String> {
+        let upload = self
+            .uploads
+            .lock()
+            .unwrap()
+            .remove(upload_id)
+            .ok_or_else(|| format!("unknown multipart upload {upload_id}"))?;
+        if upload.key != key {
+            return Err(format!(
+                "multipart upload {upload_id} targets {}, not {key}",
+                upload.key
+            ));
+        }
+
+        let total_size = parts.iter().try_fold(0usize, |total, part| {
+            let data = upload.parts.get(&part.part_number).ok_or_else(|| {
+                format!(
+                    "multipart upload {upload_id} is missing part {}",
+                    part.part_number
+                )
+            })?;
+            total
+                .checked_add(data.len())
+                .ok_or_else(|| format!("multipart upload {upload_id} is too large"))
+        })?;
+        let mut object = Vec::with_capacity(total_size);
+        for part in parts {
+            object.extend_from_slice(upload.parts.get(&part.part_number).unwrap());
+        }
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), Bytes::from(object));
+        Ok(())
+    }
+
+    async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        let Some(upload) = self.uploads.lock().unwrap().remove(upload_id) else {
+            return Ok(());
+        };
+        if upload.key != key {
+            return Err(format!(
+                "multipart upload {upload_id} targets {}, not {key}",
+                upload.key
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -428,14 +517,6 @@ impl SnapshotOrdersFixture {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct StoredSnapshotManifests {
-    manifest_list_bytes: Bytes,
-    manifest_bytes: Bytes,
-    manifest_list: IcebergSpecManifestList,
-    manifest: IcebergSpecManifest,
-}
-
 trait TestDfsObjectExt {
     fn object_bytes(&self, object_key: &str) -> Bytes;
     fn iceberg_object_key(&self, location: &str) -> String;
@@ -468,223 +549,6 @@ impl TestIcebergMetadataExt for IcebergSpecTableMetadata {
     fn parse_manifest_list_bytes(&self, manifest_list_bytes: &Bytes) -> IcebergSpecManifestList {
         IcebergSpecManifestList::parse_with_version(manifest_list_bytes, self.format_version())
             .unwrap()
-    }
-}
-
-#[cfg(test)]
-impl StoredSnapshotManifests {
-    pub(crate) fn load(
-        dfs: &dyn Dfs,
-        facts: &IcebergSnapshotManifestFacts,
-        metadata: &IcebergSpecTableMetadata,
-    ) -> Self {
-        let manifest_list_bytes = dfs.object_bytes(&facts.manifest_list_file.object_key);
-        let manifest_bytes = dfs.object_bytes(&facts.manifest_file.object_key);
-        let manifest_list = metadata.parse_manifest_list_bytes(&manifest_list_bytes);
-        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-        Self {
-            manifest_list_bytes,
-            manifest_bytes,
-            manifest_list,
-            manifest,
-        }
-    }
-
-    pub(crate) fn assert_written_locations(
-        &self,
-        facts: &IcebergSnapshotManifestFacts,
-        snapshot: &iceberg::spec::Snapshot,
-    ) {
-        self.assert_manifest_files_match_snapshot(facts, snapshot);
-        assert!(
-            facts
-                .manifest_file
-                .object_key
-                .starts_with("warehouse/analytics/orders/metadata/")
-        );
-        assert!(facts.manifest_file.object_key.ends_with("-m0.avro"));
-    }
-
-    pub(crate) fn assert_manifest_files_match_snapshot(
-        &self,
-        facts: &IcebergSnapshotManifestFacts,
-        snapshot: &iceberg::spec::Snapshot,
-    ) {
-        assert_eq!(facts.manifest_list_file.location, snapshot.manifest_list());
-        assert_eq!(
-            facts.manifest_list_file.file_size_bytes,
-            self.manifest_list_bytes.len() as u64
-        );
-        assert_eq!(
-            facts.manifest_file.file_size_bytes,
-            self.manifest_bytes.len() as u64
-        );
-    }
-
-    pub(crate) fn assert_single_added_file(
-        &self,
-        facts: &IcebergSnapshotManifestFacts,
-        snapshot: &iceberg::spec::Snapshot,
-        descriptor: &iceberg::spec::DataFile,
-    ) {
-        let manifest_list_entry = self.manifest_list.entries().first().unwrap();
-        let manifest_entry = self.manifest.entries().first().unwrap();
-        assert_eq!(self.manifest_list.entries().len(), 1);
-        assert_eq!(
-            manifest_list_entry.manifest_path,
-            facts.manifest_file.location
-        );
-        assert_eq!(
-            manifest_list_entry.added_snapshot_id,
-            snapshot.snapshot_id()
-        );
-        assert_eq!(
-            manifest_list_entry.sequence_number,
-            snapshot.sequence_number()
-        );
-        assert_eq!(
-            manifest_list_entry.min_sequence_number,
-            snapshot.sequence_number()
-        );
-        assert_eq!(manifest_list_entry.added_files_count, Some(1));
-        assert_eq!(
-            manifest_list_entry.added_rows_count,
-            Some(descriptor.record_count())
-        );
-        assert_eq!(self.manifest.entries().len(), 1);
-        assert_eq!(manifest_entry.status(), IcebergSpecManifestStatus::Added);
-        assert_eq!(manifest_entry.file_path(), descriptor.file_path());
-        assert_eq!(
-            manifest_entry.file_size_in_bytes(),
-            descriptor.file_size_in_bytes()
-        );
-        assert_eq!(manifest_entry.record_count(), descriptor.record_count());
-        assert_eq!(
-            manifest_entry.file_format(),
-            IcebergSpecDataFileFormat::Parquet
-        );
-        assert!(manifest_entry.data_file().partition().fields().is_empty());
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct StoredPublishedIcebergTable {
-    pub(crate) facts: IcebergMetadataFileFacts,
-    pub(crate) manifest_list: IcebergSpecManifestList,
-    pub(crate) manifest: IcebergSpecManifest,
-}
-
-#[cfg(test)]
-impl StoredPublishedIcebergTable {
-    pub(crate) fn load(dfs: &dyn Dfs, facts: impl Into<IcebergMetadataFileFacts>) -> Self {
-        let facts = facts.into();
-        let metadata_bytes = dfs.object_bytes(&facts.metadata_file.object_key);
-        let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
-        let snapshot = metadata.current_snapshot().unwrap();
-        let manifest_list_object_key = dfs.iceberg_object_key(snapshot.manifest_list());
-        let manifest_list_bytes = dfs.object_bytes(&manifest_list_object_key);
-        let manifest_list = metadata.parse_manifest_list_bytes(&manifest_list_bytes);
-        let manifest_location = manifest_list
-            .entries()
-            .first()
-            .unwrap()
-            .manifest_path
-            .clone();
-        let manifest_object_key = dfs.iceberg_object_key(&manifest_location);
-        let manifest_bytes = dfs.object_bytes(&manifest_object_key);
-        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-
-        Self {
-            facts,
-            manifest_list,
-            manifest,
-        }
-    }
-
-    pub(crate) fn assert_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
-        assert!(
-            self.facts
-                .metadata_file
-                .object_key
-                .starts_with(object_key_prefix)
-        );
-        assert!(
-            self.facts
-                .metadata_file
-                .object_key
-                .ends_with(".metadata.json")
-        );
-        assert_eq!(
-            self.facts.metadata_file.location,
-            format!(
-                "s3://{storage_name}/{}",
-                self.facts.metadata_file.object_key
-            )
-        );
-    }
-
-    pub(crate) fn assert_manifest_counts(
-        &self,
-        manifest_list_entries: usize,
-        manifest_entries: usize,
-    ) {
-        assert_eq!(self.manifest_list.entries().len(), manifest_list_entries);
-        assert_eq!(self.manifest.entries().len(), manifest_entries);
-    }
-
-    pub(crate) fn assert_manifest_record_counts(&self, expected: &[u64]) {
-        assert_eq!(self.manifest.entries().len(), expected.len());
-        for (entry, expected_record_count) in self.manifest.entries().iter().zip(expected) {
-            assert_eq!(entry.record_count(), *expected_record_count);
-        }
-    }
-
-    pub(crate) fn assert_single_parquet_file(
-        &self,
-        dfs: &dyn Dfs,
-        object_key_prefix: &str,
-        expected_row_count: i64,
-        expected_field_ids: &[i32],
-    ) {
-        self.assert_manifest_counts(1, 1);
-        let manifest_entry = self.manifest.entries().first().unwrap();
-        let storage_name = dfs.get_storage_name();
-        let parquet_object_key = self.parquet_object_key_for_entry(&storage_name, 0);
-        let parquet_bytes = dfs.object_bytes(&parquet_object_key);
-        let parquet_reader = SerializedFileReader::new(parquet_bytes).unwrap();
-        let parquet_fields = parquet_reader
-            .metadata()
-            .file_metadata()
-            .schema()
-            .get_fields();
-
-        assert!(parquet_object_key.starts_with(object_key_prefix));
-        assert!(parquet_object_key.ends_with(".parquet"));
-        assert_eq!(
-            parquet_reader.metadata().file_metadata().num_rows(),
-            expected_row_count
-        );
-        assert_eq!(parquet_fields.len(), expected_field_ids.len());
-        for (field, expected_field_id) in parquet_fields.iter().zip(expected_field_ids) {
-            assert_eq!(field.get_basic_info().id(), *expected_field_id);
-        }
-        assert_eq!(
-            manifest_entry.file_path(),
-            format!("s3://{storage_name}/{parquet_object_key}")
-        );
-    }
-
-    pub(crate) fn parquet_object_key_for_entry(
-        &self,
-        storage_name: &str,
-        entry_idx: usize,
-    ) -> String {
-        ObjectLocation::from_location_for_s3_bucket(
-            storage_name,
-            self.manifest.entries()[entry_idx].file_path(),
-        )
-        .unwrap()
-        .key()
     }
 }
 

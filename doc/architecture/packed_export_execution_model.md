@@ -1,75 +1,45 @@
 # Packed Export Execution Model
 
-## Overview
-
-`concurrency = N` means that at most `N` shards may execute concurrently.
-
-Each shard occupies one concurrency slot for its complete lifetime:
+`concurrency = N` means at most `N` complete shard pipelines run concurrently:
 
 ```text
-scan/decode → Arrow → Parquet encode → object write
+open shard → scan/decode bounded batch → lower → Iceberg Parquet write → repeat → close
 ```
 
-There are no independent scan/write stages, intermediate channels, or write
-queues.
+The pipeline owns one pending-shard queue and one `JoinSet`; there are no
+independent scan/write stages or intermediate batch channels.
 
-## Main Loop
+## Main loop events
 
-The pipeline owns:
+| Shard task result | Main-loop action |
+| --- | --- |
+| `ExportedShard` | Collect zero or more rolling-writer data-file descriptors and emit `ShardExported` |
+| Error or panic | Fail the table export |
+| No tasks remain | Commit all descriptors with an Iceberg fast-append transaction and emit `TablePublished` |
 
-- a queue of pending `ShardScanTask`s;
-- one `JoinSet` containing active shard tasks;
-- an `IcebergParquetWriter` collecting completed data-file descriptors.
+`ShardExported` reports the shard ID, emitted file count, rows, bytes, executor
+statistics, scan/decode time, and combined Parquet/write time. Events follow
+completion order, not shard order.
 
-The main loop first fills the `JoinSet` up to `concurrency`, then waits for shard
-task results:
+An empty shard still returns `ExportedShard`, but its descriptor list and file
+statistics are empty. An empty table is published as a valid Iceberg table with
+no synthetic Parquet file and no snapshot.
 
-| Task result | Meaning | Main-loop action |
-| --- | --- | --- |
-| `Ok(Some(ExportedShard))` | A non-empty shard was fully exported | Record its descriptor and emit `ShardExported` |
-| `Ok(None)` | The shard contained no target rows | Produce no data file |
-| `Err` / `JoinError` | The shard failed or panicked | Fail the table export |
-| No tasks remain | All shards completed | Publish Iceberg metadata |
-
-After consuming one result, the loop starts another pending shard if a slot is
-available.
-
-## Progress Events
-
-The pipeline emits only:
-
-```rust
-enum DataFilePipelineEvent {
-    ShardExported(ShardExportedEvent),
-    TablePublished(PackedExportTablePublishedEvent),
-}
-```
-
-`ShardExported` is emitted after the shard's object write succeeds. It contains
-the file statistics, executor statistics, and scan, encode, and write timings.
-Concurrent shards emit this event in completion order.
-
-After every shard completes, the main loop serially writes the manifest,
-manifest list, and table metadata, then emits `TablePublished`.
-
-## Shard Task State
+## Shard task state
 
 ```text
 Queued
   → Running (slot acquired)
-  → Open snapshot
-  → Scan and decode the complete shard
-  → Build one Arrow RecordBatch
-  → Release snapshot, storage, and executor
-  → Lower and encode Parquet
-  → Release Arrow batches
-  → Write Parquet object
-  → Return ExportedShard
+  → Open snapshot and executor
+  → Pull one bounded Arrow batch
+  → Lower and await official Iceberg writer
+  → Release batch and pull the next batch
+  → Close rolling writer
+  → Return descriptors and progress event
   → Joined (slot released)
 ```
 
-An empty shard returns `None` after scanning. Any error terminates the table
-export.
-
-This model bounds the number of concurrently live shard pipelines, although it
-does not impose a byte-level memory limit on an individual shard.
+The snapshot and executor live for the shard task, while each Arrow batch is
+bounded and consumed before the next scan. Multipart writes also apply natural
+backpressure because each uploaded part is awaited before more encoded output
+is accepted.

@@ -31,8 +31,7 @@ use txn_types::TimeStamp;
 #[cfg(test)]
 use crate::utils::shard_scan_ranges_with_metas as build_shard_scan_ranges;
 use crate::{
-    ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
-    ResolvedExportTable, Result, ResultContext,
+    ErrorKind, PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
     data::{
         DataFilePipeline, DataFilePipelineEvent, ObjectLocation, PackedExportTableStatistics,
         WrittenIcebergObject,
@@ -52,7 +51,6 @@ use crate::{
 /// packed-content IO, and shard metadata without assembling snapshot readers by
 /// hand.
 pub struct PackedExportContext {
-    cluster_id: u64,
     keyspace_id: u32,
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
@@ -65,8 +63,8 @@ pub struct PackedExportContextConfig {
     pub read_ts: TimeStamp,
     /// Master key used to read encrypted packed backup content.
     pub master_key: MasterKey,
-    /// Object-store key used by [`PackedExportContext::export_table`] as the
-    /// warehouse root.
+    /// Object-store key, relative to the configured DFS prefix, used by
+    /// [`PackedExportContext::export_table`] as the warehouse root.
     pub warehouse_root_object_key: String,
     /// Maximum number of shards concurrently executing their complete scan,
     /// encode, and object-write pipeline.
@@ -183,36 +181,31 @@ impl PackedExportIo {
         }
     }
 
-    pub(crate) async fn put_object(&self, object_key: String, data: Bytes) -> Result<()> {
+    pub(crate) fn object_dfs(&self) -> Arc<dyn Dfs> {
+        self.object_dfs.clone()
+    }
+
+    pub(crate) async fn object_size(&self, object_key: String) -> Result<u64> {
         self.object_dfs
-            .put_object(object_key.clone(), data, object_key.clone())
+            .object_size(object_key.clone(), object_key.clone())
             .await
-            .with_context(format_args!("failed to write object {object_key}"))
+            .with_context(format_args!(
+                "failed to report object size for {object_key}"
+            ))
     }
 
     pub(crate) fn object_location(&self, object_key: &str) -> Result<ObjectLocation> {
-        ObjectLocation::from_s3_key(&self.object_bucket, object_key)
+        let prefix = self.object_dfs.get_prefix();
+        let prefix = prefix.trim_matches('/');
+        if prefix.is_empty() {
+            ObjectLocation::from_s3_key(&self.object_bucket, object_key)
+        } else {
+            ObjectLocation::from_s3_key(&self.object_bucket, format!("{prefix}/{object_key}"))
+        }
     }
 
     pub(crate) fn object_location_from_location(&self, location: &str) -> Result<ObjectLocation> {
         ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
-    }
-
-    pub(crate) async fn write_parquet_object(
-        &self,
-        parquet: &IcebergParquetBytes,
-        object_key: String,
-    ) -> Result<IcebergDataFileFacts> {
-        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-            "failed to report size for iceberg parquet object {object_key}"
-        ))?;
-        self.put_object(object_key.clone(), parquet.bytes.clone())
-            .await?;
-        Ok(IcebergDataFileFacts {
-            object_key,
-            file_size_bytes,
-            row_count: parquet.row_count,
-        })
     }
 
     pub(crate) async fn open_shard_snapshot_range(
@@ -408,7 +401,6 @@ impl PackedExportContext {
                 .collect(),
         );
         Ok(Self {
-            cluster_id: packed.cluster_id,
             keyspace_id: packed.keyspace_id,
             io,
             shard_metas,
@@ -457,7 +449,6 @@ impl PackedExportContext {
         }
         let io = Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps));
         Ok(Self {
-            cluster_id: 0,
             keyspace_id,
             io,
             shard_metas: sorted_metas(shard_metas),
@@ -540,17 +531,16 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_location: ObjectLocation,
     ) -> Result<PublishedIcebergTableFacts> {
-        let cluster_id = self.cluster_id;
         let keyspace_id = self.keyspace_id;
         let mut pipeline = DataFilePipeline::new(
             self.io(),
-            cluster_id,
             keyspace_id,
             &mut self.config,
             table,
             table_location,
             &self.shard_metas,
-        )?;
+        )
+        .await?;
         let result = pipeline.run().await;
         self.config.export_progress_observer = pipeline.into_progress_observer();
         result
@@ -878,7 +868,13 @@ mod tests {
                 exported
                     .metadata_file
                     .object_key
-                    .starts_with("warehouse/analytics/orders/metadata/00000-")
+                    .starts_with("warehouse/analytics/orders/metadata/")
+            );
+            assert!(
+                exported
+                    .metadata_file
+                    .object_key
+                    .ends_with(".metadata.json")
             );
             assert_eq!(
                 exported.metadata_file.location,

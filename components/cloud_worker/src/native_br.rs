@@ -3092,8 +3092,7 @@ pub mod v1x {
         row_count: u64,
         parquet_bytes: u64,
         scan_decode_seconds: f64,
-        parquet_encode_seconds: f64,
-        dfs_write_seconds: f64,
+        parquet_write_seconds: f64,
         metadata_file: Option<WrittenIcebergObjectView>,
     }
 
@@ -3107,8 +3106,7 @@ pub mod v1x {
                 row_count: 0,
                 parquet_bytes: 0,
                 scan_decode_seconds: 0.0,
-                parquet_encode_seconds: 0.0,
-                dfs_write_seconds: 0.0,
+                parquet_write_seconds: 0.0,
                 metadata_file: None,
             }
         }
@@ -3195,13 +3193,11 @@ pub mod v1x {
                 match event {
                     DataFilePipelineEvent::ShardExported(event) => {
                         current.scan_decode_seconds += event.scan_decode_elapsed.as_secs_f64();
-                        current.parquet_encode_seconds +=
-                            event.parquet_encode_elapsed.as_secs_f64();
+                        current.parquet_write_seconds += event.parquet_write_elapsed.as_secs_f64();
                         let stat = &event.stat;
-                        current.data_files_written += 1;
+                        current.data_files_written += stat.file_count;
                         current.row_count += stat.row_count;
                         current.parquet_bytes += stat.bytes;
-                        current.dfs_write_seconds += event.object_write_elapsed.as_secs_f64();
                     }
                     DataFilePipelineEvent::TablePublished(event) => {
                         current.apply_statistics(&event.statistics);

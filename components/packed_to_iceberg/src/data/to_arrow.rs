@@ -97,7 +97,9 @@ impl<E: BatchExecutor> ToArrow<E> {
                 self.drained = true;
             }
 
-            if !self.builder.is_empty() && self.drained {
+            if !self.builder.is_empty()
+                && (self.drained || self.builder.row_count() >= self.decode_batch_rows)
+            {
                 return self.finish_record_batch().map(Some);
             }
             if self.drained {
@@ -153,6 +155,10 @@ impl ArrowRecordBatchBuilder {
 
     fn is_empty(&self) -> bool {
         self.row_count == 0
+    }
+
+    fn row_count(&self) -> usize {
+        self.row_count
     }
 
     fn append_columns(
@@ -429,12 +435,10 @@ mod tests {
         };
         let mut to_arrow = ToArrow::new(executor, schemas, 2).unwrap();
 
-        let output = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
-        assert_record_batch(
-            &output.record_batch,
-            &[30, 10, 40],
-            &["carol", "alice", "dave"],
-        );
+        let first = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
+        assert_record_batch(&first.record_batch, &[30, 10], &["carol", "alice"]);
+        let second = block_on(to_arrow.next_record_batch()).unwrap().unwrap();
+        assert_record_batch(&second.record_batch, &[40], &["dave"]);
         assert!(block_on(to_arrow.next_record_batch()).unwrap().is_none());
         assert_eq!(*requested_rows.lock().unwrap(), vec![2, 2, 2]);
     }

@@ -15,8 +15,8 @@
 pub(crate) mod context;
 pub(crate) mod data;
 pub(crate) mod error;
+pub(crate) mod iceberg_io;
 pub(crate) mod iceberg_schema;
-pub(crate) mod parquet_files;
 pub(crate) mod schema;
 pub(crate) mod type_codec;
 pub(crate) mod utils;
@@ -30,12 +30,10 @@ pub use context::{
     PackedExportTablePublishedEvent,
 };
 pub use data::{
-    DataFilePipelineEvent, FileStat, IcebergMetadataFileFacts, IcebergSnapshotManifestFacts,
-    IcebergTableMetadataExt, PackedExportTableStatistics, PublishedIcebergTableFacts,
+    DataFilePipelineEvent, FileStat, PackedExportTableStatistics, PublishedIcebergTableFacts,
     ShardExportedEvent, WrittenIcebergObject,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
-pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
 pub(crate) use schema::Schemas;
 pub use utils::{ExportColumnFilter, ResolvedExportTable};
 

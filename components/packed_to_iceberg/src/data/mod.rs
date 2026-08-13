@@ -2,11 +2,7 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use iceberg::spec::{
-    DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
-    DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
-    Struct as IcebergSpecStruct,
-};
+use iceberg::spec::DataFile as IcebergSpecDataFile;
 use kvengine::ShardMeta;
 use tidb_query_common::execute_stats::ExecuteStats;
 
@@ -15,9 +11,8 @@ mod scan;
 mod to_arrow;
 
 pub(crate) use iceberg_parquet::ObjectLocation;
-use iceberg_parquet::{ExportedShard, IcebergParquetWriter};
+use iceberg_parquet::{ExportedShard, IcebergTableWriter};
 pub use iceberg_parquet::{
-    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
     PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
 };
 #[cfg(test)]
@@ -25,7 +20,7 @@ pub(crate) use scan::scan_table_arrow_batches;
 use scan::{ShardScanTask, ShardScanner};
 
 use crate::{
-    ErrorKind, IcebergDataFileFacts, ResolvedExportTable, Result, ResultContext, Schemas,
+    ErrorKind, ResolvedExportTable, Result, Schemas,
     context::{
         PackedExportContextConfig, PackedExportIo, PackedExportProgressObserver,
         PackedExportTablePublishedEvent,
@@ -34,59 +29,18 @@ use crate::{
     utils::{Range, shard_scan_ranges_with_metas},
 };
 
-impl IcebergDataFileFacts {
-    /// Promote these persisted object facts into the first metadata-facing
-    /// Iceberg data-file description once a fully qualified file location is
-    /// known.
-    pub fn describe_at_location(&self, location: impl Into<String>) -> Result<IcebergSpecDataFile> {
-        let location = location.into();
-        if location.is_empty() {
-            return Err(ErrorKind::EmptyIcebergValue {
-                name: "iceberg data file location",
-            }
-            .into());
-        }
-
-        let record_count = u64::try_from(self.row_count).with_context(format_args!(
-            "failed to report iceberg record count for {}",
-            self.object_key
-        ))?;
-        build_iceberg_data_file_descriptor(&location, record_count, self.file_size_bytes)
-    }
-}
-
-fn build_iceberg_data_file_descriptor(
-    location: &str,
-    record_count: u64,
-    file_size_bytes: u64,
-) -> Result<IcebergSpecDataFile> {
-    IcebergSpecDataFileBuilder::default()
-        .content(IcebergSpecDataContentType::Data)
-        .file_path(location.to_owned())
-        .file_format(IcebergSpecDataFileFormat::Parquet)
-        .partition(IcebergSpecStruct::empty())
-        .record_count(record_count)
-        .file_size_in_bytes(file_size_bytes)
-        .build()
-        .map_err(|e| {
-            ErrorKind::InvalidIcebergOperation {
-                operation: "build iceberg data file",
-                reason: format_args!("{location}: {e}").to_string(),
-            }
-            .into()
-        })
-}
-
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-/// File facts for one shard that became one Iceberg data file.
+/// Aggregate file facts for one completed shard pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStat {
     /// Physical shard id that produced this data file.
     pub shard_id: u64,
-    /// Rows written into this Parquet data file.
+    /// Parquet files emitted by the official rolling writer.
+    pub file_count: usize,
+    /// Rows written across the shard's Parquet files.
     pub row_count: u64,
-    /// Encoded data-file payload size in bytes.
+    /// Encoded payload size across the shard's Parquet files.
     pub bytes: u64,
 }
 
@@ -99,10 +53,8 @@ pub struct ShardExportedEvent {
     pub executor_stats: ExecuteStats,
     /// Time spent scanning, decoding, and building the shard's Arrow batch.
     pub scan_decode_elapsed: Duration,
-    /// Time spent lowering the Arrow batch and encoding Parquet.
-    pub parquet_encode_elapsed: Duration,
-    /// Time spent writing the Parquet data file to object storage.
-    pub object_write_elapsed: Duration,
+    /// Time spent lowering, encoding, and streaming Parquet to object storage.
+    pub parquet_write_elapsed: Duration,
 }
 
 /// Event emitted by the packed-snapshot data-file pipeline.
@@ -132,16 +84,16 @@ fn data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
 pub(crate) struct DataFilePipeline {
     hook: Box<PackedExportProgressObserver>,
     scanner: ShardScanner,
-    writer: IcebergParquetWriter,
+    writer: IcebergTableWriter,
+    data_files: Vec<IcebergSpecDataFile>,
     tasks: VecDeque<ShardScanTask>,
-    join_set: tokio::task::JoinSet<Result<Option<ExportedShard>>>,
+    join_set: tokio::task::JoinSet<Result<ExportedShard>>,
     concurrency: usize,
 }
 
 impl DataFilePipeline {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         io: Arc<PackedExportIo>,
-        cluster_id: u64,
         keyspace_id: u32,
         export_config: &mut PackedExportContextConfig,
         table: &ResolvedExportTable,
@@ -150,21 +102,18 @@ impl DataFilePipeline {
     ) -> Result<Self> {
         let schema = Arc::new(Schemas::new(table)?);
         let iceberg_schema = Arc::new(IcebergSinkSchema::new(schema.arrow_schema())?);
-        let metadata =
-            iceberg_schema.build_table_metadata(schema.table_name(), table_location.location())?;
         let hook = std::mem::replace(
             &mut export_config.export_progress_observer,
             Box::new(|_| {}),
         );
-        let writer = IcebergParquetWriter::new(
+        let writer = IcebergTableWriter::new(
             io.clone(),
-            cluster_id,
             table_location,
             iceberg_schema,
             schema.database_name(),
             schema.table_name(),
-            metadata,
-        );
+        )
+        .await?;
         let scanner = ShardScanner::new(io, export_config.read_ts, schema);
         let scan_range = Range::of_table(keyspace_id, &table.table_info);
         let tasks = shard_scan_ranges_with_metas(shard_metas, &scan_range)
@@ -175,6 +124,7 @@ impl DataFilePipeline {
             hook,
             scanner,
             writer,
+            data_files: Vec::new(),
             tasks,
             join_set: tokio::task::JoinSet::new(),
             concurrency: export_config.concurrency,
@@ -184,15 +134,15 @@ impl DataFilePipeline {
     pub(crate) async fn run(&mut self) -> Result<PublishedIcebergTableFacts> {
         self.spawn_ready_tasks();
         while let Some(joined) = self.join_set.join_next().await {
-            if let Some(exported) = joined.map_err(data_file_join_error)?? {
-                self.writer.record_data_file(exported.descriptor);
-                self.emit(DataFilePipelineEvent::ShardExported(exported.event));
-            }
+            let exported = joined.map_err(data_file_join_error)??;
+            self.data_files.extend(exported.descriptors);
+            self.emit(DataFilePipelineEvent::ShardExported(exported.event));
             self.spawn_ready_tasks();
         }
         debug_assert!(self.tasks.is_empty());
 
-        let (published, facts) = self.writer.publish().await?;
+        let descriptors = std::mem::take(&mut self.data_files);
+        let (published, facts) = self.writer.publish(descriptors).await?;
         self.emit(DataFilePipelineEvent::TablePublished(published));
         Ok(facts)
     }
@@ -207,12 +157,15 @@ impl DataFilePipeline {
                 break;
             };
             let scanner = self.scanner.clone();
-            let data_file_writer = self.writer.data_file_writer();
+            let shard_id = task.meta.id;
+            let shard_data_sequence = task.meta.data_persisted_log_index();
+            let data_file_writer = self.writer.data_file_writer(shard_id, shard_data_sequence);
             self.join_set.spawn(async move {
-                let Some(scanned) = scanner.scan_shard(task).await? else {
-                    return Ok(None);
-                };
-                data_file_writer.write_shard(scanned).await.map(Some)
+                tikv_util::init_task_local(async move {
+                    let scanned = scanner.open_shard(task).await?;
+                    data_file_writer.write_shard(scanned).await
+                })
+                .await
             });
         }
     }

@@ -16,10 +16,7 @@ use txn_types::TimeStamp;
 use uuid::Uuid;
 
 use super::*;
-use crate::{
-    test_util::{StoredPublishedIcebergTable, block_on},
-    utils::Range,
-};
+use crate::{test_util::block_on, utils::Range};
 
 const PLAYGROUND_SCHEMA_WAREHOUSE_ROOT: &str = "_packed_to_iceberg_playground_schema_read";
 
@@ -152,34 +149,23 @@ fn resolve_real_tpcc_business_table(
 }
 
 fn playground_published_manifest_stats(
-    published: &StoredPublishedIcebergTable,
+    descriptors: &[iceberg::spec::DataFile],
 ) -> PlaygroundPublishedManifestStats {
     PlaygroundPublishedManifestStats {
-        parquet_files: published.manifest.entries().len(),
-        row_count: published
-            .manifest
-            .entries()
+        parquet_files: descriptors.len(),
+        row_count: descriptors.iter().map(|file| file.record_count()).sum(),
+        parquet_bytes: descriptors
             .iter()
-            .map(|entry| entry.record_count())
+            .map(|file| file.file_size_in_bytes())
             .sum(),
-        parquet_bytes: published
-            .manifest
-            .entries()
+        max_parquet_file_rows: descriptors
             .iter()
-            .map(|entry| entry.file_size_in_bytes())
-            .sum(),
-        max_parquet_file_rows: published
-            .manifest
-            .entries()
-            .iter()
-            .map(|entry| entry.record_count())
+            .map(|file| file.record_count())
             .max()
             .unwrap_or(0),
-        max_parquet_file_bytes: published
-            .manifest
-            .entries()
+        max_parquet_file_bytes: descriptors
             .iter()
-            .map(|entry| entry.file_size_in_bytes())
+            .map(|file| file.file_size_in_bytes())
             .max()
             .unwrap_or(0),
     }
@@ -215,22 +201,30 @@ fn publish_playground_tpcc_table(
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
     let data_file_stats = Arc::new(Mutex::new(Vec::new()));
+    let published_descriptors = Arc::new(Mutex::new(Vec::new()));
     ctx.replace_export_progress_observer_for_test({
         let table_name = table_name.clone();
         let data_file_stats = data_file_stats.clone();
+        let published_descriptors = published_descriptors.clone();
         move |event| {
-            let Some(stat) = event.data_file_stat() else {
-                return;
-            };
-            data_file_stats.lock().unwrap().push(stat.clone());
-            eprintln!(
-                "Playground live_shard table={} elapsed_seconds={:.3} shard={} rows={} parquet_bytes={}",
-                table_name,
-                started.elapsed().as_secs_f64(),
-                stat.shard_id,
-                stat.row_count,
-                stat.bytes,
-            );
+            match event {
+                DataFilePipelineEvent::ShardExported(event) => {
+                    let stat = &event.stat;
+                    data_file_stats.lock().unwrap().push(stat.clone());
+                    eprintln!(
+                        "Playground live_shard table={} elapsed_seconds={:.3} shard={} parquet_files={} rows={} parquet_bytes={}",
+                        table_name,
+                        started.elapsed().as_secs_f64(),
+                        stat.shard_id,
+                        stat.file_count,
+                        stat.row_count,
+                        stat.bytes,
+                    );
+                }
+                DataFilePipelineEvent::TablePublished(event) => {
+                    *published_descriptors.lock().unwrap() = event.descriptors.clone();
+                }
+            }
         }
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
@@ -238,8 +232,7 @@ fn publish_playground_tpcc_table(
     let mut data_file_stats = data_file_stats.lock().unwrap().clone();
     data_file_stats.sort_by_key(|stat| stat.shard_id);
     let metadata_location = facts.metadata_file.location.clone();
-    let published = StoredPublishedIcebergTable::load(dfs, facts);
-    let stats = playground_published_manifest_stats(&published);
+    let stats = playground_published_manifest_stats(&published_descriptors.lock().unwrap());
 
     PlaygroundTpccTableExportReport {
         table_name,
@@ -317,8 +310,8 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
     );
     for stat in &report.data_file_stats {
         eprintln!(
-            "Playground shard table={} shard={} rows={} parquet_bytes={}",
-            report.table_name, stat.shard_id, stat.row_count, stat.bytes,
+            "Playground shard table={} shard={} parquet_files={} rows={} parquet_bytes={}",
+            report.table_name, stat.shard_id, stat.file_count, stat.row_count, stat.bytes,
         );
     }
 }
@@ -559,8 +552,15 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
 
     assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
     assert_eq!(report.row_count, 9_000_000);
-    assert!(report.parquet_files <= report.shard_count);
-    assert_eq!(report.data_file_stats.len(), report.parquet_files);
+    assert_eq!(report.data_file_stats.len(), report.shard_count);
+    assert_eq!(
+        report
+            .data_file_stats
+            .iter()
+            .map(|stat| stat.file_count)
+            .sum::<usize>(),
+        report.parquet_files
+    );
     assert!(
         report.data_file_stats.iter().all(|stat| stat.row_count > 0),
         "customer file stat report should describe non-empty shards"
@@ -614,7 +614,14 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_
     );
     assert!(report.row_count > 0);
     assert!(report.parquet_files > 0);
-    assert_eq!(report.data_file_stats.len(), report.parquet_files);
+    assert_eq!(
+        report
+            .data_file_stats
+            .iter()
+            .map(|stat| stat.file_count)
+            .sum::<usize>(),
+        report.parquet_files
+    );
     assert!(
         report.data_file_stats.iter().all(|stat| stat.row_count > 0),
         "selected TPCC file stat report should describe non-empty shards"

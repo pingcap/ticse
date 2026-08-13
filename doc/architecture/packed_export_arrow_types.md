@@ -72,16 +72,16 @@ trait, registry, or parallel type enum.
 | `type_codec.rs` | TiDB `FieldType` and `VectorValue` to Arrow fields and arrays; no Iceberg mapping |
 | `iceberg_schema.rs` | Iceberg field IDs, necessary Arrow lowering, and Iceberg schema derivation |
 | `data/to_arrow.rs` | Pull decoded executor output into `RecordBatch` |
-| `data/iceberg_parquet.rs` | Lower incompatible batches and publish data files and table metadata |
-| `parquet_files.rs` | Let `parquet-arrow` encode an Iceberg write batch |
+| `data/iceberg_parquet.rs` | Lower batches, stream them through the official Iceberg writer, and publish the table |
+| `iceberg_io.rs` | Adapt the process-local `Dfs` handle to Iceberg `FileIO` |
 
 `PackedArrowBatch` is removed. `RecordBatch` crosses the scan-to-sink boundary
-directly. `ScannedDataBatch` remains a transport envelope for executor
-statistics and timing.
+directly. Each shard task pulls bounded batches from `ShardBatchScanner` and
+awaits the Iceberg writer before requesting another batch.
 
-The existing Iceberg publication code is not reorganized further as part of
-this change. A second sink can be added as a sibling Arrow consumer when it is
-needed.
+Iceberg-rust owns Parquet encoding, data-file descriptions, manifests, manifest
+lists, table metadata, and append commits. A second sink can be added as a
+sibling Arrow consumer when it is needed.
 
 ### Arrow field metadata
 
