@@ -363,7 +363,9 @@ def Duration() -> RowPanel:
     return layout.row_panel
 
 
-def Cluster() -> RowPanel:
+def Cluster(
+    uptime_label_selector: str = 'job=~".*(tikv|copr|schema-manager).*"',
+) -> RowPanel:
     layout = Layout(title="Cluster")
     layout.row(
         [
@@ -638,9 +640,7 @@ def Cluster() -> RowPanel:
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=[
-                                    'job=~".*(tikv|copr|schema-manager).*"'
-                                ],
+                                label_selectors=[uptime_label_selector],
                             ),
                         ),
                         legend_format=r"{{instance}}",
@@ -1511,13 +1511,13 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         thread_cpu_panel_pair(
             title="KvEngine worker CPU",
-            label_selector='name=~"txn-chunk-worker.*"',
+            label_selector='name=~"txn_chunk_worker.*"',
         )
     )
     layout.row(
         thread_cpu_panel_pair(
             title="RfEngine worker CPU",
-            label_selector='name=~"sub-compact-wkr.*|compact-wal-worker.*"',
+            label_selector='name=~"sub_compact_wkr.*|compact_wal_worker.*"',
         )
     )
     layout.row(
@@ -1549,7 +1549,7 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         thread_cpu_panel_pair(
             title="Backup CPU",
-            label_selector='name=~"(backup-worker|bkwkr|backup_endpoint).*"',
+            label_selector='name=~"(backup_worker|bkwkr|backup_endpoint).*"',
         )
     )
     layout.row(
@@ -1585,14 +1585,14 @@ def ThreadCPU() -> RowPanel:
         thread_cpu_panel_pair(
             title="DFS worker CPU",
             description="The CPU utilization of DFS worker threads",
-            label_selector='name=~"(builtin-dfs.*|memory-fs.*|s3-client.*)"',
+            label_selector='name=~"(builtin_dfs.*|memory_fs.*|s3_client.*)"',
         )
     )
     layout.row(
         thread_cpu_panel_pair(
             title="Cloud worker CPU",
             description="The CPU utilization of Cloud worker threads",
-            label_selector='name=~"worker-server.*"',
+            label_selector='name=~"worker_server.*"',
         )
     )
     layout.row(
@@ -6298,6 +6298,11 @@ def KvEngine() -> RowPanel:
             ),
         ]
     )
+    return layout.row_panel
+
+
+def IA() -> RowPanel:
+    layout = Layout(title="IA")
     layout.row(
         [
             graph_panel(
@@ -6980,7 +6985,11 @@ def RaftEngine() -> RowPanel:
     return layout.row_panel
 
 
-def CloudWorkerService() -> RowPanel:
+def CloudWorkerService(
+    copr_process_selector: str = 'job=~"coprocessor-worker"',
+    tikv_process_selector: str = 'job=~"tikv-worker"',
+    cop_worker_prefetch_selectors: list[str] = ['instance=~"$worker_instance"'],
+) -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
     layout.row(
         [
@@ -6992,13 +7001,13 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -7006,7 +7015,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -7014,7 +7023,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -7029,13 +7038,13 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -7043,7 +7052,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -7051,7 +7060,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"coprocessor-worker"'],
+                            label_selectors=[copr_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -7070,13 +7079,13 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -7084,7 +7093,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -7092,7 +7101,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -7107,13 +7116,13 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -7121,7 +7130,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -7129,7 +7138,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=[tikv_process_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -7433,7 +7442,8 @@ def CloudWorkerService() -> RowPanel:
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_remote_cop_prefetch_cache_hit_percent",
-                            label_selectors=['instance=~"$worker_instance"'],
+                            label_selectors=cop_worker_prefetch_selectors,
+                            by_labels=[],
                             skip_default_instance=True,
                         ),
                         legend_format="prefetch cache hit",
@@ -10581,6 +10591,7 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
+        IA(),
         KvEngineCompaction(),
         # Not supported.
         # InMemoryEngine(),

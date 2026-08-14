@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).parent.parent
+DETAILS_SOURCE = ROOT / "tikv_details.dashboard.py"
+DETAILS_JSON = ROOT / "tikv_details.json"
+SERVERLESS_DETAILS_JSON = ROOT / "tikv_details_serverless.json"
+SERVERLESS_WORKER_JSON = ROOT / "tikv_worker_serverless.json"
+
+
+def jq(filter_expression: str, *paths: Path) -> str:
+    result = subprocess.run(
+        ["jq", "-s", "-e", filter_expression, *(str(path) for path in paths)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+class DashboardContractsTest(unittest.TestCase):
+    def test_thread_cpu_pair_selectors_use_sanitized_thread_names(self):
+        source = ast.parse(DETAILS_SOURCE.read_text(encoding="utf-8"))
+        selectors: list[str] = []
+        for node in ast.walk(source):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "thread_cpu_panel_pair"
+            ):
+                continue
+            for keyword in node.keywords:
+                if (
+                    keyword.arg == "label_selector"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                ):
+                    selectors.append(keyword.value.value)
+
+        self.assertTrue(selectors)
+        selectors_without_character_classes = [
+            re.sub(r"\[[^]]*\]", "", selector) for selector in selectors
+        ]
+        self.assertFalse(
+            [
+                selector
+                for selector in selectors_without_character_classes
+                if "-" in selector
+            ]
+        )
+
+    def test_ia_panels_are_in_a_standalone_row(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(path=path.name):
+                self.assertEqual(
+                    jq(
+                        """.[0] | ([.panels[].title] | index("IA") != null) and
+                        ([.panels[] | select(.title == "Kv Engine") |
+                        .panels[].title] | all(startswith("IA ") | not))""",
+                        path,
+                    ),
+                    "true",
+                )
+
+    def test_serverless_ia_and_uptime_select_tikv_container(self):
+        self.assertEqual(
+            jq(
+                """.[0] | ([.panels[] | select(.title == "IA") |
+                .panels[].targets[]?.expr] | all(contains("container=\\\"tikv\\\"")))
+                and ([.panels[] | select(.title == "Cluster") | .panels[] |
+                select(.title == "Uptime") | .targets[].expr] |
+                all(contains("container=\\\"tikv\\\"") and
+                (contains("job=") | not)))""",
+                SERVERLESS_DETAILS_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_worker_dashboard_owns_worker_rows_and_configuration(self):
+        self.assertEqual(
+            jq(
+                """.[0] as $details | .[1] as $worker |
+                ($worker.__inputs == $details.__inputs) and
+                ($worker.templating == $details.templating) and
+                ([$worker.panels[].title] == ["IA", "Cloud Worker Service",
+                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager"]) and
+                ([$details.panels[].title] |
+                index("Cloud Worker Service") == null and
+                index("Cloud Worker - Native BR") == null and
+                index("Cloud Worker - Schema Manager") == null)""",
+                SERVERLESS_DETAILS_JSON,
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_worker_prefetch_panel_follows_duration(self):
+        self.assertEqual(
+            jq(
+                """.[0] | ([.panels[] | select(.title == "IA") |
+                .panels[].targets[]?.expr] | length > 0 and
+                all(contains("container=~\\\"tikv-worker|cop-worker\\\""))) and
+                ([.panels[] | select(.title == "IA") | .panels[].title] |
+                index("Cop Worker IA Prefetch Cache Hit") == null) and
+                ([.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[].title] |
+                index("Cop Worker IA Prefetch Cache Hit") ==
+                (index("TiKV/Cop Worker Duration (P99)") + 1)) and
+                ([.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title == "Cop Worker IA Prefetch Cache Hit") |
+                .targets[].expr] | length > 0 and
+                all(contains("container=\\\"cop-worker\\\"") and
+                contains("instance=~\\\"$worker_instance\\\"")))""",
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_worker_process_metrics_select_role_containers(self):
+        self.assertEqual(
+            jq(
+                """.[0] | ([.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title | startswith("Copr Worker ")) |
+                .targets[].expr] | map(select(test("process_cpu_seconds_total|
+                tikv_server_cpu_cores_quota|process_resident_memory_bytes|
+                tikv_server_memory_quota_bytes"))) |
+                all(contains("container=\\\"cop-worker\\\"") and
+                (contains("job=") | not))) and
+                ([.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title | startswith("TiKV Worker ")) |
+                .targets[].expr] | map(select(test("process_cpu_seconds_total|
+                tikv_server_cpu_cores_quota|process_resident_memory_bytes|
+                tikv_server_memory_quota_bytes"))) |
+                all(contains("container=\\\"tikv-worker\\\"") and
+                (contains("job=") | not)))""",
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

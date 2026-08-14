@@ -41,11 +41,13 @@ uv sync
 # Generate JSON
 .venv/bin/generate-dashboard -o tikv_details.json tikv_details.dashboard.py
 .venv/bin/generate-dashboard -o tikv_details_serverless.json tikv_details_serverless.dashboard.py
+.venv/bin/generate-dashboard -o tikv_worker_serverless.json tikv_worker_serverless.dashboard.py
 
 # Checksum (run from repo root to match the Docker-generated path prefix)
 cd ../..
 sha256sum ./metrics/grafana/tikv_details.json > metrics/grafana/tikv_details.json.sha256
 sha256sum ./metrics/grafana/tikv_details_serverless.json > metrics/grafana/tikv_details_serverless.json.sha256
+sha256sum ./metrics/grafana/tikv_worker_serverless.json > metrics/grafana/tikv_worker_serverless.json.sha256
 ```
 
 #### Adding Dependencies
@@ -65,4 +67,7 @@ uv add <package-name>
 | `tikv_details_serverless.dashboard.py` | Serverless TiKV Details wrapper and template variables |
 | `tikv_details_serverless.json` | Generated serverless JSON — do not edit manually |
 | `tikv_details_serverless.json.sha256` | SHA256 checksum of `tikv_details_serverless.json` (generated alongside the JSON) |
+| `tikv_worker_serverless.dashboard.py` | Serverless TiKV Worker dashboard |
+| `tikv_worker_serverless.json` | Generated serverless TiKV Worker JSON — do not edit manually |
+| `tikv_worker_serverless.json.sha256` | SHA256 checksum of `tikv_worker_serverless.json` (generated alongside the JSON) |
 | `pyproject.toml` | Project metadata and dependency declarations |
