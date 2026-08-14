@@ -130,9 +130,12 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
+    // Logical KV payload size of all row-format SSTables (L0 + CF levels).
     pub(crate) estimated_kv_size: AtomicU64,
     pub(crate) estimated_ia_kv_size: AtomicU64,
+    // Physical file size of all columnar files (L0/L1/L2).
     pub(crate) estimated_columnar_size: AtomicU64,
+    // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
@@ -3723,6 +3726,8 @@ impl ShardDataCore {
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
             } else {
+                // If the L0 table is not fully contained in the shard data bound, count half
+                // of its size, entries, and kv_size as a split-boundary estimate.
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
@@ -4766,6 +4771,17 @@ impl ShardRange {
         }
     }
 
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
+        }
+    }
+
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(snap.get_outer_start(), snap.get_outer_end())
     }
@@ -5131,8 +5147,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

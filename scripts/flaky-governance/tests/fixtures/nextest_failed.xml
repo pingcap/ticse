@@ -1,0 +1,1 @@
+<testsuite name="suite"><testcase classname="pkg::tests" name="never_recovers"><failure message="final" /><rerunFailure message="retry" /></testcase></testsuite>

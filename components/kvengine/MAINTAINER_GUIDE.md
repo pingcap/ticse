@@ -355,9 +355,11 @@ Invariant:
 
 Memtable storage invariants:
 
-- `kvengine.enable-crossbeam-memtable` selects the backend at startup. The
-  original Arena skiplist is the default; every new, split, or switched
-  memtable inherits the selected backend.
+- `kvengine.enable-crossbeam-memtable` selects the production shard backend at
+  startup. Crossbeam is the default; set the option to false to use the
+  original Arena skiplist. Every new, split, or switched memtable inherits the
+  selected backend. Code paths without a production shard configuration,
+  including remote memtable reconstruction, also default to Crossbeam.
 - Arena memtables retain the original 16 MiB encoded-value limit. Raft entries
   above 16 MiB are accepted only when the Crossbeam backend is enabled.
 - In the Crossbeam backend, versions for one key form an immutable newest-first
@@ -1228,8 +1230,27 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA cache cap updates refresh the small/main queue max caps. Static live caps
+  change immediately. Dynamic cap reductions immediately clamp the current
+  live caps and schedule a queue trim; increases take effect on the next
+  total-data-size notification.
+- Online memory-cap updates must be at least `64 * segment-size`, matching the
+  dynamic small-queue floor. Startup keeps the existing behavior, and a
+  disk-only update does not revalidate an unchanged memory cap.
+- Online cap updates require IA to be enabled at startup; they cannot enable a
+  disabled IA manager.
+- A new remote segment larger than the live small queue is rejected before
+  its remote read starts. A read that already passed this check is allowed to
+  finish across an online shrink; S3-FIFO then trims it against the new live
+  cap. Existing and restart-restored main-store segments remain readable and
+  are governed by normal main-queue trimming.
+- Remote-read memory admission starts at the configured small queue cap plus
+  the larger of one full small queue or the fixed concurrent-read buffer. The
+  extra queue-sized headroom guarantees that one largest legal item can finish
+  loading and trigger eviction even when the small queue is full. Admission
+  grows with online memory-cap increases but remains at its high-water mark
+  after decreases; active S3-FIFO trimming enforces the lower live cache cap
+  without revoking in-use permits.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online

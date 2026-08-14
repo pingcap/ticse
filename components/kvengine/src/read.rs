@@ -65,10 +65,7 @@ use crate::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
             FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
-        memtable::{
-            ARENA_MAX_ENCODED_VALUE_SIZE, CfTable, Hint, MemTableImplementation, SkipList,
-            WriteBatch, skl_ext::SkipListExt,
-        },
+        memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
@@ -336,17 +333,6 @@ impl SnapAccess {
                 row.user_meta.commit_ts,
                 &row.value,
             );
-        }
-        // A Crossbeam-enabled CSE can send a large in-memory row to a remote
-        // reader. Select the only backend capable of reconstructing it; small
-        // remote memtables retain the default Arena implementation.
-        if mem_tbl.implementation() == MemTableImplementation::Arena
-            && wb
-                .entries
-                .iter()
-                .any(|entry| entry.encoded_val_size() > ARENA_MAX_ENCODED_VALUE_SIZE)
-        {
-            *mem_tbl = CfTable::with_implementation(MemTableImplementation::Crossbeam);
         }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         Ok(())

@@ -35,7 +35,7 @@ use crate::{
     table::{
         BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
-        memtable::CfTable,
+        memtable::{CfTable, MemTableImplementation},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
@@ -53,7 +53,29 @@ const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 #[maybe_async::test]
 async fn test_engine() {
     ::test_util::init_log_for_test();
-    let (engine, applier_tx) = new_test_engine();
+    for implementation in [
+        MemTableImplementation::Arena,
+        MemTableImplementation::Crossbeam,
+    ] {
+        test_engine_with_memtable_implementation(implementation).await;
+    }
+}
+
+#[maybe_async::both]
+async fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+            options.enable_crossbeam_memtable = implementation == MemTableImplementation::Crossbeam;
+        });
+    assert_eq!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .get_writable_mem_table()
+            .implementation(),
+        implementation
+    );
+
     // FIXME(youjiali1995): split has bugs.
     //
     // let mut keys = vec![];
@@ -134,13 +156,13 @@ async fn test_large_value_survives_memtable_flush() {
 }
 
 #[test]
-fn test_default_engine_uses_arena_memtable() {
+fn test_default_engine_uses_crossbeam_memtable() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     assert_eq!(
         shard.get_writable_mem_table().implementation(),
-        crate::table::memtable::MemTableImplementation::Arena
+        crate::table::memtable::MemTableImplementation::Crossbeam
     );
 }
 
