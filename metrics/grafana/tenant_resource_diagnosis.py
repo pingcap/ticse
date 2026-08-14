@@ -20,6 +20,9 @@ USER = 'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster=~"$cluster_id"'
 USER_KEYSPACE = (
     'k8s_cluster="$k8s_cluster",scope="user",keyspace_name=~"$cluster_id"'
 )
+USER_PHYSICAL = (
+    'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster="$tidb_cluster"'
+)
 PD = 'k8s_cluster="$k8s_cluster",job="tidb-pd",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
 
@@ -56,10 +59,11 @@ def logical_cluster_aggregate(
 ) -> str:
     """Aggregate a TiDB metric by one portable logical-cluster label.
 
-    Essential V2 exposes the logical cluster as keyspace_name, while Premium
-    exposes it as tidb_cluster (tidb_cluster_id after Clinic rewriting). The
-    two branches are normalized so every panel can group and join on the same
-    logical_cluster_id label.
+    Essential V2 metrics that support tenant attribution expose keyspace_name,
+    while Premium exposes tidb_cluster (tidb_cluster_id after Clinic rewriting).
+    Some Essential V2 TiDB process metrics only expose the physical shared-pool
+    ID, so a final physical branch keeps those panels observable without
+    pretending the value is tenant-attributed.
     """
 
     labels = ("logical_cluster_id",) + group_by
@@ -83,6 +87,8 @@ def logical_cluster_aggregate(
         + branch(USER_KEYSPACE, "keyspace_name")
         + " or "
         + branch(USER, "tidb_cluster")
+        + " or "
+        + branch(USER_PHYSICAL, "tidb_cluster")
         + ")"
     )
 

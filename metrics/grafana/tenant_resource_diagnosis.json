@@ -145,7 +145,7 @@
       },
       "targets": [
         {
-          "expr": "count((count by (logical_cluster_id) (label_replace(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "count((count by (logical_cluster_id) (label_replace(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "",
           "refId": "A",
           "instant": false
@@ -187,7 +187,7 @@
       },
       "targets": [
         {
-          "expr": "sum((sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "sum((sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "",
           "refId": "A",
           "instant": false
@@ -229,7 +229,7 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum by (le) ((sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
+          "expr": "histogram_quantile(0.99, sum by (le) ((sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
           "legendFormat": "",
           "refId": "A",
           "instant": false
@@ -271,7 +271,7 @@
       },
       "targets": [
         {
-          "expr": "sum((sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "sum((sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "",
           "refId": "A",
           "instant": false
@@ -355,7 +355,7 @@
       },
       "targets": [
         {
-          "expr": "sum((sum by (logical_cluster_id) (label_replace(tidb_server_connections{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_connections{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "sum((sum by (logical_cluster_id) (label_replace(tidb_server_connections{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_connections{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_connections{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "",
           "refId": "A",
           "instant": false
@@ -397,7 +397,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",result=\"OK\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -436,13 +436,13 @@
       },
       "targets": [
         {
-          "expr": "topk(10, histogram_quantile(0.99, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
+          "expr": "topk(10, histogram_quantile(0.99, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
           "legendFormat": "P99 \u00b7 {{logical_cluster_id}}",
           "refId": "A",
           "instant": false
         },
         {
-          "expr": "topk(10, histogram_quantile(0.90, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
+          "expr": "topk(10, histogram_quantile(0.90, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_handle_query_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
           "legendFormat": "P90 \u00b7 {{logical_cluster_id}}",
           "refId": "B",
           "instant": false
@@ -498,7 +498,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",result=\"Error\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -548,7 +548,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_slow_query_process_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_slow_query_process_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_server_slow_query_process_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_slow_query_process_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_server_slow_query_process_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -598,7 +598,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_executor_affected_rows{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_executor_affected_rows{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_executor_affected_rows{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_executor_affected_rows{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_executor_affected_rows{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -637,7 +637,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, histogram_quantile(0.99, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_conn_idle_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_conn_idle_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
+          "expr": "topk(10, histogram_quantile(0.99, (sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_conn_idle_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_conn_idle_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",in_txn=\"1\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id, le) (label_replace(rate(tidb_server_conn_idle_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",in_txn=\"1\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -738,7 +738,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) + sum by (logical_cluster_id) (label_replace(rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\"))) / on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(rate(tidb_session_resource_group_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_session_resource_group_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) + sum by (logical_cluster_id) (label_replace(rate(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"$cluster_id\",type=\"tp\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\"))) / on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(rate(tidb_session_resource_group_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_session_resource_group_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_session_resource_group_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -777,7 +777,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -816,7 +816,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))) / on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(tidb_server_maxprocs{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_maxprocs{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(rate(process_cpu_seconds_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",job=\"tidb-server\"}[$__rate_interval]), \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))) / on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(tidb_server_maxprocs{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_maxprocs{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(tidb_server_maxprocs{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "{{logical_cluster_id}}",
           "refId": "A",
           "instant": false
@@ -872,13 +872,13 @@
       },
       "targets": [
         {
-          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "up \u00b7 {{logical_cluster_id}}",
           "refId": "A",
           "instant": false
         },
         {
-          "expr": "topk(10, (count by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))) - on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
+          "expr": "topk(10, (count by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or count by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))) - on (logical_cluster_id) (sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",keyspace_name=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"keyspace_name\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=~\"$cluster_id\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\")) or sum by (logical_cluster_id) (label_replace(up{k8s_cluster=\"$k8s_cluster\",scope=\"user\",tidb_cluster=\"$tidb_cluster\",job=\"tidb-server\"}, \"logical_cluster_id\", \"$1\", \"tidb_cluster\", \"(.+)\"))))",
           "legendFormat": "down \u00b7 {{logical_cluster_id}}",
           "refId": "B",
           "instant": false
