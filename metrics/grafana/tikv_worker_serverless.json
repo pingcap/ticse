@@ -133,7 +133,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -141,14 +141,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -156,14 +156,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -171,14 +171,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -186,7 +186,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -311,7 +311,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n)) by (instance) ",
+              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -319,14 +319,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n)) by (instance) ",
+              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -334,14 +334,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -349,14 +349,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -364,7 +364,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"cop-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -489,7 +489,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -497,14 +497,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -512,14 +512,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -527,14 +527,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -542,7 +542,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -667,7 +667,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n)) by (instance) ",
+              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -675,14 +675,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n)) by (instance) ",
+              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -690,14 +690,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -705,14 +705,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -720,7 +720,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${worker_instance:regex}\",container=\"tikv-worker\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -1447,7 +1447,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_worker_limiter_waiting_requests_counter\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (type, $additional_groupby) ",
+              "expr": "sum((\n    tikv_worker_limiter_waiting_requests_counter\n    {instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1455,7 +1455,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    tikv_worker_limiter_waiting_requests_counter\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (type, $additional_groupby) ",
+              "query": "sum((\n    tikv_worker_limiter_waiting_requests_counter\n    {instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3105,7 +3105,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_worker_memory_limiter_current_used\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (instance, $additional_groupby) ",
+              "expr": "sum((\n    tikv_worker_memory_limiter_current_used\n    {instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3113,7 +3113,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    tikv_worker_memory_limiter_current_used\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (instance, $additional_groupby) ",
+              "query": "sum((\n    tikv_worker_memory_limiter_current_used\n    {instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\"}\n    \n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3546,7 +3546,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    \n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3554,14 +3554,14 @@
               "intervalFactor": 1,
               "legendFormat": "total-$optional_quantile {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    \n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    \n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3569,14 +3569,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-$optional_quantile {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    \n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_worker_native_br_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    tikv_worker_native_br_duration_seconds_sum\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    tikv_worker_native_br_duration_seconds_count\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
+              "expr": "(sum(rate(\n    tikv_worker_native_br_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    tikv_worker_native_br_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3584,7 +3584,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-avg {{$additional_groupby}}",
               "metric": "",
-              "query": "(sum(rate(\n    tikv_worker_native_br_duration_seconds_sum\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    tikv_worker_native_br_duration_seconds_count\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
+              "query": "(sum(rate(\n    tikv_worker_native_br_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    tikv_worker_native_br_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3709,7 +3709,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_native_br_counter\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(rate(\n    tikv_worker_native_br_counter\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3717,7 +3717,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_native_br_counter\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(rate(\n    tikv_worker_native_br_counter\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3842,7 +3842,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_backup_success\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "expr": "sum(rate(\n    native_br_backup_success\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3850,14 +3850,14 @@
               "intervalFactor": 1,
               "legendFormat": "success {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    native_br_backup_success\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "query": "sum(rate(\n    native_br_backup_success\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_backup_error\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "expr": "sum(rate(\n    native_br_backup_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3865,7 +3865,7 @@
               "intervalFactor": 1,
               "legendFormat": "error {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    native_br_backup_error\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "query": "sum(rate(\n    native_br_backup_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -3990,7 +3990,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_restore_error\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(rate(\n    native_br_restore_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -3998,14 +3998,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    native_br_restore_error\n    \n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(rate(\n    native_br_restore_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_restore_rfengine_wal_epoch_overwritten_error\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "expr": "sum(rate(\n    native_br_restore_rfengine_wal_epoch_overwritten_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4013,7 +4013,7 @@
               "intervalFactor": 1,
               "legendFormat": "wal_epoch_overwritten {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    native_br_restore_rfengine_wal_epoch_overwritten_error\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "query": "sum(rate(\n    native_br_restore_rfengine_wal_epoch_overwritten_error\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -4138,7 +4138,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_restored_snapshot_bytes\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "expr": "sum(rate(\n    native_br_restored_snapshot_bytes\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4146,7 +4146,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    native_br_restored_snapshot_bytes\n    \n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "query": "sum(rate(\n    native_br_restored_snapshot_bytes\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -4252,7 +4252,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    native_br_restore_snapshot_request_secs_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le) ",
+              "expr": "sum(increase(\n    native_br_restore_snapshot_request_secs_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le) ",
               "format": "heatmap",
               "hide": false,
               "instant": false,
@@ -4260,7 +4260,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{le}}",
               "metric": "",
-              "query": "sum(increase(\n    native_br_restore_snapshot_request_secs_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le) ",
+              "query": "sum(increase(\n    native_br_restore_snapshot_request_secs_bucket\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -4386,7 +4386,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    native_br_restore_pending_data_size\n    \n    \n))  ",
+              "expr": "sum((\n    native_br_restore_pending_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4394,14 +4394,14 @@
               "intervalFactor": 1,
               "legendFormat": "Pending data size",
               "metric": "",
-              "query": "sum((\n    native_br_restore_pending_data_size\n    \n    \n))  ",
+              "query": "sum((\n    native_br_restore_pending_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_restored_data_size\n    \n    [$__rate_interval]\n))  ",
+              "expr": "sum(rate(\n    native_br_restored_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4409,14 +4409,14 @@
               "intervalFactor": 1,
               "legendFormat": "Restored data size rate",
               "metric": "",
-              "query": "sum(rate(\n    native_br_restored_data_size\n    \n    [$__rate_interval]\n))  ",
+              "query": "sum(rate(\n    native_br_restored_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    native_br_restored_kv_size\n    \n    [$__rate_interval]\n))  ",
+              "expr": "sum(rate(\n    native_br_restored_kv_size\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4424,14 +4424,14 @@
               "intervalFactor": 1,
               "legendFormat": "Restored kv size rate",
               "metric": "",
-              "query": "sum(rate(\n    native_br_restored_kv_size\n    \n    [$__rate_interval]\n))  ",
+              "query": "sum(rate(\n    native_br_restored_kv_size\n    {instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    native_br_restored_data_size\n    \n    \n))  ",
+              "expr": "sum((\n    native_br_restored_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -4439,14 +4439,14 @@
               "intervalFactor": 1,
               "legendFormat": "Restored data size (total)",
               "metric": "",
-              "query": "sum((\n    native_br_restored_data_size\n    \n    \n))  ",
+              "query": "sum((\n    native_br_restored_data_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    native_br_restored_kv_size\n    \n    \n))  ",
+              "expr": "sum((\n    native_br_restored_kv_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -4454,7 +4454,7 @@
               "intervalFactor": 1,
               "legendFormat": "Restored kv size (total)",
               "metric": "",
-              "query": "sum((\n    native_br_restored_kv_size\n    \n    \n))  ",
+              "query": "sum((\n    native_br_restored_kv_size\n    {instance=~\"${worker_instance:regex}\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -4811,7 +4811,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    kv_engine_ia_manager_segments_memory_size\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "expr": "max((\n    kv_engine_ia_manager_segments_memory_size\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4819,14 +4819,14 @@
               "intervalFactor": 1,
               "legendFormat": "used-{{instance}}",
               "metric": "",
-              "query": "max((\n    kv_engine_ia_manager_segments_memory_size\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "query": "max((\n    kv_engine_ia_manager_segments_memory_size\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    kv_engine_ia_small_queue_capacity\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "expr": "max((\n    kv_engine_ia_small_queue_capacity\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4834,7 +4834,7 @@
               "intervalFactor": 1,
               "legendFormat": "cap-{{instance}}",
               "metric": "",
-              "query": "max((\n    kv_engine_ia_small_queue_capacity\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "query": "max((\n    kv_engine_ia_small_queue_capacity\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -4959,7 +4959,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    kv_engine_ia_manager_segments_disk_size\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "expr": "max((\n    kv_engine_ia_manager_segments_disk_size\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4967,14 +4967,14 @@
               "intervalFactor": 1,
               "legendFormat": "used-{{instance}}",
               "metric": "",
-              "query": "max((\n    kv_engine_ia_manager_segments_disk_size\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "query": "max((\n    kv_engine_ia_manager_segments_disk_size\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    kv_engine_ia_main_queue_capacity\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "expr": "max((\n    kv_engine_ia_main_queue_capacity\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -4982,7 +4982,7 @@
               "intervalFactor": 1,
               "legendFormat": "cap-{{instance}}",
               "metric": "",
-              "query": "max((\n    kv_engine_ia_main_queue_capacity\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
+              "query": "max((\n    kv_engine_ia_main_queue_capacity\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5107,7 +5107,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5115,7 +5115,7 @@
               "intervalFactor": 1,
               "legendFormat": "count-{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5240,7 +5240,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / (sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  + sum(rate(\n    kv_engine_ia_remote_read_segment_cache_miss\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ))",
+              "expr": "(sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / (sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  + sum(rate(\n    kv_engine_ia_remote_read_segment_cache_miss\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ))",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5248,7 +5248,7 @@
               "intervalFactor": 1,
               "legendFormat": "rate-{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "(sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / (sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  + sum(rate(\n    kv_engine_ia_remote_read_segment_cache_miss\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ))",
+              "query": "(sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / (sum(rate(\n    kv_engine_ia_remote_read_segment_cache_hit\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  + sum(rate(\n    kv_engine_ia_remote_read_segment_cache_miss\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5373,7 +5373,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_io_throughput_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_io_throughput_bytes\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5381,14 +5381,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_io_throughput_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_io_throughput_bytes\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    kv_engine_ia_io_throughput_cap\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (type, $additional_groupby) ",
+              "expr": "sum((\n    kv_engine_ia_io_throughput_cap\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5396,7 +5396,7 @@
               "intervalFactor": 1,
               "legendFormat": "cap-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    kv_engine_ia_io_throughput_cap\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (type, $additional_groupby) ",
+              "query": "sum((\n    kv_engine_ia_io_throughput_cap\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5544,7 +5544,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5552,14 +5552,14 @@
               "intervalFactor": 1,
               "legendFormat": "99.99%-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5567,14 +5567,14 @@
               "intervalFactor": 1,
               "legendFormat": "99%-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
+              "expr": "(sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5582,14 +5582,14 @@
               "intervalFactor": 1,
               "legendFormat": "avg-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "(sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
+              "query": "(sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby)  / sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) )",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -5597,7 +5597,7 @@
               "intervalFactor": 1,
               "legendFormat": "count-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_io_throttle_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5722,7 +5722,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    kv_engine_ia_transition_region_pending\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
+              "expr": "sum((\n    kv_engine_ia_transition_region_pending\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5730,14 +5730,14 @@
               "intervalFactor": 1,
               "legendFormat": "pending {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    kv_engine_ia_transition_region_pending\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
+              "query": "sum((\n    kv_engine_ia_transition_region_pending\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    kv_engine_ia_transition_region_inflight\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
+              "expr": "sum((\n    kv_engine_ia_transition_region_inflight\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5745,7 +5745,7 @@
               "intervalFactor": 1,
               "legendFormat": "inflight {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    kv_engine_ia_transition_region_inflight\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
+              "query": "sum((\n    kv_engine_ia_transition_region_inflight\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    \n)) by ($additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -5870,7 +5870,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_transition_region_finished_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (result, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_transition_region_finished_total\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (result, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -5878,7 +5878,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{result}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_transition_region_finished_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (result, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_transition_region_finished_total\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (result, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6003,7 +6003,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_bytes_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_bytes_total\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -6011,7 +6011,7 @@
               "intervalFactor": 1,
               "legendFormat": "admitted {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_bytes_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_bytes_total\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6136,7 +6136,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -6144,7 +6144,7 @@
               "intervalFactor": 1,
               "legendFormat": "throttled {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6250,7 +6250,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (le) ",
+              "expr": "sum(increase(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (le) ",
               "format": "heatmap",
               "hide": false,
               "instant": false,
@@ -6258,7 +6258,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{le}}",
               "metric": "",
-              "query": "sum(increase(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (le) ",
+              "query": "sum(increase(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (le) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6397,7 +6397,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -6405,14 +6405,14 @@
               "intervalFactor": 1,
               "legendFormat": "99.99%-{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
+              "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -6420,14 +6420,14 @@
               "intervalFactor": 1,
               "legendFormat": "99%-{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
+              "query": "histogram_quantile(0.99,(\n    sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_bucket\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, le, $additional_groupby) \n    \n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) )",
+              "expr": "(sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) )",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -6435,14 +6435,14 @@
               "intervalFactor": 1,
               "legendFormat": "avg-{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "(sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_sum\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) )",
+              "query": "(sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_sum\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby)  / sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) )",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -6450,7 +6450,7 @@
               "intervalFactor": 1,
               "legendFormat": "count-{{instance}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_ia_remote_read_segment_duration_seconds_count\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\"}\n    [$__rate_interval]\n)) by (instance, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6575,7 +6575,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_store_size_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\",type=\"used\"}\n    \n)) by (storage_class, $additional_groupby) ",
+              "expr": "sum((\n    tikv_store_size_bytes\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\",type=\"used\"}\n    \n)) by (storage_class, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -6583,7 +6583,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{storage_class}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    tikv_store_size_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\",type=\"used\"}\n    \n)) by (storage_class, $additional_groupby) ",
+              "query": "sum((\n    tikv_store_size_bytes\n    {instance=~\"${worker_instance:regex}\",container=~\"tikv-worker|cop-worker\",type=\"used\"}\n    \n)) by (storage_class, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -6729,33 +6729,6 @@
         "query": "query_result(tikv_storage_command_total!=0)",
         "refresh": 2,
         "regex": "/\\btype=\"([^\"]+)\"/",
-        "sort": 1,
-        "tagValuesQuery": null,
-        "tagsQuery": null,
-        "type": "query",
-        "useTags": false
-      },
-      {
-        "allValue": ".*",
-        "auto": false,
-        "auto_count": 30,
-        "auto_min": "10s",
-        "current": {
-          "selected": false,
-          "tags": [],
-          "text": null,
-          "value": null
-        },
-        "datasource": "${DS_TEST-CLUSTER}",
-        "hide": 0,
-        "includeAll": true,
-        "label": "instance",
-        "multi": true,
-        "name": "instance",
-        "options": [],
-        "query": "label_values(tikv_engine_size_bytes, instance)",
-        "refresh": 2,
-        "regex": null,
         "sort": 1,
         "tagValuesQuery": null,
         "tagsQuery": null,

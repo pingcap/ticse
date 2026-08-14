@@ -6638,6 +6638,7 @@ def KvEngineCompaction() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_remote_compact_exceed_memory_limit_counter",
+                            label_selectors=[r'instance=~"${worker_instance:regex}"'],
                             by_labels=[],
                             skip_default_instance=True,
                         ),
@@ -7458,6 +7459,7 @@ def CloudWorkerService(
 
 def CloudWorkerNativeBR() -> RowPanel:
     layout = Layout(title="Cloud Worker - Native BR")
+    worker_instance_selector = r'instance=~"${worker_instance:regex}"'
     layout.row(
         [
             graph_panel(
@@ -7469,6 +7471,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
                             is_optional_quantile=True,
                             skip_default_instance=True,
                         ),
@@ -7479,6 +7482,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             is_optional_quantile=True,
                             skip_default_instance=True,
@@ -7489,6 +7493,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_histogram_avg(
                             "tikv_worker_native_br_duration_seconds",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             skip_default_instance=True,
                         ),
@@ -7504,6 +7509,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_native_br_counter",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             skip_default_instance=True,
                         ),
@@ -7523,6 +7529,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_backup_success",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
                         legend_format="success",
@@ -7531,6 +7538,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_backup_error",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
                         legend_format="error",
@@ -7546,6 +7554,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restore_error",
+                            label_selectors=[worker_instance_selector],
                             by_labels=["type"],
                             skip_default_instance=True,
                         ),
@@ -7554,6 +7563,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restore_rfengine_wal_epoch_overwritten_error",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
                         legend_format="wal_epoch_overwritten",
@@ -7573,6 +7583,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restored_snapshot_bytes",
+                            label_selectors=[worker_instance_selector],
                             skip_default_instance=True,
                         ),
                         additional_groupby=True,
@@ -7600,6 +7611,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "native_br_restore_pending_data_size",
+                            label_selectors=[worker_instance_selector],
                             by_labels=[],
                             skip_default_instance=True,
                         ),
@@ -7608,6 +7620,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restored_data_size",
+                            label_selectors=[worker_instance_selector],
                             by_labels=[],
                             skip_default_instance=True,
                         ),
@@ -7616,6 +7629,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "native_br_restored_kv_size",
+                            label_selectors=[worker_instance_selector],
                             by_labels=[],
                             skip_default_instance=True,
                         ),
@@ -7624,6 +7638,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "native_br_restored_data_size",
+                            label_selectors=[worker_instance_selector],
                             by_labels=[],
                             skip_default_instance=True,
                         ),
@@ -7633,6 +7648,7 @@ def CloudWorkerNativeBR() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "native_br_restored_kv_size",
+                            label_selectors=[worker_instance_selector],
                             by_labels=[],
                             skip_default_instance=True,
                         ),

@@ -100,7 +100,6 @@ class DashboardContractsTest(unittest.TestCase):
             jq(
                 """.[0] as $details | .[1] as $worker |
                 ($worker.__inputs == $details.__inputs) and
-                ($worker.templating == $details.templating) and
                 ([$worker.panels[].title] == ["Cloud Worker Service",
                 "Cloud Worker - Native BR", "Cloud Worker - Schema Manager", "IA"]) and
                 ([$details.panels[].title] |
@@ -109,6 +108,44 @@ class DashboardContractsTest(unittest.TestCase):
                 index("Cloud Worker - Schema Manager") == null)""",
                 SERVERLESS_DETAILS_JSON,
                 SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_worker_dashboard_uses_only_worker_instance_variable(self):
+        self.assertEqual(
+            jq(
+                """.[0] | ([.templating.list[].name] |
+                index("instance") == null and index("worker_instance") != null) and
+                ([.panels[].panels[].targets[]?.expr] |
+                length > 0 and all(
+                (contains("${worker_instance:regex}") or contains("$worker_instance")) and
+                (contains("${instance:regex}") | not)))""",
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_native_br_targets_select_worker_instances(self):
+        self.assertEqual(
+            jq(
+                """.[0] | [.panels[] | select(.title == "Cloud Worker - Native BR") |
+                .panels[].targets[]?.expr] | length > 0 and
+                all(contains("instance=~\\\"${worker_instance:regex}\\\""))""",
+                SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_serverless_remote_compaction_selects_worker_instances(self):
+        self.assertEqual(
+            jq(
+                """.[0] | [.panels[] | select(.title == "Kv Engine - Compaction") |
+                .panels[] | select(.title ==
+                "Remote Compaction Exceed Memory Limit Rate") | .targets[].expr] |
+                length == 1 and
+                all(contains("instance=~\\\"${worker_instance:regex}\\\""))""",
+                SERVERLESS_DETAILS_JSON,
             ),
             "true",
         )
