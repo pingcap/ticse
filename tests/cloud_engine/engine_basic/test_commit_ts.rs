@@ -12,7 +12,7 @@ use kvproto::{
 use protobuf::Message;
 use test_cloud_server::{ServerCluster, client::TxnMutations, util::Mutation};
 use test_coprocessor::{DagChunkSpliter, DagSelect};
-use tidb_query_common::{storage::test_fixture::FixtureStorage, util::convert_to_prefix_next};
+use tidb_query_common::{storage::{scanner::ScanRescheduleOptions, test_fixture::FixtureStorage}, util::convert_to_prefix_next};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{Datum, datum, table},
@@ -128,7 +128,7 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
             ranges,
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -186,7 +186,7 @@ fn test_reject_commit_ts_with_cse_columnar_features() {
                 vec![],
                 None,
                 allow_columnar_scanner,
-                0,
+                ScanRescheduleOptions::default(),
             );
             let error = match result {
                 Err(error) => error,
@@ -235,7 +235,7 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         false,
-        0,
+        ScanRescheduleOptions::default(),
     );
     let error = match result {
         Err(error) => error,

@@ -73,7 +73,7 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        AutoSplitController, BlackList, CheckLeaderRunner, Engines, LocalReader,
+        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
         MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
         ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
@@ -332,6 +332,7 @@ impl TikvServer {
             .get_runtime()
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
+        let engine_init_instant = std::time::Instant::now();
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -341,6 +342,15 @@ impl TikvServer {
             master_key,
             security_mgr.clone(),
         );
+        if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
+            let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
+            let delay = max_leader_lease.saturating_sub(engine_init_instant.elapsed());
+            if !delay.is_zero() {
+                info!("wait for pre-restart leader leases before creating peers";
+                    "wait_ms" => delay.as_millis() as u64);
+                std::thread::sleep(delay);
+            }
+        }
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -1023,8 +1033,10 @@ impl TikvServer {
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
-        copr.set_remote_url(kvengine_config.clone());
-        copr.set_resource_controller(self.resource_controller.clone());
+        copr.configure_remote_coprocessor(
+            kvengine_config.clone(),
+            self.resource_controller.clone(),
+        );
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
@@ -1500,6 +1512,7 @@ impl TikvServer {
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
             fatal!(
                 "max_mem_table_size {} is too large, should be no more than {}",
@@ -1838,15 +1851,16 @@ impl TikvServer {
 
             let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
-            // Calculate global CPU quota using the same formula as subscriber:
-            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
-            // This ensures baseline alignment between ratio calculation and fair
-            // allocation.
+            // Global CPU quota shares one formula with the subscriber so the
+            // startup and online paths cannot drift apart. The bucket is always
+            // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
+            // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
             let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
-            let global_cpu_us =
-                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+            let global_cpu_us = config
+                .resource_control
+                .global_cpu_us_per_interval(refill_interval_ms);
 
             // Parse keyspace quotas from config string
             // Note: parse_keyspace_quotas already converts millicores to us per interval

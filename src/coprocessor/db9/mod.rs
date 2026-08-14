@@ -1783,9 +1783,7 @@ where
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
                 load_commit_ts: false,
-                reschedule_check_keys: self
-                    .read_reschedule_options
-                    .range_scan_reschedule_check_keys,
+                reschedule: self.read_reschedule_options.range_scan(),
             }));
         }
         Ok(self.scanner.as_mut().unwrap())

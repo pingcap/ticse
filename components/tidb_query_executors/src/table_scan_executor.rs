@@ -11,7 +11,7 @@ use kvproto::coprocessor::KeyRange;
 use smallvec::SmallVec;
 use tidb_query_common::{
     Result,
-    storage::{IntervalRange, Storage},
+    storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
@@ -68,7 +68,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
         allow_columnar_scanner: bool,
-        reschedule_check_keys: usize,
+        reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         check_commit_ts_with_columnar_features(&table_scan)?;
         let load_commit_ts = table_scan
@@ -150,7 +150,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
                 load_commit_ts,
-                reschedule_check_keys,
+                reschedule,
             },
             columnar_scanner,
         )?;
@@ -803,7 +803,7 @@ mod tests {
             ranges,
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -886,7 +886,7 @@ mod tests {
             vec![helper.whole_table_range()],
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap()
         .collect_summary(1);
@@ -1029,7 +1029,7 @@ mod tests {
                 ],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1136,7 +1136,7 @@ mod tests {
                 ],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1184,7 +1184,7 @@ mod tests {
                 ],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1226,7 +1226,7 @@ mod tests {
                 ],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1265,7 +1265,7 @@ mod tests {
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1286,7 +1286,7 @@ mod tests {
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1320,7 +1320,7 @@ mod tests {
                 vec![key_range_point[1].clone()],
                 None,
                 true,
-                0,
+                ScanRescheduleOptions::default(),
             )
             .unwrap();
 
@@ -1370,7 +1370,7 @@ mod tests {
             vec![key_range],
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1479,7 +1479,7 @@ mod tests {
             vec![key_range],
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 
@@ -1660,7 +1660,7 @@ mod tests {
             vec![key_range],
             None,
             true,
-            0,
+            ScanRescheduleOptions::default(),
         )
         .unwrap();
 

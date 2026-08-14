@@ -12,7 +12,6 @@ pub mod transport;
 pub mod util;
 
 mod peer_storage;
-mod region_snapshot;
 mod replication_mode;
 pub mod snap;
 mod txn_ext;
@@ -28,7 +27,6 @@ pub use self::{
         StoreMsg, StoreTick, WriteCallback, WriteResponse,
     },
     peer_storage::{INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM},
-    region_snapshot::{RegionIterator, RegionSnapshot},
     replication_mode::{GlobalReplicationState, StoreGroup},
     snap::{SnapKey, Snapshot},
     transport::{CasualRouter, ProposalRouter, SignificantRouter, StoreRouter},

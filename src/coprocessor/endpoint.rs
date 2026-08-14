@@ -547,16 +547,16 @@ impl<E: Engine> Endpoint<E> {
         let is_low_priority_dag =
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
-        if !read_limiter.is_cpu_throttle_enabled() {
+        let Some(cpu_throttle_manager) = read_limiter.get_cpu_throttle_manager() else {
             return Ok((None, None));
-        }
+        };
 
         let keyspace_id = req_ctx.context.keyspace_id;
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
-            read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {
-            read_limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            cpu_throttle_manager.get_estimated_cpu_per_request_us(keyspace_id)
         };
         let request_deadline = req_ctx.deadline.to_std_instant();
         let keyspace_id_str = keyspace_id.to_string();
@@ -566,13 +566,13 @@ impl<E: Engine> Endpoint<E> {
 
         loop {
             let allocation_result = if is_low_priority_dag {
-                read_limiter.try_allocate_low_priority_dag_cpu(
+                cpu_throttle_manager.try_allocate_low_priority_dag(
                     keyspace_id,
                     estimated_cpu_us,
                     request_deadline,
                 )
             } else {
-                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                cpu_throttle_manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
             };
             match allocation_result {
                 Ok(handle) => {
@@ -689,9 +689,8 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let retry_at = read_limiter
-                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
-                        .unwrap_or(request_deadline)
+                    let retry_at = cpu_throttle_manager
+                        .allocation_retry_at(keyspace_id, &err)
                         .min(request_deadline);
                     let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
@@ -753,6 +752,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -779,12 +784,32 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares storage's online read-reschedule settings with local
     /// coprocessor requests.
     pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
         self.read_reschedule_config = config;
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -996,7 +1021,7 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
-                            read_reschedule_options.range_scan_reschedule_check_keys,
+                            read_reschedule_options.range_scan(),
                         )
                         .data_version(data_version)
                         .build::<F>()
@@ -2334,7 +2359,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                ReadRescheduleOptions::default().range_scan_reschedule_check_keys,
+                ReadRescheduleOptions::default().range_scan(),
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2997,7 +3022,7 @@ mod tests {
         read_pool::ReadPool,
         storage::{
             Store, TestEngineBuilder,
-            kv::RocksEngine,
+            kv::BTreeEngine,
             txn::tests::{must_commit, must_prewrite_put},
         },
     };
@@ -3007,11 +3032,11 @@ mod tests {
         global_cpu_us: u64,
         keyspace_cpu_us: std::collections::HashMap<u32, u64>,
         read_pool_config: CoprReadPoolConfig,
-    ) -> (Endpoint<RocksEngine>, RocksEngine) {
+    ) -> (Endpoint<BTreeEngine>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool = ReadPool::from(build_read_pool_for_test(&read_pool_config, engine.clone()));
         let cm = ConcurrencyManager::new(1.into());
-        let mut copr = Endpoint::<RocksEngine>::new(
+        let mut copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -3091,10 +3116,10 @@ mod tests {
     }
 
     fn run_tracked_unary_request(
-        copr: Endpoint<RocksEngine>,
-        engine: RocksEngine,
+        copr: Endpoint<BTreeEngine>,
+        engine: BTreeEngine,
         req_ctx: ReqContext,
-        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        handler_builder: RequestHandlerBuilder<<BTreeEngine as Engine>::Snap>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         run_tracked_unary_request_with_fair_gate(
             copr,
@@ -3107,10 +3132,10 @@ mod tests {
     }
 
     fn run_tracked_unary_request_with_fair_gate(
-        copr: Endpoint<RocksEngine>,
-        engine: RocksEngine,
+        copr: Endpoint<BTreeEngine>,
+        engine: BTreeEngine,
         req_ctx: ReqContext,
-        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        handler_builder: RequestHandlerBuilder<<BTreeEngine as Engine>::Snap>,
         fair_global_cpu_gate_active: bool,
         read_limiter_override: Option<ReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -3126,10 +3151,10 @@ mod tests {
     }
 
     fn run_tracked_unary_request_with_fair_gate_and_recorder(
-        copr: Endpoint<RocksEngine>,
-        engine: RocksEngine,
+        copr: Endpoint<BTreeEngine>,
+        engine: BTreeEngine,
         req_ctx: ReqContext,
-        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        handler_builder: RequestHandlerBuilder<<BTreeEngine as Engine>::Snap>,
         fair_global_cpu_gate_active: bool,
         read_limiter_override: Option<ReadLimiter>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
@@ -3142,7 +3167,7 @@ mod tests {
         set_tls_tracker_token(tracker_token);
         let tracker = Box::new(Tracker::new(req_ctx, ReqTag::test, copr.slow_log_threshold));
         set_tls_engine(engine);
-        let result = block_on(Endpoint::<RocksEngine>::handle_unary_request_impl(
+        let result = block_on(Endpoint::<BTreeEngine>::handle_unary_request_impl(
             tracker,
             handler_builder,
             0,
@@ -3156,14 +3181,14 @@ mod tests {
             false,
             false,
         ));
-        unsafe { destroy_tls_engine::<RocksEngine>() };
+        unsafe { destroy_tls_engine::<BTreeEngine>() };
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
         result
     }
 
     fn wait_for_low_priority_bucket_available(
-        copr: &Endpoint<RocksEngine>,
+        copr: &Endpoint<BTreeEngine>,
         expected_available: u64,
     ) {
         let manager = copr
@@ -3365,7 +3390,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -3417,7 +3442,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let mut copr = Endpoint::<RocksEngine>::new(
+        let mut copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -3456,7 +3481,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -3480,7 +3505,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -5089,7 +5114,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -5114,7 +5139,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -5424,8 +5449,7 @@ mod tests {
         resource_control_config.enabled = true;
         let mut controller = ResourceController::new(resource_control_config.clone());
         controller.set_read_limiter(ReadLimiter::new(resource_control_config));
-        copr.set_resource_controller(controller);
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        let kvengine_config = Arc::new(VersionTrack::new(KvEngineConfig {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
@@ -5437,11 +5461,10 @@ mod tests {
             remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
-        })));
-        copr.remote_ctx
-            .as_ref()
-            .unwrap()
-            .set_total_cpu_ratio_for_test(0.20);
+        }));
+        let total_cpu_monitor = controller.total_cpu_monitor();
+        copr.configure_remote_coprocessor(kvengine_config, controller);
+        total_cpu_monitor.set_ratio(0.20);
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
@@ -6190,14 +6213,14 @@ mod tests {
                     .name_prefix("coprocessor_endpoint_test_full")
                     .after_start(move || set_tls_engine(engine.lock().unwrap().clone()))
                     // Safety: we call `set_` and `destroy_` with the same engine type.
-                    .before_stop(|| unsafe { destroy_tls_engine::<RocksEngine>() })
+                    .before_stop(|| unsafe { destroy_tls_engine::<BTreeEngine>() })
                     .build_future_pool()
             })
             .collect::<Vec<_>>(),
         );
 
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6247,7 +6270,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6274,7 +6297,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6328,7 +6351,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6357,7 +6380,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6454,7 +6477,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config {
                 end_point_stream_channel_size: 3,
                 ..Config::default()
@@ -6527,7 +6550,7 @@ mod tests {
         };
 
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &config,
             read_pool.handle(),
             cm,
@@ -6878,7 +6901,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -6964,7 +6987,7 @@ mod tests {
         });
 
         let config = Config::default();
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &config,
             read_pool.handle(),
             cm,
@@ -7192,7 +7215,7 @@ mod tests {
 
         let req_ctx =
             make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
-        let fallback_admission = Endpoint::<RocksEngine>::build_dag_fallback_admission(
+        let fallback_admission = Endpoint::<BTreeEngine>::build_dag_fallback_admission(
             &req_ctx,
             Some(read_limiter),
             copr.resource_publisher.clone(),
@@ -7391,7 +7414,7 @@ mod tests {
 
     #[test]
     fn test_secondary_snap_store_accessor_new() {
-        type StoreAccessor = ExtraSnapStoreAccessor<RocksEngine>;
+        type StoreAccessor = ExtraSnapStoreAccessor<BTreeEngine>;
         // construct a ReqContext that support to access another snapshot in a request
         let req_ctx = default_req_ctx_support_snap_accessor();
 
@@ -7463,7 +7486,7 @@ mod tests {
     fn test_extra_snap_store_accessor_locate_region_by_key() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {
-            unsafe {destroy_tls_engine::<RocksEngine>()}
+            unsafe {destroy_tls_engine::<BTreeEngine>()}
         }
 
         let (r1, r2, r3) = (
@@ -7493,7 +7516,7 @@ mod tests {
             RegionInfo::new(r3.clone(), StateRole::Leader, 0),
         ]);
 
-        type StoreAccessor = ExtraSnapStoreAccessor<RocksEngine>;
+        type StoreAccessor = ExtraSnapStoreAccessor<BTreeEngine>;
         let accessor = StoreAccessor::new(
             default_req_ctx_support_snap_accessor().into(),
             Some(ri_accessor),
@@ -7667,7 +7690,7 @@ mod tests {
 
         let test_ctx_for_engine = test_ctx.clone();
         set_tls_engine(
-            MockEngineBuilder::from_rocks_engine(TestEngineBuilder::new().build().unwrap())
+            MockEngineBuilder::from_engine(TestEngineBuilder::new().build().unwrap())
                 // set the hook to check the snap_ctx as the argument of Engine::async_snapshot
                 .set_pre_async_snapshot(move |snap_ctx| {
                     let test_ctx = test_ctx_for_engine.clone();
@@ -7715,10 +7738,9 @@ mod tests {
         }
 
         // normal case
-        let result = test_ctx.get_local_region_storage_with_check();
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert!(err.to_string().contains("unexpected snapshot"));
+        test_ctx
+            .get_local_region_storage_with_check()
+            .expect("should succeed");
 
         // if set_not_fill_cache, it should work
         {
@@ -7727,10 +7749,9 @@ mod tests {
             assert!(!req_ctx.context.get_not_fill_cache());
             req_ctx.context.set_not_fill_cache(true);
         }
-        let result = test_ctx.get_local_region_storage_with_check();
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert!(err.to_string().contains("unexpected snapshot"));
+        test_ctx
+            .get_local_region_storage_with_check()
+            .expect("should succeed");
 
         // cannot find peer
         {
@@ -7747,7 +7768,7 @@ mod tests {
 
         // should return error when engine returns error
         unsafe {
-            with_tls_engine(|e: &mut MockEngine| e.rocks_engine().trigger_not_leader());
+            with_tls_engine(|e: &mut MockEngine| e.base_engine().trigger_not_leader());
         }
         let err = test_ctx
             .get_local_region_storage_with_check()
@@ -7760,12 +7781,12 @@ mod tests {
     fn test_secondary_tikv_storage_accessor() {
         set_tls_engine(TestEngineBuilder::new().build().unwrap());
         defer! {
-            unsafe {destroy_tls_engine::<RocksEngine>()}
+            unsafe {destroy_tls_engine::<BTreeEngine>()}
         }
         let def_req = default_req_ctx_support_snap_accessor();
         let store_id = def_req.context.get_peer().get_store_id();
         let ri_accessor = RegionInfoAccessor::new_with_regions_for_test(vec![]);
-        let store_accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+        let store_accessor = ExtraSnapStoreAccessor::<BTreeEngine>::new(
             def_req.into(),
             Some(ri_accessor),
             ConcurrencyManager::new(1.into()),
@@ -7773,7 +7794,7 @@ mod tests {
         )
         .unwrap();
         let storage_accessor =
-            dag::ExtraStorageAccessor::<ExtraSnapStoreAccessor<RocksEngine>>::from_store_accessor(
+            dag::ExtraStorageAccessor::<ExtraSnapStoreAccessor<BTreeEngine>>::from_store_accessor(
                 store_accessor,
             );
 
@@ -7808,7 +7829,7 @@ mod tests {
         let engine = TestEngineBuilder::new().build().unwrap();
         set_tls_engine(engine);
         defer! {
-            unsafe {destroy_tls_engine::<RocksEngine>()}
+            unsafe {destroy_tls_engine::<BTreeEngine>()}
         }
 
         let region = metapb::Region {
@@ -7831,7 +7852,7 @@ mod tests {
             StateRole::Leader,
             0,
         )]);
-        let accessor = ExtraSnapStoreAccessor::<RocksEngine>::new(
+        let accessor = ExtraSnapStoreAccessor::<BTreeEngine>::new(
             req.into(),
             Some(ri_accessor),
             cm.clone(),
@@ -7879,7 +7900,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -7938,7 +7959,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -8018,7 +8039,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -8080,7 +8101,7 @@ mod tests {
             engine,
         ));
         let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
+        let copr = Endpoint::<BTreeEngine>::new(
             &Config::default(),
             read_pool.handle(),
             cm,
@@ -8133,7 +8154,7 @@ mod tests {
         task.set_buckets_version(99);
 
         let (child_req, task_id) =
-            Endpoint::<RocksEngine>::make_store_batch_request(&req, &mut task);
+            Endpoint::<BTreeEngine>::make_store_batch_request(&req, &mut task);
         assert_eq!(task_id, 42);
         assert_eq!(child_req.get_context().get_buckets_version(), 99);
     }
@@ -8147,7 +8168,7 @@ mod tests {
         task.set_task_id(42);
 
         let (child_req, task_id) =
-            Endpoint::<RocksEngine>::make_store_batch_request(&req, &mut task);
+            Endpoint::<BTreeEngine>::make_store_batch_request(&req, &mut task);
         assert_eq!(task_id, 42);
         assert_eq!(child_req.get_context().get_buckets_version(), 7);
     }
