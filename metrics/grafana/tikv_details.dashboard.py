@@ -10511,6 +10511,69 @@ def ResourceControlServerless() -> RowPanel:
     return layout.row_panel
 
 
+def ColdRegion() -> RowPanel:
+    layout = Layout(title="Cold Region")
+    layout.row(
+        [
+            graph_panel(
+                title="Cold Regions",
+                description="Current local regions whose peer is in the Cold state",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum("rfstore_cold_regions_count"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cold Region State Transition Rate",
+                description="Rate of cold-region state transitions by destination state",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_cold_region_state_transitions_total",
+                            by_labels=["instance", "state"],
+                        ),
+                        legend_format="{{instance}}-{{state}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Pending Cold Leader Probes",
+                description="Cold-region leader probes waiting for their timeout",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum("rfstore_cold_leader_probe_pending_count"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Cold Campaign Rate",
+                description="Rate of cold-region campaign attempts by reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "rfstore_cold_campaign_events_total",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format="{{instance}}-{{reason}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def PressureStall() -> RowPanel:
     layout = Layout(title="Pressure Stall (PSI)")
 
@@ -10591,8 +10654,8 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
-        IA(),
         KvEngineCompaction(),
+        IA(),
         # Not supported.
         # InMemoryEngine(),
         CloudWorkerService(),

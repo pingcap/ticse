@@ -67,6 +67,20 @@ class DashboardContractsTest(unittest.TestCase):
                     "true",
                 )
 
+    def test_details_ia_row_follows_kv_engine_compaction(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(path=path.name):
+                self.assertEqual(
+                    jq(
+                        """.[0] | [.panels[].title] as $titles |
+                        ($titles | index("Kv Engine - Compaction")) as $index |
+                        $titles[$index + 1] == "IA"
+                        """,
+                        path,
+                    ),
+                    "true",
+                )
+
     def test_serverless_ia_and_uptime_select_tikv_container(self):
         self.assertEqual(
             jq(
@@ -87,14 +101,40 @@ class DashboardContractsTest(unittest.TestCase):
                 """.[0] as $details | .[1] as $worker |
                 ($worker.__inputs == $details.__inputs) and
                 ($worker.templating == $details.templating) and
-                ([$worker.panels[].title] == ["IA", "Cloud Worker Service",
-                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager"]) and
+                ([$worker.panels[].title] == ["Cloud Worker Service",
+                "Cloud Worker - Native BR", "Cloud Worker - Schema Manager", "IA"]) and
                 ([$details.panels[].title] |
                 index("Cloud Worker Service") == null and
                 index("Cloud Worker - Native BR") == null and
                 index("Cloud Worker - Schema Manager") == null)""",
                 SERVERLESS_DETAILS_JSON,
                 SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_cold_region_row_follows_serverless_resource_control(self):
+        self.assertEqual(
+            jq(
+                '.[0] | [.panels[].title] | index("Cold Region") == null',
+                DETAILS_JSON,
+            ),
+            "true",
+        )
+        self.assertEqual(
+            jq(
+                """.[0] | [.panels[].title] as $titles |
+                ($titles | index("Resource Control (Serverless)")) as $index |
+                ($titles[$index + 1] == "Cold Region") and
+                ($titles[$index + 2] == "Status Server") and
+                ([.panels[] | select(.title == "Cold Region") |
+                .panels[].targets[]?.expr] as $expressions |
+                ($expressions | length == 4) and
+                any($expressions[]; contains("rfstore_cold_regions_count")) and
+                any($expressions[]; contains("rfstore_cold_region_state_transitions_total")) and
+                any($expressions[]; contains("rfstore_cold_leader_probe_pending_count")) and
+                any($expressions[]; contains("rfstore_cold_campaign_events_total")))""",
+                SERVERLESS_DETAILS_JSON,
             ),
             "true",
         )

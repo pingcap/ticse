@@ -128,6 +128,7 @@ serverless_tikv_policy = attr.evolve(
 )
 with use_promql_policy(serverless_tikv_policy):
     ia = details["IA"]()
+    cold_region = details["ColdRegion"]()
 
 worker_rows = {
     "Cloud Worker Service",
@@ -139,6 +140,12 @@ panels = [
     for panel in base_dashboard.panels
     if panel.title not in worker_rows
 ]
+resource_control_index = next(
+    index
+    for index, panel in enumerate(panels)
+    if panel.title == "Resource Control (Serverless)"
+)
+panels.insert(resource_control_index + 1, cold_region)
 
 dashboard = attr.evolve(
     base_dashboard,

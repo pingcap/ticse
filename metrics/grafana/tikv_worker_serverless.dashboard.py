@@ -41,7 +41,7 @@ worker_ia_policy = attr.evolve(
     ),
 )
 with use_promql_policy(worker_ia_policy):
-    panels.insert(0, details["IA"]())
+    panels.append(details["IA"]())
 
 dashboard = Dashboard(
     title="Starter-Essential-TiKV-Worker-for-Clinic",
