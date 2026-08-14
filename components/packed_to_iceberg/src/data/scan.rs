@@ -182,13 +182,12 @@ pub(crate) async fn scan_table_arrow_batches(
     Ok(batches)
 }
 
-pub(super) struct ShardScanTask {
-    pub(super) meta: ShardMeta,
-    pub(super) range: Range,
+pub(crate) struct ShardScanTask {
+    pub(crate) meta: ShardMeta,
+    pub(crate) range: Range,
 }
 
 pub(super) struct ShardBatchScanner {
-    pub(super) shard_id: u64,
     to_arrow: Box<dyn NextArrowBatch>,
 }
 
@@ -217,14 +216,14 @@ impl ShardBatchScanner {
 
 /// Shared scan dependencies cloned into each complete shard export task.
 #[derive(Clone)]
-pub(super) struct ShardScanner {
+pub(crate) struct ShardScanner {
     io: Arc<PackedExportIo>,
     read_ts: TimeStamp,
     schemas: Arc<Schemas>,
 }
 
 impl ShardScanner {
-    pub(super) fn new(io: Arc<PackedExportIo>, read_ts: TimeStamp, schemas: Arc<Schemas>) -> Self {
+    pub(crate) fn new(io: Arc<PackedExportIo>, read_ts: TimeStamp, schemas: Arc<Schemas>) -> Self {
         Self {
             io,
             read_ts,
@@ -234,7 +233,6 @@ impl ShardScanner {
 
     /// Open one shard as a pull-based sequence of bounded Arrow batches.
     pub(super) async fn open_shard(&self, task: ShardScanTask) -> Result<ShardBatchScanner> {
-        let shard_id = task.meta.id;
         let ShardScanTask { meta, range } = task;
         let snapshot_range = self.io.open_shard_snapshot_range(meta, &range).await?;
         let PackedSnapshotRange { snap, range } = snapshot_range;
@@ -244,7 +242,6 @@ impl ShardScanner {
             build_packed_export_executor::<ApiV2, _>(&self.schemas, storage, &range, &snap)?;
         let to_arrow = ToArrow::new(executor, self.schemas.clone(), DATA_FILE_DECODE_BATCH_ROWS)?;
         Ok(ShardBatchScanner {
-            shard_id,
             to_arrow: Box::new(to_arrow),
         })
     }

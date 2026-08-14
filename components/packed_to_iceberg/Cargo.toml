@@ -20,7 +20,6 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 cloud_encryption = { workspace = true }
-collections = { workspace = true }
 engine_traits = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
@@ -45,10 +44,10 @@ tokio = { workspace = true }
 txn_types = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 kvengine = { workspace = true, features = ["testexport"] }
 protobuf = { workspace = true }
 test_util = { workspace = true }
+uuid = { workspace = true }

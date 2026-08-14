@@ -1,11 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{backtrace::Backtrace, fmt, num::TryFromIntError, time::SystemTimeError};
+use std::{backtrace::Backtrace, fmt, num::TryFromIntError};
 
 use arrow_schema::ArrowError;
 use engine_traits::Error as EngineError;
 use kvengine::dfs::Error as DfsError;
-use parquet::errors::ParquetError as RawParquetError;
 use thiserror::Error as ThisError;
 use tidb_query_datatype::codec::{data_type::VectorValue, mysql::Time};
 use url::ParseError as UrlParseError;
@@ -116,17 +115,12 @@ pub enum ErrorKind {
     EmptyIcebergValue { name: &'static str },
     #[error("invalid iceberg object location {location}: {reason}")]
     InvalidIcebergObjectLocation { location: String, reason: String },
-    #[error("cannot {operation}: {reason}")]
-    InvalidIcebergOperation {
-        operation: &'static str,
-        reason: String,
-    },
     #[error("cannot publish incompatible iceberg batches together: {reason}")]
     IncompatibleIcebergBatches { reason: String },
     #[error("invalid packed export config {name}: {reason}")]
     InvalidPackedExportConfig { name: &'static str, reason: String },
-    #[error("iceberg {metric} overflowed while summarizing snapshot at {location}")]
-    IcebergSnapshotSummaryOverflow {
+    #[error("iceberg {metric} overflowed while summarizing data files at {location}")]
+    IcebergDataFileSummaryOverflow {
         metric: &'static str,
         location: String,
     },
@@ -137,15 +131,11 @@ pub enum ErrorKind {
     #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
-    Parquet(#[from] RawParquetError),
-    #[error("{0}")]
     Arrow(#[from] ArrowError),
     #[error("{0}")]
     Dfs(#[from] DfsError),
     #[error("{0}")]
     Url(#[from] UrlParseError),
-    #[error("{0}")]
-    SystemTime(#[from] SystemTimeError),
     #[error("{0}")]
     IntConversion(#[from] TryFromIntError),
 }

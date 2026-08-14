@@ -7,16 +7,15 @@
 //! schema, and Arrow value codecs. Decoded scan batches remain data-only.
 //! `data` owns the terminal `ToArrow` adapter, which pulls decoded coprocessor
 //! output and appends its logical rows into Arrow record batches.
-//! `iceberg_schema` assigns sink-local field IDs, lowers only incompatible
-//! Arrow types, and derives the Iceberg schema through iceberg-rust.
+//! `iceberg_sink` owns sink-local field IDs, Arrow lowering, Parquet writing,
+//! and Iceberg publication.
 
 #![feature(int_roundings)]
 
 pub(crate) mod context;
 pub(crate) mod data;
 pub(crate) mod error;
-pub(crate) mod iceberg_io;
-pub(crate) mod iceberg_schema;
+pub(crate) mod iceberg_sink;
 pub(crate) mod schema;
 pub(crate) mod type_codec;
 pub(crate) mod utils;
@@ -26,16 +25,18 @@ pub(crate) mod snapshot_reader;
 pub mod test_util;
 
 pub use context::{
-    PackedExportContext, PackedExportContextConfig, PackedExportProgressObserver,
-    PackedExportTablePublishedEvent,
+    DataFilePipelineEvent, PackedExportContext, PackedExportContextConfig,
+    PackedExportProgressObserver, PackedExportTablePublishedEvent,
 };
-pub use data::{
-    DataFilePipelineEvent, FileStat, PackedExportTableStatistics, PublishedIcebergTableFacts,
-    ShardExportedEvent, WrittenIcebergObject,
-};
+pub use data::{FileStat, ShardExportedEvent};
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub(crate) use schema::Schemas;
 pub use utils::{ExportColumnFilter, ResolvedExportTable};
+
+pub use crate::iceberg_sink::{
+    IcebergTableStatistics as PackedExportTableStatistics, PublishedIcebergTableFacts,
+    WrittenIcebergObject,
+};
 
 #[cfg(test)]
 mod playgrounds;

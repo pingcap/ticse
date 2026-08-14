@@ -31,16 +31,20 @@ use txn_types::TimeStamp;
 #[cfg(test)]
 use crate::utils::shard_scan_ranges_with_metas as build_shard_scan_ranges;
 use crate::{
-    ErrorKind, PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
+    ErrorKind, PackedExportTableStatistics, ResolvedExportTable, Result, Schemas,
     data::{
-        DataFilePipeline, DataFilePipelineEvent, ObjectLocation, PackedExportTableStatistics,
-        WrittenIcebergObject,
+        DataFilePipeline, ShardExportedEvent, ShardInfo, ShardOutput, ShardOutputStatistics,
+        ShardScanTask, ShardScanner, ShardWriter, Writer,
+    },
+    iceberg_sink::{
+        ExportedShard as IcebergExportedShard, IcebergShardWriter, IcebergTableWriter,
+        ObjectLocation, PublishedIcebergTableFacts, WrittenIcebergObject,
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
         sorted_metas,
     },
-    utils::{Range, RangeRef, overlapping_shard_metas},
+    utils::{Range, RangeRef, overlapping_shard_metas, shard_scan_ranges_with_metas},
 };
 
 /// The export-facing offline snapshot context built directly from one packed
@@ -112,13 +116,30 @@ fn invalid_config(name: &'static str, reason: impl Into<String>) -> crate::Error
 /// Event emitted after one Iceberg table has been fully published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedExportTablePublishedEvent {
-    /// Iceberg data-file descriptors that will be committed into the first
-    /// append snapshot.
-    pub descriptors: Vec<iceberg::spec::DataFile>,
-    /// Aggregate statistics derived from `descriptors`.
+    /// Aggregate statistics derived from the published data files.
     pub statistics: PackedExportTableStatistics,
     /// Persisted metadata JSON object.
     pub metadata_file: WrittenIcebergObject,
+}
+
+/// Progress event emitted by one packed-snapshot table export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataFilePipelineEvent {
+    /// One shard completed its scan-to-writer pipeline.
+    ShardExported(ShardExportedEvent),
+    /// The writer's table result was successfully published.
+    TablePublished(PackedExportTablePublishedEvent),
+}
+
+impl DataFilePipelineEvent {
+    /// Return file facts for shard-completion events.
+    #[cfg(test)]
+    pub fn data_file_stat(&self) -> Option<&crate::data::FileStat> {
+        match self {
+            Self::ShardExported(event) => Some(&event.stat),
+            Self::TablePublished(_) => None,
+        }
+    }
 }
 
 /// Callback shape for observing packed table export progress.
@@ -126,6 +147,45 @@ pub type PackedExportProgressObserver = dyn FnMut(&DataFilePipelineEvent) + Send
 
 fn nop_export_progress_observer() -> Box<PackedExportProgressObserver> {
     Box::new(|_| {})
+}
+
+#[async_trait]
+impl ShardWriter for IcebergShardWriter {
+    type Output = IcebergExportedShard;
+
+    async fn write_batch(&mut self, batch: arrow_array::RecordBatch) -> Result<()> {
+        IcebergShardWriter::write_batch(self, batch).await
+    }
+
+    async fn finish(self) -> Result<Self::Output> {
+        IcebergShardWriter::finish(self).await
+    }
+}
+
+impl ShardOutput for IcebergExportedShard {
+    fn statistics(&self) -> ShardOutputStatistics {
+        let statistics = IcebergExportedShard::statistics(self);
+        ShardOutputStatistics {
+            file_count: statistics.parquet_files,
+            row_count: statistics.row_count,
+            bytes: statistics.parquet_bytes,
+        }
+    }
+}
+
+#[async_trait]
+impl Writer for IcebergTableWriter {
+    type ShardOutput = IcebergExportedShard;
+    type Output = PublishedIcebergTableFacts;
+    type ShardWriter = IcebergShardWriter;
+
+    fn open_shard(&self, shard: ShardInfo) -> Result<Self::ShardWriter> {
+        Ok(self.shard_writer(shard.shard_id, shard.data_sequence))
+    }
+
+    async fn finish(self, shards: Vec<Self::ShardOutput>) -> Result<Self::Output> {
+        self.publish(shards).await
+    }
 }
 
 pub(crate) struct PackedExportIo {
@@ -185,15 +245,6 @@ impl PackedExportIo {
         self.object_dfs.clone()
     }
 
-    pub(crate) async fn object_size(&self, object_key: String) -> Result<u64> {
-        self.object_dfs
-            .object_size(object_key.clone(), object_key.clone())
-            .await
-            .with_context(format_args!(
-                "failed to report object size for {object_key}"
-            ))
-    }
-
     pub(crate) fn object_location(&self, object_key: &str) -> Result<ObjectLocation> {
         let prefix = self.object_dfs.get_prefix();
         let prefix = prefix.trim_matches('/');
@@ -202,10 +253,6 @@ impl PackedExportIo {
         } else {
             ObjectLocation::from_s3_key(&self.object_bucket, format!("{prefix}/{object_key}"))
         }
-    }
-
-    pub(crate) fn object_location_from_location(&self, location: &str) -> Result<ObjectLocation> {
-        ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
     }
 
     pub(crate) async fn open_shard_snapshot_range(
@@ -531,18 +578,37 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_location: ObjectLocation,
     ) -> Result<PublishedIcebergTableFacts> {
-        let keyspace_id = self.keyspace_id;
-        let mut pipeline = DataFilePipeline::new(
-            self.io(),
-            keyspace_id,
-            &mut self.config,
-            table,
+        let schema = Arc::new(Schemas::new(table)?);
+        let writer = IcebergTableWriter::new(
+            self.io.object_dfs(),
             table_location,
-            &self.shard_metas,
+            schema.arrow_schema(),
+            schema.database_name(),
+            schema.table_name(),
         )
         .await?;
-        let result = pipeline.run().await;
-        self.config.export_progress_observer = pipeline.into_progress_observer();
+        let scanner = ShardScanner::new(self.io(), self.config.read_ts, schema);
+        let scan_range = Range::of_table(self.keyspace_id, &table.table_info);
+        let tasks = shard_scan_ranges_with_metas(&self.shard_metas, &scan_range)
+            .into_iter()
+            .map(|(meta, range)| ShardScanTask { meta, range })
+            .collect();
+        let pipeline = DataFilePipeline::new(scanner, tasks, writer);
+        let concurrency = self.config.concurrency;
+        let observer = &mut self.config.export_progress_observer;
+        let result = pipeline
+            .run(concurrency, |event| {
+                observer(&DataFilePipelineEvent::ShardExported(event));
+            })
+            .await;
+        if let Ok(facts) = &result {
+            observer(&DataFilePipelineEvent::TablePublished(
+                PackedExportTablePublishedEvent {
+                    statistics: facts.statistics.clone(),
+                    metadata_file: facts.metadata_file.clone(),
+                },
+            ));
+        }
         result
     }
 }
@@ -910,6 +976,43 @@ mod tests {
             &exported.metadata_file.object_key,
             &expected_table,
             &[vec![Datum::Bytes(b"alice".to_vec())]],
+        );
+    }
+
+    #[test]
+    fn export_empty_table_without_data_snapshot() {
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(&[], false);
+        let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
+        fixture.ctx.replace_export_progress_observer_for_test({
+            let observed_file_stats = observed_file_stats.clone();
+            move |event| {
+                if let DataFilePipelineEvent::ShardExported(event) = event {
+                    observed_file_stats.lock().unwrap().push(event.stat.clone());
+                }
+            }
+        });
+
+        let exported = fixture.export_orders_under("warehouse");
+        let metadata_key = exported.metadata_file.object_key.clone();
+        let metadata_bytes = block_on(fixture.object_dfs.get_object(
+            metadata_key.clone(),
+            metadata_key,
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let metadata =
+            serde_json::from_slice::<iceberg::spec::TableMetadata>(&metadata_bytes).unwrap();
+
+        assert_eq!(exported.statistics, PackedExportTableStatistics::default());
+        assert!(metadata.current_snapshot().is_none());
+        let observed_file_stats = observed_file_stats.lock().unwrap();
+        assert_eq!(observed_file_stats.len(), 1);
+        assert_eq!(observed_file_stats[0].file_count, 0);
+        assert_eq!(observed_file_stats[0].row_count, 0);
+        assert_eq!(observed_file_stats[0].bytes, 0);
+        assert_eq!(
+            fixture.object_dfs.object_keys(),
+            vec![exported.metadata_file.object_key]
         );
     }
 }

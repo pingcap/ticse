@@ -1,46 +1,35 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
-use iceberg::spec::DataFile as IcebergSpecDataFile;
-use kvengine::ShardMeta;
+use arrow_array::RecordBatch;
+use async_trait::async_trait;
 use tidb_query_common::execute_stats::ExecuteStats;
 
-mod iceberg_parquet;
 mod scan;
 mod to_arrow;
 
-pub(crate) use iceberg_parquet::ObjectLocation;
-use iceberg_parquet::{ExportedShard, IcebergTableWriter};
-pub use iceberg_parquet::{
-    PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
-};
 #[cfg(test)]
 pub(crate) use scan::scan_table_arrow_batches;
-use scan::{ShardScanTask, ShardScanner};
+pub(crate) use scan::{ShardScanTask, ShardScanner};
 
-use crate::{
-    ErrorKind, ResolvedExportTable, Result, Schemas,
-    context::{
-        PackedExportContextConfig, PackedExportIo, PackedExportProgressObserver,
-        PackedExportTablePublishedEvent,
-    },
-    iceberg_schema::IcebergSinkSchema,
-    utils::{Range, shard_scan_ranges_with_metas},
-};
+use crate::{ErrorKind, Result};
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-/// Aggregate file facts for one completed shard pipeline.
+/// Aggregate writer-output facts for one completed shard pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStat {
     /// Physical shard id that produced this data file.
     pub shard_id: u64,
-    /// Parquet files emitted by the official rolling writer.
+    /// Files emitted by the shard writer.
     pub file_count: usize,
-    /// Rows written across the shard's Parquet files.
+    /// Rows represented by those files.
     pub row_count: u64,
-    /// Encoded payload size across the shard's Parquet files.
+    /// Encoded payload size across those files.
     pub bytes: u64,
 }
 
@@ -53,124 +42,177 @@ pub struct ShardExportedEvent {
     pub executor_stats: ExecuteStats,
     /// Time spent scanning, decoding, and building the shard's Arrow batch.
     pub scan_decode_elapsed: Duration,
-    /// Time spent lowering, encoding, and streaming Parquet to object storage.
-    pub parquet_write_elapsed: Duration,
-}
-
-/// Event emitted by the packed-snapshot data-file pipeline.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataFilePipelineEvent {
-    /// One shard was scanned, encoded, and written as an Iceberg data file.
-    ShardExported(ShardExportedEvent),
-    /// All data files and metadata artifacts for the table have been written.
-    TablePublished(PackedExportTablePublishedEvent),
-}
-
-impl DataFilePipelineEvent {
-    /// Return data-file facts for write-completion events.
-    #[cfg(test)]
-    pub fn data_file_stat(&self) -> Option<&FileStat> {
-        match self {
-            Self::ShardExported(event) => Some(&event.stat),
-            Self::TablePublished(_) => None,
-        }
-    }
+    /// Time spent in the writer, including finalizing its shard output.
+    pub write_elapsed: Duration,
 }
 
 fn data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
     ErrorKind::RawMessage(format_args!("data file shard worker failed: {error}").to_string()).into()
 }
 
-pub(crate) struct DataFilePipeline {
-    hook: Box<PackedExportProgressObserver>,
-    scanner: ShardScanner,
-    writer: IcebergTableWriter,
-    data_files: Vec<IcebergSpecDataFile>,
-    tasks: VecDeque<ShardScanTask>,
-    join_set: tokio::task::JoinSet<Result<ExportedShard>>,
-    concurrency: usize,
+pub(crate) struct ShardInfo {
+    pub(crate) shard_id: u64,
+    pub(crate) data_sequence: u64,
 }
 
-impl DataFilePipeline {
-    pub(crate) async fn new(
-        io: Arc<PackedExportIo>,
-        keyspace_id: u32,
-        export_config: &mut PackedExportContextConfig,
-        table: &ResolvedExportTable,
-        table_location: ObjectLocation,
-        shard_metas: &[ShardMeta],
-    ) -> Result<Self> {
-        let schema = Arc::new(Schemas::new(table)?);
-        let iceberg_schema = Arc::new(IcebergSinkSchema::new(schema.arrow_schema())?);
-        let hook = std::mem::replace(
-            &mut export_config.export_progress_observer,
-            Box::new(|_| {}),
-        );
-        let writer = IcebergTableWriter::new(
-            io.clone(),
-            table_location,
-            iceberg_schema,
-            schema.database_name(),
-            schema.table_name(),
-        )
-        .await?;
-        let scanner = ShardScanner::new(io, export_config.read_ts, schema);
-        let scan_range = Range::of_table(keyspace_id, &table.table_info);
-        let tasks = shard_scan_ranges_with_metas(shard_metas, &scan_range)
-            .into_iter()
-            .map(|(meta, range)| ShardScanTask { meta, range })
-            .collect();
-        Ok(Self {
-            hook,
+/// Writer-defined result of one completed shard.
+pub(crate) trait ShardOutput: Send + 'static {
+    fn statistics(&self) -> ShardOutputStatistics;
+}
+
+pub(crate) struct ShardOutputStatistics {
+    pub(crate) file_count: usize,
+    pub(crate) row_count: u64,
+    pub(crate) bytes: u64,
+}
+
+#[async_trait]
+pub(crate) trait ShardWriter: Send + 'static {
+    type Output: ShardOutput;
+
+    async fn write_batch(&mut self, batch: RecordBatch) -> Result<()>;
+    async fn finish(self) -> Result<Self::Output>;
+}
+
+#[async_trait]
+pub(crate) trait Writer: Send + Sized {
+    type ShardOutput: ShardOutput;
+    type Output;
+    type ShardWriter: ShardWriter<Output = Self::ShardOutput>;
+
+    fn open_shard(&self, shard: ShardInfo) -> Result<Self::ShardWriter>;
+    async fn finish(self, shards: Vec<Self::ShardOutput>) -> Result<Self::Output>;
+}
+
+struct CompletedShard<T> {
+    output: T,
+    event: ShardExportedEvent,
+}
+
+/// Runs complete scan-to-writer shard tasks with bounded concurrency.
+pub(crate) struct DataFilePipeline<W: Writer> {
+    scanner: ShardScanner,
+    writer: W,
+    shard_outputs: Vec<W::ShardOutput>,
+    tasks: VecDeque<ShardScanTask>,
+    join_set: tokio::task::JoinSet<Result<CompletedShard<W::ShardOutput>>>,
+}
+
+impl<W: Writer> DataFilePipeline<W> {
+    pub(crate) fn new(scanner: ShardScanner, tasks: VecDeque<ShardScanTask>, writer: W) -> Self {
+        Self {
             scanner,
             writer,
-            data_files: Vec::new(),
+            shard_outputs: Vec::new(),
             tasks,
             join_set: tokio::task::JoinSet::new(),
-            concurrency: export_config.concurrency,
-        })
+        }
     }
 
-    pub(crate) async fn run(&mut self) -> Result<PublishedIcebergTableFacts> {
-        self.spawn_ready_tasks();
+    /// Run all shards and return the writer-defined publication result.
+    pub(crate) async fn run(
+        mut self,
+        concurrency: usize,
+        mut on_shard_exported: impl FnMut(ShardExportedEvent),
+    ) -> Result<W::Output> {
+        self.spawn_ready_tasks(concurrency)?;
         while let Some(joined) = self.join_set.join_next().await {
-            let exported = joined.map_err(data_file_join_error)??;
-            self.data_files.extend(exported.descriptors);
-            self.emit(DataFilePipelineEvent::ShardExported(exported.event));
-            self.spawn_ready_tasks();
+            let completed = joined.map_err(data_file_join_error)??;
+            self.shard_outputs.push(completed.output);
+            on_shard_exported(completed.event);
+            self.spawn_ready_tasks(concurrency)?;
         }
         debug_assert!(self.tasks.is_empty());
-
-        let descriptors = std::mem::take(&mut self.data_files);
-        let (published, facts) = self.writer.publish(descriptors).await?;
-        self.emit(DataFilePipelineEvent::TablePublished(published));
-        Ok(facts)
+        self.writer.finish(self.shard_outputs).await
     }
 
-    pub(crate) fn into_progress_observer(self) -> Box<PackedExportProgressObserver> {
-        self.hook
-    }
-
-    fn spawn_ready_tasks(&mut self) {
-        while self.join_set.len() < self.concurrency {
+    fn spawn_ready_tasks(&mut self, concurrency: usize) -> Result<()> {
+        while self.join_set.len() < concurrency {
             let Some(task) = self.tasks.pop_front() else {
                 break;
             };
             let scanner = self.scanner.clone();
-            let shard_id = task.meta.id;
-            let shard_data_sequence = task.meta.data_persisted_log_index();
-            let data_file_writer = self.writer.data_file_writer(shard_id, shard_data_sequence);
+            let shard = ShardInfo {
+                shard_id: task.meta.id,
+                data_sequence: task.meta.data_persisted_log_index(),
+            };
+            let shard_id = shard.shard_id;
+            let shard_writer = self.writer.open_shard(shard)?;
             self.join_set.spawn(async move {
                 tikv_util::init_task_local(async move {
                     let scanned = scanner.open_shard(task).await?;
-                    data_file_writer.write_shard(scanned).await
+                    export_shard(shard_id, scanned, shard_writer).await
                 })
                 .await
             });
         }
+        Ok(())
+    }
+}
+
+async fn export_shard<W: ShardWriter>(
+    shard_id: u64,
+    mut scanner: scan::ShardBatchScanner,
+    mut writer: W,
+) -> Result<CompletedShard<W::Output>> {
+    let mut executor_stats = ExecuteStats::new(1);
+    let mut scan_decode_elapsed = Duration::ZERO;
+    let mut write_elapsed = Duration::ZERO;
+
+    loop {
+        let started = Instant::now();
+        let batch = scanner.next_record_batch().await?;
+        scan_decode_elapsed += started.elapsed();
+        let Some(batch) = batch else {
+            break;
+        };
+        merge_execute_stats(&mut executor_stats, batch.executor_stats);
+        let started = Instant::now();
+        writer.write_batch(batch.record_batch).await?;
+        write_elapsed += started.elapsed();
     }
 
-    fn emit(&mut self, event: DataFilePipelineEvent) {
-        (self.hook)(&event);
+    let started = Instant::now();
+    let output = writer.finish().await?;
+    write_elapsed += started.elapsed();
+    let statistics = output.statistics();
+    let event = ShardExportedEvent {
+        stat: FileStat {
+            shard_id,
+            file_count: statistics.file_count,
+            row_count: statistics.row_count,
+            bytes: statistics.bytes,
+        },
+        executor_stats,
+        scan_decode_elapsed,
+        write_elapsed,
+    };
+    Ok(CompletedShard { output, event })
+}
+
+fn merge_execute_stats(target: &mut ExecuteStats, source: ExecuteStats) {
+    if target.summary_per_executor.len() < source.summary_per_executor.len() {
+        target
+            .summary_per_executor
+            .resize(source.summary_per_executor.len(), Default::default());
+    }
+    for (target_summary, source_summary) in target
+        .summary_per_executor
+        .iter_mut()
+        .zip(source.summary_per_executor)
+    {
+        *target_summary += source_summary;
+    }
+    target
+        .scanned_rows_per_range
+        .extend(source.scanned_rows_per_range);
+    if target.executor_types.is_empty() {
+        target.executor_types = source.executor_types;
+    } else if target.executor_types.len() < source.executor_types.len() {
+        target.executor_types.extend(
+            source.executor_types[target.executor_types.len()..]
+                .iter()
+                .copied(),
+        );
     }
 }

@@ -45,7 +45,7 @@ use tikv_util::mpsc;
 #[cfg(test)]
 use txn_types::TimeStamp;
 
-use crate::data::ObjectLocation;
+use crate::iceberg_sink::ObjectLocation;
 #[cfg(test)]
 use crate::{
     PackedExportContext, PackedExportContextConfig, PublishedIcebergTableFacts,
@@ -175,6 +175,10 @@ impl MockObjectDfs {
 
     pub(crate) fn insert_object(&self, key: &str, data: Bytes) {
         self.objects.lock().unwrap().insert(key.to_owned(), data);
+    }
+
+    pub(crate) fn object_keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
     }
 }
 

@@ -16,6 +16,8 @@ Unless explicitly requested and this guide is updated in the same change, TiDB t
 
 `PackedExportContextConfig::concurrency` is the only pipeline concurrency control. One slot covers one shard's complete scan/decode, Arrow, Parquet encode, and object-write lifetime. The pipeline uses one task queue and one `JoinSet`; do not split scanning and writing into independently scheduled stages or buffer Arrow batches between them. Each task keeps its shard snapshot and executor open while it repeatedly pulls one bounded Arrow batch and awaits the official Iceberg writer before scanning the next batch.
 
+`data` owns a private pull-based writer protocol. `Writer::open_shard` receives only source identity needed to create a shard writer, `ShardWriter` receives canonical Arrow batches, and its opaque `ShardOutput` reports only progress statistics through `statistics()`. The pipeline retains each opaque shard output and returns `Writer::Output` without inspecting publication details. Concrete writer protocol implementations and table publication events belong to `PackedExportContext`, which is the composition root and understands this export's public result; the generic pipeline must not reference the Iceberg sink or know descriptors, manifests, metadata files, or the shape of the final result.
+
 The executor's output `FieldType` schema is authoritative for interpreting decoded vectors. `ToArrow` validates it once against `Schemas` using TiDB type metadata; it does not retain a second schema copy or compare Iceberg types.
 
 ## Type mapping maintenance
@@ -26,7 +28,9 @@ The authoritative TiDB-to-Arrow mapping table lives in `src/type_codec.rs`. Mapp
 
 ## Iceberg sink boundary
 
-Iceberg schema state does not belong in `Schemas` or `type_codec.rs`. `IcebergSinkSchema` assigns sink-local field IDs, lowers only Arrow types that Iceberg cannot write losslessly, and derives the Iceberg schema with `iceberg::arrow::arrow_schema_to_schema`. Supported values retain their Arrow type; Arrow performs any schema-only cast needed to attach nested field IDs. Data files, manifests, manifest lists, table metadata, and append commits are produced by iceberg-rust; this crate only adapts its existing `Dfs` handle to Iceberg `FileIO`. Empty exports remain valid tables without a synthetic data file or snapshot.
+The internal `iceberg_sink` module owns sink-local field IDs, necessary Arrow lowering, Parquet encoding, iceberg-rust data writers and commits, the DFS-backed Iceberg `FileIO`, and object-location validation. Keep it separate from `data`: callers provide a canonical Arrow schema and batches plus the existing `Dfs` handle, while `ExportedShard` keeps `iceberg::spec::DataFile` descriptors private for consumption only by `IcebergTableWriter::publish`.
+
+`IcebergShardWriter` lazily creates the data writer for the first non-empty batch. `IcebergTableWriter::publish` consumes all opaque shard outputs, commits one initial append only when data files exist, and defines the final public result. An empty export has table metadata but no synthetic Parquet file or append snapshot. The DFS adapter must not construct a second object-store client; its process-local storage types intentionally reject serde serialization, and unfinished multipart writes must abort.
 
 ## Playgrounds
 

@@ -148,29 +148,6 @@ fn resolve_real_tpcc_business_table(
     .remove(0)
 }
 
-fn playground_published_manifest_stats(
-    descriptors: &[iceberg::spec::DataFile],
-) -> PlaygroundPublishedManifestStats {
-    PlaygroundPublishedManifestStats {
-        parquet_files: descriptors.len(),
-        row_count: descriptors.iter().map(|file| file.record_count()).sum(),
-        parquet_bytes: descriptors
-            .iter()
-            .map(|file| file.file_size_in_bytes())
-            .sum(),
-        max_parquet_file_rows: descriptors
-            .iter()
-            .map(|file| file.record_count())
-            .max()
-            .unwrap_or(0),
-        max_parquet_file_bytes: descriptors
-            .iter()
-            .map(|file| file.file_size_in_bytes())
-            .max()
-            .unwrap_or(0),
-    }
-}
-
 fn publish_playground_tpcc_table_facts(
     _dfs: &dyn Dfs,
     ctx: &mut PackedExportContext,
@@ -201,11 +178,9 @@ fn publish_playground_tpcc_table(
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
     let data_file_stats = Arc::new(Mutex::new(Vec::new()));
-    let published_descriptors = Arc::new(Mutex::new(Vec::new()));
     ctx.replace_export_progress_observer_for_test({
         let table_name = table_name.clone();
         let data_file_stats = data_file_stats.clone();
-        let published_descriptors = published_descriptors.clone();
         move |event| {
             match event {
                 DataFilePipelineEvent::ShardExported(event) => {
@@ -221,9 +196,7 @@ fn publish_playground_tpcc_table(
                         stat.bytes,
                     );
                 }
-                DataFilePipelineEvent::TablePublished(event) => {
-                    *published_descriptors.lock().unwrap() = event.descriptors.clone();
-                }
+                DataFilePipelineEvent::TablePublished(_) => {}
             }
         }
     });
@@ -232,7 +205,21 @@ fn publish_playground_tpcc_table(
     let mut data_file_stats = data_file_stats.lock().unwrap().clone();
     data_file_stats.sort_by_key(|stat| stat.shard_id);
     let metadata_location = facts.metadata_file.location.clone();
-    let stats = playground_published_manifest_stats(&published_descriptors.lock().unwrap());
+    let stats = PlaygroundPublishedManifestStats {
+        parquet_files: facts.statistics.parquet_files,
+        row_count: facts.statistics.row_count,
+        parquet_bytes: facts.statistics.parquet_bytes,
+        max_parquet_file_rows: data_file_stats
+            .iter()
+            .map(|stat| stat.row_count)
+            .max()
+            .unwrap_or(0),
+        max_parquet_file_bytes: data_file_stats
+            .iter()
+            .map(|stat| stat.bytes)
+            .max()
+            .unwrap_or(0),
+    };
 
     PlaygroundTpccTableExportReport {
         table_name,

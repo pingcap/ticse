@@ -3193,7 +3193,7 @@ pub mod v1x {
                 match event {
                     DataFilePipelineEvent::ShardExported(event) => {
                         current.scan_decode_seconds += event.scan_decode_elapsed.as_secs_f64();
-                        current.parquet_write_seconds += event.parquet_write_elapsed.as_secs_f64();
+                        current.parquet_write_seconds += event.write_elapsed.as_secs_f64();
                         let stat = &event.stat;
                         current.data_files_written += stat.file_count;
                         current.row_count += stat.row_count;

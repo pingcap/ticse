@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Iceberg `FileIO` backed directly by the packed export's DFS handle.
+//! Iceberg `FileIO` backed directly by the caller's DFS handle.
 
 use std::{fmt, sync::Arc};
 
@@ -21,7 +21,7 @@ use serde::{
     ser::Error as SerdeSerializeError,
 };
 
-use crate::data::ObjectLocation;
+use super::ObjectLocation;
 
 const MULTIPART_UPLOAD_PART_SIZE: usize = 8 * 1024 * 1024;
 
@@ -85,7 +85,7 @@ impl<'de> Deserialize<'de> for DfsStorageFactory {
     }
 }
 
-#[typetag::serde(name = "PackedExportDfsStorageFactory")]
+#[typetag::serde(name = "IcebergSinkDfsStorageFactory")]
 impl StorageFactory for DfsStorageFactory {
     fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
         Ok(Arc::new(DfsStorage::new(self.dfs.clone())))
@@ -165,7 +165,7 @@ impl<'de> Deserialize<'de> for DfsStorage {
 }
 
 #[async_trait]
-#[typetag::serde(name = "PackedExportDfsStorage")]
+#[typetag::serde(name = "IcebergSinkDfsStorage")]
 impl Storage for DfsStorage {
     async fn exists(&self, path: &str) -> iceberg::Result<bool> {
         let key = self.object_key(path)?;
