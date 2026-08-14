@@ -650,6 +650,15 @@ Why:
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
 - Table filters can skip files during restore or partial recovery.
+- Direct-I/O materialization uses `kvengine.direct-write-batch-size`. It is a
+  startup-only setting that defaults to 256 KiB and must be a positive,
+  4-KiB-aligned value no larger than 16 MiB.
+- Each active DirectWriter owns one aligned buffer of the configured size.
+  Larger batches reduce serial `write_all_at` attempts but increase per-writer
+  memory and limiter granularity.
+- DirectWriter charges the limiter for each batch's 4-KiB-aligned physical
+  length and accumulates partial grants before issuing the aligned write. A
+  short final batch is not charged as a full configured batch.
 
 Why:
 

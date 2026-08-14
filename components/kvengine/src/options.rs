@@ -74,6 +74,9 @@ pub struct Options {
     /// Concurrency per request (e.g. prepare change set) for loading dfs files.
     pub dfs_load_concurrency_per_request: usize,
 
+    /// Batch size for direct-I/O writes while materializing prepared files.
+    pub direct_write_batch_size: usize,
+
     pub max_mem_table_size: u64,
 
     /// Use Crossbeam-backed memtables for serving shards. Set to false to use
@@ -171,6 +174,7 @@ impl Default for Options {
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),
             dfs_load_concurrency_per_request: 16,
+            direct_write_batch_size: file_system::DEFAULT_DIRECT_WRITE_BATCH_SIZE,
             max_mem_table_size: 96 << 20,
             enable_crossbeam_memtable: true,
             allow_fallback_local: true,

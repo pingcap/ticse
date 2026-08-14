@@ -903,8 +903,11 @@ impl EngineCore {
         let start_time = Instant::now_coarse();
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
-            let mut writer =
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
+            let mut writer = file_system::DirectWriter::new_with_batch_size(
+                self.rate_limiter.clone(),
+                IoType::Compaction,
+                self.opts.direct_write_batch_size,
+            );
             writer
                 .write_to_file(data.chunk(), &tmp_file_name)
                 .table_ctx(id, "write_local_file.direct_write_tmp")?;
