@@ -635,8 +635,9 @@ mod tests {
         test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
     };
     use kvenginepb::PackedBackup;
-    use schema::KvScanner;
+    use schema::{KvScanner, schema::TableInfo};
     use tidb_query_datatype::{
+        FieldTypeFlag, FieldTypeTp,
         codec::{
             Datum, datum,
             table::{append_common_handle_row_key, append_row_key, encode_row_key},
@@ -647,6 +648,60 @@ mod tests {
 
     use super::*;
     use crate::{snapshot_reader::PackedSnapshotReader, test_util::*, utils::Range};
+
+    fn orders_fixture(
+        rows: &[(i64, &[u8])],
+        include_other_table: bool,
+        split_handle: Option<i64>,
+        concurrency: Option<usize>,
+    ) -> SnapshotFixture {
+        let table = orders_table(42, "Orders");
+        let row_values = rows
+            .iter()
+            .map(|&(handle, name)| {
+                vec![Datum::I64(handle), Datum::Bytes(name.to_vec())]
+            })
+            .collect::<Vec<_>>();
+        let mut data = PackedExportTestData::new(7, "Analytics", table, row_values);
+        if include_other_table {
+            let other = PackedExportTestData::new(
+                KEYSPACE_ID,
+                7,
+                "Analytics",
+                orders_table(43, "Payments"),
+                vec![vec![Datum::I64(9), Datum::Bytes(b"bob".to_vec())]],
+            );
+            data.db.tables.push(other.table);
+            data.rows.extend(other.rows);
+        }
+        let split_key = split_handle.map(|handle| {
+            let mut key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+            append_row_key(&mut key, 42, handle).unwrap();
+            key
+        });
+        SnapshotFixture::new(&data, split_key, concurrency)
+    }
+
+    fn orders_table(id: i64, name: &str) -> TableInfo {
+        TableInfo {
+            id,
+            pk_is_handle: true,
+            ..test_named_table(
+                id,
+                name,
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "id",
+                        FieldTypeTp::LongLong,
+                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                    ),
+                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                ],
+            )
+        }
+    }
 
     #[test]
     fn packed_export_context_config_rejects_zero_concurrency() {
@@ -814,8 +869,8 @@ mod tests {
 
     #[test]
     fn scan_export_table_arrow_batch_from_snapshot() {
-        let mut fixture = SnapshotOrdersFixture::new(true);
-        let table = fixture.resolve_orders();
+        let mut fixture = orders_fixture(&[(7, b"alice")], true, None, None);
+        let table = fixture.resolve_table("analytics", "orders");
         let range = Range::of_table(fixture.ctx.keyspace_id(), &table.table_info);
         let batches = block_on(scan_table_arrow_batches_in_range(
             &fixture.ctx,
@@ -842,7 +897,7 @@ mod tests {
         assert_eq!(names.value(0), "alice");
 
         let filtered_table = fixture
-            .resolve_orders()
+            .resolve_table("analytics", "orders")
             .with_column_names(["name"])
             .unwrap();
         let filtered_range = Range::of_table(fixture.ctx.keyspace_id(), &filtered_table.table_info);
@@ -868,8 +923,7 @@ mod tests {
     fn export_iceberg_table_from_multiple_shards_at_each_concurrency() {
         for concurrency in [1, 2] {
             let rows = [(1, b"alice".as_ref()), (10, b"bob".as_ref())];
-            let mut fixture =
-                SnapshotOrdersFixture::with_order_rows_in_two_shards(&rows, 5, concurrency);
+            let mut fixture = orders_fixture(&rows, false, Some(5), Some(concurrency));
             let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
             let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
             let observed_metadata_files = Arc::new(Mutex::new(Vec::new()));
@@ -893,8 +947,8 @@ mod tests {
                     }
                 }
             });
-            let table = fixture.resolve_orders();
-            let exported = fixture.export_orders_under("warehouse");
+            let table = fixture.resolve_table("analytics", "orders");
+            let exported = block_on(fixture.ctx.export_table(&table)).unwrap();
             fixture.ctx.reset_export_progress_observer_for_test();
             let observed_file_stats = observed_file_stats.lock().unwrap().clone();
             let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
@@ -951,16 +1005,12 @@ mod tests {
 
     #[test]
     fn export_selected_columns_projects_metadata_and_parquet_rows() {
-        let mut fixture = SnapshotOrdersFixture::new(false);
+        let mut fixture = orders_fixture(&[(7, b"alice")], false, None, None);
         let table = fixture
-            .resolve_orders()
+            .resolve_table("analytics", "orders")
             .with_column_names(["name"])
             .unwrap();
-        let warehouse_root = fixture.ctx.io().object_location("warehouse").unwrap();
-        let table_location = table.table_location_under(&warehouse_root).unwrap();
-
-        let exported =
-            block_on(fixture.ctx.export_table_at_location(&table, table_location)).unwrap();
+        let exported = block_on(fixture.ctx.export_table(&table)).unwrap();
         let mut expected_table = table.table_info.clone();
         let expected_columns = expected_table
             .cols
@@ -981,7 +1031,7 @@ mod tests {
 
     #[test]
     fn export_empty_table_without_data_snapshot() {
-        let mut fixture = SnapshotOrdersFixture::with_order_rows(&[], false);
+        let mut fixture = orders_fixture(&[], false, None, None);
         let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.replace_export_progress_observer_for_test({
             let observed_file_stats = observed_file_stats.clone();
@@ -992,7 +1042,8 @@ mod tests {
             }
         });
 
-        let exported = fixture.export_orders_under("warehouse");
+        let table = fixture.resolve_table("analytics", "orders");
+        let exported = block_on(fixture.ctx.export_table(&table)).unwrap();
         let metadata_key = exported.metadata_file.object_key.clone();
         let metadata_bytes = block_on(fixture.object_dfs.get_object(
             metadata_key.clone(),

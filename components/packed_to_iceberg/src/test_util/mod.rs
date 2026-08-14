@@ -29,10 +29,8 @@ use kvengine::{
 #[cfg(test)]
 use kvenginepb::ChangeSet;
 use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, TableInfo};
-use tidb_query_datatype::FieldTypeTp;
-#[cfg(test)]
 use tidb_query_datatype::{
-    FieldTypeFlag,
+    FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
         table::{append_row_key, encode_row},
@@ -48,8 +46,8 @@ use txn_types::TimeStamp;
 use crate::iceberg_sink::ObjectLocation;
 #[cfg(test)]
 use crate::{
-    PackedExportContext, PackedExportContextConfig, PublishedIcebergTableFacts,
-    ResolvedExportTable, data::scan_table_arrow_batches, utils::Range,
+    PackedExportContext, PackedExportContextConfig, ResolvedExportTable,
+    data::scan_table_arrow_batches, utils::Range,
 };
 
 mod all_types;
@@ -73,6 +71,73 @@ where
         .build()
         .unwrap()
         .block_on(future)
+}
+
+/// Schema, encoded rows, and expected values for one packed-export table.
+#[derive(Clone, Debug)]
+pub struct PackedExportTestData {
+    /// Keyspace ID used to encode schema and table row keys.
+    pub keyspace_id: u32,
+    /// Database metadata written to TiDB schema keys.
+    pub db: DbInfo,
+    /// Target table metadata.
+    pub table: TableInfo,
+    /// Encoded table row KV pairs.
+    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Original row values in table column order, including the handle.
+    pub row_values: Vec<Vec<Datum>>,
+}
+
+impl PackedExportTestData {
+    pub(crate) fn new(
+        keyspace_id: u32,
+        db_id: i64,
+        db_name: &str,
+        table: TableInfo,
+        row_values: Vec<Vec<Datum>>,
+    ) -> Self {
+        assert!(table.pk_is_handle);
+        let columns = table.cols.as_ref().unwrap();
+        assert_ne!(
+            columns[0].field_type.flag as u32 & FieldTypeFlag::PRIMARY_KEY.bits(),
+            0
+        );
+        let column_ids = columns.iter().skip(1).map(|column| column.id).collect::<Vec<_>>();
+        let rows = row_values
+            .iter()
+            .map(|values| {
+                assert_eq!(values.len(), columns.len());
+                let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                append_row_key(&mut key, table.id, values[0].as_int().unwrap().unwrap()).unwrap();
+                let value = encode_row(
+                    &mut EvalContext::default(),
+                    values[1..].to_vec(),
+                    &column_ids,
+                )
+                .unwrap();
+                (key, value)
+            })
+            .collect();
+        Self {
+            keyspace_id,
+            db: test_db(db_id, db_name, vec![table.clone()]),
+            table,
+            rows,
+            row_values,
+        }
+    }
+
+    /// Returns the schema KV pairs followed by the encoded table rows.
+    pub fn kv_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = schema_pairs(self.keyspace_id, std::slice::from_ref(&self.db));
+        pairs.extend(self.rows.clone());
+        pairs
+    }
+
+    /// Returns a TiDB-compatible filter rule selecting the target table.
+    pub fn table_filter_rule(&self) -> String {
+        format!("{}.{}", self.db.name.o, self.table.name.o)
+    }
 }
 
 pub(crate) fn test_column(
@@ -372,60 +437,32 @@ impl Dfs for MockObjectDfs {
 }
 
 #[cfg(test)]
-pub(crate) struct SnapshotOrdersFixture {
+pub(crate) struct SnapshotFixture {
     pub(crate) ctx: PackedExportContext,
     pub(crate) object_dfs: Arc<MockObjectDfs>,
 }
 
 #[cfg(test)]
-impl SnapshotOrdersFixture {
-    pub(crate) fn new(include_other_table: bool) -> Self {
-        Self::with_order_rows(&[(7, b"alice".as_ref())], include_other_table)
-    }
-
-    pub(crate) fn with_order_rows(order_rows: &[(i64, &[u8])], include_other_table: bool) -> Self {
-        Self::with_order_rows_and_pipeline(order_rows, include_other_table, None, None)
-    }
-
-    pub(crate) fn with_order_rows_in_two_shards(
-        order_rows: &[(i64, &[u8])],
-        split_handle: i64,
-        concurrency: usize,
-    ) -> Self {
-        Self::with_order_rows_and_pipeline(order_rows, false, Some(split_handle), Some(concurrency))
-    }
-
-    fn with_order_rows_and_pipeline(
-        order_rows: &[(i64, &[u8])],
-        include_other_table: bool,
-        split_handle: Option<i64>,
+impl SnapshotFixture {
+    pub(crate) fn new(
+        data: &PackedExportTestData,
+        split_key: Option<Vec<u8>>,
         concurrency: Option<usize>,
     ) -> Self {
         let read_ts = TimeStamp::new(1);
-        let export_table = Self::orders_table(42, "Orders");
-        let mut tables = vec![export_table];
-        if include_other_table {
-            tables.push(Self::orders_table(43, "Payments"));
-        }
-        let db = test_db(7, "Analytics", tables);
         let (engine, applier_tx) = new_test_engine_api_v2();
         let mut wb = WriteBatch::default();
         wb.reset(1);
         let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
-        for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
+        for (key, value) in schema_pairs(data.keyspace_id, std::slice::from_ref(&data.db)) {
             wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
         }
-        for (handle, name) in order_rows {
-            Self::put_name_row(&mut wb, &user_meta, 42, *handle, name);
-        }
-        if include_other_table {
-            Self::put_name_row(&mut wb, &user_meta, 43, 9, b"bob");
+        for (key, value) in &data.rows {
+            wb.put(WRITE_CF, key, value, 0, &user_meta, 1);
         }
         write_data(wb, &applier_tx);
 
-        let shard_ids = if let Some(split_handle) = split_handle {
-            let mut split_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-            append_row_key(&mut split_key, 42, split_handle).unwrap();
+        let shard_ids = if let Some(split_key) = split_key {
             Splitter::new(Vec::new(), IdVer::new(1, 1), 1, applier_tx.clone())
                 .split(split_key, vec![2, 1]);
             vec![2, 1]
@@ -453,7 +490,7 @@ impl SnapshotOrdersFixture {
         }
         Self {
             ctx: PackedExportContext::from_snap_accesses(
-                KEYSPACE_ID,
+                data.keyspace_id,
                 object_dfs.clone(),
                 config,
                 entries,
@@ -463,61 +500,17 @@ impl SnapshotOrdersFixture {
         }
     }
 
-    pub(crate) fn resolve_orders(&mut self) -> ResolvedExportTable {
+    pub(crate) fn resolve_table(
+        &mut self,
+        database_name: &str,
+        table_name: &str,
+    ) -> ResolvedExportTable {
         block_on(self.ctx.load_resolved_export_tables(|db, table| {
-            db.name.l == "analytics" && table.name.l == "orders"
+            db.name.o.eq_ignore_ascii_case(database_name)
+                && table.name.o.eq_ignore_ascii_case(table_name)
         }))
         .unwrap()
         .remove(0)
-    }
-
-    pub(crate) fn export_orders_under(
-        &mut self,
-        warehouse_root: &str,
-    ) -> PublishedIcebergTableFacts {
-        let table = self.resolve_orders();
-        let warehouse_root = self.ctx.io().object_location(warehouse_root).unwrap();
-        let table_location = table.table_location_under(&warehouse_root).unwrap();
-        block_on(self.ctx.export_table_at_location(&table, table_location)).unwrap()
-    }
-
-    fn orders_table(id: i64, name: &str) -> TableInfo {
-        TableInfo {
-            id,
-            pk_is_handle: true,
-            ..test_named_table(
-                id,
-                name,
-                vec![
-                    test_column(
-                        1,
-                        0,
-                        "id",
-                        FieldTypeTp::LongLong,
-                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-                    ),
-                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-                ],
-            )
-        }
-    }
-
-    fn put_name_row(
-        wb: &mut WriteBatch,
-        user_meta: &[u8],
-        table_id: i64,
-        handle: i64,
-        name: &[u8],
-    ) {
-        let mut key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-        append_row_key(&mut key, table_id, handle).unwrap();
-        let value = encode_row(
-            &mut EvalContext::default(),
-            vec![Datum::Bytes(name.to_vec())],
-            &[2],
-        )
-        .unwrap();
-        wb.put(WRITE_CF, &key, &value, 0, user_meta, 1);
     }
 }
 

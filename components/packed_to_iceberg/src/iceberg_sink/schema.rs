@@ -1,6 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Iceberg field IDs and the minimal Arrow lowering required for writes.
+//! Iceberg field IDs and the minimal Arrow lowering required for writes,
+//! including string lowering for decimals wider than Iceberg supports.
 
 use std::sync::Arc;
 
@@ -142,6 +143,7 @@ fn iceberg_input_field(field: &Field, next_id: &mut i64) -> Result<Field> {
         DataType::UInt8 | DataType::UInt16 => DataType::Int32,
         DataType::UInt32 => DataType::Int64,
         DataType::UInt64 => DataType::Decimal128(20, 0),
+        DataType::Decimal256(..) => DataType::Utf8,
         DataType::Duration(TimeUnit::Nanosecond) => DataType::Int64,
         // Iceberg has no dictionary type. Its Arrow writer accepts the
         // dictionary value type selected here after lowering the batch.
@@ -163,13 +165,16 @@ fn iceberg_input_field(field: &Field, next_id: &mut i64) -> Result<Field> {
 #[cfg(test)]
 mod tests {
     use arrow_array::{
-        ArrayRef, Decimal128Array, Float32Array, ListArray, StringArray, UInt64Array,
+        ArrayRef, Decimal128Array, Decimal256Array, Float32Array, ListArray, StringArray,
+        UInt64Array,
         builder::{
             FixedSizeListBuilder, Float32Builder, ListBuilder, StringBuilder,
             StringDictionaryBuilder,
         },
         types::UInt16Type,
     };
+    use arrow_buffer::i256;
+    use iceberg::spec::{PrimitiveType, Type};
 
     use super::*;
     #[test]
@@ -191,6 +196,7 @@ mod tests {
                 DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 3),
                 false,
             ),
+            Field::new("wide_decimal", DataType::Decimal256(39, 2), false),
         ]));
 
         let unsigned = Arc::new(UInt64Array::from(vec![0, u64::MAX])) as ArrayRef;
@@ -212,9 +218,19 @@ mod tests {
         vector_builder.values().append_slice(&[4.0, 5.0, 6.0]);
         vector_builder.append(true);
         let vectors = Arc::new(vector_builder.finish()) as ArrayRef;
+        let wide_decimals = Arc::new(
+            Decimal256Array::from(vec![
+                "123456789012345678901234567890123456789"
+                    .parse::<i256>()
+                    .unwrap(),
+                i256::from_i128(-12345),
+            ])
+            .with_precision_and_scale(39, 2)
+            .unwrap(),
+        ) as ArrayRef;
         let canonical_batch = RecordBatch::try_new(
             canonical_schema.clone(),
-            vec![unsigned, enums, sets, vectors],
+            vec![unsigned, enums, sets, vectors, wide_decimals],
         )
         .unwrap();
 
@@ -271,6 +287,26 @@ mod tests {
                 .values(),
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
+        assert_eq!(
+            lowered
+                .column(4)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>(),
+            ["1234567890123456789012345678901234567.89", "-123.45"]
+        );
+        assert_eq!(
+            sink_schema
+                .iceberg_schema()
+                .field_by_name("wide_decimal")
+                .unwrap()
+                .field_type
+                .as_ref(),
+            &Type::Primitive(PrimitiveType::String)
+        );
 
         let fields = lowered.schema();
         assert_eq!(field_id(fields.field(0)), "1");
@@ -285,6 +321,7 @@ mod tests {
             panic!("vector is not a list")
         };
         assert_eq!(field_id(element), "6");
+        assert_eq!(field_id(fields.field(4)), "7");
     }
 
     fn field_id(field: &Field) -> &str {
