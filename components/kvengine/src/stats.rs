@@ -177,6 +177,7 @@ impl EngineStats {
     }
 }
 
+/// Storage class status for the local replicas of a physical table.
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -188,6 +189,16 @@ pub struct ColumnarStatusResp {
     // FTS index ready region count (tracked index).
     pub fts_index_ready: u64,
     // Total region count.
+    pub total: u64,
+}
+
+#[derive(Default, Debug, Deserialize, Serialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct StorageClassStatusResp {
+    /// Local replicas whose applied storage class matches the requested target.
+    pub ready: u64,
+    /// Local replicas that overlap the physical table range.
     pub total: u64,
 }
 
@@ -436,9 +447,13 @@ impl super::Engine {
         region_huge_l0_table_bytes.flush();
     }
 
-    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+    fn append_table_prefix(prefix: &mut Vec<u8>, table_id: i64) {
         prefix.write_bytes(b"t").unwrap();
         prefix.write_i64(table_id).unwrap();
+    }
+
+    fn append_table_record_prefix(prefix: &mut Vec<u8>, table_id: i64) {
+        Self::append_table_prefix(prefix, table_id);
         prefix.write_bytes(b"_r").unwrap();
     }
 
@@ -487,6 +502,41 @@ impl super::Engine {
             fts_index_ready,
             total,
         }
+    }
+
+    /// Collects the storage class status of the given local replicas.
+    pub fn collect_storage_class_status(
+        &self,
+        keyspace_id: u32,
+        table_id: i64,
+        target: StorageClassSpec,
+        shard_ids: Vec<u64>,
+    ) -> StorageClassStatusResp {
+        let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut table_lower_key = prefix.clone();
+        Self::append_table_prefix(&mut table_lower_key, table_id);
+        let table_upper_key = keys::next_key(&table_lower_key);
+        let table_bound = DataBound::new(
+            InnerKey::from_outer_key(&table_lower_key),
+            InnerKey::from_outer_end_key(&table_upper_key),
+            false,
+        );
+        let mut resp = StorageClassStatusResp::default();
+        for shard_id in shard_ids {
+            if let Some(shard) = self.get_shard(shard_id) {
+                if !shard.is_active()
+                    || shard.keyspace_id != keyspace_id
+                    || !shard.overlap_bound(table_bound)
+                {
+                    continue;
+                }
+                resp.total += 1;
+                if shard.get_storage_class_spec() == target {
+                    resp.ready += 1;
+                }
+            }
+        }
+        resp
     }
 
     /// Returns the aggregated stats about columnar indexes for all shards.
@@ -1323,7 +1373,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LOCK_CF;
+    use crate::{
+        LOCK_CF, STORAGE_CLASS_KEY,
+        test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
+    };
 
     #[test]
     fn test_max_ts_by_cf() {
@@ -1466,5 +1519,62 @@ mod tests {
                 columnar_size: 70000,
             }
         );
+    }
+
+    #[test]
+    fn test_collect_storage_class_status() {
+        let (engine, _) = new_test_engine_api_v2();
+        let table_id = 42;
+        let ia_target = StorageClassSpec::from(StorageClass::Ia);
+
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_property(STORAGE_CLASS_KEY, &ia_target.marshal());
+        let status =
+            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        shard.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID + 1,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
+
+        shard.set_active(false);
+        let status = engine.collect_storage_class_status(
+            KEYSPACE_ID,
+            table_id,
+            StorageClassSpec::default(),
+            vec![1],
+        );
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 0);
     }
 }
