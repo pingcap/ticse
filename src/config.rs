@@ -6085,6 +6085,7 @@ mod tests {
     #[test]
     fn test_large_raft_entry_requires_crossbeam_memtable() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = false;
         cfg.raft_store.raft_entry_max_size = ReadableSize::mb(17);
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -6093,6 +6094,8 @@ mod tests {
         );
 
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.kvengine.enable_crossbeam_memtable = false;
+        cfg.raft_store.raft_entry_max_size = ReadableSize::mb(16);
         cfg.validate().unwrap();
         let controller = ConfigController::new(cfg);
         assert!(
