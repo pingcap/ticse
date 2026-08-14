@@ -727,6 +727,11 @@ Empty archive input is a no-op, not an archive failure:
 - An archive candidate is considered to have cluster data only when its
   collected file map is non-empty. Empty candidates are kept as scan state
   but never write archive packages or indexes.
+- A full-range candidate that returns `RejectReplayRestore` is skipped at the
+  calendar-date level. The last usable backup remains the comparison base, no
+  archive package or index is written for the rejected candidate, and the
+  existing next-backup lookup selects a later date. All other candidate errors
+  remain fatal.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.

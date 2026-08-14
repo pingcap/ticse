@@ -107,13 +107,6 @@ ifeq ($(FAIL_POINT),1)
 ENABLE_FEATURES += failpoints
 endif
 
-# Set the storage engines used for testing
-ifneq ($(NO_DEFAULT_TEST_ENGINES),1)
-ENABLE_FEATURES += test-engine-kv-rocksdb test-engine-raft-raft-engine
-else
-# Caller is responsible for setting up test engine features
-endif
-
 ifneq ($(NO_CLOUD),1)
 ENABLE_FEATURES += cloud-aws
 ENABLE_FEATURES += cloud-gcp

@@ -58,9 +58,7 @@ type NotifyOnDrop = tokio::sync::oneshot::Sender<!>;
 
 pub const RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG: &str = "DFS worker unhealthy";
 /// Default threshold for uploading snapshot rlog objects with multipart upload.
-///
-/// The value stays below S3's 5 GiB single PUT object limit.
-pub const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD: u64 = 128 * 1024 * 1024; // 128 MiB
 
 /// Maximum part size accepted for snapshot rlog multipart uploads.
 ///

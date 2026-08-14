@@ -66,7 +66,7 @@ pub struct Config {
     ///
     /// 0 disables multipart upload for snapshot rlog backups.
     ///
-    /// Default: "4GB"
+    /// Default: "128MB"
     pub snapshot_rlog_multipart_upload_threshold: ReadableSize,
 
     /// Part size for snapshot rlog multipart upload.
@@ -395,7 +395,7 @@ mod tests {
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_threshold,
-            ReadableSize::gb(4)
+            ReadableSize::mb(128)
         );
         assert_eq!(
             cfg.snapshot_rlog_multipart_upload_part_size,

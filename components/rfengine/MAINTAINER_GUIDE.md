@@ -964,7 +964,7 @@ durability and retention implications.
 ### `snapshot_rlog_multipart_upload_threshold`
 
 - Only used when lightweight backup is enabled.
-- The default is 4 GiB, below S3's 5 GiB single PUT object limit.
+- The default is 128 MiB.
 - `0` disables multipart upload.
 - When non-zero, snapshot rlog objects at or above this threshold are uploaded
   with DFS multipart upload while the compact worker builds the object; the DFS

@@ -1,0 +1,817 @@
+# Online Snapshot Branch Design
+
+## Status
+
+This document proposes the design. The implementation is split into follow-up
+PRs. The existing native BR restore pipeline already reconstructs schema at the
+restore timestamp and safely retains or resets derived metadata; the online
+snapshot source must reuse those guarantees. Rollout still requires
+end-to-end, failpoint, and performance testing.
+
+## Summary
+
+This document proposes a fast keyspace branch mechanism for Cloud Storage Engine. It captures the currently applied state directly from the leader of each Region in the source keyspace, reuses the immutable files referenced by those snapshots, and then enters the existing native BR keyspace restore pipeline at the lock-resolution stage.
+
+The online snapshot source replaces the expensive source-side reconstruction stage in the current PITR-based branch path:
+
+```text
+Current path:
+Instant backup
+-> Load and replay rfengine/WAL state
+-> Extract keyspace shards
+
+New path:
+Choose branch_ts
+-> Scan source Regions
+-> Establish the existing backup-ts barrier on source Stores
+-> Export a stable KVEngine snapshot from each source Region leader
+```
+
+The first version keeps the native BR restore pipeline unchanged from lock resolution onward. After all target Regions have been restored, it performs a metadata-only source dump and retains only files that are no longer referenced by the source. The shared restore pipeline already selects schema at the restore timestamp and conservatively retains or resets vector and FTS metadata. The online snapshot source reuses those guarantees instead of implementing parallel restore semantics:
+
+```text
+ResolveLocks
+-> FlushShards
+-> TruncateTs
+-> Split/Align target Regions
+-> RestoreShard
+-> Selective RetainFiles
+```
+
+For each one-to-one source/target Region pair, `tikv-api` attempts to place target voter peers on the same Stores as the source voter peers before invoking `RestoreShard`. Placement alignment is not required for correctness, but it can turn most S3 downloads during restore into local file hits.
+
+## Terminology
+
+- **Source keyspace**: the keyspace from which the branch is created.
+- **Target keyspace**: the new keyspace that receives the branched data.
+- **`tikv-api`**: the deployed component that executes the current PITR/restore-keyspace tasks. In this design, it also owns online branch task state, source-capture orchestration, target placement, restore, retain, and publication.
+- **Source Region**: a Region that covers the source keyspace.
+- **Target Region**: a Region that covers the corresponding range in the target keyspace.
+- **Inner range**: a key range with the API v2 keyspace prefix removed.
+- **branch_ts**: the single logical timestamp represented by a completed branch.
+- **Attempt**: one complete execution from selecting `branch_ts` through publication. Snapshots, the prepared Store set, the temporary engine, and range progress are not persisted as recoverable state.
+- **Capture time**: the physical time at which one Region snapshot is created. Different Regions may have different capture times.
+- **Completeness barrier**: proof that, after a snapshot is created, no authoritative commit record with `commit_ts <= branch_ts` can appear later. This design uses TiKV's existing Store-level backup-ts tracking to provide this proof.
+- **Branch deadline**: a hard wall-clock deadline starting when the first snapshot is accepted and ending when the final `RetainFiles` succeeds.
+- **Target reference set (`R_target`)**: all DFS file references in the final target `RestoreShard` ChangeSets, deduplicated by `(file_type, file_id)`.
+- **Live source reference set (`S_source`)**: the current file-reference set obtained and validated through metadata-only dumps from source Region leaders after the target has been fully restored.
+- **Target scheduling guard**: a temporary PD Region Label rule covering the entire target keyspace range. It uses `schedule=deny` to reduce background scheduler and merge movement between placement and restore.
+
+## Background and Motivation
+
+The current branch operation is effectively a cross-keyspace PITR restore. It is general and supports historical recovery points, but it performs unnecessary work when a user only needs a branch near the current time:
+
+- create or locate an instant backup;
+- load the rfengine state of each Store;
+- replay WAL to the backup boundary;
+- extract the requested keyspace from the reconstructed Store state;
+- process historical Region topology before entering the normal keyspace restore path.
+
+Cloud Storage Engine already stores row, blob, columnar, vector, and FTS files as immutable files in DFS. Keys in KVEngine files use inner keys, so the same immutable file can be referenced by a shard in another API v2 keyspace when range and schema metadata are rewritten correctly. Existing native BR already reuses original file IDs when constructing the target `ShardMeta`.
+
+The new design uses these properties to obtain live shard state directly from source leaders, avoiding backup/WAL reconstruction while continuing to reuse the existing restore pipeline.
+
+## Goals
+
+- Create a branch of a multi-Region API v2 keyspace at a near-current `branch_ts`.
+- Reuse the existing backup-ts commit/apply barrier while keeping the source keyspace online for reads and writes during capture.
+- Reuse immutable DFS file IDs instead of copying the entire source keyspace.
+- Reuse native BR lock resolution, flush, truncation, Region alignment, `RestoreShard`, retry, and file-retention infrastructure. The online-specific differential retain operates only on file types for which the shared pipeline has complete referenced-file enumeration.
+- After the target has taken ownership of its files, obtain current referenced-file metadata from source leaders and execute DFS retain only for `R_target - S_source`, avoiding tagging requests proportional to the total size of the source keyspace.
+- Keep the target keyspace invisible to users until every target Region has been restored.
+- Align target peer placement with source peer placement to improve local file reuse during `RestoreShard`.
+- Retry safely from the beginning after a failure or interruption without exposing a partially restored target.
+- Define explicit limits for concurrency, memory, S3 reads, and placement operators.
+
+## Non-Goals
+
+- PITR to an arbitrary historical timestamp. The first version selects a near-current `branch_ts` at the start of each attempt.
+- Cross-cluster or cross-DFS branches.
+- Re-encrypting data into a different encryption domain.
+- Branching the default keyspace.
+- Changing the current native BR flush/truncate order.
+- Fixing shared PITR restore issues such as schema, vector, or FTS only in the online source adapter.
+- Treating Region placement alignment as a correctness prerequisite.
+- Persisting a snapshot manifest, recovering an interrupted phase, or resuming from partially completed Region ranges.
+
+## Architecture
+
+### High-Level Flow
+
+```text
+                         source keyspace
+                                |
+                       select branch_ts T
+                                |
+               register GC safe point and branch job state
+                                |
+                  establish the hard attempt deadline
+                                |
+                     scan Regions and record topology
+                                |
+           prepare source Stores and wait for backup-ts barrier T
+                                |
+                 export snapshots from Region leaders
+                                |
+            validate exact snapshot coverage of the keyspace
+                                |
+                 build a temporary multi-shard KVEngine
+                                |
+              existing ResolveLocks -> Flush -> Truncate
+                                |
+                split target at source inner boundaries
+                                |
+                  align target peers to source Stores
+                                |
+       existing Align -> RestoreShard -> selective RetainFiles
+                                |
+                 validate and publish the target keyspace
+```
+
+### Component Boundary
+
+The implementation adds an online snapshot source adapter and connects it to the existing shared restore pipeline:
+
+```text
+PITR source
+  backup + rfengine/WAL replay + shard extraction
+                                  \
+                                   -> BackupCluster / shared restore pipeline
+                                  /
+Online snapshot source
+  Region scan + barrier-protected leader snapshots
+```
+
+The online source must produce the same logical inputs required by `BackupCluster`: source shard metadata, stable immutable-file references, complete memtable contents, Region metadata required by lock resolution, and a unified `truncate_ts`.
+
+The first version uses a small constructor or adapter to build the existing temporary restore KVEngine from online snapshots, reusing the semantics of `LockResolver`, flush, truncation, target alignment, and `RestoreShard`.
+
+A near-current request creates an online task only after online capability and deployment admission succeed. A failed task retries from the beginning with a new `branch_ts`; a terminal failure returns a structured error.
+
+## Branch Semantics
+
+The final target represents committed data visible in the source at one unique `branch_ts = T`.
+
+Let `S_i(t_i)` be the complete MVCC snapshot of Region `i` captured at physical time `t_i`. The `t_i` values do not have to be equal. The final result is:
+
+```text
+Branch(T) = Union_i TruncateT(ResolveLocks(S_i(t_i)))
+```
+
+This result is correct if and only if all of the following conditions hold:
+
+1. Every `t_i` occurs after the Store that provides that leader snapshot has completed the backup-ts completeness barrier for `T`.
+2. Every snapshot contains all immutable files and all memtable versions required by its range.
+3. The captured ranges form an exact, gap-free, non-overlapping cover of the source keyspace.
+4. Lock resolution sees every captured shard in the same temporary engine.
+5. Lock resolution runs before flush and truncation.
+6. Truncation removes every version newer than `T` from managed CFs.
+7. The final `RetainFiles` completes within the branch deadline, which must remain safely below the deployment's shortest DFS physical-deletion grace period.
+8. The target remains unreadable and unwritable until every Region has been restored.
+9. From the selection of `T` until final retention completes, the source must reject `RestoreShard`, because that operation has no timestamp that can be ordered relative to `T`.
+10. Target metadata uses the schema file valid at `T`, rather than unconditionally using the newest schema file at capture time.
+
+### Non-MVCC Shard State
+
+An online snapshot also captures shard metadata such as schema, delete-prefix, compaction, and storage-class state. This section covers concurrent state changes relevant to online capture. Shared restore guarantees involving schema files, vector indexes, and FTS are covered separately below.
+
+- **`RestoreShard`**: this operation has no timestamp that can be ordered relative to `T`. Before selecting `T`, `tikv-api` must install a `RestoreShard` fence for the source keyspace, wait for already-issued operations to complete, and keep the fence until final selective retention succeeds or the attempt terminates. In addition to protecting `Branch(T)`, extending the fence ensures that every immutable file ID returned by the second `file_refs` dump has been referenced continuously by the source since the first capture, instead of being removed and then reintroduced by `RestoreShard`. New `RestoreShard` operations must be rejected while the fence is active. If the fence cannot be proven effective, the attempt fails.
+- **Delete-prefix**: the service GC safe point for the source keyspace at `T` protects this operation. A dropped table executes physical delete-prefix only after the relevant versions have passed the GC safe point. While the service safe point remains fixed at `T`, it cannot delete data required by the branch at `T`. For data older than `T` that has already satisfied the GC condition, executing delete-prefix before or after capture does not change the logical result visible at `T`.
+- **Compaction and storage-class transition**: these operations change only the physical organization or storage tier of the same logical data. They do not change keys, MVCC versions, or visibility. A snapshot may use either equivalent representation, provided that it references a complete and readable file set.
+
+### Backup-ts Completeness Barrier
+
+Allocating `T` from PD does not prove that every Region has applied all data with `commit_ts <= T`. A transaction or 1PC request may already have obtained a timestamp below `T` while its Region command is still in the network or Raft apply path.
+
+The online branch reuses the Store-level barrier from native BR:
+
+```text
+update_max_ts(T)
+-> replace_backup_ts(T)
+-> wait_old_backup_ts_released(T)
+-> create a stable SnapAccess
+```
+
+Before checking its commit timestamp, a transaction obtains a reference-counted `TrackedBackupTs`. The max-ts and backup-ts checks push normal 2PC commit, async-commit, and 1PC paths to the new boundary. A transaction already allowed to commit before `T` retains the old marker until its authoritative commit record has been applied. Waiting for every old marker to be released closes the window in which a commit record could otherwise be missed between timestamp allocation and Raft apply.
+
+`tikv-api` lazily prepares only the current leader Store. Before accepting a snapshot, it must install `T` on that Store, wait for old transactions to finish applying, and then create a stable `SnapAccess`. After the barrier succeeds, `tikv-api` records the Store within the attempt. If leadership transfers to a new Store, it prepares the new Store before retrying capture. This also covers a peer added during capture and then elected leader.
+
+`replace_backup_ts` advances a Store's backup-ts boundary monotonically. After a Store successfully completes the wait for `T`, a later, larger backup-ts can only strengthen the condition; it cannot invalidate the completed barrier. The prepared Store set recorded by `tikv-api` is therefore sufficient for subsequent capture.
+
+The branch API defines `storage.check_backup_ts` and `backup_ts = T` in the request as required capabilities. A failed `update_max_ts`, a wait timeout, or TTL-based removal of an old marker fails the current capture.
+
+`tikv-api` installs the source `RestoreShard` fence on every current TiKV
+Store and adds it lazily when a leader moves to a new Store. Each Store rejects
+new requests for the keyspace and drains requests that already entered.
+Renewal may only extend the same owner's unexpired fence. A Store restart or
+lease gap cannot be accepted as a fresh successful install; the attempt fails.
+
+## Restore Correctness Guarantees Reused from Existing PITR
+
+Online snapshot branch changes only how source state is acquired: live leader snapshots replace instant backup, rfengine/WAL replay, and shard extraction. Starting from `ResolveLocks` in the temporary KVEngine, the online and current PITR sources share the same flush, truncation, metadata rewrite, `RestoreShard`, and retain pipeline.
+
+The base restore pipeline already provides the following guarantees. Future
+extensions must remain in that shared pipeline so both source adapters receive
+the same semantics. The online task fails if the shared pipeline cannot meet a
+required guarantee for its input metadata.
+
+### Schema File Visibility at the Restore Timestamp
+
+A schema version number cannot be compared directly with a TSO, and `truncate_with_ts` does not automatically roll a schema file back to the version valid at restore timestamp `T`. The shared restore pipeline uses authoritative schema history and DDL commit timestamps to find the schema version valid at `T`, regardless of whether a shard comes from PITR reconstruction or online capture.
+
+If an input shard carries a schema file newer than `T`, the shared logic selects the corresponding older immutable schema file and then performs the target keyspace ID and restore-version rewrites. Restore hard-fails if that version cannot be found or verified.
+
+### Vector Index Retain or Reset at the Restore Timestamp
+
+The shared pipeline retains a vector index only when its schema definition
+matches schema-at-`T` and every source vector file is at or before `T`.
+Otherwise it resets that logical index for rebuild. The online source uses this
+same retain-or-reset decision.
+
+### FTS File Enumeration and Retention
+
+For FTS, the shared restore pipeline completely enumerates and protects every
+referenced packed and dedicated file. It retains FTS metadata as a shard-wide
+unit only when tracked definitions match schema-at-`T` and all source FTS files
+are at or before `T`; otherwise it resets the derived state for rebuild.
+
+Online selective retain changes only the retain candidates in the shared
+`R_target`. The second source dump uses the same file-type enumeration to
+compute `R_target - S_source`; it does not define a separate FTS inventory.
+
+### Shared Implementation and Validation Boundary
+
+- Schema selection, vector retain/reset, and target referenced-file enumeration for every file type live in the shared native BR restore pipeline, not in the online source adapter.
+- Capability and admission must distinguish the file types supported by the shared pipeline. Online-specific capability describes only snapshot encoding, the barrier, and the `file_refs` differential-retain support.
+- The same schema/vector/FTS fixtures must enter the shared pipeline through both the PITR and online sources, verifying equivalent target metadata, visible data, and retained files.
+- A schema newer than `T` selects the older file valid at `T`; both paths hard-fail when schema history is missing.
+- Vector fixtures must contain index entries on both sides of `T` and verify the retain-or-reset/rebuild strategy.
+- FTS fixtures must verify that ChangeSet enumeration, full retain, and online selective retain cover the same complete set of FTS file types.
+
+## Snapshot Capture
+
+### Source Region Discovery
+
+`tikv-api` scans the source keyspace through PD and records the following for each candidate Region:
+
+- Region ID and epoch;
+- outer range and inner range;
+- current leader;
+- voter peer Store IDs;
+- optional learner/TiFlash peers, which do not participate in locality alignment.
+
+Because source and target use different API v2 keyspace prefixes, range matching must use inner ranges.
+
+Both ends of the source keyspace must be Region boundaries. The MVP splits a Region that crosses a keyspace boundary before capture.
+
+Capture uses configurable global and per-Store concurrency limits. After capture completes, snapshots are sorted by inner start key and validated:
+
+```text
+first.start == source_keyspace.inner_start
+last.end   == source_keyspace.inner_end
+snapshot[i].end == snapshot[i + 1].start
+```
+
+Any gap or overlap fails the current attempt.
+
+### Topology Changes
+
+A leader transfer is handled by refreshing the leader and retrying. If the new leader Store has not been prepared, including when leadership transfers to a peer added during capture, it must first complete the backup-ts barrier at `T`. An epoch mismatch triggers a rescan of the affected range. If a split or merge changes the selected Region ranges, the entire capture is restarted.
+
+An existing key-range `schedule=deny` label can reduce merge and scheduler movement during capture and restore, but epoch and coverage validation remain mandatory. A Region split may still require a retry.
+
+### Dump API
+
+The existing `dump_kvengine_snapshot` already provides the essential foundation:
+
+- validates the leader and Region version;
+- creates a stable `SnapAccess`;
+- checks locks on the same snapshot;
+- serializes the snapshot ChangeSet;
+- serializes every WRITE_CF MVCC version in the memtable.
+
+The branch path uses explicit `mode=capture`. Successful prepare and fence
+operations use the HTTP status as their complete acknowledgement and return an
+empty body. Capture does not echo mode, source Store ID, `branch_ts`, or
+sequences in response headers. Consumers validate the structured payload,
+Region/version/range, paired data sequence, and V3 memtable format directly.
+The payload contains:
+
+- the source Region and epoch;
+- complete WRITE_CF, LOCK_CF, and EXTRA_CF memtable data;
+- txn-file references and the chunk IDs required to load them;
+- every immutable file ID referenced by the snapshot.
+
+The endpoint continues to return structured `NotLeader` and `EpochNotMatch` errors. Legacy snapshot-cache mode may continue to return `Locked`. A branch-capable response must capture complete LOCK_CF state so that, after all snapshots enter the temporary engine, the existing global `LockResolver` can process cross-Region transactions.
+
+The backup-ts barrier does not require all secondary locks to disappear. It requires the authoritative primary commit record for every `commit_ts <= T` to exist. The existing offline `LockResolver` subsequently commits or rolls back captured secondary locks. A lock with `start_ts > T` is rolled back only in the branch; this does not affect the independent outcome of the transaction in the source keyspace.
+
+The same endpoint also needs an explicit `file_refs` mode for the second source dump after target restore. This mode is not a normal dump response that can construct a restore snapshot and must be distinguished by the request mode, body-level response version, and response shape. It continues to validate the current leader and Region epoch and obtains persisted file metadata from a stable `SnapAccess`, but it does not reinstall the backup-ts barrier, inspect locks, or serialize memtable rows.
+
+A `file_refs` response contains:
+
+- source Region ID, epoch, range, `meta_sequence`, and `write_sequence`;
+- immutable files referenced by current snapshot metadata, including SST, blob, columnar, schema, vector, and FTS files;
+- the complete `TXN_FILE_REF` shard property, from which `tikv-api` extracts and deduplicates currently referenced txn chunks with `TxnFileRefPropertyHelper::get_all_chunk_ids()`;
+- a capability/version indicating that the response is valid only for referenced-file enumeration and cannot be passed to a normal snapshot restore consumer.
+
+Txn-file retain enumeration does not require memtable rows. Txn-file references in the memtable encoding reconstruct range-filtered transaction content, while the `TXN_FILE_REF` shard property is the source of truth for enumerating the shard's current txn-chunk lifecycle references.
+
+A normal snapshot ChangeSet copies only the subset of shard properties required for restore and does not guarantee a complete `TXN_FILE_REF`. The `file_refs` mode must read and return that property explicitly without changing the format or semantics of the legacy snapshot response.
+
+The endpoint enumerates snapshot metadata and the `TXN_FILE_REF` property from
+one stable `SnapAccess`. The first version does not cache or reuse the
+file-reference set from the initial capture.
+
+### Complete Memtable Format
+
+The current memtable encoding exports only WRITE_CF and cannot construct a physical branch. The new encoding must be versioned, for example:
+
+```text
+MemTableSnapshotV3
+  format_version
+  cf_count
+  repeated {
+    cf_id
+    rows { inner_key, meta, user_meta, version, value }
+  }
+  txn_file_refs
+```
+
+Rows must contain tombstones and every MVCC version, rather than only values visible at `branch_ts`.
+
+LOCK_CF tombstones cannot be omitted. For example, a source shard may contain:
+
+```text
+old SST: a lock
+new memtable: a tombstone that deletes the lock
+```
+
+If the tombstone is not exported, the old lock becomes visible again in the target.
+
+The first version reconstructs the complete memtable and preserves the current order:
+
+```text
+ResolveLocks -> FlushShards -> TruncateTs
+```
+
+## Lifetime Constraints
+
+### Logical MVCC Retention
+
+Before capture begins, `tikv-api` registers a service GC safe point for the source keyspace at `branch_ts` and continuously refreshes its TTL until the branch completes or terminates. This prevents the GC safe point from passing the branch point while different Regions are captured at different physical times.
+
+### Branch Deadline
+
+Let `G_min` be the shortest physical-deletion grace period across all referenced DFS file types and supported backends. Correctness requires:
+
+```text
+branch_max_duration + deletion_safety_margin < G_min
+```
+
+The deployment guarantees that `G_min` is much longer than the hard branch deadline and validates this inequality when the feature is enabled and a job is admitted. The first version relies on the existing deletion grace and does not add a per-job DFS pin or lease.
+
+The deadline starts before the first accepted `SnapAccess` is created and ends only after the final selective `RetainFiles` succeeds. It covers capture, lock resolution, flush, truncation, placement, every `RestoreShard` retry, the second metadata-only source dump, and final retention. The deadline exists only in the current process and is checked before each phase and retry. If the process stops, the task becomes `Error` and does not resume with the old deadline.
+
+An expired attempt immediately discards all captured metadata and range progress. The next retry selects a new near-current `T` and rescans and recaptures every source Region. Final retention must still complete before publication: the normal fast path retains `R_target - S_source`; if `S_source` cannot be obtained or validated, it safely retains all of `R_target`. A file already missing before the deadline is a hard failure and reports a violated DFS lifecycle invariant.
+
+## Temporary Restore Engine
+
+All captured shards must be installed in the same temporary multi-shard KVEngine. A transaction's primary and secondaries may span Regions. Resolving locks independently per Region could observe inconsistent transaction results from different physical capture points and materialize only part of a transaction.
+
+The temporary engine preserves existing semantics and executes:
+
+1. Load captured shard metadata and memtables.
+2. Resolve txn-file locks and normal locks across all shards at `branch_ts`.
+3. Flush source memtables and lock-resolution writes to DFS.
+4. Run `truncate_with_ts` on files whose `max_ts > branch_ts`.
+5. Apply the generated ChangeSets back to the temporary shard metadata.
+
+Snapshot preparation and lock resolution may still load DFS files into the worker's local storage. The design removes backup/WAL reconstruction; it does not make the shared restore pipeline metadata-only.
+
+## Target Region Preparation
+
+### Range Alignment
+
+To maximize file locality, the first version splits the empty target keyspace at every source Region inner boundary, creating a one-to-one mapping:
+
+```text
+source [source_prefix + a, source_prefix + m)
+target [target_prefix + a, target_prefix + m)
+```
+
+The target uses its own Region ID, peer IDs, epoch, and keyspace prefix. Existing native BR metadata rewrite constructs a new target `ShardMeta`, rewrites schema metadata, and carries only files overlapping the target range.
+
+The MVP requires one-to-one source/target Region inner ranges so that each target Region has one unambiguous source voter Store set.
+
+### Peer Placement Alignment
+
+Before invoking `RestoreShard`, `tikv-api` compares the voter Store sets:
+
+```text
+source voter stores = {s1, s2, s3}
+target voter stores = {t1, t2, t3}
+```
+
+It then uses PD to move the empty target Region to:
+
+```text
+target voter stores == source voter stores
+```
+
+Peer IDs are not reused; only Store placement is aligned. Because the target is still empty, adding and removing target peers should be inexpensive.
+
+`tikv-api` must:
+
+1. install or refresh one scheduling guard for the entire target keyspace before any placement;
+2. submit a PD move/change-peer operator for the target Region;
+3. wait for the operator to finish;
+4. reread the target Region;
+5. validate voter roles and Store IDs;
+6. optionally transfer the target leader to the Store hosting the source leader;
+7. immediately before `RestoreShard`, query the current target leader, voter roles, and Store IDs again.
+
+PD already implements the operator HTTP API required to schedule a Region onto a target Store set. `tikv-api` creates a `transfer-region` operator through `POST /pd/api/v1/operators`:
+
+```json
+{
+  "name": "transfer-region",
+  "region_id": 100,
+  "to_store_ids": [1, 2, 3],
+  "peer_roles": ["voter", "voter", "voter"]
+}
+```
+
+`peer_roles` is always provided explicitly so the request works when placement rules are enabled. When leader alignment is not requested, every role is `voter`. When leader alignment is requested, the source leader Store is assigned `leader` and the other Stores are assigned `follower`. PD's `CreateMoveRegionOperator` generates the add-learner, promote, transfer-leader, and remove-peer steps.
+
+TiKV only needs a typed `transfer_region` POST wrapper in `PdControl`. Before and after submission, it reuses the existing `get_operators()` call (`GET /pd/api/v1/operators?object=1`) to check whether the Region still has an active operator. After the operator disappears, it rereads Region topology and validates the final Store set and leader. On `ErrAddOperator`, it first rereads active operators and topology, then waits or retries subject to the attempt deadline.
+
+`tikv-api` does not cancel PD operators. If a Region already has an active operator, it waits for completion and then rereads the topology. If the operator remains active until the attempt deadline, the attempt fails. A whole-task retry always starts from the current topology.
+
+Placement alignment does not affect data correctness, but unaligned peers increase DFS downloads and local storage consumption. Define:
+
+```text
+U = Sum_r |target_voter_stores(r) - source_voter_stores(r)|
+```
+
+`U` counts target voter peers that remain unaligned across all one-to-one Region pairs after placement retries finish. Repeated operator attempts for the same peer count once. The calculation uses final Store sets, not the accumulated number of operator failures. The MVP uses a configurable `max_unaligned_voter_peers` with a default of 10:
+
+- **`U = 0`**: all peers are aligned; continue restore with full expected local file reuse.
+- **`0 < U <= max_unaligned_voter_peers`**: continue with the final placement; unaligned peers load missing files from DFS.
+- **`U > max_unaligned_voter_peers`**: fail the attempt before any `RestoreShard`; the target remains hidden.
+
+If an unavailable source Store affects many peers, `U` exceeds the limit and the branch fails before causing large-scale DFS downloads.
+
+After placement, `tikv-api` recalculates expected missing files/bytes for every Store and for the whole task using the final target Store sets. Restore fails admission if the unaligned-peer count, missing bytes, or Store free-space requirement exceeds its limit.
+
+After all target Regions complete their placement attempts and final-state validation, `tikv-api` computes `U` and performs missing-byte admission globally. The first `RestoreShard` starts only after both checks pass.
+
+The target scheduling guard reuses native BR's key-range Region Label. The rule covers the entire target keyspace, sets `schedule=deny` with a finite TTL, and is refreshed periodically by `tikv-api`. The guard reduces background scheduler and merge movement; epoch, voter Store, and leader validation still runs before `RestoreShard`.
+
+Each attempt creates one target-keyspace-level guard. It remains active from the first placement through the successful `RestoreShard` of the last target Region, after which renewal stops. The current implementation uses a one-minute TTL and refreshes every 20 seconds. The rule expires automatically after renewal stops or the process exits. An attempt that fails or is canceled before the last `RestoreShard` also stops renewal.
+
+### Placement Reuse Boundary
+
+Placement alignment improves hit rate only for source immutable files that still exist locally on the target Store and whose file IDs have not changed. The following data may still require download:
+
+- new L0 files produced by flushing captured memtables;
+- new files produced by `truncate_with_ts`;
+- source files already evicted or transitioned by storage-class policy;
+- files represented only as IA metadata on the source peer;
+- derived files explicitly reset or rebuilt during restore.
+
+Source Regions may resume normal balancing after capture. Immutable files on an old Store are usually retained until the local file-GC delay expires. `RestoreShard` can still reuse files not yet collected, while the existing DFS load path fetches missing files.
+
+Target Regions resume normal balancing after `RestoreShard` succeeds. New peers prepare files through the normal KVEngine path. Every path remains subject to the same branch deadline.
+
+## Restore and Publication
+
+During restore, the target keyspace must be administratively hidden or reject user traffic. `RestoreShard` replaces an entire target shard; writes accepted before restore would be silently lost.
+
+TiKV does not currently reject target requests according to branch job state. The MVP therefore defines traffic isolation as a contract with the higher-level deployment control plane: before publication, the target cannot be routed, receive access credentials, or accept user or administrative writes. Before each attempt, `tikv-api` confirms this guarantee with the deployment control plane. After finalization succeeds, it asks the same control plane to publish the target. If isolation cannot be confirmed, restore does not start or continue.
+
+For every current target Region, `tikv-api`:
+
+1. constructs a `RestoreShard` ChangeSet using the target Region ID, version, range, and rewritten keyspace metadata;
+2. queries PD for the target Region's current leader;
+3. sends the request to that leader's status endpoint;
+4. retries `NotLeader` and transient PD errors;
+5. realigns and regenerates the ChangeSet after a Region version mismatch;
+6. records the restored inner range in in-memory attempt progress for coverage validation and metrics.
+
+The leader proposes the ChangeSet through Raft, and every target voter prepares the referenced files. In local-storage mode, each Store opens an existing local file by global file ID and downloads it from DFS when missing.
+
+The system has no atomic multi-Region `RestoreShard`. `tikv-api` provides user-visible atomicity:
+
+```text
+restore all target ranges
+-> validate exact coverage and restore version
+-> metadata-only dump of current source file references
+-> retain R_target - S_source
+-> publish or enable the target keyspace
+```
+
+Finalization also reuses native BR handling for the target restore version, resolved timestamp, and keyspace GC state. Before publication, target GC must not begin at a timestamp that would immediately invalidate the branch point.
+
+### Final Selective Retain
+
+Current native BR calls DFS `retain_file` for every file in `R_target`. The S3 backend performs at least one tagging GET per file and also performs a copy if the file has already been logically deleted. The current implementation batches 1,024 files and waits one second before each subsequent batch. For a keyspace with many files, a full retain causes long fixed latency and many DFS requests even when the source still uses most files.
+
+After the target has taken ownership, the online branch selects retain candidates as follows:
+
+1. Enumerate all supported file types from the final target shard metadata and deduplicate them by `(file_type, file_id)` to produce `R_target`. This must use final metadata after resolve, flush, truncation, range trimming, and schema repair, not the original capture metadata.
+2. Rescan the source's current Region topology and invoke the dump endpoint in `file_refs` mode by leader Store. Every response validates leader, Region epoch, range, and the body-level response version. All accepted ranges must form an exact cover of the source keyspace.
+3. Merge and deduplicate current source references by file type to produce `S_source`. `tikv-api` can stream source IDs out of the `R_target` hash set and does not need to retain two complete sets simultaneously.
+4. Pass only `R_target - S_source` to the existing `retain_sst_files`/DFS retain framework. Files created by flush, truncation, selection of an older schema, or derived-file reset do not appear in `S_source` and are therefore retained.
+5. A timeout, `NotLeader`, `EpochNotMatch`, coverage/capability validation failure, or property parse failure must not use an unverified or stale set to reduce retain candidates. `tikv-api` may retry the second dump. If it cannot finish within the deadline, it safely retains all of `R_target`. If full retain also cannot complete within the deadline, the attempt fails and the target is not published.
+
+Correctness of this optimization depends on the second dump occurring after all target `RestoreShard` operations and coverage validation have completed. For any `f in R_target`:
+
+- If the source no longer references `f` when its source Region is dumped, then `f in R_target - S_source`, and final retain clears any existing logical-deletion state.
+- If the source still references `f`, the source protects it at that moment and the target has already taken ownership of the file. If the source later removes the reference through compaction, split/merge, or storage-class adjustment, the target is already another valid referrer, so there is no interval in which neither source nor target references the file.
+
+The second dumps for individual Regions need not occur at one global physical instant, but they must come from current active leaders. Stale followers or unverified old Region incarnations cannot contribute references. The source `RestoreShard` fence remains active through final retention. Together with the requirement that immutable file IDs cannot be removed and later reintroduced by another operation, this keeps the file-reference lifecycle monotonic. Existing DFS deletion grace continues to cover the second dump, full-retain fallback, and publication.
+
+`file_refs` enumeration and DFS GC must share one authoritative definition of a referenced file. Every file included in `S_source` must also be considered in use by source-side DFS GC. Otherwise, skipping retain has no lifecycle protection and selective retain cannot be enabled.
+
+Selective retain applies to every file type with complete referenced-file enumeration, including TxnChunk files obtained from the `TXN_FILE_REF` property. Schema, vector, and FTS follow the shared guarantees defined in "Restore Correctness Guarantees Reused from Existing PITR." Once the shared pipeline enables a file type, the same set-difference protocol applies. A metadata-only dump that skips memtables does not justify unconditionally retaining every TxnChunk or other completely enumerated file type.
+
+A failed or canceled attempt never publishes the target and retains no recoverable range progress. A retry must select a new `branch_ts`, recapture every source Region, rebuild the temporary engine, and restore every target range. It cannot skip ranges completed by the previous attempt. The partially restored target remains hidden and is overwritten by the next attempt's complete `RestoreShard` pass. On permanent cancellation, the higher-level deployment control plane deletes or reclaims the hidden target.
+
+## Branch Task Record and Whole-Task Retry
+
+Online branch is triggered explicitly through the existing restore-keyspace
+endpoint:
+
+```text
+PUT /api/v1/restore_keyspace/{restore_id}
+  ?cluster_id={cluster_id}
+  &keyspace={target_keyspace}
+  &source_keyspace={source_keyspace}
+  &restore_mode=online_snapshot
+```
+
+This mode requires different source and target keyspaces and rejects
+`backup_id`, `backup_name`, and `point_in_time`. Missing backup parameters alone
+never imply an online branch; without `restore_mode=online_snapshot`, the
+existing normal/PITR parsing rules remain in effect.
+
+Like a normal restore-keyspace task, `tikv-api` persists only task inputs and startup information, with semantics equivalent to the existing `RestoreTaskMeta`:
+
+```text
+branch_job_id
+source_keyspace_id
+target_keyspace_id
+request_options
+start_time
+```
+
+The state model reuses the simple restore-task states:
+
+```text
+Pending
+Init
+Running
+Succeed
+Error
+```
+
+`state`, current `branch_ts`, deadline, phase progress, snapshot objects, source Region inventory, prepared Store set, fence lease, target scheduling-guard renewal state, temporary KVEngine, target range mapping, restored ranges, created file IDs, `R_target`, and `S_source` exist only in current-process memory and are not persisted. The GC safe point, `RestoreShard` fence, and target scheduling guard use attempt-scoped leases/rules with TTLs and expire naturally after a process interruption.
+
+When a persisted task record is loaded after an incomplete execution, the task is marked `Error("interrupted")`, like the current restore-keyspace task. An explicit retry reuses the task ID, transitions `Error -> Init -> Running`, and runs from the beginning. Each retry allocates a new `branch_ts` for the near-current branch, and a successful response reports the timestamp actually used. Online tasks do not support requests that require the original fixed timestamp.
+
+## Failure Handling
+
+### Source Failures
+
+- **NotLeader**: refresh the leader and retry the same Region/epoch.
+- **EpochNotMatch**: the current attempt may rescan the affected range. If the selected range cover changes, terminate the attempt and let a whole-task retry recapture from the beginning.
+- **Backup-ts barrier failure**: reject the capture if `update_max_ts` fails, waiting for an old marker times out, or an old marker is discarded by TTL.
+- **Source `RestoreShard` fence failure**: fail the attempt if the fence cannot be installed, renewed, or validated, or if an operation observed during draining cannot be attributed to the period before the fence.
+- **Incomplete lock-state capture**: reject a legacy response that does not contain the complete `LOCK_CF` state required by branch mode.
+- **Unavailable source Store**: wait for a Raft election and retry from the new leader. Do not capture from a stale follower.
+- **Branch deadline exceeded**: fail the attempt. A retry starts by selecting a new `branch_ts` and cannot reuse captured metadata.
+
+### Materialization Failures
+
+- Keep the target hidden.
+- Discard the attempt's capture objects, temporary engine, and in-memory progress without creating a durable capture manifest.
+- Reuse existing structured native BR errors for lock resolution, flush, and truncation.
+- If a source file is found missing before the deadline, fail the whole attempt and report a violated DFS lifecycle invariant. Do not continue with partial shard metadata.
+- If the second `file_refs` dump cannot be validated completely, discard the collected `S_source` and retain all of `R_target`. Partial or stale responses must not reduce retain candidates.
+
+### Placement Failures
+
+- A target Region may have only one active placement operator. `tikv-api` waits for it to finish, rereads the topology, and does not cancel it.
+- If an active operator has not finished by the attempt deadline, the attempt fails and the affected peer is not counted in `U`.
+- Revalidate Store state, peer roles, Region ID, and epoch after every operator.
+- Obey placement rules, Store labels, disk state, and replica count.
+- After operator retries are exhausted, calculate `U` from the final target voter Store sets, not from the number of failed requests. If `U` exceeds `max_unaligned_voter_peers`, terminate the attempt before any `RestoreShard`.
+- If `U` remains within the threshold, continue with the final placement and perform restore-size calibration and disk-space checks.
+
+### Restore Failures
+
+- **NotLeader**: query PD again and retry.
+- **Region version mismatch**: reread and realign target Regions within the current attempt. If execution cannot continue safely, terminate the attempt; a whole-task retry restores every range again.
+- **Store disk full**: after new placement, recalculate `U` and expected missing bytes. Fail the attempt if either admission check fails.
+- **Partial success**: keep the target hidden and do not recover range progress after the attempt fails. The next attempt starts with source capture and restores every target range again.
+
+## Performance Model
+
+Define:
+
+- `R`: number of source Regions;
+- `M`: total bytes in captured memtables and txn files;
+- `F_T`: total size of immutable files with `max_ts > branch_ts` that require truncation rewrite;
+- `N_source`: number of current source file references enumerated by the second metadata-only dump;
+- `N_retain`: `|R_target - S_source|`, the number of deduplicated files passed to DFS retain;
+- `L(f, s)`: 1 if target Store `s` is missing file `f`, otherwise 0;
+- `P(r)`: voter Stores of target Region `r`.
+
+Approximate online branch cost:
+
+```text
+capture CPU/network = O(referenced file count + M)
+flush DFS writes    = O(M)
+truncate I/O        = O(F_T)
+target DFS reads    = Sum_r Sum_f-in-r Sum_s-in-P(r) L(f, s) * size(f)
+final metadata dump = O(N_source) in-memory metadata serialization/network
+DFS retain requests = O(N_retain)
+control-plane work  = O(R + placement operators)
+```
+
+When target peers align with source peers, most existing source immutable files satisfy `L(f, s) = 0`. Target replicas still need to load newly flushed or truncated files.
+
+Without selective retain, the final DFS request count is `O(|R_target|)`. With the second source dump, requests are proportional only to files removed from the source during the branch or newly created for the target. The metadata dump still scans source file references linearly, but accesses only TiKV in-memory metadata and transfers structured IDs; it does not issue a per-file DFS GET.
+
+Capturing all Regions in parallel immediately after obtaining `branch_ts` reduces data created after `branch_ts` and lowers `F_T`. If capture is slow, compaction may combine a small amount of new data with a large amount of old data in one large file, causing truncation to rewrite the whole file.
+
+## Resource and Admission Control
+
+The first implementation reuses existing native BR restore throttling and adds:
+
+- at most 64 concurrent capture or `file_refs` requests in `tikv-api`;
+- at most four concurrent online dumps per TiKV Store and a 512 MiB hard limit per response;
+- `online-snapshot-max-unaligned-voter-peers`, default 10;
+- `online-snapshot-max-missing-bytes`, with no extra aggregate limit by default;
+- per-Store missing-file estimates deduplicated by `(file_type, file_id)` and checked against the Store's available bytes reported by PD;
+- `online-snapshot-attempt-timeout`, default six hours.
+
+Missing-byte admission conservatively estimates only unaligned voter peers. Local hits and final downloads for aligned peers remain handled by the existing `RestoreShard` prepare/calibration path.
+
+`tikv-api` needs one shared per-Store limit to avoid simultaneously running large numbers of source captures, target placements, and restore preparations on the same Store.
+
+`LockResolver` does not run on online source Stores. It processes captured shards in `tikv-api`'s temporary local KVEngine, so its CPU, memory, local-disk, and DFS load count against the `tikv-api`/native BR worker resource budget rather than the source dump semaphore.
+
+## Implementation Touchpoints
+
+Implementation should remain close to existing interfaces:
+
+- `components/cloud_server/src/status_server/mod.rs`
+  - Reuse the existing `update_max_ts`, `replace_backup_ts`, and `wait_old_backup_ts_released` sequence for branch capture. Successful return from all three completes Store preparation; timeout, TTL removal of an old marker, or `update_max_ts` failure is a hard failure.
+  - Extend `dump_kvengine_snapshot` with an explicit capture mode and a full-CF V3 memtable response. Validate capture identity and sequences from the request and structured payload without adding echo headers.
+  - Add an explicit `file_refs` mode to the same endpoint. It reuses leader/epoch and stable-`SnapAccess` validation, skips the backup-ts barrier, lock scan, and memtable serialization, and returns current typed file references. A normal snapshot consumer must reject this response.
+  - Make `file_refs` and `/kvengine/files`/DFS GC share one shard-level authoritative file enumeration. The typed response only adds file types to the same result and must not maintain a separate list that can omit new file types.
+  - Add a separate server-side dump semaphore and response byte limit, returning a structured retryable/resource-exhausted error when exceeded.
+  - Before the `restore_shard` endpoint accepts a request for the source keyspace, verify the keyspace fence installed by `tikv-api` on that Store. Renewal must not silently recreate a missing or expired fence after a Store restart or lease gap.
+  - Keep leader, epoch, lock, and stable-`SnapAccess` validation in the same request.
+- `components/kvengine/src/read.rs` and `components/kvengine/src/shard.rs`
+  - Add a versioned full-CF memtable serializer/deserializer without changing the legacy snapshot-cache format.
+  - Provide a narrow coherent-shard-state interface for `file_refs` mode. It completely enumerates snapshot immutable files by type and `TXN_FILE_REF` chunk IDs from shard properties. It must not read file contents or serialize memtable rows.
+- `components/native_br/src/restore_keyspace.rs`
+  - Add the online snapshot source adapter and `tikv-api` branch phases.
+  - Reuse `LockResolver`, `flush_shards`, `truncate_ts`, target alignment, target snapshot generation, restore retry, schema selection, vector retain/reset, and derived-file enumeration from the shared PITR/native BR path.
+  - Reuse `pause_merge_and_scheduler_during_restore` with one `schedule=deny` rule covering the entire target keyspace for the placement/restore window. Stop renewal after the last `RestoreShard` succeeds or the attempt terminates.
+  - Separate placement and restore into global phases. After placement settles for every target Region, calculate final `U` and missing bytes. Start `RestoreShard` only after both `max_unaligned_voter_peers` and capacity admission pass.
+  - After every target range has been restored, build deduplicated `R_target`, perform the second source `file_refs` dump, validate exact coverage, and pass only `R_target - S_source` to the existing retain framework. On any validation failure, discard partial results and retain all target references.
+- `components/native_br/src/lock.rs`
+  - If the online source does not create per-Store rfengine instances, allow captured static Region metadata to satisfy recovery apply.
+  - Do not add a Region-local lock resolver.
+- `components/pd_client/src/pd_control.rs`
+  - Add a typed `transfer_region` wrapper for the existing `POST /pd/api/v1/operators`, serializing `region_id`, `to_store_ids`, and explicit `peer_roles`. Reuse the existing `get_operators()` while waiting; no PD server change is required.
+- `components/cloud_worker/src/native_br.rs`
+  - Persist only the task record, like a normal restore-keyspace task, and expose create, status, whole-task retry, cancellation, and target publication. Do not recover an interrupted phase or range progress.
+
+Update the relevant component `MAINTAINER_GUIDE.md` files when these contracts are implemented.
+
+## Metrics
+
+Add low-cardinality job metrics for:
+
+- branch duration by phase and outcome;
+- source Regions discovered, captured, and retried;
+- backup-ts barrier wait duration and hard failures;
+- snapshot metadata and memtable bytes;
+- second `file_refs` dump duration, response bytes, Region retries, and full-retain fallback count;
+- `R_target`, `S_source` intersection, and actual retained files/bytes by file type;
+- branch deadline remaining at every phase boundary and deadline failures;
+- referenced-file-missing failures before the deadline;
+- lock count and lock-resolution duration;
+- flush input/output bytes;
+- truncation input/output bytes and rewritten-file count;
+- aligned target Region count and placement duration;
+- aligned/unaligned voter peers after placement and failures caused by the unaligned-peer limit;
+- target files/bytes found locally and loaded from DFS;
+- `RestoreShard` retries by cause;
+- hidden-target age and incomplete restored ranges.
+
+Metrics must not use keyspace ID, Region ID, branch job ID, or Store ID as labels. These identifiers belong only in structured logs.
+
+## Security and Compatibility
+
+- Source and target must be non-default API v2 keyspaces.
+- Source and target must belong to the same cluster and DFS namespace.
+- Target shards must be able to decrypt shared files. Reject branches across encryption domains.
+- Schema, vector, FTS, and other derived-index types use shared PITR/native BR restore capabilities. Online admission rejects a type until the shared pipeline meets its timestamp and retention correctness requirements.
+- TiFlash learners do not participate in source/target voter placement matching.
+- Rolling upgrades require full-CF memtable encoding, required backup-ts tracking with hard-failure barrier semantics, and a metadata-only `file_refs` capability bit. An attempt cannot mix legacy and new capture responses. A Store missing `file_refs` capability can only trigger full-retain fallback; it must not return an incomplete set for differential retention.
+- Older Stores continue to support the existing snapshot-cache request format.
+
+## Rollout Plan
+
+### Phase 1: Correctness MVP
+
+- same cluster, DFS, and encryption domain;
+- non-default API v2 keyspaces;
+- a newly created, empty, and hidden target keyspace;
+- near-current `branch_ts` only;
+- reuse of the existing backup-ts barrier with strict failure handling;
+- exact one-to-one source/target inner ranges;
+- full-CF `MemTableSnapshotV3`;
+- one temporary multi-shard KVEngine;
+- unchanged native BR resolve, flush, row/columnar truncation, and restore pipeline;
+- a source `RestoreShard` fence;
+- reuse of existing shared PITR/native BR support for schema-at-`T`, vector retain/reset, and FTS enumeration/retention;
+- a metadata-only `file_refs` dump after full target restore, selective retain by file type, and full retain after validation failure;
+- admission rejection of derived file types not declared supported by the shared pipeline;
+- persistence of only the normal task record, with whole-task retry after failure or interruption;
+- bounded parallel capture and restore;
+- strict coverage validation and atomic publication.
+
+### Phase 2: Placement-Aware Restore
+
+- typed `transfer-region` wrapper over the existing PD operator HTTP API;
+- target voter Store alignment;
+- optional target leader alignment;
+- one temporary scheduling guard covering the complete target keyspace, renewed only through the last successful `RestoreShard`;
+- recalibration of local/missing files after placement;
+- a default limit of 10 final unaligned voter peers together with missing-byte/disk admission.
+
+## Testing
+
+### Unit Tests
+
+- encode/decode `MemTableSnapshotV3` for every CF and tombstones;
+- reject mixed snapshot capabilities or branch timestamps;
+- detect range-coverage gaps and overlaps;
+- map inner ranges under different keyspace prefixes;
+- mark an interrupted task `Error` after loading its task record, and verify the retry transition `Error -> Init -> Running`;
+- compare source/target voter Store sets;
+- calculate `U` from final voter Store sets, deduplicate operator retries, and cover `max_unaligned_voter_peers` boundaries;
+- verify that `file_refs` mode performs neither lock scan nor memtable serialization and that a normal snapshot consumer rejects the response;
+- extract and deduplicate typed file IDs from snapshot metadata and the `TXN_FILE_REF` property;
+- verify that `file_refs` and `/kvengine/files` produce identical shard-level GC reference sets for every enabled file type; any difference invalidates `S_source` and triggers full retain;
+- calculate `R_target - S_source`, and restore the candidate set to complete `R_target` after any invalid or partial response.
+
+### Integration Tests
+
+- create a branch of an idle multi-Region keyspace and compare all data at `branch_ts`;
+- create a branch while writes continue on both sides of `branch_ts`;
+- delay commit apply before and after backup-ts replacement and verify that capture waits;
+- reject capture after a backup-ts wait timeout or stale-marker removal;
+- cover cross-Region transactions whose primary and secondaries are in different Regions;
+- cover pessimistic, async-commit, 1PC, shared-lock, and txn-file transactions;
+- verify that a memtable lock tombstone hides an older SST lock;
+- transfer a source leader during capture;
+- add a peer during capture, transfer leadership to its Store, and verify that capture waits for lazy preparation of the new Store;
+- split or merge source Regions during capture;
+- verify that the source `RestoreShard` fence rejects new operations, drains already-issued operations, and remains active through final retention;
+- execute delete-prefix before and after `T` and verify the result visible at `T` is unchanged;
+- run compaction or a storage-class transition during capture and verify branch data is unchanged;
+- split a target Region, transfer its leader, or change its epoch during restore;
+- cover fully successful target peer placement and 1 to 10 final unaligned peers proceeding with final placement;
+- fail before `RestoreShard` with 11 final unaligned peers;
+- allow an unavailable source Store that affects a few peers, and fail when it affects enough peers to exceed the limit;
+- fail when unaligned peers remain within the count limit but expected missing bytes or target Store capacity exceeds admission;
+- wait for and rescan topology around a pre-existing active placement operator; if it exceeds the attempt deadline, fail and calculate placement from current topology on the next retry;
+- verify local file hits when target peers match source peers;
+- verify DFS loading when target peers do not match source peers;
+- balance a source peer away after alignment and verify local hits during the local file-GC delay and DFS loading after the file is collected;
+- stop renewing the keyspace-level scheduling guard after the last target `RestoreShard` succeeds and verify that normal balancing after rule TTL expiry does not change branch data;
+- interrupt the worker during placement/restore without recovering guard state and verify that the unrenewed rule expires by TTL;
+- truncate a file containing versions on both sides of `branch_ts`;
+- reuse first-capture file references in the second dump when source metadata is unchanged and issue no per-file DFS retain;
+- compact captured files out of the source before the second dump and retain only files that disappeared from source references;
+- remove a file from the source after the second dump and verify that the restored target reference continues to protect the skipped file;
+- skip retain for a TxnChunk still referenced by the source through `TXN_FILE_REF` and retain a removed chunk;
+- on leader transfer, epoch change, timeout, missing capability, or malformed property during the second dump, reject partial `S_source` and verify retry or full retain;
+- after partial `RestoreShard` success, recapture and restore every range in the next attempt;
+- after deadline expiry or worker restart during capture/materialization, retry the whole task from a new `branch_ts`;
+- delete a DFS file early and verify that the lifecycle invariant violation is detected and reported;
+- keep the target inaccessible until every range completes.
+
+Failpoint tests must live in `tests/cloud_engine_failpoints/` because failpoints are process-global.
+
+## Decision Summary
+
+Online snapshot branch targets near-current branching and completes capability and deadline admission before task creation. The MVP obtains source state from leader snapshots and reuses native BR from `ResolveLocks` onward. Placement tolerates at most 10 unaligned voter peers. Final retain processes only `R_target - S_source`, falling back to all of `R_target` after validation failure. The existing shared restore pipeline provides schema-at-`T`, vector retain/reset, and FTS enumeration/retention.

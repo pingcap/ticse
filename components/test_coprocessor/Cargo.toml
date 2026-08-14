@@ -8,7 +8,6 @@ publish = false
 api_version = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
-engine_rocks = { workspace = true }
 futures = { workspace = true }
 kvproto = { workspace = true }
 protobuf = { workspace = true }
