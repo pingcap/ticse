@@ -29,7 +29,7 @@ failpoints = [
 cloud-aws = ["encryption_export/cloud-aws", "sst_importer/cloud-aws"]
 cloud-gcp = ["encryption_export/cloud-gcp", "sst_importer/cloud-gcp"]
 cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
-testexport = ["raftstore/testexport", "api_version/testexport"]
+testexport = ["raftstore/testexport", "api_version/testexport", "tikv_kv/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
 
@@ -200,6 +200,7 @@ rstest = { workspace = true }
 test_coprocessor = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
+tikv_kv = { workspace = true, features = ["testexport"] }
 tokio = { workspace = true }
 zipf = { workspace = true }
 

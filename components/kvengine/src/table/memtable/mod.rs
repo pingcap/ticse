@@ -11,5 +11,5 @@ pub mod skl_ext;
 pub use arena::*;
 pub use cftable::*;
 pub use selectable_skl::SkipList;
-pub(crate) use selectable_skl::{ARENA_MAX_ENCODED_VALUE_SIZE, MemTableImplementation, ValueGuard};
+pub(crate) use selectable_skl::{MemTableImplementation, ValueGuard};
 pub use skl::{Hint, WriteBatch, WriteBatchEntry};

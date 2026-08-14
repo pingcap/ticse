@@ -22,6 +22,13 @@ pub struct ReadSubscriberData {
     pub(crate) global_cpu_ratio: f64,
     pub(crate) read_limiter: ReadLimiter,
     pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
+    /// CPU quota captured when this subscriber is initialized. Cache it so the
+    /// periodic usage path does not repeatedly read and parse cgroup files.
+    cpu_cores: f64,
+    /// The `max_read_cpu_ratio` the global CPU bucket was sized from at
+    /// startup. The fair-gate charge scale is always relative to this value,
+    /// never to a later config's ratio, because the bucket is never resized.
+    startup_max_read_cpu_ratio: f64,
 }
 
 impl ReadSubscriberData {
@@ -32,19 +39,35 @@ impl ReadSubscriberData {
             global_cpu_ratio: 0.0,
             read_limiter,
             cpu_throttle_manager: None,
+            cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
         };
         subscriber.update_config(&config);
         subscriber
     }
 
+    fn max_cpu_time_for_ratio(&self, config: &Config, ratio: f64) -> f64 {
+        let window_secs = config.window_size.as_secs_f64();
+        self.cpu_cores * ratio * window_secs
+    }
+
+    fn refresh_max_cpu_time(&mut self) {
+        let ratio = self
+            .cpu_throttle_manager
+            .as_ref()
+            .map_or(self.config.max_read_cpu_ratio, |manager| {
+                manager.enforced_max_read_cpu_ratio()
+            });
+        self.max_cpu_time = self.max_cpu_time_for_ratio(&self.config, ratio);
+    }
+
     pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        manager.initialize_fair_max_read_cpu_ratio(self.startup_max_read_cpu_ratio);
         self.cpu_throttle_manager = Some(manager);
+        self.refresh_max_cpu_time();
     }
 
     pub fn update_config(&mut self, new_config: &Config) {
-        let window_secs = new_config.window_size.as_secs_f64();
-        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-        self.max_cpu_time = cpu_cores * new_config.max_read_cpu_ratio * window_secs;
         if self.config.dry_run != new_config.dry_run {
             if let (true, Some(manager)) = (
                 self.config.dry_run && !new_config.dry_run,
@@ -175,10 +198,21 @@ impl ReadSubscriberData {
                 );
             }
         }
+        let ratio = self
+            .cpu_throttle_manager
+            .as_ref()
+            .map_or(new_config.max_read_cpu_ratio, |manager| {
+                manager.enforced_max_read_cpu_ratio()
+            });
+        self.max_cpu_time = self.max_cpu_time_for_ratio(new_config, ratio);
         self.config = new_config.clone()
     }
 
     pub fn on_usages(&mut self, usages: &Usages) {
+        // Fair-gate registration can happen after manager injection. Refresh
+        // here so usage ratios always use the ratio currently in force rather
+        // than a startup-only cached denominator.
+        self.refresh_max_cpu_time();
         match usages {
             Usages::Global { usages } => {
                 let cpu_time = usages.cpu_time();
@@ -586,5 +620,74 @@ mod tests {
             manager.keyspace_available(keyspace_id),
             Some(expected_quota)
         );
+    }
+
+    fn manager_refill_interval_ms(config: &Config) -> u64 {
+        config.to_cpu_throttle_config().refill_interval_ms
+    }
+
+    fn fair_ratio_test_data() -> (Arc<CpuThrottleManager>, ReadSubscriberData) {
+        let cpu_throttle = crate::config::CpuThrottleSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let config = Config {
+            enabled: true,
+            max_read_cpu_ratio: 0.6,
+            cpu_throttle,
+            ..Config::default()
+        };
+        let refill_interval_ms = manager_refill_interval_ms(&config);
+        let read_limiter = ReadLimiter::new(config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.to_cpu_throttle_config(),
+            config.global_cpu_us_per_interval(refill_interval_ms),
+            std::collections::HashMap::new(),
+        ));
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, config.clone());
+        data.set_cpu_throttle_manager(manager.clone());
+        (manager, data)
+    }
+
+    #[test]
+    fn test_usage_denominator_tracks_fair_max_read_cpu_ratio() {
+        let (manager, mut data) = fair_ratio_test_data();
+        let startup_max_cpu_time = data.max_cpu_time;
+        manager.register_fair_global_cpu_gate();
+
+        manager.update_fair_max_read_cpu_ratio(0.3);
+        let start = Instant::now();
+        let usages = build_global_cpu_usages(
+            CpuType::UnifiedReadPool,
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
+        );
+        data.on_usages(&usages);
+        assert_eq!(manager.fair_charge_scale(), 2.0);
+        assert!((data.max_cpu_time - startup_max_cpu_time / 2.0).abs() < f64::EPSILON);
+
+        manager.update_fair_max_read_cpu_ratio(0.0);
+        data.on_usages(&usages);
+        assert_eq!(manager.fair_charge_scale(), 1.0);
+        assert!((data.max_cpu_time - startup_max_cpu_time).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_usage_denominator_refreshes_after_late_fair_gate_registration() {
+        let (manager, mut data) = fair_ratio_test_data();
+        let startup_max_cpu_time = data.max_cpu_time;
+
+        manager.update_fair_max_read_cpu_ratio(0.2);
+        manager.register_fair_global_cpu_gate();
+        let start = Instant::now();
+        data.on_usages(&build_global_cpu_usages(
+            CpuType::UnifiedReadPool,
+            (start, 0.0),
+            (start + Duration::from_secs(1), 0.0),
+        ));
+
+        let expected_max_cpu_time = startup_max_cpu_time / 3.0;
+        assert!((data.max_cpu_time - expected_max_cpu_time).abs() / expected_max_cpu_time < 1e-12);
     }
 }

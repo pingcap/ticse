@@ -12,7 +12,7 @@ use tidb_query_datatype::{
 };
 use tikv::storage::{
     StorageApiV1, TestStorageBuilderApiV1,
-    kv::{Engine, RocksEngine},
+    kv::{BTreeEngine, Engine},
     lock_manager::MockLockManager,
     txn::FixtureStore,
 };
@@ -112,7 +112,7 @@ pub struct Store<E: Engine> {
     handles: Vec<Vec<u8>>,
 }
 
-impl Store<RocksEngine> {
+impl Store<BTreeEngine> {
     pub fn new() -> Self {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
@@ -121,7 +121,7 @@ impl Store<RocksEngine> {
     }
 }
 
-impl Default for Store<RocksEngine> {
+impl Default for Store<BTreeEngine> {
     fn default() -> Self {
         Self::new()
     }

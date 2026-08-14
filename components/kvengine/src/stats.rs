@@ -369,7 +369,6 @@ impl super::Engine {
                 .map(|mem_tbl| mem_tbl.memory_usage())
                 .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
-
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.row_size += cached_stats.row_size;

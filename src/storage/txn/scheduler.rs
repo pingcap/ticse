@@ -2584,7 +2584,7 @@ mod tests {
         config::UnifiedReadPoolConfig,
         read_pool::build_tokio_pool,
         storage::{
-            RocksEngine, TestEngineBuilder, TxnStatus,
+            BTreeEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
             lock_manager::{MockLockManager, WaitTimeout},
             mvcc::{self, Mutation},
@@ -2602,7 +2602,7 @@ mod tests {
     }
 
     // TODO(cosven): use this in the following test cases to reduce duplicate code.
-    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    fn new_test_scheduler() -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -2638,7 +2638,7 @@ mod tests {
     fn new_test_scheduler_with_pending_write_threshold(
         threshold: usize,
         worker_pool_size: usize,
-    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    ) -> (Scheduler<BTreeEngine, MockLockManager>, BTreeEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
