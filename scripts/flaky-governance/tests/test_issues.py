@@ -25,6 +25,13 @@ def generated_body(fingerprint: str = "0" * 64) -> str:
 
 @final
 class IssueTest(unittest.TestCase):
+    def test_action_run_urls_are_clickable(self):
+        body = generated_body()
+
+        self.assertIn("- Latest Build: https://github.com/owner/repo/actions/runs/7", body)
+        self.assertIn(", https://github.com/owner/repo/actions/runs/7\n", body)
+        self.assertNotIn("`https://github.com/owner/repo/actions/runs/7`", body)
+
     def test_existing_open_issue_plans_update(self):
         plan = plan_issue("main", [occurrence()], [issue(body=generated_body())])
         self.assertEqual("comment", plan.kind)

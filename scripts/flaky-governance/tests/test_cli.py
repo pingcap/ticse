@@ -218,6 +218,10 @@ class CliTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        env_file = ROOT / ".env"
+        env_contents = env_file.read_bytes() if env_file.exists() else None
+        env_mode = stat.S_IMODE(env_file.stat().st_mode) if env_contents is not None else None
+        self.addCleanup(self.restore_env, env_file, env_contents, env_mode)
         self.directory = pathlib.Path(self.temporary.name)
         fake = ROOT / "tests" / "fixtures" / "gh"
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
@@ -230,6 +234,16 @@ class CliTest(unittest.TestCase):
             "FLAKY_GOVERNANCE_STATE_DIR": str(self.directory / "state"),
             "FLAKY_GOVERNANCE_NOW": "2026-08-03T00:00:00Z",
         })
+
+    @staticmethod
+    def restore_env(path: pathlib.Path, contents: Optional[bytes], mode: Optional[int]) -> None:
+        if contents is None:
+            if path.exists():
+                _ = path.unlink()
+        else:
+            _ = path.write_bytes(contents)
+            if mode is not None:
+                path.chmod(mode)
 
     def write_scenario(self, scenario: Scenario) -> None:
         _ = (self.directory / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8")
@@ -263,6 +277,16 @@ class CliTest(unittest.TestCase):
         body = required_string(issue, "body")
         self.assertIn("`main`", body)
         self.assertNotIn("feature/do-not-use", body)
+
+    def test_env_restore_preserves_secret_file_mode(self):
+        path = self.directory / ".env"
+        _ = path.write_text("temporary", encoding="utf-8")
+        path.chmod(0o644)
+
+        self.restore_env(path, b"secret", 0o600)
+
+        self.assertEqual("secret", path.read_text(encoding="utf-8"))
+        self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
 
     def test_second_live_run_is_idempotent(self):
         self.write_scenario(base_scenario())

@@ -111,7 +111,7 @@ def _detection(occurrences: Iterable[Occurrence]) -> str:
 def _evidence(occurrence: Occurrence) -> str:
     return "- %s, run %s, attempt %s, %s\n\n<!-- flaky-governance-occurrence:v1 %s -->" % (
         _code(occurrence.workflow_name, 256), occurrence.run_id, occurrence.final_attempt,
-        _code(occurrence.run_url, 2048), occurrence.fingerprint,
+        _bounded(occurrence.run_url, 2048), occurrence.fingerprint,
     )
 
 
@@ -136,7 +136,7 @@ def _header(prefix: str, branch: str, occurrences: Sequence[Occurrence], closed_
     lines = [prefix, "", "- Repo: %s" % _code(latest.repository, 256), "- Branch: %s" % _code(branch, 256), "- Package: %s" % _code(latest.classname, 512), "- Case: %s" % _code(latest.testcase_name, 512)]
     if closed_at is not None:
         lines.append("- Issue closed_at: %s" % _code(closed_at, 256))
-    lines.extend(("- Flaky Count: %d" % len(occurrences), "- Detection: %s" % _detection(occurrences), "- Latest Build: %s" % _code(latest.run_url, 2048), "", "Window: %s → %s" % (_code(earliest, 256), _code(latest.occurred_at, 256)), "", "Evidence:"))
+    lines.extend(("- Flaky Count: %d" % len(occurrences), "- Detection: %s" % _detection(occurrences), "- Latest Build: %s" % _bounded(latest.run_url, 2048), "", "Window: %s → %s" % (_code(earliest, 256), _code(latest.occurred_at, 256)), "", "Evidence:"))
     return "\n".join(lines)
 
 

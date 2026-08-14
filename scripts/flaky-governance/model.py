@@ -159,6 +159,7 @@ class PendingRecurrence:
     previous_closed_at: Optional[str]
     fingerprints: List[str]
     chunks: List[str]
+    case_name: str = ""
 
 
 @dataclass

@@ -10,6 +10,7 @@ import tempfile
 import time
 from typing import Dict, List, NoReturn, Optional, Sequence, Set, Tuple
 
+from feishu import ReportEntry, load_pending_report, save_pending_report, send_report
 from github_client import GitHubClient, GitHubError
 from issue_lookup import lookup_issue_candidates, snapshots
 from issues import occurrence_markers, plan_issue
@@ -126,6 +127,7 @@ def load_state(path: pathlib.Path) -> GovernanceState:
             _optional_string(record.get("previous_closed_at")),
             [_string(item) for item in _sequence(record.get("fingerprints", []))],
             [_string(item) for item in _sequence(record.get("chunks", []))],
+            _string(record.get("case_name", "")),
         ))
     rejected: List[RejectedArtifact] = []
     for value in _sequence(state.get("rejected_artifacts", [])):
@@ -270,11 +272,12 @@ def collect_occurrences(client: GitHubClient, run: WorkflowRun, summary: Summary
     return occurrences
 
 
-def apply_pending(client: GitHubClient, state: GovernanceState, summary: Summary) -> None:
+def apply_pending(client: GitHubClient, state: GovernanceState, summary: Summary) -> List[ReportEntry]:
     pending = list(state.pending_recurrences)
+    completed: List[ReportEntry] = []
     log_progress("applying %d pending recurrence(s)" % len(pending))
     if not pending:
-        return
+        return completed
     remotes = {item.number: item for item in snapshots(client, (record.issue_number for record in pending))}
     for record in pending:
         remote = remotes.get(record.issue_number)
@@ -296,6 +299,9 @@ def apply_pending(client: GitHubClient, state: GovernanceState, summary: Summary
         if summary.state_path is None:
             raise RuntimeError("state path is missing")
         save_state(pathlib.Path(summary.state_path), state)
+        case_name = record.case_name or "issue #%d" % record.issue_number
+        completed.append(ReportEntry(case_name, "reopen"))
+    return completed
 
 
 def new_summary() -> Summary:
@@ -315,17 +321,25 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
         raise RuntimeError("GITHUB_REPOSITORY and FLAKY_GOVERNANCE_LABELS are required")
     state_dir = pathlib.Path(os.environ.get("FLAKY_GOVERNANCE_STATE_DIR") or pathlib.Path(__file__).parent / ".state")
     state_path = state_dir / "state.json"
+    report_path = state_dir / "feishu-report.json"
     state = load_state(state_path)
     log_progress("loaded state from %s" % state_path)
     now = utc(os.environ.get("FLAKY_GOVERNANCE_NOW", iso(datetime.datetime.now(datetime.timezone.utc))))
     summary.state_path = str(state_path)
+    webhook_url = os.environ.get("FLAKY_GOVERNANCE_FEISHU_WEBHOOK_URL", "")
+    if webhook_url and not args.dry_run and report_path.exists():
+        log_progress("sending pending Feishu report")
+        send_report(webhook_url, load_pending_report(report_path))
+        report_path.unlink()
+        log_progress("pending Feishu report sent")
     client = GitHubClient(repository)
     log_progress("verifying configured labels")
     client.verify_labels(labels)
     log_progress("configured labels verified")
     if not args.dry_run:
-        apply_pending(client, state, summary)
+        report_entries = apply_pending(client, state, summary)
     else:
+        report_entries = []
         log_progress("dry-run: skipping pending recurrence mutations")
     log_progress("starting workflow discovery")
     retention_days = int(os.environ.get("FLAKY_GOVERNANCE_ARTIFACT_RETENTION_DAYS", "90"))
@@ -350,9 +364,12 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
     log_progress("loading GitHub issue candidates")
     issue_list = lookup_issue_candidates(client, grouped)
     log_progress("loaded %d GitHub issue candidate(s)" % len(issue_list))
-    plans = [plan_issue(branch, occurrences, issue_list) for (branch, _, _), occurrences in grouped.items()]
+    plans = [
+        (occurrences[-1].testcase_name, plan_issue(branch, occurrences, issue_list))
+        for (branch, _, _), occurrences in grouped.items()
+    ]
     log_progress("generated %d issue plan(s)" % len(plans))
-    for plan in sorted(plans, key=lambda item: item.key):
+    for case_name, plan in sorted(plans, key=lambda item: item[1].key):
         if plan.kind == "create":
             summary.creates += 1
             summary.comments += max(0, len(plan.chunks) - 1)
@@ -392,7 +409,7 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
             fingerprints: Set[str] = set()
             for chunk in plan.chunks:
                 fingerprints.update(occurrence_markers(chunk))
-            record = PendingRecurrence(plan.issue_number, plan.previous_closed_at, sorted(fingerprints), list(plan.chunks))
+            record = PendingRecurrence(plan.issue_number, plan.previous_closed_at, sorted(fingerprints), list(plan.chunks), case_name)
             state.pending_recurrences.append(record)
             save_state(state_path, state)
             client.reopen(plan.issue_number)
@@ -401,6 +418,18 @@ def run(argv: Sequence[str], summary: Optional[Summary] = None) -> Summary:
             state.pending_recurrences.remove(record)
             save_state(state_path, state)
             log_progress("reopened issue https://github.com/%s/issues/%d" % (repository, plan.issue_number))
+    if webhook_url and not args.dry_run:
+        pending_names = [entry.case_name for entry in report_entries]
+        for case_name, plan in plans:
+            if plan.kind == "noop" and case_name in pending_names:
+                pending_names.remove(case_name)
+            else:
+                report_entries.append(ReportEntry(case_name, plan.kind))
+        save_pending_report(report_path, report_entries)
+        log_progress("sending Feishu report")
+        send_report(webhook_url, report_entries)
+        report_path.unlink()
+        log_progress("Feishu report sent")
     if not args.dry_run and args.run_id is None and args.since is None and not summary.conflicts:
         state.successful_scan_started_at = iso(now)
         save_state(state_path, state)

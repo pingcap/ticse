@@ -8,10 +8,13 @@ GitHub issue per target branch and exact nextest testcase identity.
 
 1. Copy `.env.example` to `.env` and configure the repository and existing
    labels.
-2. Set `.env` to mode `0600` if it contains a token. The token needs Actions
-   read and Issues read/write access. If no token is configured, authenticate
-   `gh` for `github.com` first.
-3. Run `./run.sh --dry-run` before enabling daily execution.
+2. Set `.env` to mode `0600` if it contains a GitHub token or Feishu webhook.
+   The GitHub token needs Actions read and Issues read/write access. If no token
+   is configured, authenticate `gh` for `github.com` first.
+3. Set `FLAKY_GOVERNANCE_FEISHU_WEBHOOK_URL` to a Feishu custom-bot webhook to
+   receive a summary of every flaky case and its issue action after each live
+   run.
+4. Run `./run.sh --dry-run` before enabling daily execution.
 
 ## Usage
 
@@ -26,6 +29,7 @@ GitHub issue per target branch and exact nextest testcase identity.
 not advance the daily cursor. Every invocation ends with a one-line JSON
 summary. Exit code `0` means success, `1` means an operational failure, and `2`
 means valid inputs were processed but at least one permanent input was rejected.
+Dry runs do not send Feishu reports.
 
 The default state directory is `.state`. It must be on a filesystem with
 reliable `flock` semantics and must not be shared by active reconcilers on
