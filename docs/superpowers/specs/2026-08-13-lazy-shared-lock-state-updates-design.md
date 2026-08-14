@@ -19,7 +19,7 @@ The change has the following goals:
 - Preserve outcome-aware behavior: a staged lock view becomes visible to the waiter subsystem only after a successful engine write.
 - Preserve updates for both ordinary waiters and lock upgraders so the event path can support complete shared-lock deadlock detection later.
 - Keep the no-waiter path close to the original shared-lock path: serialization remains unchanged, and the added routing work is constant per updated key.
-- Publish at most one final post-state per key so waiter callbacks never observe an intermediate state that differs from the final `CF_LOCK` value.
+- Publish at most one final post-state per key through `lock_updates`, so lock-state-update callbacks never observe an intermediate state that differs from the final `CF_LOCK` value.
 - Keep the change localized to MVCC update production, scheduler routing, and lock-wait queue consumption.
 
 ## Non-goals
