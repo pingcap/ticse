@@ -17,6 +17,9 @@ DATASOURCE = DS
 RATE = "$__rate_interval"
 TIKV = 'k8s_cluster="$k8s_cluster",job="tidb-tikv",tidb_cluster="$tidb_cluster",instance=~"$tikv_instance"'
 USER = 'k8s_cluster="$k8s_cluster",scope="user",tidb_cluster=~"$cluster_id"'
+USER_KEYSPACE = (
+    'k8s_cluster="$k8s_cluster",scope="user",keyspace_name=~"$cluster_id"'
+)
 PD = 'k8s_cluster="$k8s_cluster",job="tidb-pd",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
 
@@ -27,6 +30,66 @@ def target(
     # Convert local selectors to the portable physical-cluster selectors.
     expr = expr.replace('job="tidb-tikv",tidb_cluster=~"[0-9]+"', TIKV)
     return {"expr": expr, "legendFormat": legend, "refId": ref_id, "instant": instant}
+
+
+def _selector(base: str, extra: str) -> str:
+    return base + ("," + extra if extra else "")
+
+
+def _normalized(expr: str, source_label: str) -> str:
+    return (
+        'label_replace('
+        + expr
+        + ', "logical_cluster_id", "$1", "'
+        + source_label
+        + '", "(.+)")'
+    )
+
+
+def logical_cluster_aggregate(
+    metric: str,
+    *,
+    extra: str = "",
+    group_by: tuple[str, ...] = (),
+    aggregate: str = "sum",
+    rate: bool = False,
+) -> str:
+    """Aggregate a TiDB metric by one portable logical-cluster label.
+
+    Essential V2 exposes the logical cluster as keyspace_name, while Premium
+    exposes it as tidb_cluster (tidb_cluster_id after Clinic rewriting). The
+    two branches are normalized so every panel can group and join on the same
+    logical_cluster_id label.
+    """
+
+    labels = ("logical_cluster_id",) + group_by
+    grouping = ", ".join(labels)
+
+    def branch(selector: str, source_label: str) -> str:
+        vector = metric + "{" + _selector(selector, extra) + "}"
+        if rate:
+            vector = "rate(" + vector + "[" + RATE + "])"
+        return (
+            aggregate
+            + " by ("
+            + grouping
+            + ") ("
+            + _normalized(vector, source_label)
+            + ")"
+        )
+
+    return (
+        "("
+        + branch(USER_KEYSPACE, "keyspace_name")
+        + " or "
+        + branch(USER, "tidb_cluster")
+        + ")"
+    )
+
+
+def pd_rate_by_logical_cluster(metric: str, extra: str = "") -> str:
+    vector = "rate(" + metric + "{" + _selector(PD, extra) + "}[" + RATE + "])"
+    return "sum by (logical_cluster_id) (" + _normalized(vector, "keyspace_name") + ")"
 
 
 def panel(
@@ -166,7 +229,11 @@ def dashboard() -> dict:
             "Clusters",
             0,
             1,
-            "count(count by (tidb_cluster) (tidb_server_query_total{" + USER + "}))",
+            "count("
+            + logical_cluster_aggregate(
+                "tidb_server_query_total", aggregate="count"
+            )
+            + ")",
             w=4,
         ),
         stat(
@@ -174,11 +241,11 @@ def dashboard() -> dict:
             "QPS",
             4,
             1,
-            "sum(rate(tidb_server_query_total{"
-            + USER
-            + ',result="OK"}['
-            + RATE
-            + "]))",
+            "sum("
+            + logical_cluster_aggregate(
+                "tidb_server_query_total", extra='result="OK"', rate=True
+            )
+            + ")",
             "ops",
             4,
         ),
@@ -187,11 +254,13 @@ def dashboard() -> dict:
             "P99 latency",
             8,
             1,
-            "histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-            + USER
-            + "}["
-            + RATE
-            + "])) by (le))",
+            "histogram_quantile(0.99, sum by (le) ("
+            + logical_cluster_aggregate(
+                "tidb_server_handle_query_duration_seconds_bucket",
+                group_by=("le",),
+                rate=True,
+            )
+            + "))",
             "s",
             4,
         ),
@@ -200,11 +269,11 @@ def dashboard() -> dict:
             "Error QPS",
             12,
             1,
-            "sum(rate(tidb_server_query_total{"
-            + USER
-            + ',result="Error"}['
-            + RATE
-            + "]))",
+            "sum("
+            + logical_cluster_aggregate(
+                "tidb_server_query_total", extra='result="Error"', rate=True
+            )
+            + ")",
             "ops",
             4,
         ),
@@ -230,7 +299,9 @@ def dashboard() -> dict:
             "Connections",
             20,
             1,
-            "sum(tidb_server_connections{" + USER + "})",
+            "sum("
+            + logical_cluster_aggregate("tidb_server_connections")
+            + ")",
             "short",
             4,
         ),
@@ -244,12 +315,12 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, sum by (tidb_cluster) (rate(tidb_server_query_total{"
-                    + USER
-                    + ',result="OK"}['
-                    + RATE
-                    + "])))",
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_query_total", extra='result="OK"', rate=True
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="ops",
@@ -265,20 +336,24 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + USER
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster, le)))",
-                    "P99 · {{tidb_cluster}}",
+                    "topk(10, histogram_quantile(0.99, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_handle_query_duration_seconds_bucket",
+                        group_by=("le",),
+                        rate=True,
+                    )
+                    + "))",
+                    "P99 · {{logical_cluster_id}}",
                 ),
                 target(
-                    "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + USER
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster, le)))",
-                    "P90 · {{tidb_cluster}}",
+                    "topk(10, histogram_quantile(0.90, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_handle_query_duration_seconds_bucket",
+                        group_by=("le",),
+                        rate=True,
+                    )
+                    + "))",
+                    "P90 · {{logical_cluster_id}}",
                     ref_id="B",
                 ),
             ],
@@ -296,12 +371,12 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, sum by (tidb_cluster) (rate(tidb_server_query_total{"
-                    + USER
-                    + ',result="Error"}['
-                    + RATE
-                    + "])))",
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_query_total", extra='result="Error"', rate=True
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="ops",
@@ -318,12 +393,13 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, sum by (tidb_cluster) (rate(tidb_server_slow_query_process_duration_seconds_count{"
-                    + USER
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_slow_query_process_duration_seconds_count",
+                        rate=True,
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="ops",
@@ -340,12 +416,12 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, sum by (tidb_cluster) (rate(tidb_executor_affected_rows{"
-                    + USER
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "tidb_executor_affected_rows", rate=True
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="rows/s",
@@ -361,12 +437,15 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, histogram_quantile(0.99, sum by (tidb_cluster, le) (rate(tidb_server_conn_idle_duration_seconds_bucket{"
-                    + USER
-                    + ',in_txn="1"}['
-                    + RATE
-                    + "]))))",
-                    "{{tidb_cluster}}",
+                    "topk(10, histogram_quantile(0.99, "
+                    + logical_cluster_aggregate(
+                        "tidb_server_conn_idle_duration_seconds_bucket",
+                        extra='in_txn="1"',
+                        group_by=("le",),
+                        rate=True,
+                    )
+                    + "))",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="s",
@@ -413,18 +492,22 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    "topk(10, (sum by (keyspace_name) (rate(resource_manager_resource_unit_read_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + "]) + rate(resource_manager_resource_unit_write_request_unit_sum{"
-                    + PD
-                    + ',type="tp"}['
-                    + RATE
-                    + ']))) / on (keyspace_name) sum by (keyspace_name) (rate(tidb_session_resource_group_query_total{k8s_cluster="$k8s_cluster",scope="user",tidb_cluster=~"$cluster_id"}['
-                    + RATE
-                    + "])))",
-                    "{{keyspace_name}}",
+                    "topk(10, ("
+                    + pd_rate_by_logical_cluster(
+                        "resource_manager_resource_unit_read_request_unit_sum",
+                        'type="tp"',
+                    )
+                    + " + "
+                    + pd_rate_by_logical_cluster(
+                        "resource_manager_resource_unit_write_request_unit_sum",
+                        'type="tp"',
+                    )
+                    + ") / on (logical_cluster_id) "
+                    + logical_cluster_aggregate(
+                        "tidb_session_resource_group_query_total", rate=True
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="short",
@@ -440,10 +523,12 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    'topk(10, sum by (tidb_cluster) (rate(tidb_ruv2_tikv_coprocessor_response_bytes{k8s_cluster="$k8s_cluster",scope="user",tidb_cluster=~"$cluster_id"}['
-                    + RATE
-                    + "])))",
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "tidb_ruv2_tikv_coprocessor_response_bytes", rate=True
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="Bps",
@@ -459,10 +544,18 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    'topk(10, sum by (tidb_cluster) (rate(process_cpu_seconds_total{k8s_cluster="$k8s_cluster",scope="user",job="tidb-server",tidb_cluster=~"$cluster_id"}['
-                    + RATE
-                    + '])) / sum by (tidb_cluster) (tidb_server_maxprocs{k8s_cluster="$k8s_cluster",scope="user",job="tidb-server",tidb_cluster=~"$cluster_id"}))',
-                    "{{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "process_cpu_seconds_total",
+                        extra='job="tidb-server"',
+                        rate=True,
+                    )
+                    + " / on (logical_cluster_id) "
+                    + logical_cluster_aggregate(
+                        "tidb_server_maxprocs", extra='job="tidb-server"'
+                    )
+                    + ")",
+                    "{{logical_cluster_id}}",
                 )
             ],
             unit="percentunit",
@@ -483,12 +576,24 @@ def dashboard() -> dict:
             9,
             [
                 target(
-                    'topk(10, sum by (tidb_cluster) (up{k8s_cluster="$k8s_cluster",scope="user",job="tidb-server",tidb_cluster=~"$cluster_id"}))',
-                    "up · {{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "up", extra='job="tidb-server"'
+                    )
+                    + ")",
+                    "up · {{logical_cluster_id}}",
                 ),
                 target(
-                    'topk(10, count by (tidb_cluster) (up{k8s_cluster="$k8s_cluster",scope="user",job="tidb-server",tidb_cluster=~"$cluster_id"}) - sum by (tidb_cluster) (up{k8s_cluster="$k8s_cluster",scope="user",job="tidb-server",tidb_cluster=~"$cluster_id"}))',
-                    "down · {{tidb_cluster}}",
+                    "topk(10, "
+                    + logical_cluster_aggregate(
+                        "up", extra='job="tidb-server"', aggregate="count"
+                    )
+                    + " - on (logical_cluster_id) "
+                    + logical_cluster_aggregate(
+                        "up", extra='job="tidb-server"'
+                    )
+                    + ")",
+                    "down · {{logical_cluster_id}}",
                     ref_id="B",
                 ),
             ],
@@ -976,7 +1081,7 @@ def dashboard() -> dict:
                     "regex": '/keyspace_name="([^"]+)"/',
                     "refresh": 2,
                     "includeAll": True,
-                    "allValue": "[0-9]+",
+                    "allValue": None,
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                 },
