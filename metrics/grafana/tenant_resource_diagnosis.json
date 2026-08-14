@@ -56,11 +56,13 @@
         "label": "Logical Cluster",
         "type": "query",
         "datasource": "${DS_TEST-CLUSTER}",
-        "definition": "label_values(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\"}, tidb_cluster)",
+        "definition": "query_result((sum by (keyspace_name) (increase(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"[0-9]+\"}[$__range])) > 0) or (sum by (keyspace_name) (increase(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"[0-9]+\"}[$__range])) > 0))",
         "query": {
-          "query": "label_values(tidb_server_query_total{k8s_cluster=\"$k8s_cluster\",scope=\"user\"}, tidb_cluster)",
+          "query": "query_result((sum by (keyspace_name) (increase(resource_manager_resource_unit_read_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"[0-9]+\"}[$__range])) > 0) or (sum by (keyspace_name) (increase(resource_manager_resource_unit_write_request_unit_sum{k8s_cluster=\"$k8s_cluster\",job=\"tidb-pd\",tidb_cluster=\"$tidb_cluster\",keyspace_name=~\"[0-9]+\"}[$__range])) > 0))",
           "refId": "StandardVariableQuery"
         },
+        "regex": "/keyspace_name=\"([^\"]+)\"/",
+        "refresh": 2,
         "includeAll": true,
         "allValue": "[0-9]+",
         "multi": true,
