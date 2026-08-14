@@ -177,7 +177,6 @@ impl EngineStats {
     }
 }
 
-/// Storage class status for the local replicas of a physical table.
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -192,6 +191,7 @@ pub struct ColumnarStatusResp {
     pub total: u64,
 }
 
+/// Storage class status for the local replicas of a physical table.
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]

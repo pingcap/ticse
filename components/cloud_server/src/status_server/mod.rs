@@ -751,7 +751,7 @@ impl StatusServer {
         };
         let target = match query_pairs.get("target").unwrap().as_ref() {
             "IA" => StorageClassSpec::from(StorageClass::Ia),
-            // TiKV represents STANDARD by omitting the storage class property.
+            // CSE represents STANDARD by omitting the storage class property.
             "STANDARD" => StorageClassSpec::default(),
             target => {
                 return Ok(make_response(
