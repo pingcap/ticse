@@ -21,6 +21,7 @@ pub fn error_inc(type_: &str, err: &Error) {
         Error::Grpc(..) => "grpc",
         Error::Uuid(..) => "uuid",
         Error::RocksDb(..) => "rocksdb",
+        Error::LegacySst(..) => "legacy_sst",
         Error::EngineTraits(..) => "engine_traits",
         Error::ParseIntError(..) => "parse_int",
         Error::FileExists(..) => "file_exists",
@@ -54,6 +55,9 @@ pub enum Error {
     // FIXME: Remove concrete 'rocks' type
     #[error("RocksDB {0}")]
     RocksDb(String),
+
+    #[error("Legacy SST {0}")]
+    LegacySst(#[from] legacy_sst::Error),
 
     #[error("Engine {0:?}")]
     EngineTraits(#[from] engine_traits::Error),
@@ -178,6 +182,7 @@ impl ErrorCodeExt for Error {
             Error::Uuid(_) => error_code::sst_importer::UUID,
             Error::Future(_) => error_code::sst_importer::FUTURE,
             Error::RocksDb(_) => error_code::sst_importer::ROCKSDB,
+            Error::LegacySst(_) => error_code::sst_importer::FILE_CORRUPTED,
             Error::EngineTraits(e) => e.error_code(),
             Error::ParseIntError(_) => error_code::sst_importer::PARSE_INT_ERROR,
             Error::FileExists(..) => error_code::sst_importer::FILE_EXISTS,

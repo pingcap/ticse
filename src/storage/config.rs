@@ -4,7 +4,6 @@
 
 use std::{
     borrow::ToOwned,
-    cmp::max,
     convert::TryFrom,
     error::Error,
     sync::{
@@ -14,14 +13,12 @@ use std::{
     time::Duration,
 };
 
-use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
     DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use kvproto::kvrpcpb::ApiVersion;
-use libc::c_int;
 use online_config::OnlineConfig;
 use tidb_query_common::storage::scanner::{
     DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
@@ -31,7 +28,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
+use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
@@ -656,61 +653,6 @@ impl BlockCacheConfig {
         let total_mem = SysQuota::memory_limit_in_bytes();
         ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
     }
-
-    fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
-        if max_shard_count < (2 << self.num_shard_bits) {
-            max((max_shard_count as f64).log2() as i32, 1)
-        } else {
-            self.num_shard_bits
-        }
-    }
-
-    pub fn build_shared_cache(&self) -> Option<Cache> {
-        if !self.shared {
-            return None;
-        }
-        let capacity = match self.capacity {
-            None => Self::default_capacity().0 as usize,
-            Some(c) => c.0 as usize,
-        };
-        let mut cache_opts = LRUCacheOptions::new();
-        cache_opts.set_capacity(capacity);
-        cache_opts.set_num_shard_bits(self.adjust_shard_bits(capacity) as c_int);
-        cache_opts.set_strict_capacity_limit(self.strict_capacity_limit);
-        cache_opts.set_high_pri_pool_ratio(self.high_pri_pool_ratio);
-        if let Some(allocator) = self.new_memory_allocator() {
-            cache_opts.set_memory_allocator(allocator);
-        }
-        Some(Cache::new_lru_cache(cache_opts))
-    }
-
-    fn new_memory_allocator(&self) -> Option<MemoryAllocator> {
-        if let Some(ref alloc) = self.memory_allocator {
-            match alloc.as_str() {
-                #[cfg(feature = "jemalloc")]
-                "nodump" => match MemoryAllocator::new_jemalloc_memory_allocator() {
-                    Ok(allocator) => {
-                        return Some(allocator);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Create jemalloc nodump allocator for block cache failed: {}, continue with default allocator",
-                            e
-                        );
-                    }
-                },
-                "" => {}
-                other => {
-                    warn!(
-                        "Memory allocator {} is not supported, continue with default allocator",
-                        other
-                    );
-                }
-            }
-        };
-        None
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -961,21 +903,5 @@ mod tests {
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
-    }
-
-    #[test]
-    fn test_adjust_shard_bits() {
-        let config = BlockCacheConfig::default();
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(1).0 as usize);
-        assert_eq!(shard_bits, 3);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(4).0 as usize);
-        assert_eq!(shard_bits, 5);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(8).0 as usize);
-        assert_eq!(shard_bits, 6);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::mb(1).0 as usize);
-        assert_eq!(shard_bits, 1);
     }
 }
