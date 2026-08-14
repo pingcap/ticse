@@ -63,8 +63,8 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
             return Ok(None);
         }
 
-        // Versions for the same PK are ordered from newest to oldest, and they
-        // are stored contiguously, so we only need to check `doc_id - 1`.
+        // Versions for the same PK are ordered from newest to oldest (or equal),
+        // and they are stored contiguously, so we only need to check `doc_id - 1`.
         if doc_id > 0 {
             let p_i = doc_id - 1;
             let p_pk = self.encoded_pk_at(p_i);

@@ -73,7 +73,7 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
 
         // Handle block invariant (see DedicatedFileBuilder):
         // - PKs are added in ascending order.
-        // - Versions of the same PK are added in descending order.
+        // - Versions of the same PK are added in non-increasing order.
         // - A handle block is flushed only after all versions of the current PK have
         //   been added.
         //
@@ -344,7 +344,7 @@ mod tests {
             // Verify PKs are in ascending order
             assert!(decoded_pk >= last_decoded_pk);
 
-            // If same PK, verify versions are in descending order
+            // If same PK, verify versions are in non-increasing order
             if decoded_pk == last_decoded_pk {
                 // This should be the older version
                 assert!(version < (decoded_pk / 10 * 100) as u64);

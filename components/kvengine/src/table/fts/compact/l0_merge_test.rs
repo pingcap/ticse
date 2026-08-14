@@ -741,3 +741,51 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn merge_equal_lp_key_is_stable_by_source_index() -> Result<()> {
+    let lp = lp_key(9, 9);
+    let file0 = new_packed(90, 0)
+        .lp(9, 9, |d| {
+            d(10, 100, false, "tokenfilezero");
+        })
+        .finish_as_file();
+    let file1 = new_packed(91, 0)
+        .lp(9, 9, |d| {
+            d(10, 100, false, "tokenfileone");
+        })
+        .finish_as_file();
+
+    let existing = HashSet::new();
+    let tracked = tracked(&[(9, 9)]);
+    let outputs = merge_files(
+        &[file0.clone(), file1.clone()],
+        merge_opt(),
+        0,
+        &existing,
+        &tracked,
+    )
+    .await?;
+
+    assert_eq!(outputs.l1_files.len(), 1);
+    let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
+    let merged = PackedFile::from_buffer(data.as_ref())?;
+    let lp_1 = merged.cached_get_lp(&lp).await?.unwrap();
+    let lp_1_int = lp_1.as_int_lp().unwrap();
+
+    assert_eq!(search_doc_ids(lp_1_int, "tokenfilezero")?, vec![0]);
+    assert_eq!(search_doc_ids(lp_1_int, "tokenfileone")?, vec![1]);
+
+    // reverse the input file list
+    let outputs_2 = merge_files(&[file1, file0], merge_opt(), 0, &existing, &tracked).await?;
+
+    assert_eq!(outputs_2.l1_files.len(), 1);
+    let super::L1FileOutput { data, .. } = &outputs_2.l1_files[0];
+    let merged_2 = PackedFile::from_buffer(data.as_ref())?;
+    let lp_2 = merged_2.cached_get_lp(&lp).await?.unwrap();
+    let lp_2_int = lp_2.as_int_lp().unwrap();
+
+    assert_eq!(search_doc_ids(lp_2_int, "tokenfilezero")?, vec![1]);
+    assert_eq!(search_doc_ids(lp_2_int, "tokenfileone")?, vec![0]);
+    Ok(())
+}

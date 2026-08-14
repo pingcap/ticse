@@ -67,7 +67,7 @@ pub async fn merge_fts_l0_l1(
     }
     impl PartialEq for HeapItem {
         fn eq(&self, other: &Self) -> bool {
-            self.lp.lp_key() == other.lp.lp_key()
+            self.lp.lp_key() == other.lp.lp_key() && self.src_idx == other.src_idx
         }
     }
     impl Eq for HeapItem {}
@@ -78,7 +78,15 @@ pub async fn merge_fts_l0_l1(
     }
     impl Ord for HeapItem {
         fn cmp(&self, other: &Self) -> Ordering {
-            self.lp.lp_key().cmp(other.lp.lp_key())
+            // We must make LP ordering total when keys are equal.
+            // If we only compare lp_key, equal-key items become "equivalent" in
+            // BinaryHeap and pop order can vary, which changes source segment
+            // ordering in later merge stages and may make outputs non-deterministic
+            // when duplicate (pk,version) rows exist.
+            self.lp
+                .lp_key()
+                .cmp(other.lp.lp_key())
+                .then_with(|| self.src_idx.cmp(&other.src_idx))
         }
     }
 
