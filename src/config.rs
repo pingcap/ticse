@@ -4226,7 +4226,6 @@ mod tests {
     use itertools::Itertools;
     use slog::Level;
     use tempfile::Builder;
-    use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
@@ -4237,8 +4236,8 @@ mod tests {
     use crate::{
         server::config::ServerConfigManager,
         storage::{
-            Storage, TestStorageBuilder, lock_manager::MockLockManager,
-            txn::flow_controller::FlowController,
+            BTreeEngine, Storage, TestEngineBuilder, TestStorageBuilder,
+            lock_manager::MockLockManager, txn::flow_controller::FlowController,
         },
     };
 
@@ -4651,22 +4650,14 @@ mod tests {
     fn new_engines<F: KvFormat>(
         cfg: TikvConfig,
     ) -> (
-        Storage<RocksDBEngine, MockLockManager, F>,
+        Storage<BTreeEngine, MockLockManager, F>,
         Arc<FlowController>,
     ) {
         assert_eq!(F::TAG, cfg.storage.api_version());
-        let engine = RocksDBEngine::new(
-            &cfg.storage.data_dir,
-            Some(cfg.rocksdb.build_opt()),
-            cfg.rocksdb.build_cf_opts(
-                &cfg.storage.block_cache.build_shared_cache(),
-                None,
-                cfg.storage.api_version(),
-            ),
-            true,
-            None,
-        )
-        .unwrap();
+        let engine = TestEngineBuilder::new()
+            .api_version(F::TAG)
+            .build()
+            .unwrap();
         let storage =
             TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(engine, MockLockManager::new())
                 .config(cfg.storage.clone())
