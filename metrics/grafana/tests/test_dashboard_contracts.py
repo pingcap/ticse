@@ -199,24 +199,60 @@ class DashboardContractsTest(unittest.TestCase):
             "true",
         )
 
-    def test_serverless_worker_process_metrics_select_role_containers(self):
+    def test_serverless_worker_resource_panels_use_container_limits(self):
         self.assertEqual(
             jq(
-                """.[0] | ([.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title | startswith("Copr Worker ")) |
-                .targets[].expr] | map(select(test("process_cpu_seconds_total|
-                tikv_server_cpu_cores_quota|process_resident_memory_bytes|
-                tikv_server_memory_quota_bytes"))) |
-                all(contains("container=\\\"cop-worker\\\"") and
+                """.[0] | [.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title == "Copr Worker CPU" or
+                .title == "Copr Worker Memory" or .title == "TiKV Worker CPU" or
+                .title == "TiKV Worker Memory")] as $resource_panels |
+                ([$resource_panels[] | select(.title | endswith("CPU")) |
+                .targets[] | select(.legendFormat == "quota-{{instance}}" or
+                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
+                .expr] | length == 6 and all(contains("container_spec_cpu_quota") and
+                contains("container_spec_cpu_period") and contains(" / "))) and
+                ([$resource_panels[] | select(.title | endswith("Memory")) |
+                .targets[] | select(.legendFormat == "quota-{{instance}}" or
+                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
+                .expr] | length == 6 and
+                all(contains("container_spec_memory_limit_bytes") and
+                contains(" > 0"))) and
+                ([$resource_panels[] | select(.title | startswith("Copr Worker ")) |
+                .targets[].expr] | all(contains("container=\\\"cop-worker\\\"") and
                 (contains("job=") | not))) and
-                ([.panels[] | select(.title == "Cloud Worker Service") |
-                .panels[] | select(.title | startswith("TiKV Worker ")) |
-                .targets[].expr] | map(select(test("process_cpu_seconds_total|
-                tikv_server_cpu_cores_quota|process_resident_memory_bytes|
-                tikv_server_memory_quota_bytes"))) |
-                all(contains("container=\\\"tikv-worker\\\"") and
-                (contains("job=") | not)))""",
+                ([$resource_panels[] | select(.title | startswith("TiKV Worker ")) |
+                .targets[].expr] | all(contains("container=\\\"tikv-worker\\\"") and
+                (contains("job=") | not))) and
+                ([$resource_panels[].targets[].expr] |
+                all(contains("tikv_server_cpu_cores_quota") | not) and
+                all(contains("tikv_server_memory_quota_bytes") | not))""",
                 SERVERLESS_WORKER_JSON,
+            ),
+            "true",
+        )
+
+    def test_worker_quota_targets_use_process_selectors(self):
+        self.assertEqual(
+            jq(
+                """.[0] | [.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title == "Copr Worker CPU" or
+                .title == "Copr Worker Memory") | .targets[] |
+                select(.legendFormat == "quota-{{instance}}" or
+                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
+                .expr] as $copr_quotas |
+                [.panels[] | select(.title == "Cloud Worker Service") |
+                .panels[] | select(.title == "TiKV Worker CPU" or
+                .title == "TiKV Worker Memory") | .targets[] |
+                select(.legendFormat == "quota-{{instance}}" or
+                .legendFormat == "max-quota" or .legendFormat == "min-quota") |
+                .expr] as $tikv_quotas |
+                ($copr_quotas | length == 6 and
+                all(contains("job=~\\\"coprocessor-worker\\\"") and
+                (contains("container=") | not))) and
+                ($tikv_quotas | length == 6 and
+                all(contains("job=~\\\"tikv-worker\\\"") and
+                (contains("container=") | not)))""",
+                DETAILS_JSON,
             ),
             "true",
         )

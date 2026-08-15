@@ -6988,10 +6988,48 @@ def RaftEngine() -> RowPanel:
 
 def CloudWorkerService(
     copr_process_selector: str = 'job=~"coprocessor-worker"',
-    tikv_process_selector: str = 'job=~"tikv-worker"',
-    cop_worker_prefetch_selectors: list[str] = ['instance=~"$worker_instance"'],
+    tikv_worker_process_selector: str = 'job=~"tikv-worker"',
+    copr_worker_prefetch_selectors: list[str] = ['instance=~"$worker_instance"'],
 ) -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
+    copr_cpu_quota = expr_operator(
+        expr_simple(
+            "container_spec_cpu_quota",
+            label_selectors=[copr_process_selector],
+        ),
+        "/",
+        expr_simple(
+            "container_spec_cpu_period",
+            label_selectors=[copr_process_selector],
+        ),
+    )
+    copr_memory_quota = expr_operator(
+        expr_simple(
+            "container_spec_memory_limit_bytes",
+            label_selectors=[copr_process_selector],
+        ),
+        ">",
+        "0",
+    )
+    tikv_worker_cpu_quota = expr_operator(
+        expr_simple(
+            "container_spec_cpu_quota",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+        "/",
+        expr_simple(
+            "container_spec_cpu_period",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+    )
+    tikv_worker_memory_quota = expr_operator(
+        expr_simple(
+            "container_spec_memory_limit_bytes",
+            label_selectors=[tikv_worker_process_selector],
+        ),
+        ">",
+        "0",
+    )
     layout.row(
         [
             graph_panel(
@@ -7006,27 +7044,16 @@ def CloudWorkerService(
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[copr_process_selector],
-                        ),
+                        expr=copr_cpu_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[copr_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"max({copr_cpu_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[copr_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"min({copr_cpu_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7043,27 +7070,16 @@ def CloudWorkerService(
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[copr_process_selector],
-                        ),
+                        expr=copr_memory_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[copr_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"max({copr_memory_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[copr_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"min({copr_memory_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7080,31 +7096,20 @@ def CloudWorkerService(
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=[tikv_process_selector],
+                            label_selectors=[tikv_worker_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[tikv_process_selector],
-                        ),
+                        expr=tikv_worker_cpu_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[tikv_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"max({tikv_worker_cpu_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_cpu_cores_quota",
-                            label_selectors=[tikv_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"min({tikv_worker_cpu_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7117,31 +7122,20 @@ def CloudWorkerService(
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=[tikv_process_selector],
+                            label_selectors=[tikv_worker_process_selector],
                         ),
                     ),
                     target(
-                        expr=expr_simple(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[tikv_process_selector],
-                        ),
+                        expr=tikv_worker_memory_quota,
                         legend_format=r"quota-{{instance}}",
                         hide=True,
                     ),
                     target(
-                        expr=expr_max(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[tikv_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"max({tikv_worker_memory_quota})",
                         legend_format=r"max-quota",
                     ),
                     target(
-                        expr=expr_min(
-                            "tikv_server_memory_quota_bytes",
-                            label_selectors=[tikv_process_selector],
-                            by_labels=[],
-                        ),
+                        expr=f"min({tikv_worker_memory_quota})",
                         legend_format=r"min-quota",
                     ),
                 ],
@@ -7443,7 +7437,7 @@ def CloudWorkerService(
                         expr=expr_histogram_quantile(
                             0.99,
                             "tikv_worker_remote_cop_prefetch_cache_hit_percent",
-                            label_selectors=cop_worker_prefetch_selectors,
+                            label_selectors=copr_worker_prefetch_selectors,
                             by_labels=[],
                             skip_default_instance=True,
                         ),

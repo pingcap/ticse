@@ -27,8 +27,8 @@ with use_promql_policy(worker_promql_policy):
     panels = [
         details["CloudWorkerService"](
             copr_process_selector='container="cop-worker"',
-            tikv_process_selector='container="tikv-worker"',
-            cop_worker_prefetch_selectors=[
+            tikv_worker_process_selector='container="tikv-worker"',
+            copr_worker_prefetch_selectors=[
                 'instance=~"$worker_instance"',
                 'container="cop-worker"',
             ],
