@@ -117,7 +117,7 @@ dashboard_path = os.path.join(os.path.dirname(__file__), "tikv_details.dashboard
 with use_promql_policy(SERVERLESS_PROMQL_POLICY):
     details = runpy.run_path(dashboard_path)
     base_dashboard = details["dashboard"]
-    cluster = details["Cluster"](uptime_label_selector='container="tikv"')
+    cluster = details["Cluster"](resource_label_selector='container="tikv"')
 
 serverless_tikv_policy = attr.evolve(
     SERVERLESS_PROMQL_POLICY,

@@ -81,13 +81,14 @@ class DashboardContractsTest(unittest.TestCase):
                     "true",
                 )
 
-    def test_serverless_ia_and_uptime_select_tikv_container(self):
+    def test_serverless_ia_and_cluster_resources_select_tikv_container(self):
         self.assertEqual(
             jq(
                 """.[0] | ([.panels[] | select(.title == "IA") |
                 .panels[].targets[]?.expr] | all(contains("container=\\\"tikv\\\"")))
                 and ([.panels[] | select(.title == "Cluster") | .panels[] |
-                select(.title == "Uptime") | .targets[].expr] |
+                select(.title == "CPU" or .title == "Memory" or
+                .title == "Uptime") | .targets[].expr] |
                 all(contains("container=\\\"tikv\\\"") and
                 (contains("job=") | not)))""",
                 SERVERLESS_DETAILS_JSON,

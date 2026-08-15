@@ -933,7 +933,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -941,14 +941,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    process_cpu_seconds_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -956,14 +956,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -971,14 +971,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -986,7 +986,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_cpu_cores_quota\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -1111,7 +1111,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) ",
+              "expr": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1119,14 +1119,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) ",
+              "query": "sum((\n    process_resident_memory_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -1134,14 +1134,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1149,14 +1149,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1164,7 +1164,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_memory_quota_bytes\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",container=\"tikv\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""

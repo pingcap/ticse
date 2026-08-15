@@ -364,7 +364,7 @@ def Duration() -> RowPanel:
 
 
 def Cluster(
-    uptime_label_selector: str = 'job=~".*(tikv|copr|schema-manager).*"',
+    resource_label_selector: str = 'job=~".*(tikv|copr|schema-manager).*"',
 ) -> RowPanel:
     layout = Layout(title="Cluster")
     layout.row(
@@ -432,13 +432,13 @@ def Cluster(
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -446,7 +446,7 @@ def Cluster(
                     target(
                         expr=expr_max(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -454,7 +454,7 @@ def Cluster(
                     target(
                         expr=expr_min(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -469,13 +469,13 @@ def Cluster(
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -483,7 +483,7 @@ def Cluster(
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -491,7 +491,7 @@ def Cluster(
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
+                            label_selectors=[resource_label_selector],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -640,7 +640,7 @@ def Cluster(
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=[uptime_label_selector],
+                                label_selectors=[resource_label_selector],
                             ),
                         ),
                         legend_format=r"{{instance}}",
