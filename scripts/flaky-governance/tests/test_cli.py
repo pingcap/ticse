@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+# pyright: reportImplicitRelativeImport=false, reportImplicitOverride=false
+
 import base64
 import io
 import json
@@ -79,6 +81,7 @@ class BaseScenario(TypedDict):
 
 class Scenario(BaseScenario, total=False):
     auth_ok: bool
+    fail_first_5xx_endpoint: str
     fail_first_comment: bool
     fail_first_reopen: bool
     cap_first_query: bool
@@ -315,6 +318,20 @@ class CliTest(unittest.TestCase):
         finally:
             if env_file.exists():
                 _ = env_file.unlink()
+
+    def test_transient_github_502_is_retried_in_one_invocation(self):
+        scenario = base_scenario()
+        scenario["fail_first_5xx_endpoint"] = "repos/owner/repo/labels/flaky-test"
+        self.write_scenario(scenario)
+
+        process = self.invoke_python("--run-id", "7")
+
+        self.assertEqual(1, self.summary(process)["creates"])
+        label_calls = [
+            call for call in self.calls()
+            if call.args and call.args[call.args.index("--hostname") + 2] == "repos/owner/repo/labels/flaky-test"
+        ]
+        self.assertEqual(2, len(label_calls))
 
     def test_run_sh_auth_failure_prints_final_summary(self):
         scenario = base_scenario()

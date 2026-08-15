@@ -1,3 +1,6 @@
+# pyright: reportImplicitRelativeImport=false
+
+import re
 import subprocess
 import sys
 import time
@@ -20,6 +23,8 @@ from model import (
 
 
 Fields = Sequence[Tuple[str, str]]
+MAX_ATTEMPTS = 30
+MAX_RETRY_DELAY_SECONDS = 60.0
 ISSUES_QUERY = """query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){issues(first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number state body closedAt labels(first:100){nodes{name}}}pageInfo{hasNextPage endCursor}}}}"""
 
 
@@ -122,23 +127,32 @@ class GitHubClient:
     @staticmethod
     def _execute(command: Sequence[str]) -> bytes:
         endpoint = command[4] if len(command) > 4 else "unknown endpoint"
-        started = time.monotonic()
-        print("GitHub request started: %s" % endpoint, file=sys.stderr, flush=True)
-        try:
-            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        except OSError as error:
-            elapsed = time.monotonic() - started
-            print("GitHub request failed to start after %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
-            raise GitHubError("unable to invoke GitHub CLI") from error
-        if process.returncode:
+        is_get = "--method" not in command or command[command.index("--method") + 1] == "GET"
+        for attempt in range(MAX_ATTEMPTS):
+            started = time.monotonic()
+            print("GitHub request started: %s" % endpoint, file=sys.stderr, flush=True)
+            try:
+                process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            except OSError as error:
+                elapsed = time.monotonic() - started
+                print("GitHub request failed to start after %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
+                raise GitHubError("unable to invoke GitHub CLI") from error
+            if not process.returncode:
+                elapsed = time.monotonic() - started
+                print("GitHub request completed in %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
+                return process.stdout
             elapsed = time.monotonic() - started
             stderr_lines = process.stderr.decode("utf-8", "replace").strip().splitlines()
             detail = ": %s" % stderr_lines[0][:200] if stderr_lines else ""
             print("GitHub request failed after %.1fs: %s%s" % (elapsed, endpoint, detail), file=sys.stderr, flush=True)
+            transient = re.search(r"\bHTTP 5\d{2}\b", process.stderr.decode("utf-8", "replace"), re.IGNORECASE) is not None
+            if is_get and transient and attempt + 1 < MAX_ATTEMPTS:
+                delay = min(float(1 << attempt), MAX_RETRY_DELAY_SECONDS)
+                print("retrying GitHub request in %.1fs: %s" % (delay, endpoint), file=sys.stderr, flush=True)
+                time.sleep(delay)
+                continue
             raise GitHubError("GitHub API request failed%s" % detail)
-        elapsed = time.monotonic() - started
-        print("GitHub request completed in %.1fs: %s" % (elapsed, endpoint), file=sys.stderr, flush=True)
-        return process.stdout
+        raise GitHubError("GitHub API request failed")
 
     def workflow(self, path: str) -> Workflow:
         item = _mapping(self._call_json("repos/%s/actions/workflows/%s" % (self.repository, quote(path, safe=""))))

@@ -42,6 +42,12 @@ def save():
     with open(remote_path, "w", encoding="utf-8") as stream:
         json.dump(remote, stream)
 
+if scenario.get("fail_first_5xx_endpoint") == endpoint and not remote.get("failed_5xx"):
+    remote["failed_5xx"] = True
+    save()
+    print("gh: Server Error (HTTP 502)", file=sys.stderr)
+    sys.exit(1)
+
 def page_items(items):
     page = int(fields.get("page", "1"))
     per_page = int(fields.get("per_page", "100"))
