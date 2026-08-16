@@ -24,7 +24,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
-    fairness::FairnessRecorder,
+    fairness::{FairnessRecorder, OperateVtStats},
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
@@ -416,29 +416,47 @@ struct KeyspaceFairnessRecorder {
 
 impl KeyspaceFairnessRecorder {
     #[inline]
-    pub fn precharge(&self) {
-        if self.slice_precharge_us > 0 {
-            self.recorder
-                .increase_vt(self.keyspace_id, self.slice_precharge_us);
+    pub fn precharge(&self, metrics: Option<&KeyspaceInnerMetricsHandle>) {
+        if self.slice_precharge_us == 0 && metrics.is_none() {
+            return;
+        }
+        let mut operate_vt_stats = OperateVtStats::default();
+        let stats = metrics.map(|_| &mut operate_vt_stats);
+        let vt = self
+            .recorder
+            .increase_vt(self.keyspace_id, self.slice_precharge_us, stats);
+        if let (Some(metrics), Some(vt)) = (metrics, vt) {
+            metrics.observe_fair_queue_virtual_time_lag(operate_vt_stats.max_vt.saturating_sub(vt));
         }
     }
 
     #[inline]
-    pub fn observe_poll_profile(&self, profile: &TaskPollProfile) {
+    pub fn observe_poll_profile(
+        &self,
+        profile: &TaskPollProfile,
+        metrics: Option<&KeyspaceInnerMetricsHandle>,
+    ) {
         let used_us = if self.use_wall_time {
             profile.wall_time.as_micros()
         } else {
             profile.cpu_time.as_micros()
         } as u64;
 
-        if used_us >= self.slice_precharge_us {
+        let mut operate_vt_stats = OperateVtStats::default();
+        let stats = metrics.map(|_| &mut operate_vt_stats);
+        let vt = if used_us >= self.slice_precharge_us {
             let extra_used_us = used_us - self.slice_precharge_us;
-            if extra_used_us > 0 {
-                self.recorder.increase_vt(self.keyspace_id, extra_used_us);
+            if extra_used_us == 0 && metrics.is_none() {
+                return;
             }
+            self.recorder
+                .increase_vt(self.keyspace_id, extra_used_us, stats)
         } else {
             self.recorder
-                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us);
+                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us, stats)
+        };
+        if let (Some(metrics), Some(vt)) = (metrics, vt) {
+            metrics.observe_fair_queue_virtual_time_lag(operate_vt_stats.max_vt.saturating_sub(vt));
         }
     }
 }
@@ -649,6 +667,15 @@ impl TrackerMetricsObserverState {
                 .min(u64::MAX as u128) as u64;
         }
     }
+
+    fn observe_keyspace_task_metrics(&self, metrics: Option<&KeyspaceInnerMetricsHandle>) {
+        if let Some(metrics) = metrics {
+            metrics.observe_task(
+                self.metrics.poll_count,
+                Duration::from_nanos(self.metrics.total_queue_wait_nanos),
+            );
+        }
+    }
 }
 
 #[cfg(feature = "testexport")]
@@ -748,6 +775,7 @@ struct ActiveTrackerMetricsObserverState {
     state: TrackerMetricsObserverState,
     poll_cpu_timer: ThreadTime,
     poll_wall_timer: StdInstant,
+    keyspace_inner_metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
 }
 
 impl ActiveTrackerMetricsObserverState {
@@ -755,11 +783,13 @@ impl ActiveTrackerMetricsObserverState {
         state: TrackerMetricsObserverState,
         poll_cpu_timer: ThreadTime,
         poll_wall_timer: StdInstant,
+        keyspace_inner_metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
     ) -> Self {
         Self {
             state,
             poll_cpu_timer,
             poll_wall_timer,
+            keyspace_inner_metrics,
         }
     }
 
@@ -772,6 +802,11 @@ impl ActiveTrackerMetricsObserverState {
             },
         );
     }
+
+    fn observe_keyspace_task_metrics(&self) {
+        self.state
+            .observe_keyspace_task_metrics(self.keyspace_inner_metrics.as_deref());
+    }
 }
 
 thread_local! {
@@ -781,6 +816,7 @@ thread_local! {
 
 struct TrackerMetricsObserver {
     enable_req_metrics: bool,
+    keyspace_inner_metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
     extra_observer: Option<Box<dyn YatpPollEventTracker + Send>>,
     state: Option<TrackerMetricsObserverState>,
 }
@@ -789,6 +825,7 @@ impl Default for TrackerMetricsObserver {
     fn default() -> Self {
         Self {
             enable_req_metrics: false,
+            keyspace_inner_metrics: None,
             extra_observer: None,
             state: Some(TrackerMetricsObserverState::default()),
         }
@@ -798,7 +835,9 @@ impl Default for TrackerMetricsObserver {
 impl TrackerMetricsObserver {
     #[inline]
     fn enabled(&self) -> bool {
-        self.enable_req_metrics || self.extra_observer.is_some()
+        self.enable_req_metrics
+            || self.keyspace_inner_metrics.is_some()
+            || self.extra_observer.is_some()
     }
 }
 
@@ -808,25 +847,30 @@ impl YatpPollEventTracker for TrackerMetricsObserver {
             observer.on_poll_start(profile);
         }
 
-        if !self.enable_req_metrics {
+        if !self.enable_req_metrics && self.keyspace_inner_metrics.is_none() {
             return;
         }
 
-        if let Some(mut state) = self.state.take() {
+        if self.enable_req_metrics {
+            if let Some(mut state) = self.state.take() {
+                state.record_poll_start(profile);
+                TLS_TRACKER_METRICS_OBSERVER_STATE.with(|current| {
+                    let old = current
+                        .borrow_mut()
+                        .replace(ActiveTrackerMetricsObserverState::new(
+                            state,
+                            profile.poll_start_thread_time,
+                            profile.poll_start_time,
+                            self.keyspace_inner_metrics.clone(),
+                        ));
+                    debug_assert!(
+                        old.is_none(),
+                        "read-pool tracker metrics poll must not be nested"
+                    );
+                });
+            }
+        } else if let Some(state) = self.state.as_mut() {
             state.record_poll_start(profile);
-            TLS_TRACKER_METRICS_OBSERVER_STATE.with(|current| {
-                let old = current
-                    .borrow_mut()
-                    .replace(ActiveTrackerMetricsObserverState::new(
-                        state,
-                        profile.poll_start_thread_time,
-                        profile.poll_start_time,
-                    ));
-                debug_assert!(
-                    old.is_none(),
-                    "read-pool tracker metrics poll must not be nested"
-                );
-            });
         }
     }
 
@@ -835,22 +879,30 @@ impl YatpPollEventTracker for TrackerMetricsObserver {
             observer.on_poll_end(task_finished, profile);
         }
 
-        if !self.enable_req_metrics {
+        if !self.enable_req_metrics && self.keyspace_inner_metrics.is_none() {
             return;
         }
 
-        TLS_TRACKER_METRICS_OBSERVER_STATE.with(|current| {
-            if let Some(mut active) = current.borrow_mut().take() {
-                active.state.record_poll_end(task_finished, profile);
-                if task_finished {
-                    // This is a fallback for tasks that do not publish their result through a
-                    // path that calls `sync_read_pool_metrics_to_current_tracker(true)`.
-                    active.state.sync_to_current_tracker();
-                } else {
-                    self.state = Some(active.state);
+        if self.enable_req_metrics {
+            TLS_TRACKER_METRICS_OBSERVER_STATE.with(|current| {
+                if let Some(mut active) = current.borrow_mut().take() {
+                    active.state.record_poll_end(task_finished, profile);
+                    if task_finished {
+                        active.observe_keyspace_task_metrics();
+                        // This is a fallback for tasks that do not publish their result through a
+                        // path that calls `sync_read_pool_metrics_to_current_tracker(true)`.
+                        active.state.sync_to_current_tracker();
+                    } else {
+                        self.state = Some(active.state);
+                    }
                 }
+            });
+        } else if let Some(state) = self.state.as_mut() {
+            state.record_poll_end(task_finished, profile);
+            if task_finished {
+                state.observe_keyspace_task_metrics(self.keyspace_inner_metrics.as_deref());
             }
-        });
+        }
     }
 }
 
@@ -872,6 +924,9 @@ pub fn sync_read_pool_metrics_to_current_tracker(done: bool) {
         };
         if let Some(active) = active.as_mut() {
             active.record_task_finished();
+            if done {
+                active.observe_keyspace_task_metrics();
+            }
             active.state.sync_to_current_tracker();
         }
     });
@@ -935,6 +990,7 @@ impl<F> ObserveReadPoolTaskFuture<F> {
 
     #[inline]
     fn set_keyspace_inner_metrics(&mut self, metrics: Option<Arc<KeyspaceInnerMetricsHandle>>) {
+        self.req_tracker_observer.keyspace_inner_metrics = metrics.clone();
         self.keyspace_inner_metrics = metrics;
     }
 
@@ -1039,22 +1095,28 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             this.req_tracker_observer,
             max_time_slice,
             |req_tracker_observer, cpu_timer, wall_timer| {
-                fairness_recorder.inspect(|r| r.precharge());
-                // Capture the request's queue, wake, and poll breakdown in TLS-backed
-                // RequestMetrics for per-request diagnostics.
+                fairness_recorder.inspect(|recorder| {
+                    recorder.precharge(keyspace_inner_metrics.map(Arc::as_ref));
+                });
                 if req_tracker_observer.enabled() {
                     let profile = YatpDispatchContext::with_tls(|ctx| {
                         TaskDispatchProfile::new(ctx, cpu_timer, wall_timer)
                     });
                     req_tracker_observer.on_poll_start(&profile);
                 }
+                // Capture the request's queue, wake, and poll breakdown in
+                // TLS-backed RequestMetrics for per-request
+                // diagnostics.
             },
             move |req_tracker_observer, finished, profile| {
-                fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
+                fairness_recorder.inspect(|recorder| {
+                    recorder
+                        .observe_poll_profile(&profile, keyspace_inner_metrics.map(Arc::as_ref));
+                });
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
-                    h.observe_task_cpu_time(profile.cpu_time);
-                    h.observe_task_wall_time(profile.wall_time);
+                    h.observe_task_slice_cpu_time(profile.cpu_time);
+                    h.observe_task_slice_wall_time(profile.wall_time);
                 });
                 if req_tracker_observer.enabled() {
                     req_tracker_observer.on_poll_end(finished, &profile);
@@ -1604,8 +1666,18 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
                     .with_label_values(&labels),
                 metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.with_label_values(&labels),
-                metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_WAIT_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+                    .with_label_values(&labels),
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC
+                    .with_label_values(&labels),
             )
         },
         move |keyspace_id| {
@@ -1618,9 +1690,18 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
             let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ =
-                metrics::YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC.remove_label_values(&labels);
-            let _ =
-                metrics::YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.remove_label_values(&labels);
+                metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
+                    .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_WAIT_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
+            let _ = metrics::YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC
+                .remove_label_values(&labels);
         },
     )
 }
@@ -2193,6 +2274,14 @@ mod metrics {
                 exponential_buckets(1e-5, 4.0, 12).unwrap()
             )
             .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                "Histogram of per-keyspace task-slice scheduling intervals since the later of the previous pop and current enqueue; the first slice uses its enqueue time.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-5, 4.0, 12).unwrap()
+            )
+            .unwrap();
         pub static ref YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC: IntGaugeVec =
             register_int_gauge_vec!(
                 "tikv_yatp_pool_keyspace_fair_queue_group_count",
@@ -2200,18 +2289,44 @@ mod metrics {
                 &["name"]
             )
             .unwrap();
-        pub static ref YATP_POOL_KEYSPACE_TASK_CPU_TIME_COUNTER_VEC: CounterVec =
-            register_counter_vec!(
-                "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
-                "Total CPU time consumed by YATP read-pool task polls for each keyspace.",
-                &["name", "keyspace_id"]
+        pub static ref YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                "Histogram of CPU time spent in one YATP read-pool task slice for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-6, 4.0, 15).unwrap()
             )
             .unwrap();
-        pub static ref YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC: CounterVec =
-            register_counter_vec!(
-                "tikv_yatp_pool_keyspace_task_wall_seconds_total",
-                "Total wall time consumed by YATP read-pool task polls for each keyspace.",
-                &["name", "keyspace_id"]
+        pub static ref YATP_POOL_KEYSPACE_TASK_POLL_COUNT_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_poll_count",
+                "Histogram of Future::poll calls per completed YATP read-pool task for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1.0, 2.0, 16).unwrap()
+            )
+            .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_TASK_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_wait_duration_seconds",
+                "Histogram of cumulative scheduler queue wait duration per completed YATP read-pool task for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-6, 4.0, 15).unwrap()
+            )
+            .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
+                "Histogram of wall duration per YATP read-pool task slice for each keyspace.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1e-6, 4.0, 15).unwrap()
+            )
+            .unwrap();
+        pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_VIRTUAL_TIME_LAG_HISTOGRAM_VEC: HistogramVec =
+            register_histogram_vec!(
+                "tikv_yatp_pool_keyspace_fair_queue_virtual_time_lag_microseconds",
+                "Histogram of how far a keyspace virtual time trails the maximum virtual time after each fairness virtual-time update.",
+                &["name", "keyspace_id"],
+                exponential_buckets(1.0, 2.0, 21).unwrap()
             )
             .unwrap();
     }
@@ -2362,15 +2477,27 @@ mod tests {
     }
 
     impl FairnessRecorder<u32> for TestFairnessRecorder {
-        fn increase_vt(&self, keyspace_id: u32, vt: u64) {
+        fn increase_vt(
+            &self,
+            keyspace_id: u32,
+            vt: u64,
+            _stats: Option<&mut OperateVtStats>,
+        ) -> Option<u64> {
             self.charges.lock().unwrap().push((keyspace_id, vt as i64));
+            Some(vt)
         }
 
-        fn decrease_vt(&self, keyspace_id: u32, vt: u64) {
+        fn decrease_vt(
+            &self,
+            keyspace_id: u32,
+            vt: u64,
+            _stats: Option<&mut OperateVtStats>,
+        ) -> Option<u64> {
             self.charges
                 .lock()
                 .unwrap()
                 .push((keyspace_id, -(vt as i64)));
+            Some(vt)
         }
     }
 
@@ -3272,6 +3399,62 @@ mod tests {
         assert!(metrics.min_wake_wait_nanos <= metrics.max_wake_wait_nanos);
         assert!(metrics.max_wake_wait_nanos <= metrics.total_wake_wait_nanos);
         assert!(metrics.poll_wall_nanos <= metrics.total_wall_nanos);
+    }
+
+    #[test]
+    fn test_keyspace_metrics_record_completed_task_distributions() {
+        const KEYSPACE_ID: u32 = 4_294_967_000;
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let mut config = keyspace_fairness_yatp_config();
+        config.keyspace_fairness.enabled = false;
+        config.enable_yatp_keyspace_metrics = true;
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+        let running_tasks = yatp_running_tasks(&handle);
+
+        block_on(handle.spawn_handle(WakeOnce::default(), CommandPri::Normal, KEYSPACE_ID, 10))
+            .unwrap();
+        wait_until(Duration::from_secs(5), || running_tasks.get() == 0);
+
+        let keyspace_id = KEYSPACE_ID.to_string();
+        let histogram = |name: &str| {
+            prometheus::gather()
+                .into_iter()
+                .find(|family| family.get_name() == name)
+                .and_then(|family| {
+                    family.get_metric().iter().find_map(|metric| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|label| {
+                                label.get_name() == "keyspace_id"
+                                    && label.get_value() == keyspace_id
+                            })
+                            .then(|| metric.get_histogram().clone())
+                    })
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing histogram {} for keyspace {}", name, keyspace_id)
+                })
+        };
+
+        let poll_count = histogram("tikv_yatp_pool_keyspace_task_poll_count");
+        assert_eq!(poll_count.get_sample_count(), 1);
+        assert_eq!(poll_count.get_sample_sum(), 2.0);
+        assert_eq!(
+            histogram("tikv_yatp_pool_keyspace_task_wait_duration_seconds").get_sample_count(),
+            1
+        );
+        assert_eq!(
+            histogram("tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds")
+                .get_sample_count(),
+            2
+        );
+        assert_eq!(
+            histogram("tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds").get_sample_count(),
+            2
+        );
     }
 
     #[test]
@@ -4399,7 +4582,7 @@ mod tests {
 
         // Advance keyspace 1 only after both target tasks have been routed into
         // their groups, so the assertion does not depend on new-group VT setup.
-        recorder.increase_vt(1, 2_000_000);
+        let _ = recorder.increase_vt(1, 2_000_000, None);
         release_tx.send(()).unwrap();
 
         // Keyspace 2 has the lower VT and must be selected first. This also

@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_cpu_seconds_total", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -2953,25 +2953,6 @@ def UnifiedReadPool() -> RowPanel:
     ]
     yatp_keyspace_by_labels = ["keyspace_id"]
 
-    def keyspace_task_time_per_slice_expr(metric: str):
-        return expr_operator(
-            expr_operator(
-                expr_sum_rate(
-                    metric,
-                    label_selectors=yatp_keyspace_label_selectors,
-                    by_labels=yatp_keyspace_by_labels,
-                ),
-                "/",
-                expr_sum_rate(
-                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
-                    label_selectors=yatp_keyspace_label_selectors,
-                    by_labels=yatp_keyspace_by_labels,
-                ),
-            ),
-            "*",
-            "1000",
-        )
-
     # Row 1: Wait/Schedule Duration + Running Tasks
     layout.row(
         [
@@ -3098,7 +3079,7 @@ def UnifiedReadPool() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total",
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
@@ -3106,7 +3087,7 @@ def UnifiedReadPool() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_yatp_pool_keyspace_task_wall_seconds_total",
+                            "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds_sum",
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
@@ -3155,22 +3136,30 @@ def UnifiedReadPool() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Keyspace Avg Task CPU / Wall Time Per Slice",
-                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
-                yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
+                title="Keyspace Task Slice Wall / CPU Time P99",
+                description="P99 wall and CPU time spent in one YATP read-pool task slice for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
-                        expr=keyspace_task_time_per_slice_expr(
-                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total"
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            metric,
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
                         ),
-                        legend_format="cpu-KSID-{{keyspace_id}}",
-                    ),
-                    target(
-                        expr=keyspace_task_time_per_slice_expr(
-                            "tikv_yatp_pool_keyspace_task_wall_seconds_total"
+                        legend_format=f"{kind}-KSID-{{{{keyspace_id}}}}",
+                        additional_groupby=False,
+                    )
+                    for kind, metric in [
+                        (
+                            "wall",
+                            "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
                         ),
-                        legend_format="wall-KSID-{{keyspace_id}}",
-                    ),
+                        (
+                            "cpu",
+                            "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds",
+                        ),
+                    ]
                 ],
             ),
             graph_panel(
@@ -3186,6 +3175,82 @@ def UnifiedReadPool() -> RowPanel:
                         ),
                         legend_format="{{ instance }}",
                     ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Total Wait Time P99",
+                description="P99 cumulative scheduler queue wait duration of completed YATP read-pool tasks for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_task_wait_duration_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            graph_panel(
+                title="Keyspace Task Poll Count P99",
+                description="P99 number of Future::poll calls per completed YATP read-pool task for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_yatp_pool_keyspace_task_poll_count",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format="99%-KSID-{{keyspace_id}}",
+                        additional_groupby=False,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Keyspace Task Slice Schedule Interval P99",
+                description="P99 interval from the later of the previous pop and current enqueue to the current task-slice pop for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                label_selectors=yatp_keyspace_label_selectors,
+                by_labels=yatp_keyspace_by_labels,
+                hide_p9999=True,
+                hide_avg=True,
+                hide_count=True,
+                additional_groupby=False,
+                legend_label_prefix="KSID-",
+            ),
+            graph_panel(
+                title="Keyspace Virtual Time Lag Lower Tail",
+                description="Virtual-time lag exceeded by 99.9999% of fairness precharge and post-poll correction samples for each keyspace; other lower-tail curves are hidden by default.",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            quantile,
+                            "tikv_yatp_pool_keyspace_fair_queue_virtual_time_lag_microseconds",
+                            label_selectors=yatp_keyspace_label_selectors,
+                            by_labels=yatp_keyspace_by_labels,
+                        ),
+                        legend_format=f"{legend}-KSID-{{{{keyspace_id}}}}",
+                        hide=hide,
+                        additional_groupby=False,
+                    )
+                    for quantile, legend, hide in [
+                        (0, "Min", True),
+                        (0.01, "99%", True),
+                        (0.001, "99.9%", True),
+                        (0.0001, "99.99%", True),
+                        (0.000001, "99.9999%", False),
+                    ]
                 ],
             ),
         ]
