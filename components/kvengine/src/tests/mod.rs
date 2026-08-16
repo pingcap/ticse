@@ -1643,6 +1643,7 @@ fn test_get_suggest_split_key_restores_default_api_v2_keyspace_prefix() {
         write_cf.build(),
         ShardCf::new(LOCK_CF),
         ShardCf::new(EXTRA_CF),
+        ShardCf::new(TXN_STATUS_CF),
     ]);
     shard.set_data_opt(builder.build(), false);
 
