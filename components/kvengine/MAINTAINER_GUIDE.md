@@ -216,6 +216,9 @@ Why:
 - `txn_status` is intentionally non-managed: its LSM version is not a TSO and
   must not contribute to shard `max_ts`. Activation requires status-specific
   pruning and value-aware GC instead of the generic version-based paths.
+- Non-managed does not imply replaceable. Flush may collapse old versions for
+  `LOCK_CF`, but it must retain every `txn_status` SnapVersion because each
+  apply version can contribute distinct commit or rollback history.
 - If one Raft apply batch contains multiple status events for the same raw key,
   the status codec must group them into one deterministically ordered value;
   equal `(raw key, SnapVersion)` entries must never rely on insertion order.
@@ -587,9 +590,14 @@ Why:
 - The active format has write, lock, and extra. The reserved fourth
   `txn_status` CF remains empty until its codec, migration, and cluster feature
   gate are complete.
-- Capability binaries may open four-CF files for inspection, but direct writes,
-  flushes, and compaction rewrites fail closed for inactive CFs. Reading a file
-  format is not write-format activation.
+- Direct foreground writes must reject inactive CFs. Lifecycle operations are
+  different: a capability binary must preserve any supported inactive CF that
+  is already present in a memtable or input file. Reading and preserving an
+  existing file format is not write-format activation.
+- A flush emits the active three-CF footer unless an inactive supported CF
+  actually contains data. L0 destroy/truncate/trim rewrites preserve the input
+  file's persisted CF count, and L0/major compaction includes `txn_status` only
+  when selected inputs contain it. Unknown CF indexes still fail closed.
 - Activation must also advance remote-compactor compatibility and reject
   workers that do not preserve the fourth CF before any four-CF file is live.
 - Each CF has a configured number of levels (CF_LEVELS).
@@ -614,6 +622,9 @@ Why:
 - Writers keep emitting the currently activated CF count. Increasing that
   count is an on-disk format activation and must be cluster-feature-gated so
   every reader can open the new files before any writer creates them.
+- Lifecycle rewrites preserve the input footer's supported CF count. They must
+  not shrink a four-CF file to three CFs, and they must not inflate an ordinary
+  three-CF file merely because the binary can read four.
 
 Why:
 
@@ -855,6 +866,11 @@ Why:
 ### 15.4 Safe Point Integration
 
 - Compaction uses GC safe point to drop old versions.
+- `txn_status` is the exception to generic LSM-version GC: its LSM version is a
+  Raft SnapVersion. Compaction first validates and merges every value for one
+  exact logical key, then prunes events by `start_ts`. Exact duplicates
+  coalesce; malformed values and cross-SnapVersion conflicts fail closed even
+  when every conflicting event is older than the safe point.
 - Prefer API v2 safe points; fallback to v1 when allowed.
 - Keyspace id is derived from shard range prefix.
 
@@ -940,6 +956,14 @@ Why:
 ### 16.5 Trim And Truncate Operations
 
 - `truncate_ts` removes data newer than a threshold (restore use-case).
+- For `txn_status`, truncate never compares Raft SnapVersion with the threshold.
+  It keeps rollbacks whose `start_ts <= truncate_ts` and commits whose
+  `commit_ts <= truncate_ts`, re-encoding each retained source value at its
+  original SnapVersion. Input selection conservatively includes every
+  `txn_status` table because its table `max_ts` is not a TSO.
+- Transaction-status lifecycle rewrites accept only plain canonical values:
+  tombstones, blob references, user metadata, zero SnapVersion, malformed
+  payloads, and conflicting histories are corruption and fail closed.
 - `trim_over_bound` removes data outside shard range.
 - Both are implemented as specialized compactions to keep metadata consistent.
 

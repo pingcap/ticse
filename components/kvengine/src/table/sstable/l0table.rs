@@ -340,6 +340,10 @@ impl L0TableCore {
         self.footer.snap_version
     }
 
+    pub(crate) fn persisted_num_cfs(&self) -> usize {
+        self.footer.num_cfs as usize
+    }
+
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         if !self.data_bound().overlap_bound(bound) {
             return false;
@@ -405,7 +409,7 @@ impl L0Builder {
         )
     }
 
-    fn new_with_num_cfs(
+    pub(crate) fn new_with_num_cfs(
         fid: u64,
         block_size: usize,
         version: SnapVersion,
